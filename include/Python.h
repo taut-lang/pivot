@@ -153,11 +153,11 @@ typedef struct bufferinfo {
 typedef struct SpindleCApi {
     void        (*Py_IncRef)(PyObject *);                                    /* 0  */
     void        (*Py_DecRef)(PyObject *);                                    /* 1  */
-    PyObject   *(*PyLong_FromLong)(long);                                    /* 2  */
-    long        (*PyLong_AsLong)(PyObject *);                                /* 3  */
+    PyObject   *(*PyLong_FromLong)(int64_t);                                 /* 2  */
+    int64_t     (*PyLong_AsLong)(PyObject *);                                /* 3  */
     PyObject   *(*PyFloat_FromDouble)(double);                               /* 4  */
     double      (*PyFloat_AsDouble)(PyObject *);                             /* 5  */
-    PyObject   *(*PyBool_FromLong)(long);                                    /* 6  */
+    PyObject   *(*PyBool_FromLong)(int64_t);                                 /* 6  */
     PyObject   *(*Py_GetNone)(void);                                         /* 7  */
     PyObject   *(*Py_GetTrue)(void);                                         /* 8  */
     PyObject   *(*Py_GetFalse)(void);                                        /* 9  */
@@ -187,7 +187,7 @@ typedef struct SpindleCApi {
     PyObject   *(*PyErr_Occurred)(void);                                     /* 33 */
     void        (*PyErr_Clear)(void);                                        /* 34 */
     int64_t     (*PyModule_AddObject)(PyObject *, const char *, PyObject *); /* 35 */
-    int64_t     (*PyModule_AddIntConstant)(PyObject *, const char *, long);  /* 36 */
+    int64_t     (*PyModule_AddIntConstant)(PyObject *, const char *, int64_t); /* 36 */
     PyObject   *(*PyObject_CallObject)(PyObject *, PyObject *);              /* 37 */
 } SpindleCApi;
 
@@ -214,15 +214,15 @@ static inline void Py_XDECREF(PyObject *o) { if (o) _spindle_api->Py_DecRef(o); 
 #define Py_RETURN_FALSE do { PyObject *_r = Py_False; Py_INCREF(_r); return _r; } while (0)
 
 /* Numbers */
-static inline PyObject *PyLong_FromLong(long v) { return _spindle_api->PyLong_FromLong(v); }
-static inline PyObject *PyLong_FromLongLong(long long v) { return _spindle_api->PyLong_FromLong((long)v); }
-static inline PyObject *PyLong_FromSsize_t(Py_ssize_t v) { return _spindle_api->PyLong_FromLong((long)v); }
-static inline long PyLong_AsLong(PyObject *o) { return _spindle_api->PyLong_AsLong(o); }
+static inline PyObject *PyLong_FromLong(long v) { return _spindle_api->PyLong_FromLong((int64_t)v); }
+static inline PyObject *PyLong_FromLongLong(long long v) { return _spindle_api->PyLong_FromLong((int64_t)v); }
+static inline PyObject *PyLong_FromSsize_t(Py_ssize_t v) { return _spindle_api->PyLong_FromLong((int64_t)v); }
+static inline long PyLong_AsLong(PyObject *o) { return (long)_spindle_api->PyLong_AsLong(o); }
 static inline long long PyLong_AsLongLong(PyObject *o) { return (long long)_spindle_api->PyLong_AsLong(o); }
 static inline Py_ssize_t PyLong_AsSsize_t(PyObject *o) { return (Py_ssize_t)_spindle_api->PyLong_AsLong(o); }
 static inline PyObject *PyFloat_FromDouble(double v) { return _spindle_api->PyFloat_FromDouble(v); }
 static inline double PyFloat_AsDouble(PyObject *o) { return _spindle_api->PyFloat_AsDouble(o); }
-static inline PyObject *PyBool_FromLong(long v) { return _spindle_api->PyBool_FromLong(v); }
+static inline PyObject *PyBool_FromLong(long v) { return _spindle_api->PyBool_FromLong((int64_t)v); }
 
 /* Strings & Bytes */
 static inline PyObject *PyUnicode_FromString(const char *s) { return _spindle_api->PyUnicode_FromString(s); }
@@ -254,7 +254,7 @@ static inline Py_ssize_t PyDict_Size(PyObject *d) { return _spindle_api->PyDict_
 static inline PyObject *PyModule_Create2(PyModuleDef *def, int ver) { return _spindle_api->PyModule_Create2(def, (int64_t)ver); }
 #define PyModule_Create(def) PyModule_Create2((def), PYTHON_API_VERSION)
 static inline int PyModule_AddObject(PyObject *m, const char *n, PyObject *v) { return (int)_spindle_api->PyModule_AddObject(m, n, v); }
-static inline int PyModule_AddIntConstant(PyObject *m, const char *n, long v) { return (int)_spindle_api->PyModule_AddIntConstant(m, n, v); }
+static inline int PyModule_AddIntConstant(PyObject *m, const char *n, long v) { return (int)_spindle_api->PyModule_AddIntConstant(m, n, (int64_t)v); }
 
 /* PEP 3118 Buffer Protocol */
 static inline int PyObject_GetBuffer(PyObject *exporter, Py_buffer *view, int flags) {
