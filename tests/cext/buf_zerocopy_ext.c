@@ -1,8 +1,8 @@
 /* tests/cext/buf_zerocopy_ext.c — Zero-Copy PEP 3118 Buffer & MemoryView CPython 3.14t C-Extension Test
  *
  * Compiles UNMODIFIED with:
- *   1. Spindle + Anvil (Pure-Taut C/C++ compiler)
- *   2. Spindle + host cc (clang/gcc/msvc)
+ *   1. Pivot + Anvil (Pure-Taut C/C++ compiler)
+ *   2. Pivot + host cc (clang/gcc/msvc)
  *   3. Host CPython 3.14 (`python3-config --includes`)
  */
 #define PY_SSIZE_T_CLEAN

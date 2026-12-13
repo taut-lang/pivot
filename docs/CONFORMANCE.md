@@ -1,9 +1,9 @@
-# Spindle Python 3.14t Conformance Matrix (`docs/CONFORMANCE.md`)
+# Pivot Python 3.14t Conformance Matrix (`docs/CONFORMANCE.md`)
 
 **Baseline**: Python **3.13t / 3.14t+ Free-Threaded (`Py_GIL_DISABLED = 1`) ONLY** — zero legacy `< 3.13` Python compatibility baggage.
 **Verification Standard**: Every suite in `tools/run_py_conformance/main.taut` (**42 `Lib/test`-aligned suites**) and `tools/run_tests/main.taut` (**51 E2E + C-extension + `.taut` + DLPack tests**) is verified **bit-for-bit** across:
-1. `./spindle` (Automatic Kova Tier-2 Native JIT + Mid-Loop OSR enabled)
-2. `./spindle --no-jit` (Adaptive-specializing bytecode interpreter)
+1. `./pivot` (Automatic Kova Tier-2 Native JIT + Mid-Loop OSR enabled)
+2. `./pivot --no-jit` (Adaptive-specializing bytecode interpreter)
 3. Host `python3` (CPython 3.14 differential oracle)
 
 ---
@@ -67,10 +67,10 @@ taut build tools/run_py_conformance/main.taut --backend kova --opt O2 -o build/r
 
 | Integration Surface | Details | Verified Tests |
 | :--- | :--- | :--- |
-| **PEP 3149 ABI Tag Isolation** | `.spindle-314t-<os>-<arch>.so` (Unix) / `.spindle-314t-win-amd64.pyd` (Windows), `sys.implementation.cache_tag`, `importlib.machinery.EXTENSION_SUFFIXES`, `_spindle_api == NULL` non-crash guard | `36_pep3149_abi_tag_and_importlib`, `40_cext_non_spindle_guard_e2e` |
+| **PEP 3149 ABI Tag Isolation** | `.pivot-314t-<os>-<arch>.so` (Unix) / `.pivot-314t-win-amd64.pyd` (Windows), `sys.implementation.cache_tag`, `importlib.machinery.EXTENSION_SUFFIXES`, `_pivot_api == NULL` non-crash guard | `36_pep3149_abi_tag_and_importlib`, `40_cext_non_pivot_guard_e2e` |
 | **PEP 489 / PEP 703 Multi-Phase C-API & `PyCapsule`** | `PyModuleDef_Init`, `PyModuleDef_Slot` (`Py_mod_exec`, `Py_mod_gil = Py_MOD_GIL_NOT_USED`), `PyUnstable_Module_SetGIL`, `PyCapsule_New`/`GetPointer`/`SetName` (`60` cross-platform table slots in `include/Python.h`) | `50_m3_pep703_multiphase_cext_e2e` (`tests/cext/pep703_mod_ext.c`) |
-| **DLPack v1.0 Zero-Copy Tensor Interop** | `__dlpack__()` / `__dlpack_device__()` / `spindle.from_dlpack()` (`1D` contiguous `DLManagedTensor` capsule with single-use `"dltensor"` → `"used_dltensor"` guard) — **3-way zero-copy pointer identity Python ↔ Taut ↔ C**! | `48_m3_dlpack_zerocopy_capsule`, `50_m3_pep703_multiphase_cext_e2e` |
-| **Zero-Boilerplate Auto-Wrapper `import <mod>.taut`** | Plain `.taut` files with `pub fn` (`Int`, `Float64`, `Bool`, `Text`, `Buffer`) require **zero** `@ffi.export` / `SpindleInit_` glue; Spindle auto-generates the bridge + zero-copy PEP 3118 `Buffer` view into isolated `__spindlecache__/<mod>.<hash16>.src/` | `42_taut_import_zerocopy_e2e`, `49_m3_auto_taut_import_e2e` (`tests/taut_auto/auto_vec.taut`) |
+| **DLPack v1.0 Zero-Copy Tensor Interop** | `__dlpack__()` / `__dlpack_device__()` / `pivot.from_dlpack()` (`1D` contiguous `DLManagedTensor` capsule with single-use `"dltensor"` → `"used_dltensor"` guard) — **3-way zero-copy pointer identity Python ↔ Taut ↔ C**! | `48_m3_dlpack_zerocopy_capsule`, `50_m3_pep703_multiphase_cext_e2e` |
+| **Zero-Boilerplate Auto-Wrapper `import <mod>.taut`** | Plain `.taut` files with `pub fn` (`Int`, `Float64`, `Bool`, `Text`, `Buffer`) require **zero** `@ffi.export` / `PivotInit_` glue; Pivot auto-generates the bridge + zero-copy PEP 3118 `Buffer` view into isolated `__pivotcache__/<mod>.<hash16>.src/` | `42_taut_import_zerocopy_e2e`, `49_m3_auto_taut_import_e2e` (`tests/taut_auto/auto_vec.taut`) |
 | **0-Annotation Ordinary-Class & Mid-Loop OSR Kova Tier-2 JIT** | Ordinary `class` instances (`shape_id` guarded unboxed slot reads/writes with clean dynamic-attr deopt) + mid-loop OSR promotion at backedge 64 (incl. `<module>` top-level loops and hot `dict`/`list` loops via `K_OP_CALL_INDIRECT`) | `46_m3_oop_0annot_jit_and_deopt`, `47_m3_osr_single_call_module_loop` |
 
 ---

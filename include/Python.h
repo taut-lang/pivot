@@ -1,15 +1,15 @@
-/* include/Python.h — Spindle CPython 3.13t/3.14t Free-Threaded (`Py_GIL_DISABLED = 1`) C-API Header
+/* include/Python.h — Pivot CPython 3.13t/3.14t Free-Threaded (`Py_GIL_DISABLED = 1`) C-API Header
  *
  * Source-compatible with standard CPython 3.13t/3.14t C extensions (PEP 703 no-GIL + PEP 3118 buffer protocol).
  * Compiles cleanly with Anvil (Pure-Taut C/C++ compiler) and host C compilers (clang/gcc/msvc)
  * across macOS ARM64, Linux x86_64, Linux AArch64, and Windows x86_64.
  *
- * Includes defensive `_spindle_api == NULL` runtime guards so a Spindle-compiled extension
- * loaded into a non-Spindle Python runtime prints a clear diagnostic and returns NULL
+ * Includes defensive `_pivot_api == NULL` runtime guards so a Pivot-compiled extension
+ * loaded into a non-Pivot Python runtime prints a clear diagnostic and returns NULL
  * instead of dereferencing NULL / segfaulting.
  */
-#ifndef SPINDLE_PYTHON_H
-#define SPINDLE_PYTHON_H
+#ifndef PIVOT_PYTHON_H
+#define PIVOT_PYTHON_H
 
 #include <stdarg.h>
 #include <stddef.h>
@@ -24,15 +24,15 @@ extern "C" {
 #define PY_MINOR_VERSION 14
 #define PY_MICRO_VERSION 0
 #define Py_GIL_DISABLED  1
-#define SPINDLE_PYTHON   1
+#define PIVOT_PYTHON   1
 #define PYTHON_API_VERSION 1013
 
 typedef int64_t Py_ssize_t;
 
 #if defined(_WIN32) || defined(__CYGWIN__)
-#define SPINDLE_EXPORT __declspec(dllexport)
+#define PIVOT_EXPORT __declspec(dllexport)
 #else
-#define SPINDLE_EXPORT __attribute__((visibility("default")))
+#define PIVOT_EXPORT __attribute__((visibility("default")))
 #endif
 
 /* Forward declarations */
@@ -192,8 +192,8 @@ typedef struct bufferinfo {
 #define PyExc_MemoryError         ((PyObject *)(uintptr_t)16)
 #define PyExc_OSError             ((PyObject *)(uintptr_t)17)
 
-/* Cross-Platform Spindle C-API Dispatch Table (bound once on extension dlopen; all int slots are int64_t for Win64 LLP64) */
-typedef struct SpindleCApi {
+/* Cross-Platform Pivot C-API Dispatch Table (bound once on extension dlopen; all int slots are int64_t for Win64 LLP64) */
+typedef struct PivotCApi {
     void        (*Py_IncRef)(PyObject *);                                    /* 0  */
     void        (*Py_DecRef)(PyObject *);                                    /* 1  */
     PyObject   *(*PyLong_FromLong)(int64_t);                                 /* 2  */
@@ -249,108 +249,108 @@ typedef struct SpindleCApi {
     /* M2 Extended PEP 3118 C-API (slots 51..54) */
     int64_t     (*PyObject_CheckBuffer)(PyObject *);                         /* 51 */
     PyObject   *(*PyMemoryView_FromMemory)(char *, Py_ssize_t, int64_t);     /* 52 */
-    PyObject   *(*Spindle_FloatFromBits)(int64_t);                           /* 53 */
-    int64_t     (*Spindle_FloatAsBits)(PyObject *);                          /* 54 */
+    PyObject   *(*Pivot_FloatFromBits)(int64_t);                           /* 53 */
+    int64_t     (*Pivot_FloatAsBits)(PyObject *);                          /* 54 */
     /* M3 PEP 489/703 Multi-Phase Init & PyCapsule C-API (slots 55..59) */
     PyObject   *(*PyModuleDef_Init)(PyModuleDef *);                          /* 55 */
     int64_t     (*PyUnstable_Module_SetGIL)(PyObject *, void *);             /* 56 */
     PyObject   *(*PyCapsule_New)(void *, const char *, PyCapsule_Destructor);/* 57 */
     void       *(*PyCapsule_GetPointer)(PyObject *, const char *);           /* 58 */
     int64_t     (*PyCapsule_SetName)(PyObject *, const char *);              /* 59 */
-} SpindleCApi;
+} PivotCApi;
 
-static const SpindleCApi *_spindle_api = NULL;
+static const PivotCApi *_pivot_api = NULL;
 
-SPINDLE_EXPORT void _spindle_bind_api(const SpindleCApi *api) {
-    _spindle_api = api;
+PIVOT_EXPORT void _pivot_bind_api(const PivotCApi *api) {
+    _pivot_api = api;
 }
 
-static int _spindle_check_api(void) {
-    if (!_spindle_api) {
+static int _pivot_check_api(void) {
+    if (!_pivot_api) {
         fprintf(stderr,
-                "ImportError: Spindle C extension loaded under non-Spindle Python runtime; "
-                "run with `spindle` or recompile against CPython headers\n");
+                "ImportError: Pivot C extension loaded under non-Pivot Python runtime; "
+                "run with `pivot` or recompile against CPython headers\n");
         fflush(stderr);
         return 0;
     }
     return 1;
 }
 
-#define PyMODINIT_FUNC SPINDLE_EXPORT PyObject *
+#define PyMODINIT_FUNC PIVOT_EXPORT PyObject *
 
 /* Singletons & Refcount Macros */
-#define Py_None  (_spindle_check_api() ? _spindle_api->Py_GetNone() : NULL)
-#define Py_True  (_spindle_check_api() ? _spindle_api->Py_GetTrue() : NULL)
-#define Py_False (_spindle_check_api() ? _spindle_api->Py_GetFalse() : NULL)
+#define Py_None  (_pivot_check_api() ? _pivot_api->Py_GetNone() : NULL)
+#define Py_True  (_pivot_check_api() ? _pivot_api->Py_GetTrue() : NULL)
+#define Py_False (_pivot_check_api() ? _pivot_api->Py_GetFalse() : NULL)
 
-static inline void Py_INCREF(PyObject *o) { if (o && _spindle_check_api()) _spindle_api->Py_IncRef(o); }
-static inline void Py_DECREF(PyObject *o) { if (o && _spindle_check_api()) _spindle_api->Py_DecRef(o); }
-static inline void Py_XINCREF(PyObject *o) { if (o && _spindle_check_api()) _spindle_api->Py_IncRef(o); }
-static inline void Py_XDECREF(PyObject *o) { if (o && _spindle_check_api()) _spindle_api->Py_DecRef(o); }
+static inline void Py_INCREF(PyObject *o) { if (o && _pivot_check_api()) _pivot_api->Py_IncRef(o); }
+static inline void Py_DECREF(PyObject *o) { if (o && _pivot_check_api()) _pivot_api->Py_DecRef(o); }
+static inline void Py_XINCREF(PyObject *o) { if (o && _pivot_check_api()) _pivot_api->Py_IncRef(o); }
+static inline void Py_XDECREF(PyObject *o) { if (o && _pivot_check_api()) _pivot_api->Py_DecRef(o); }
 
 #define Py_RETURN_NONE  do { PyObject *_r = Py_None; Py_INCREF(_r); return _r; } while (0)
 #define Py_RETURN_TRUE  do { PyObject *_r = Py_True; Py_INCREF(_r); return _r; } while (0)
 #define Py_RETURN_FALSE do { PyObject *_r = Py_False; Py_INCREF(_r); return _r; } while (0)
 
 /* Numbers */
-static inline PyObject *PyLong_FromLong(long v) { return _spindle_check_api() ? _spindle_api->PyLong_FromLong((int64_t)v) : NULL; }
-static inline PyObject *PyLong_FromLongLong(long long v) { return _spindle_check_api() ? _spindle_api->PyLong_FromLong((int64_t)v) : NULL; }
-static inline PyObject *PyLong_FromSsize_t(Py_ssize_t v) { return _spindle_check_api() ? _spindle_api->PyLong_FromLong((int64_t)v) : NULL; }
-static inline long PyLong_AsLong(PyObject *o) { return _spindle_check_api() ? (long)_spindle_api->PyLong_AsLong(o) : -1; }
-static inline long long PyLong_AsLongLong(PyObject *o) { return _spindle_check_api() ? (long long)_spindle_api->PyLong_AsLong(o) : -1; }
-static inline Py_ssize_t PyLong_AsSsize_t(PyObject *o) { return _spindle_check_api() ? (Py_ssize_t)_spindle_api->PyLong_AsLong(o) : -1; }
-static inline PyObject *PyFloat_FromDouble(double v) { return _spindle_check_api() ? _spindle_api->PyFloat_FromDouble(v) : NULL; }
-static inline double PyFloat_AsDouble(PyObject *o) { return _spindle_check_api() ? _spindle_api->PyFloat_AsDouble(o) : -1.0; }
-static inline PyObject *PyBool_FromLong(long v) { return _spindle_check_api() ? _spindle_api->PyBool_FromLong((int64_t)v) : NULL; }
+static inline PyObject *PyLong_FromLong(long v) { return _pivot_check_api() ? _pivot_api->PyLong_FromLong((int64_t)v) : NULL; }
+static inline PyObject *PyLong_FromLongLong(long long v) { return _pivot_check_api() ? _pivot_api->PyLong_FromLong((int64_t)v) : NULL; }
+static inline PyObject *PyLong_FromSsize_t(Py_ssize_t v) { return _pivot_check_api() ? _pivot_api->PyLong_FromLong((int64_t)v) : NULL; }
+static inline long PyLong_AsLong(PyObject *o) { return _pivot_check_api() ? (long)_pivot_api->PyLong_AsLong(o) : -1; }
+static inline long long PyLong_AsLongLong(PyObject *o) { return _pivot_check_api() ? (long long)_pivot_api->PyLong_AsLong(o) : -1; }
+static inline Py_ssize_t PyLong_AsSsize_t(PyObject *o) { return _pivot_check_api() ? (Py_ssize_t)_pivot_api->PyLong_AsLong(o) : -1; }
+static inline PyObject *PyFloat_FromDouble(double v) { return _pivot_check_api() ? _pivot_api->PyFloat_FromDouble(v) : NULL; }
+static inline double PyFloat_AsDouble(PyObject *o) { return _pivot_check_api() ? _pivot_api->PyFloat_AsDouble(o) : -1.0; }
+static inline PyObject *PyBool_FromLong(long v) { return _pivot_check_api() ? _pivot_api->PyBool_FromLong((int64_t)v) : NULL; }
 
 /* Strings & Bytes */
-static inline PyObject *PyUnicode_FromString(const char *s) { return _spindle_check_api() ? _spindle_api->PyUnicode_FromString(s) : NULL; }
-static inline const char *PyUnicode_AsUTF8(PyObject *o) { return _spindle_check_api() ? _spindle_api->PyUnicode_AsUTF8(o) : NULL; }
-static inline PyObject *PyBytes_FromStringAndSize(const char *s, Py_ssize_t n) { return _spindle_check_api() ? _spindle_api->PyBytes_FromStringAndSize(s, n) : NULL; }
-static inline char *PyBytes_AsString(PyObject *o) { return _spindle_check_api() ? _spindle_api->PyBytes_AsString(o) : NULL; }
-static inline Py_ssize_t PyBytes_Size(PyObject *o) { return _spindle_check_api() ? _spindle_api->PyBytes_Size(o) : -1; }
+static inline PyObject *PyUnicode_FromString(const char *s) { return _pivot_check_api() ? _pivot_api->PyUnicode_FromString(s) : NULL; }
+static inline const char *PyUnicode_AsUTF8(PyObject *o) { return _pivot_check_api() ? _pivot_api->PyUnicode_AsUTF8(o) : NULL; }
+static inline PyObject *PyBytes_FromStringAndSize(const char *s, Py_ssize_t n) { return _pivot_check_api() ? _pivot_api->PyBytes_FromStringAndSize(s, n) : NULL; }
+static inline char *PyBytes_AsString(PyObject *o) { return _pivot_check_api() ? _pivot_api->PyBytes_AsString(o) : NULL; }
+static inline Py_ssize_t PyBytes_Size(PyObject *o) { return _pivot_check_api() ? _pivot_api->PyBytes_Size(o) : -1; }
 
 /* Lists */
-static inline PyObject *PyList_New(Py_ssize_t n) { return _spindle_check_api() ? _spindle_api->PyList_New(n) : NULL; }
-static inline Py_ssize_t PyList_Size(PyObject *l) { return _spindle_check_api() ? _spindle_api->PyList_Size(l) : -1; }
-static inline PyObject *PyList_GetItem(PyObject *l, Py_ssize_t i) { return _spindle_check_api() ? _spindle_api->PyList_GetItem(l, i) : NULL; }
-static inline int PyList_SetItem(PyObject *l, Py_ssize_t i, PyObject *v) { return _spindle_check_api() ? (int)_spindle_api->PyList_SetItem(l, i, v) : -1; }
-static inline int PyList_Append(PyObject *l, PyObject *v) { return _spindle_check_api() ? (int)_spindle_api->PyList_Append(l, v) : -1; }
+static inline PyObject *PyList_New(Py_ssize_t n) { return _pivot_check_api() ? _pivot_api->PyList_New(n) : NULL; }
+static inline Py_ssize_t PyList_Size(PyObject *l) { return _pivot_check_api() ? _pivot_api->PyList_Size(l) : -1; }
+static inline PyObject *PyList_GetItem(PyObject *l, Py_ssize_t i) { return _pivot_check_api() ? _pivot_api->PyList_GetItem(l, i) : NULL; }
+static inline int PyList_SetItem(PyObject *l, Py_ssize_t i, PyObject *v) { return _pivot_check_api() ? (int)_pivot_api->PyList_SetItem(l, i, v) : -1; }
+static inline int PyList_Append(PyObject *l, PyObject *v) { return _pivot_check_api() ? (int)_pivot_api->PyList_Append(l, v) : -1; }
 
 /* Tuples */
-static inline PyObject *PyTuple_New(Py_ssize_t n) { return _spindle_check_api() ? _spindle_api->PyTuple_New(n) : NULL; }
-static inline Py_ssize_t PyTuple_Size(PyObject *t) { return _spindle_check_api() ? _spindle_api->PyTuple_Size(t) : -1; }
-static inline PyObject *PyTuple_GetItem(PyObject *t, Py_ssize_t i) { return _spindle_check_api() ? _spindle_api->PyTuple_GetItem(t, i) : NULL; }
-static inline int PyTuple_SetItem(PyObject *t, Py_ssize_t i, PyObject *v) { return _spindle_check_api() ? (int)_spindle_api->PyTuple_SetItem(t, i, v) : -1; }
+static inline PyObject *PyTuple_New(Py_ssize_t n) { return _pivot_check_api() ? _pivot_api->PyTuple_New(n) : NULL; }
+static inline Py_ssize_t PyTuple_Size(PyObject *t) { return _pivot_check_api() ? _pivot_api->PyTuple_Size(t) : -1; }
+static inline PyObject *PyTuple_GetItem(PyObject *t, Py_ssize_t i) { return _pivot_check_api() ? _pivot_api->PyTuple_GetItem(t, i) : NULL; }
+static inline int PyTuple_SetItem(PyObject *t, Py_ssize_t i, PyObject *v) { return _pivot_check_api() ? (int)_pivot_api->PyTuple_SetItem(t, i, v) : -1; }
 
 /* Dicts */
-static inline PyObject *PyDict_New(void) { return _spindle_check_api() ? _spindle_api->PyDict_New() : NULL; }
-static inline int PyDict_SetItemString(PyObject *d, const char *k, PyObject *v) { return _spindle_check_api() ? (int)_spindle_api->PyDict_SetItemString(d, k, v) : -1; }
-static inline PyObject *PyDict_GetItemString(PyObject *d, const char *k) { return _spindle_check_api() ? _spindle_api->PyDict_GetItemString(d, k) : NULL; }
-static inline Py_ssize_t PyDict_Size(PyObject *d) { return _spindle_check_api() ? _spindle_api->PyDict_Size(d) : -1; }
+static inline PyObject *PyDict_New(void) { return _pivot_check_api() ? _pivot_api->PyDict_New() : NULL; }
+static inline int PyDict_SetItemString(PyObject *d, const char *k, PyObject *v) { return _pivot_check_api() ? (int)_pivot_api->PyDict_SetItemString(d, k, v) : -1; }
+static inline PyObject *PyDict_GetItemString(PyObject *d, const char *k) { return _pivot_check_api() ? _pivot_api->PyDict_GetItemString(d, k) : NULL; }
+static inline Py_ssize_t PyDict_Size(PyObject *d) { return _pivot_check_api() ? _pivot_api->PyDict_Size(d) : -1; }
 
 /* Attributes & Sequences */
 static inline PyObject *PyObject_GetAttrString(PyObject *o, const char *name) {
-    return _spindle_check_api() ? _spindle_api->PyObject_GetAttrString(o, name) : NULL;
+    return _pivot_check_api() ? _pivot_api->PyObject_GetAttrString(o, name) : NULL;
 }
 static inline int PyObject_SetAttrString(PyObject *o, const char *name, PyObject *v) {
-    return _spindle_check_api() ? (int)_spindle_api->PyObject_SetAttrString(o, name, v) : -1;
+    return _pivot_check_api() ? (int)_pivot_api->PyObject_SetAttrString(o, name, v) : -1;
 }
 static inline Py_ssize_t PySequence_Length(PyObject *o) {
-    return _spindle_check_api() ? _spindle_api->PySequence_Length(o) : -1;
+    return _pivot_check_api() ? _pivot_api->PySequence_Length(o) : -1;
 }
 static inline Py_ssize_t PySequence_Size(PyObject *o) {
     return PySequence_Length(o);
 }
 static inline PyObject *PySequence_GetItem(PyObject *o, Py_ssize_t i) {
-    return _spindle_check_api() ? _spindle_api->PySequence_GetItem(o, i) : NULL;
+    return _pivot_check_api() ? _pivot_api->PySequence_GetItem(o, i) : NULL;
 }
 
 /* Memory Allocators (PyMem_*) */
-static inline void *PyMem_Malloc(size_t n) { return _spindle_check_api() ? _spindle_api->PyMem_Malloc(n) : NULL; }
-static inline void *PyMem_Calloc(size_t nelem, size_t elsize) { return _spindle_check_api() ? _spindle_api->PyMem_Calloc(nelem, elsize) : NULL; }
-static inline void *PyMem_Realloc(void *p, size_t n) { return _spindle_check_api() ? _spindle_api->PyMem_Realloc(p, n) : NULL; }
-static inline void  PyMem_Free(void *p) { if (p && _spindle_check_api()) _spindle_api->PyMem_Free(p); }
+static inline void *PyMem_Malloc(size_t n) { return _pivot_check_api() ? _pivot_api->PyMem_Malloc(n) : NULL; }
+static inline void *PyMem_Calloc(size_t nelem, size_t elsize) { return _pivot_check_api() ? _pivot_api->PyMem_Calloc(nelem, elsize) : NULL; }
+static inline void *PyMem_Realloc(void *p, size_t n) { return _pivot_check_api() ? _pivot_api->PyMem_Realloc(p, n) : NULL; }
+static inline void  PyMem_Free(void *p) { if (p && _pivot_check_api()) _pivot_api->PyMem_Free(p); }
 #define PyMem_RawMalloc  PyMem_Malloc
 #define PyMem_RawCalloc  PyMem_Calloc
 #define PyMem_RawRealloc PyMem_Realloc
@@ -360,71 +360,71 @@ static inline void  PyMem_Free(void *p) { if (p && _spindle_check_api()) _spindl
 
 /* Custom C Extension Types */
 static inline int PyType_Ready(PyTypeObject *type) {
-    return _spindle_check_api() ? (int)_spindle_api->PyType_Ready(type) : -1;
+    return _pivot_check_api() ? (int)_pivot_api->PyType_Ready(type) : -1;
 }
 static inline PyObject *PyType_GenericAlloc(PyTypeObject *type, Py_ssize_t nitems) {
-    return _spindle_check_api() ? _spindle_api->PyType_GenericAlloc(type, nitems) : NULL;
+    return _pivot_check_api() ? _pivot_api->PyType_GenericAlloc(type, nitems) : NULL;
 }
 static inline void PyObject_Del(void *op) {
-    if (op && _spindle_check_api()) _spindle_api->PyObject_Del(op);
+    if (op && _pivot_check_api()) _pivot_api->PyObject_Del(op);
 }
 #define PyObject_New(type, typeobj) ((type *)PyType_GenericAlloc((typeobj), 0))
 
 /* Modules */
 static inline PyObject *PyModule_Create2(PyModuleDef *def, int ver) {
-    return _spindle_check_api() ? _spindle_api->PyModule_Create2(def, (int64_t)ver) : NULL;
+    return _pivot_check_api() ? _pivot_api->PyModule_Create2(def, (int64_t)ver) : NULL;
 }
 #define PyModule_Create(def) PyModule_Create2((def), PYTHON_API_VERSION)
 static inline int PyModule_AddObject(PyObject *m, const char *n, PyObject *v) {
-    return _spindle_check_api() ? (int)_spindle_api->PyModule_AddObject(m, n, v) : -1;
+    return _pivot_check_api() ? (int)_pivot_api->PyModule_AddObject(m, n, v) : -1;
 }
 static inline int PyModule_AddType(PyObject *m, PyTypeObject *type) {
-    return _spindle_check_api() ? (int)_spindle_api->PyModule_AddType(m, type) : -1;
+    return _pivot_check_api() ? (int)_pivot_api->PyModule_AddType(m, type) : -1;
 }
 static inline int PyModule_AddIntConstant(PyObject *m, const char *n, long v) {
-    return _spindle_check_api() ? (int)_spindle_api->PyModule_AddIntConstant(m, n, (int64_t)v) : -1;
+    return _pivot_check_api() ? (int)_pivot_api->PyModule_AddIntConstant(m, n, (int64_t)v) : -1;
 }
 static inline PyObject *PyModuleDef_Init(PyModuleDef *def) {
-    return _spindle_check_api() ? _spindle_api->PyModuleDef_Init(def) : NULL;
+    return _pivot_check_api() ? _pivot_api->PyModuleDef_Init(def) : NULL;
 }
 static inline int PyUnstable_Module_SetGIL(PyObject *m, void *gil) {
-    return _spindle_check_api() ? (int)_spindle_api->PyUnstable_Module_SetGIL(m, gil) : -1;
+    return _pivot_check_api() ? (int)_pivot_api->PyUnstable_Module_SetGIL(m, gil) : -1;
 }
 
 /* PyCapsule (used by DLPack v1.0 & C-extension pointer exchange) */
 static inline PyObject *PyCapsule_New(void *ptr, const char *name, PyCapsule_Destructor dtor) {
-    return _spindle_check_api() ? _spindle_api->PyCapsule_New(ptr, name, dtor) : NULL;
+    return _pivot_check_api() ? _pivot_api->PyCapsule_New(ptr, name, dtor) : NULL;
 }
 static inline void *PyCapsule_GetPointer(PyObject *cap, const char *name) {
-    return _spindle_check_api() ? _spindle_api->PyCapsule_GetPointer(cap, name) : NULL;
+    return _pivot_check_api() ? _pivot_api->PyCapsule_GetPointer(cap, name) : NULL;
 }
 static inline int PyCapsule_SetName(PyObject *cap, const char *name) {
-    return _spindle_check_api() ? (int)_spindle_api->PyCapsule_SetName(cap, name) : -1;
+    return _pivot_check_api() ? (int)_pivot_api->PyCapsule_SetName(cap, name) : -1;
 }
 
 /* PEP 3118 Buffer Protocol */
 static inline int PyObject_GetBuffer(PyObject *exporter, Py_buffer *view, int flags) {
-    return _spindle_check_api() ? (int)_spindle_api->PyObject_GetBuffer(exporter, view, (int64_t)flags) : -1;
+    return _pivot_check_api() ? (int)_pivot_api->PyObject_GetBuffer(exporter, view, (int64_t)flags) : -1;
 }
-static inline void PyBuffer_Release(Py_buffer *view) { if (_spindle_check_api()) _spindle_api->PyBuffer_Release(view); }
+static inline void PyBuffer_Release(Py_buffer *view) { if (_pivot_check_api()) _pivot_api->PyBuffer_Release(view); }
 static inline int PyObject_CheckBuffer(PyObject *obj) {
-    return _spindle_check_api() ? (int)_spindle_api->PyObject_CheckBuffer(obj) : 0;
+    return _pivot_check_api() ? (int)_pivot_api->PyObject_CheckBuffer(obj) : 0;
 }
 static inline PyObject *PyMemoryView_FromMemory(char *mem, Py_ssize_t size, int flags) {
-    return _spindle_check_api() ? _spindle_api->PyMemoryView_FromMemory(mem, size, (int64_t)flags) : NULL;
+    return _pivot_check_api() ? _pivot_api->PyMemoryView_FromMemory(mem, size, (int64_t)flags) : NULL;
 }
 
 /* Exceptions & Calls */
-static inline void PyErr_SetString(PyObject *exc, const char *msg) { if (_spindle_check_api()) _spindle_api->PyErr_SetString(exc, msg); }
-static inline PyObject *PyErr_Occurred(void) { return _spindle_check_api() ? _spindle_api->PyErr_Occurred() : NULL; }
-static inline void PyErr_Clear(void) { if (_spindle_check_api()) _spindle_api->PyErr_Clear(); }
+static inline void PyErr_SetString(PyObject *exc, const char *msg) { if (_pivot_check_api()) _pivot_api->PyErr_SetString(exc, msg); }
+static inline PyObject *PyErr_Occurred(void) { return _pivot_check_api() ? _pivot_api->PyErr_Occurred() : NULL; }
+static inline void PyErr_Clear(void) { if (_pivot_check_api()) _pivot_api->PyErr_Clear(); }
 static inline PyObject *PyObject_CallObject(PyObject *fn, PyObject *args) {
-    return _spindle_check_api() ? _spindle_api->PyObject_CallObject(fn, args) : NULL;
+    return _pivot_check_api() ? _pivot_api->PyObject_CallObject(fn, args) : NULL;
 }
 
 /* Portable Variadic PyArg_ParseTuple & PyArg_ParseTupleAndKeywords -> Pure-Taut Array Engine */
 static int PyArg_ParseTuple(PyObject *args, const char *fmt, ...) {
-    if (!_spindle_check_api()) return 0;
+    if (!_pivot_check_api()) return 0;
     void *ptrs[16];
     int n = 0;
     va_list ap;
@@ -443,11 +443,11 @@ static int PyArg_ParseTuple(PyObject *args, const char *fmt, ...) {
         }
     }
     va_end(ap);
-    return (int)_spindle_api->PyArg_ParseTupleArray(args, fmt, ptrs, (int64_t)n);
+    return (int)_pivot_api->PyArg_ParseTupleArray(args, fmt, ptrs, (int64_t)n);
 }
 
 static int PyArg_ParseTupleAndKeywords(PyObject *args, PyObject *kwds, const char *fmt, char *kwlist[], ...) {
-    if (!_spindle_check_api()) return 0;
+    if (!_pivot_check_api()) return 0;
     void *ptrs[16];
     int n = 0;
     va_list ap;
@@ -466,11 +466,11 @@ static int PyArg_ParseTupleAndKeywords(PyObject *args, PyObject *kwds, const cha
         }
     }
     va_end(ap);
-    return (int)_spindle_api->PyArg_ParseTupleAndKeywordsArray(args, kwds, fmt, kwlist, ptrs, (int64_t)n);
+    return (int)_pivot_api->PyArg_ParseTupleAndKeywordsArray(args, kwds, fmt, kwlist, ptrs, (int64_t)n);
 }
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* SPINDLE_PYTHON_H */
+#endif /* PIVOT_PYTHON_H */
