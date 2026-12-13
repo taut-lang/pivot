@@ -1,8 +1,8 @@
 /* tests/cext/vecmath_ext.c — Standard CPython 3.13t/3.14t Free-Threaded C Extension (M1)
  *
  * Compiles UNMODIFIED against:
- *   1. Spindle (`-Iinclude`) via host `cc` (clang/gcc/msvc)
- *   2. Spindle (`-Iinclude`) via Anvil (Pure-Taut C/C++ compiler)
+ *   1. Pivot (`-Iinclude`) via host `cc` (clang/gcc/msvc)
+ *   2. Pivot (`-Iinclude`) via Anvil (Pure-Taut C/C++ compiler)
  *   3. CPython 3.14 (`python3-config --includes`) for exact differential parity!
  *
  * Exercises:
@@ -207,7 +207,7 @@ static PyMethodDef VecmathMethods[] = {
 static struct PyModuleDef vecmathmodule = {
     PyModuleDef_HEAD_INIT,
     "vecmath_ext",
-    "Spindle M1 CPython 3.14t C-API compatibility test extension",
+    "Pivot M1 CPython 3.14t C-API compatibility test extension",
     -1,
     VecmathMethods,
     NULL, NULL, NULL, NULL

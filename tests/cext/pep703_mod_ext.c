@@ -1,6 +1,6 @@
 /* tests/cext/pep703_mod_ext.c — Authentic CPython 3.13t/3.14t PEP 703 Multi-Phase Init & DLPack C Extension
  *
- * Compiles UNMODIFIED against BOTH Spindle `include/Python.h` (with Anvil or cc) AND host CPython 3.14t headers!
+ * Compiles UNMODIFIED against BOTH Pivot `include/Python.h` (with Anvil or cc) AND host CPython 3.14t headers!
  * Exercises:
  *   - PEP 489 multi-phase init (`PyModuleDef_Init`, `Py_mod_exec`)
  *   - PEP 703 free-threaded declaration (`Py_mod_gil = Py_MOD_GIL_NOT_USED`)
@@ -68,7 +68,7 @@ static PyObject *pep703_make_capsule(PyObject *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "L", &v)) {
         return NULL;
     }
-    return PyCapsule_New((void *)(uintptr_t)v, "spindle.test", NULL);
+    return PyCapsule_New((void *)(uintptr_t)v, "pivot.test", NULL);
 }
 
 static PyObject *pep703_read_capsule(PyObject *self, PyObject *args) {
@@ -77,7 +77,7 @@ static PyObject *pep703_read_capsule(PyObject *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "O", &cap)) {
         return NULL;
     }
-    void *p = PyCapsule_GetPointer(cap, "spindle.test");
+    void *p = PyCapsule_GetPointer(cap, "pivot.test");
     if (!p) {
         return NULL;
     }

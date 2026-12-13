@@ -1,15 +1,15 @@
--- proofs/lean4/SpindleMetatheory.lean
+-- proofs/lean4/PivotMetatheory.lean
 --
--- Machine-Checked Lean 4 Metatheory for Spindle (Zero-GIL Python Runtime, NaN-Boxing,
+-- Machine-Checked Lean 4 Metatheory for Pivot (Zero-GIL Python Runtime, NaN-Boxing,
 -- PEP 703 Biased Refcounting, Dual-Lock Ordering, QSBR, PEP 3118 Buffers, Bytecode, & PEP 659 / JIT).
 --
 -- Rules:
 --   * ZERO `sorry`, ZERO `admit`, ZERO custom `axiom`, ZERO `unsafe`, ZERO `native_decide`.
 --   * Every audited theorem prints its axiom set via `#print axioms` (must be subset of
 --     `{propext, Classical.choice, Quot.sound}`).
---   * Checked standalone via `lean proofs/lean4/SpindleMetatheory.lean` and `tools/verify_lean4`.
+--   * Checked standalone via `lean proofs/lean4/PivotMetatheory.lean` and `tools/verify_lean4`.
 
-namespace SpindleMetatheory
+namespace PivotMetatheory
 
 -- =========================================================================
 -- 1. NaN-Boxed 64-bit PyVal Tag Disjointness & 48-Bit SmallInt Exactness
@@ -686,27 +686,27 @@ theorem goodHead_preserves_nonhead_order (c : Nat) (h : Nat) (tl : List Nat)
 -- 9. PEP 3149 ABI Tag Disjointness & Python 3.13t/3.14t+ Version Gate
 -- =========================================================================
 
-def spindleAbiTagId (osId archId : Nat) : Nat :=
+def pivotAbiTagId (osId archId : Nat) : Nat :=
   osId * 2 + archId + 1
 
 def isSupportedPyAbi (major minor nogil : Nat) : Bool :=
   (major == 3) && decide (minor ≥ 13) && (nogil == 1)
 
-theorem spindleAbiTagId_range (osId archId : Nat) (hos : osId ≤ 2) (harch : archId ≤ 1) :
-    1 ≤ spindleAbiTagId osId archId ∧ spindleAbiTagId osId archId ≤ 6 := by
-  unfold spindleAbiTagId
+theorem pivotAbiTagId_range (osId archId : Nat) (hos : osId ≤ 2) (harch : archId ≤ 1) :
+    1 ≤ pivotAbiTagId osId archId ∧ pivotAbiTagId osId archId ≤ 6 := by
+  unfold pivotAbiTagId
   omega
 
-theorem spindleAbiTagId_injective (os1 arch1 os2 arch2 : Nat)
+theorem pivotAbiTagId_injective (os1 arch1 os2 arch2 : Nat)
     (ha1 : arch1 ≤ 1) (ha2 : arch2 ≤ 1)
-    (heq : spindleAbiTagId os1 arch1 = spindleAbiTagId os2 arch2) :
+    (heq : pivotAbiTagId os1 arch1 = pivotAbiTagId os2 arch2) :
     os1 = os2 ∧ arch1 = arch2 := by
-  unfold spindleAbiTagId at heq
+  unfold pivotAbiTagId at heq
   omega
 
-theorem spindleAbiTagId_disjoint_from_cpython (osId archId : Nat) :
-    spindleAbiTagId osId archId ≠ 0 := by
-  unfold spindleAbiTagId
+theorem pivotAbiTagId_disjoint_from_cpython (osId archId : Nat) :
+    pivotAbiTagId osId archId ≠ 0 := by
+  unfold pivotAbiTagId
   omega
 
 theorem legacy_py312_rejected (minor nogil : Nat) (hleg : minor < 13) :
@@ -755,7 +755,7 @@ theorem t2DeoptGuard_rejects_oob (elemTag expectedTag : Nat) (idx : Int) (bufLen
     simp [hf]
 
 -- =========================================================================
--- 11. Unboxed `@spindle.struct` Field Offset Alignment & Disjointness
+-- 11. Unboxed `@pivot.struct` Field Offset Alignment & Disjointness
 -- =========================================================================
 
 def structFieldOffset (fieldIdx : Nat) : Nat :=
@@ -1001,9 +1001,9 @@ theorem coroStepValid_no_resurrect_from_suspended :
 #print axioms stripHeadAll_totalLen_lt
 #print axioms goodHead_not_in_any_tail
 #print axioms goodHead_preserves_nonhead_order
-#print axioms spindleAbiTagId_range
-#print axioms spindleAbiTagId_injective
-#print axioms spindleAbiTagId_disjoint_from_cpython
+#print axioms pivotAbiTagId_range
+#print axioms pivotAbiTagId_injective
+#print axioms pivotAbiTagId_disjoint_from_cpython
 #print axioms legacy_py312_rejected
 #print axioms gil_enabled_rejected
 #print axioms py314t_accepted
@@ -1030,4 +1030,4 @@ theorem coroStepValid_no_resurrect_from_suspended :
 #print axioms coroStepValid_done_absorbing
 #print axioms coroStepValid_no_resurrect_from_suspended
 
-end SpindleMetatheory
+end PivotMetatheory
