@@ -20,6 +20,7 @@ pub const EXC_OVERFLOW_ERROR   Int = 14
 pub const EXC_BUFFER_ERROR     Int = 15
 pub const EXC_MEMORY_ERROR     Int = 16
 pub const EXC_OS_ERROR         Int = 17
+pub const EXC_STOP_ASYNC_ITER  Int = 18
 
 pub pure fn exc_type_name(id Int) Text {
     match id {
@@ -40,6 +41,7 @@ pub pure fn exc_type_name(id Int) Text {
         EXC_BUFFER_ERROR => "BufferError"
         EXC_MEMORY_ERROR => "MemoryError"
         EXC_OS_ERROR => "OSError"
+        EXC_STOP_ASYNC_ITER => "StopAsyncIteration"
         _ => "Exception"
     }
 }
@@ -474,15 +476,16 @@ pub fn py_instance_new(cls_val Int) Int {
     val_ptr(obj)
 }
 
-// Modules (`KIND_MODULE`)
+// Modules (`KIND_MODULE`, 72B: +40 name, +48 dict, +56 dl_handle, +64 capi_table)
 pub fn py_module_new(name Text) Int {
-    let obj = obj_alloc(KIND_MODULE, 64)
+    let obj = obj_alloc(KIND_MODULE, 72)
     let mdict = py_dict_new()
     let nval = py_str_new(name)
     py_dict_set_str(mdict, "__name__", nval)
     write_i64(obj, 40, nval)
     write_i64(obj, 48, mdict)
     write_i64(obj, 56, 0)
+    write_i64(obj, 64, 0)
     val_ptr(obj)
 }
 
@@ -525,20 +528,133 @@ pub fn py_generator_new(func_val Int, nlocals Int, init_locals_ptr Int) Int {
     val_ptr(obj)
 }
 
-// Threading: Real OS Thread (`KIND_THREAD`) & OS Lock (`KIND_LOCK`) — ZERO GIL!
-// Lock layout (56B): +40 lock_word (atomic u32: 0=free, 1=locked), +48 owner_tid
+// Coroutine object (`KIND_COROUTINE`, 128B — resumable state machine for `async def` / `await`)
+// Layout: +40 fn_val, +48 pc, +56 lbuf, +64 nlocals, +72 stk, +80 sp, +88 state (0=new,1=running,2=done), +96 result_val,
+//         +104 try_buf, +112 try_sp, +120 try_cap
+pub fn py_coro_new(fn_val Int, nlocals Int, lbuf_init Int) Int {
+    let obj = obj_alloc(KIND_COROUTINE, 128)
+    py_incref(fn_val)
+    let cap = if nlocals < 8 { 8 } else { nlocals }
+    let lbuf = mem_alloc(cap * 8)
+    var i = 0
+    while i < cap {
+        write_i64(lbuf, i * 8, VAL_UNBOUND)
+        i += 1
+    }
+    if lbuf_init != 0 {
+        i = 0
+        while i < nlocals {
+            let v = read_i64(lbuf_init, i * 8)
+            py_incref(v)
+            write_i64(lbuf, i * 8, v)
+            i += 1
+        }
+    }
+    let stk = mem_alloc(128 * 8)
+    write_i64(obj, 40, fn_val)
+    write_i64(obj, 48, 0)
+    write_i64(obj, 56, lbuf)
+    write_i64(obj, 64, nlocals)
+    write_i64(obj, 72, stk)
+    write_i64(obj, 80, 0)
+    write_i64(obj, 88, 0)
+    write_i64(obj, 96, 0)
+    val_ptr(obj)
+}
+
+// `__slots__` helpers: check whether a class (or any class in its MRO) restricts attributes via `__slots__`
+pub fn py_class_has_slots(cls_val Int) Bool {
+    if !val_is_ptr(cls_val) { return false }
+    let cp = val_as_ptr(cls_val)
+    if obj_kind(cp) != KIND_CLASS { return false }
+    match py_dict_get_str(read_i64(cp, 56), "__slots__") {
+        Some(sv) => {
+            py_decref(sv)
+            return true
+        }
+        None => {}
+    }
+    false
+}
+
+pub fn py_class_slot_allowed(cls_val Int, attr Text) Bool {
+    if !val_is_ptr(cls_val) { return true }
+    let cp = val_as_ptr(cls_val)
+    if obj_kind(cp) != KIND_CLASS { return true }
+    let mro = read_i64(cp, 72)
+    if mro == 0 || !val_is_ptr(mro) { return true }
+    let n = py_tuple_len(mro)
+    var any_slots = false
+    var i = 0
+    while i < n {
+        let c = py_tuple_get_borrowed(mro, i)
+        if val_is_ptr(c) && obj_kind(val_as_ptr(c)) == KIND_CLASS {
+            match py_dict_get_str(read_i64(val_as_ptr(c), 56), "__slots__") {
+                Some(sv) => {
+                    any_slots = true
+                    if val_is_ptr(sv) {
+                        let sp = val_as_ptr(sv)
+                        let sk = obj_kind(sp)
+                        if sk == KIND_STR {
+                            if py_str_to_text(sv) == attr {
+                                py_decref(sv)
+                                return true
+                            }
+                        } else if sk == KIND_TUPLE || sk == KIND_LIST {
+                            let sn = read_i64(sp, OFF_OB_SIZE)
+                            let items = read_i64(sp, 48)
+                            var j = 0
+                            while j < sn {
+                                let it = read_i64(items, j * 8)
+                                if val_is_ptr(it) && obj_kind(val_as_ptr(it)) == KIND_STR
+                                    && py_str_to_text(it) == attr {
+                                    py_decref(sv)
+                                    return true
+                                }
+                                j += 1
+                            }
+                        }
+                    }
+                    py_decref(sv)
+                }
+                None => {}
+            }
+        }
+        i += 1
+    }
+    !any_slots
+}
+
+// Threading: Real OS Thread (`KIND_THREAD`) & OS Lock / RLock (`KIND_LOCK`) — ZERO GIL!
+// Lock layout (64B): +40 lock_word (atomic u32: 0=free, 1=locked), +48 owner_tid, +56 rec_count (-1=Lock, >=0=RLock)
 pub fn py_lock_obj_new() Int {
-    let obj = obj_alloc(KIND_LOCK, 56)
+    let obj = obj_alloc(KIND_LOCK, 64)
     write_u32(obj, 40, 0)
     write_i64(obj, 48, 0)
+    write_i64(obj, 56, -1)
+    val_ptr(obj)
+}
+
+pub fn py_rlock_obj_new() Int {
+    let obj = obj_alloc(KIND_LOCK, 64)
+    write_u32(obj, 40, 0)
+    write_i64(obj, 48, 0)
+    write_i64(obj, 56, 0)
     val_ptr(obj)
 }
 
 pub fn py_lock_obj_acquire(lv Int, blocking Bool) Bool {
     let p = val_as_ptr(lv)
+    let tid = current_tid()
+    let rec = read_i64(p, 56)
+    if rec >= 0 && atomic_load64(p, 48) == tid && atomic_load32(p, 40) != 0 {
+        write_i64(p, 56, rec + 1)
+        return true
+    }
     if !blocking {
         if atomic_cas32(p, 40, 0, 1) {
-            write_i64(p, 48, current_tid())
+            atomic_store64(p, 48, tid)
+            if rec >= 0 { write_i64(p, 56, 1) }
             return true
         }
         return false
@@ -551,13 +667,20 @@ pub fn py_lock_obj_acquire(lv Int, blocking Bool) Bool {
             spins = 0
         }
     }
-    write_i64(p, 48, current_tid())
+    atomic_store64(p, 48, tid)
+    if rec >= 0 { write_i64(p, 56, 1) }
     true
 }
 
 pub fn py_lock_obj_release(lv Int) {
     let p = val_as_ptr(lv)
-    write_i64(p, 48, 0)
+    let rec = read_i64(p, 56)
+    if rec > 1 {
+        write_i64(p, 56, rec - 1)
+        return
+    }
+    if rec >= 0 { write_i64(p, 56, 0) }
+    atomic_store64(p, 48, 0)
     atomic_store32(p, 40, 0)
 }
 

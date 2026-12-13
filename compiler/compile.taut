@@ -22,6 +22,7 @@ record FnCompiler {
     is_module   Bool
     is_class    Bool
     is_gen      Bool
+    is_coro     Bool
     ins         List[Int]
     consts      List[Int]
     names       List[Text]
@@ -46,6 +47,7 @@ impl FnCompiler {
             is_module = is_module,
             is_class = is_class,
             is_gen = false,
+            is_coro = false,
             ins = [],
             consts = [],
             names = [],
@@ -199,7 +201,7 @@ impl FnCompiler {
     fn prescan_expr(inout self, ex_id Int) {
         if ex_id < 0 || ex_id >= len(self.ast.exprs) { return }
         let e = self.ast.exprs[ex_id]
-        if e.kind == front.EX_YIELD { self.is_gen = true }
+        if e.kind == front.EX_YIELD || e.kind == front.EX_YIELD_FROM { self.is_gen = true }
         if e.kind == front.EX_NAMED {
             if !self.is_module && !self.is_class && !self.globals.contains(e.sval) && !self.nonlocals.contains(e.sval) {
                 discard self.add_local(e.sval)
@@ -309,6 +311,12 @@ impl FnCompiler {
             }
             return
         }
+        if s.kind == front.ST_ANNASSIGN {
+            self.prescan_target(s.a)
+            if s.b >= 0 { self.prescan_expr(s.b) }
+            if s.op >= 0 { self.prescan_expr(s.op) }
+            return
+        }
         if s.kind == front.ST_ASSIGN {
             var i = 0
             while i < len(s.targets) {
@@ -391,7 +399,7 @@ impl FnCompiler {
             self.prescan_expr(s.a)
             var ci = 0
             while ci < len(s.cases) {
-                self.prescan_pat(s.cases[ci].pat_id)
+                self.prescan_pat_ext(s.cases[ci].pat_id)
                 self.prescan_stmts(s.cases[ci].body, capture_check)
                 ci += 1
             }
@@ -604,7 +612,27 @@ impl FnCompiler {
             }
             return Ok(0)
         }
+        if k == front.ST_ANNASSIGN {
+            if self.is_class && s.a >= 0 && self.ast.exprs[s.a].kind == front.EX_NAME {
+                let aname = self.ast.exprs[s.a].sval
+                self.compile_expr(s.b)?
+                self.emit_load_name("__annotations__")
+                let ks = runtime.py_str_new(aname)
+                runtime.obj_set_immortal(runtime.val_as_ptr(ks))
+                let ci = self.add_const(ks)
+                discard self.emit(OP_LOAD_CONST, 0, ci)
+                discard self.emit(OP_STORE_SUBSCR, 0, 0)
+            }
+            if s.op >= 0 {
+                self.compile_expr(s.op)?
+                discard self.emit_store_target(s.a)?
+            }
+            return Ok(0)
+        }
         if k == front.ST_FOR {
+            if s.op == 1 {
+                return self.compile_async_for(s)
+            }
             self.compile_expr(s.b)?
             discard self.emit(OP_GET_ITER, 0, 0)
             let loop_top = len(self.ins)
@@ -658,7 +686,7 @@ impl FnCompiler {
                 self.compile_expr(s.decorators[di])?
                 di += 1
             }
-            discard self.compile_func_obj(s.name, s.params, s.body, -1)?
+            discard self.compile_func_obj(s.name, s.params, s.body, -1, s.op == 1)?
             // Apply decorators inner-to-outer
             di = len(s.decorators) - 1
             while di >= 0 {
@@ -674,8 +702,10 @@ impl FnCompiler {
                 self.compile_expr(s.decorators[di])?
                 di += 1
             }
-            // Compile class body as a code object
+            // Compile class body as a code object (initializing `__annotations__ = {}`)
             var body_cc = FnCompiler.new(self.ast, s.name, false, true, self.make_outer_set())
+            discard body_cc.emit(OP_BUILD_MAP, 0, 0)
+            body_cc.emit_store_name("__annotations__")
             discard body_cc.compile_stmts(s.body)?
             let c_none = body_cc.add_const(runtime.VAL_NONE)
             discard body_cc.emit(OP_LOAD_CONST, 0, c_none)
@@ -691,7 +721,16 @@ impl FnCompiler {
                 self.compile_expr(s.targets[bi])?
                 bi += 1
             }
-            discard self.emit(OP_BUILD_CLASS, 0, len(s.targets))
+            var ki = 0
+            while ki < len(s.kw_names) {
+                let ks = runtime.py_str_new(s.kw_names[ki])
+                runtime.obj_set_immortal(runtime.val_as_ptr(ks))
+                let ci_k = self.add_const(ks)
+                discard self.emit(OP_LOAD_CONST, 0, ci_k)
+                self.compile_expr(s.kw_vals[ki])?
+                ki += 1
+            }
+            discard self.emit(OP_BUILD_CLASS, len(s.kw_names), len(s.targets))
             di = len(s.decorators) - 1
             while di >= 0 {
                 discard self.emit(OP_CALL, 0, 1)
@@ -832,6 +871,9 @@ impl FnCompiler {
             return Ok(0)
         }
         if k == front.ST_WITH {
+            if s.op == 1 {
+                return self.compile_async_with(s)
+            }
             self.compile_expr(s.a)?
             discard self.emit(OP_SETUP_WITH, 0, 0)
             if !s.name.is_empty() {
@@ -846,117 +888,17 @@ impl FnCompiler {
             let j_done = self.emit(OP_JUMP, 0, 0)
             self.patch_jump(try_pc, len(self.ins))
             discard self.emit(OP_END_WITH, 0, 1)
+            let j_sup = self.emit(OP_POP_JUMP_IF_TRUE, 0, 0)
             discard self.emit(OP_RAISE_VARARGS, 0, 0)
+            self.patch_jump(j_sup, len(self.ins))
+            discard self.emit(OP_CLEAR_EXC, 0, 0)
             self.patch_jump(j_done, len(self.ins))
             return Ok(0)
         }
         if k == front.ST_MATCH {
-            self.compile_expr(s.a)?
-            var end_jumps List[Int] = []
-            var ci = 0
-            while ci < len(s.cases) {
-                let mc = s.cases[ci]
-                var fail_jumps List[Int] = []
-                self.compile_pattern(mc.pat_id, fail_jumps)?
-                if mc.guard_ex >= 0 {
-                    self.compile_expr(mc.guard_ex)?
-                    fail_jumps.push(self.emit(OP_POP_JUMP_IF_FALSE, 0, 0))
-                }
-                discard self.emit(OP_POP_TOP, 0, 0)
-                discard self.compile_stmts(mc.body)?
-                end_jumps.push(self.emit(OP_JUMP, 0, 0))
-                let next_pc = len(self.ins)
-                var fi = 0
-                while fi < len(fail_jumps) {
-                    self.patch_jump(fail_jumps[fi], next_pc)
-                    fi += 1
-                }
-                ci += 1
-            }
-            discard self.emit(OP_POP_TOP, 0, 0)
-            let done_pc = len(self.ins)
-            var ei = 0
-            while ei < len(end_jumps) {
-                self.patch_jump(end_jumps[ei], done_pc)
-                ei += 1
-            }
-            return Ok(0)
+            return self.compile_match_stmt(s)
         }
         Err(f"CompileError: unsupported statement kind {k}")
-    }
-
-    // Subject sits on top of stack (kept on stack if pattern fails or succeeds)
-    fn compile_pattern(inout self, pid Int, inout fails List[Int]) Result[Int, Text] {
-        let p = self.ast.pats[pid]
-        if p.kind == front.PAT_WILD {
-            return Ok(0)
-        }
-        if p.kind == front.PAT_CAPTURE {
-            discard self.emit(OP_DUP_TOP, 0, 0)
-            self.emit_store_name(p.name)
-            return Ok(0)
-        }
-        if p.kind == front.PAT_VALUE {
-            discard self.emit(OP_DUP_TOP, 0, 0)
-            self.compile_expr(p.val_ex)?
-            discard self.emit(OP_CMP, 0, front.CMP_EQ)
-            fails.push(self.emit(OP_POP_JUMP_IF_FALSE, 0, 0))
-            return Ok(0)
-        }
-        if p.kind == front.PAT_SEQ {
-            discard self.emit(OP_DUP_TOP, 0, 0)
-            discard self.emit(OP_MATCH_SEQ_CHECK, 0, len(p.sub_pats))
-            fails.push(self.emit(OP_POP_JUMP_IF_FALSE, 0, 0))
-            var i = 0
-            while i < len(p.sub_pats) {
-                discard self.emit(OP_DUP_TOP, 0, 0)
-                let ci = self.add_const(runtime.py_int_val(i))
-                discard self.emit(OP_LOAD_CONST, 0, ci)
-                discard self.emit(OP_LOAD_SUBSCR, 0, 0)
-                var sub_fails List[Int] = []
-                discard self.compile_pattern(p.sub_pats[i], sub_fails)?
-                discard self.emit(OP_POP_TOP, 0, 0)
-                if len(sub_fails) > 0 {
-                    let j_ok = self.emit(OP_JUMP, 0, 0)
-                    let fail_clean = len(self.ins)
-                    discard self.emit(OP_POP_TOP, 0, 0)
-                    fails.push(self.emit(OP_JUMP, 0, 0))
-                    var fi = 0
-                    while fi < len(sub_fails) {
-                        self.patch_jump(sub_fails[fi], fail_clean)
-                        fi += 1
-                    }
-                    self.patch_jump(j_ok, len(self.ins))
-                }
-                i += 1
-            }
-            return Ok(0)
-        }
-        if p.kind == front.PAT_OR {
-            var ok_jumps List[Int] = []
-            var i = 0
-            while i < len(p.sub_pats) {
-                var sf List[Int] = []
-                discard self.compile_pattern(p.sub_pats[i], sf)?
-                ok_jumps.push(self.emit(OP_JUMP, 0, 0))
-                let nxt = len(self.ins)
-                var fi = 0
-                while fi < len(sf) {
-                    self.patch_jump(sf[fi], nxt)
-                    fi += 1
-                }
-                i += 1
-            }
-            fails.push(self.emit(OP_JUMP, 0, 0))
-            let ok_pc = len(self.ins)
-            var oi = 0
-            while oi < len(ok_jumps) {
-                self.patch_jump(ok_jumps[oi], ok_pc)
-                oi += 1
-            }
-            return Ok(0)
-        }
-        Ok(0)
     }
 
     fn make_outer_set(self) collections.Set[Text] {
@@ -984,9 +926,11 @@ impl FnCompiler {
         name Text,
         params List[front.Param],
         body List[Int],
-        lambda_ex Int
+        lambda_ex Int,
+        is_coro Bool,
     ) Result[Int, Text] {
         var fc = FnCompiler.new(self.ast, name, false, false, self.make_outer_set())
+        fc.is_coro = is_coro
         var def_exes List[Int] = []
         var pi = 0
         while pi < len(params) {
@@ -1212,6 +1156,25 @@ impl FnCompiler {
             discard self.emit(OP_YIELD_VALUE, 0, 0)
             return Ok(0)
         }
+        if k == front.EX_YIELD_FROM {
+            self.is_gen = true
+            self.compile_expr(e.a)?
+            discard self.emit(OP_GET_ITER, 0, 0)
+            let lp = len(self.ins)
+            let j_end = self.emit(OP_FOR_ITER, 0, 0)
+            discard self.emit(OP_YIELD_VALUE, 0, 0)
+            discard self.emit(OP_POP_TOP, 0, 0)
+            discard self.emit(OP_JUMP, 0, lp)
+            self.patch_jump(j_end, len(self.ins))
+            let ci = self.add_const(runtime.VAL_NONE)
+            discard self.emit(OP_LOAD_CONST, 0, ci)
+            return Ok(0)
+        }
+        if k == front.EX_AWAIT {
+            self.compile_expr(e.a)?
+            discard self.emit(OP_AWAIT, 0, 0)
+            return Ok(0)
+        }
         if k == front.EX_CALL {
             self.compile_expr(e.a)?
             if e.b >= 0 || e.c >= 0 {
@@ -1319,7 +1282,7 @@ impl FnCompiler {
             return Ok(0)
         }
         if k == front.EX_LAMBDA {
-            return self.compile_func_obj("<lambda>", e.params, [], e.a)
+            return self.compile_func_obj("<lambda>", e.params, [], e.a, false)
         }
         if k == front.EX_FSTR {
             var i = 0
@@ -1398,6 +1361,7 @@ impl FnCompiler {
     fn finalize_code(self) Int {
         var flags = 0
         if self.is_gen { flags = flags | CODE_FLAG_GENERATOR }
+        if self.is_coro { flags = flags | CODE_FLAG_COROUTINE }
         if self.vararg_slot >= 0 { flags = flags | CODE_FLAG_VARARG }
         if self.kwarg_slot >= 0 { flags = flags | CODE_FLAG_KWARG }
         // Encode local->cell mapping in cell_meta: low 32 = bitmask of local slots needing cells,

@@ -1,0 +1,355 @@
+// compiler/compile_match.taut — Full PEP 634 Structural Pattern Matching & Async Statement Lowering
+//
+// Compiles `match`/`case` (wildcards, captures, literals, dotted values, sequences with `*rest`,
+// mappings with `**rest`, class positional + keyword patterns, `as`, OR `|`, `if` guards)
+// plus `async for` and `async with` helpers on `FnCompiler`.
+
+import spindle.front
+import spindle.runtime
+
+impl FnCompiler {
+    fn prescan_pat_ext(inout self, pid Int) {
+        if pid < 0 || pid >= len(self.ast.pats) { return }
+        let p = self.ast.pats[pid]
+        if (p.kind == front.PAT_CAPTURE || p.kind == front.PAT_STAR || p.kind == front.PAT_AS
+            || p.kind == front.PAT_MAPPING) && !p.name.is_empty() && p.name != "_"
+            && !self.is_module && !self.is_class {
+            discard self.add_local(p.name)
+        }
+        var i = 0
+        while i < len(p.sub_pats) {
+            self.prescan_pat_ext(p.sub_pats[i])
+            i += 1
+        }
+    }
+
+    fn compile_match_stmt(inout self, s front.Stmt) Result[Int, Text] {
+        self.compile_expr(s.a)?
+        var end_jumps List[Int] = []
+        var ci = 0
+        while ci < len(s.cases) {
+            let mc = s.cases[ci]
+            var fail_jumps List[Int] = []
+            discard self.compile_pattern(mc.pat_id, fail_jumps)?
+            if mc.guard_ex >= 0 {
+                self.compile_expr(mc.guard_ex)?
+                fail_jumps.push(self.emit(OP_POP_JUMP_IF_FALSE, 0, 0))
+            }
+            discard self.emit(OP_POP_TOP, 0, 0)
+            discard self.compile_stmts(mc.body)?
+            end_jumps.push(self.emit(OP_JUMP, 0, 0))
+            let next_pc = len(self.ins)
+            var fi = 0
+            while fi < len(fail_jumps) {
+                self.patch_jump(fail_jumps[fi], next_pc)
+                fi += 1
+            }
+            ci += 1
+        }
+        discard self.emit(OP_POP_TOP, 0, 0)
+        let done_pc = len(self.ins)
+        var ei = 0
+        while ei < len(end_jumps) {
+            self.patch_jump(end_jumps[ei], done_pc)
+            ei += 1
+        }
+        Ok(0)
+    }
+
+    // Helper: run `compile_pattern(sub_pid)` on TOS item, pop TOS item on both success and failure.
+    fn compile_sub_pattern(inout self, sub_pid Int, inout outer_fails List[Int]) Result[Int, Text] {
+        var sub_fails List[Int] = []
+        discard self.compile_pattern(sub_pid, sub_fails)?
+        discard self.emit(OP_POP_TOP, 0, 0)
+        if len(sub_fails) > 0 {
+            let j_ok = self.emit(OP_JUMP, 0, 0)
+            let fail_clean = len(self.ins)
+            discard self.emit(OP_POP_TOP, 0, 0)
+            outer_fails.push(self.emit(OP_JUMP, 0, 0))
+            var fi = 0
+            while fi < len(sub_fails) {
+                self.patch_jump(sub_fails[fi], fail_clean)
+                fi += 1
+            }
+            self.patch_jump(j_ok, len(self.ins))
+        }
+        Ok(0)
+    }
+
+    // Subject sits on top of stack (kept on stack if pattern fails or succeeds)
+    fn compile_pattern(inout self, pid Int, inout fails List[Int]) Result[Int, Text] {
+        let p = self.ast.pats[pid]
+        if p.kind == front.PAT_WILD {
+            return Ok(0)
+        }
+        if p.kind == front.PAT_CAPTURE {
+            discard self.emit(OP_DUP_TOP, 0, 0)
+            self.emit_store_name(p.name)
+            return Ok(0)
+        }
+        if p.kind == front.PAT_AS {
+            if len(p.sub_pats) > 0 {
+                discard self.compile_pattern(p.sub_pats[0], fails)?
+            }
+            if !p.name.is_empty() && p.name != "_" {
+                discard self.emit(OP_DUP_TOP, 0, 0)
+                self.emit_store_name(p.name)
+            }
+            return Ok(0)
+        }
+        if p.kind == front.PAT_VALUE {
+            discard self.emit(OP_DUP_TOP, 0, 0)
+            self.compile_expr(p.val_ex)?
+            discard self.emit(OP_CMP, 0, front.CMP_EQ)
+            fails.push(self.emit(OP_POP_JUMP_IF_FALSE, 0, 0))
+            return Ok(0)
+        }
+        if p.kind == front.PAT_SEQ {
+            // Check whether sequence pattern contains a `*rest` star pattern
+            var star_idx = -1
+            var si = 0
+            while si < len(p.sub_pats) {
+                if self.ast.pats[p.sub_pats[si]].kind == front.PAT_STAR {
+                    star_idx = si
+                    break
+                }
+                si += 1
+            }
+            if star_idx < 0 {
+                discard self.emit(OP_DUP_TOP, 0, 0)
+                discard self.emit(OP_MATCH_SEQ_CHECK, 0, len(p.sub_pats))
+                fails.push(self.emit(OP_POP_JUMP_IF_FALSE, 0, 0))
+                var i = 0
+                while i < len(p.sub_pats) {
+                    discard self.emit(OP_DUP_TOP, 0, 0)
+                    let ci = self.add_const(runtime.py_int_val(i))
+                    discard self.emit(OP_LOAD_CONST, 0, ci)
+                    discard self.emit(OP_LOAD_SUBSCR, 0, 0)
+                    discard self.compile_sub_pattern(p.sub_pats[i], fails)?
+                    i += 1
+                }
+                return Ok(0)
+            }
+            // Starred sequence: `[before..., *rest, after...]`
+            let before_n = star_idx
+            let after_n = len(p.sub_pats) - star_idx - 1
+            let min_len = before_n + after_n
+            discard self.emit(OP_DUP_TOP, 0, 0)
+            discard self.emit(OP_MATCH_SEQ_STAR_CHECK, 0, min_len)
+            fails.push(self.emit(OP_POP_JUMP_IF_FALSE, 0, 0))
+            var bi = 0
+            while bi < before_n {
+                discard self.emit(OP_DUP_TOP, 0, 0)
+                let ci = self.add_const(runtime.py_int_val(bi))
+                discard self.emit(OP_LOAD_CONST, 0, ci)
+                discard self.emit(OP_LOAD_SUBSCR, 0, 0)
+                discard self.compile_sub_pattern(p.sub_pats[bi], fails)?
+                bi += 1
+            }
+            let star_name = self.ast.pats[p.sub_pats[star_idx]].name
+            if !star_name.is_empty() && star_name != "_" {
+                discard self.emit(OP_DUP_TOP, 0, 0)
+                discard self.emit(OP_MATCH_SLICE_STAR, before_n, after_n)
+                self.emit_store_name(star_name)
+            }
+            var ai = 0
+            while ai < after_n {
+                discard self.emit(OP_DUP_TOP, 0, 0)
+                let neg_idx = -(after_n - ai)
+                let ci = self.add_const(runtime.py_int_val(neg_idx))
+                discard self.emit(OP_LOAD_CONST, 0, ci)
+                discard self.emit(OP_LOAD_SUBSCR, 0, 0)
+                discard self.compile_sub_pattern(p.sub_pats[star_idx + 1 + ai], fails)?
+                ai += 1
+            }
+            return Ok(0)
+        }
+        if p.kind == front.PAT_MAPPING {
+            discard self.emit(OP_DUP_TOP, 0, 0)
+            discard self.emit(OP_MATCH_MAP_CHECK, 0, len(p.key_exs))
+            fails.push(self.emit(OP_POP_JUMP_IF_FALSE, 0, 0))
+            var ki = 0
+            while ki < len(p.key_exs) {
+                // Check key presence first
+                discard self.emit(OP_DUP_TOP, 0, 0)
+                self.compile_expr(p.key_exs[ki])?
+                discard self.emit(OP_MAP_CONTAINS, 0, 0)
+                fails.push(self.emit(OP_POP_JUMP_IF_FALSE, 0, 0))
+                // Load dict[key] and match sub-pattern
+                discard self.emit(OP_DUP_TOP, 0, 0)
+                self.compile_expr(p.key_exs[ki])?
+                discard self.emit(OP_LOAD_SUBSCR, 0, 0)
+                discard self.compile_sub_pattern(p.sub_pats[ki], fails)?
+                ki += 1
+            }
+            if !p.name.is_empty() && p.name != "_" {
+                discard self.emit(OP_DUP_TOP, 0, 0)
+                var ri = 0
+                while ri < len(p.key_exs) {
+                    self.compile_expr(p.key_exs[ri])?
+                    ri += 1
+                }
+                discard self.emit(OP_MATCH_MAP_REST, 0, len(p.key_exs))
+                self.emit_store_name(p.name)
+            }
+            return Ok(0)
+        }
+        if p.kind == front.PAT_CLASS {
+            // Check isinstance(subject, ClassExpr)
+            discard self.emit(OP_DUP_TOP, 0, 0)
+            self.compile_expr(p.val_ex)?
+            discard self.emit(OP_MATCH_CLASS_CHECK, 0, 0)
+            fails.push(self.emit(OP_POP_JUMP_IF_FALSE, 0, 0))
+            let n_kw = len(p.kw_names)
+            let n_pos = len(p.sub_pats) - n_kw
+            var pi = 0
+            while pi < n_pos {
+                discard self.emit(OP_DUP_TOP, 0, 0)
+                discard self.emit(OP_MATCH_CLASS_POS_ATTR, 0, pi)
+                // OP_MATCH_CLASS_POS_ATTR pushes (val, ok_bool) -> check ok_bool!
+                let j_ok = self.emit(OP_POP_JUMP_IF_TRUE, 0, 0)
+                discard self.emit(OP_POP_TOP, 0, 0)
+                fails.push(self.emit(OP_JUMP, 0, 0))
+                self.patch_jump(j_ok, len(self.ins))
+                discard self.compile_sub_pattern(p.sub_pats[pi], fails)?
+                pi += 1
+            }
+            var ki = 0
+            while ki < n_kw {
+                discard self.emit(OP_DUP_TOP, 0, 0)
+                let ni = self.add_name(p.kw_names[ki])
+                discard self.emit(OP_MATCH_CLASS_POS_ATTR, 1, ni)
+                let j_ok = self.emit(OP_POP_JUMP_IF_TRUE, 0, 0)
+                discard self.emit(OP_POP_TOP, 0, 0)
+                fails.push(self.emit(OP_JUMP, 0, 0))
+                self.patch_jump(j_ok, len(self.ins))
+                discard self.compile_sub_pattern(p.sub_pats[n_pos + ki], fails)?
+                ki += 1
+            }
+            return Ok(0)
+        }
+        if p.kind == front.PAT_OR {
+            var ok_jumps List[Int] = []
+            var i = 0
+            while i < len(p.sub_pats) {
+                var sf List[Int] = []
+                discard self.compile_pattern(p.sub_pats[i], sf)?
+                ok_jumps.push(self.emit(OP_JUMP, 0, 0))
+                let nxt = len(self.ins)
+                var fi = 0
+                while fi < len(sf) {
+                    self.patch_jump(sf[fi], nxt)
+                    fi += 1
+                }
+                i += 1
+            }
+            fails.push(self.emit(OP_JUMP, 0, 0))
+            let ok_pc = len(self.ins)
+            var oi = 0
+            while oi < len(ok_jumps) {
+                self.patch_jump(ok_jumps[oi], ok_pc)
+                oi += 1
+            }
+            return Ok(0)
+        }
+        Ok(0)
+    }
+
+    fn compile_async_for(inout self, s front.Stmt) Result[Int, Text] {
+        self.compile_expr(s.b)?
+        let ni_aiter = self.add_name("__aiter__")
+        discard self.emit(OP_LOAD_ATTR, self.alloc_ic(), ni_aiter)
+        discard self.emit(OP_CALL, 0, 0)
+        let loop_top = len(self.ins)
+        self.loops.push(LoopCtx { start_pc = loop_top, breaks = [] })
+        let try_pc = self.emit(OP_SETUP_TRY, 0, 0)
+        discard self.emit(OP_DUP_TOP, 0, 0)
+        let ni_anext = self.add_name("__anext__")
+        discard self.emit(OP_LOAD_ATTR, self.alloc_ic(), ni_anext)
+        discard self.emit(OP_CALL, 0, 0)
+        discard self.emit(OP_AWAIT, 0, 0)
+        discard self.emit(OP_POP_TRY, 0, 0)
+        discard self.emit_store_target(s.a)?
+        discard self.compile_stmts(s.body)?
+        discard self.emit(OP_JUMP, 0, loop_top)
+
+        self.patch_jump(try_pc, len(self.ins))
+        let ni_sai = self.add_name("StopAsyncIteration")
+        discard self.emit(OP_LOAD_GLOBAL, 0, ni_sai)
+        discard self.emit(OP_MATCH_EXC, 0, 0)
+        let j_reraise = self.emit(OP_POP_JUMP_IF_FALSE, 0, 0)
+        discard self.emit(OP_CLEAR_EXC, 0, 0)
+        discard self.emit(OP_POP_TOP, 0, 0) // pop aiter
+        if len(s.orelse) > 0 {
+            discard self.compile_stmts(s.orelse)?
+        }
+        let j_done = self.emit(OP_JUMP, 0, 0)
+        self.patch_jump(j_reraise, len(self.ins))
+        discard self.emit(OP_RAISE_VARARGS, 0, 0)
+        let after_else = len(self.ins)
+        self.patch_jump(j_done, after_else)
+
+        match self.loops.pop() {
+            Some(lctx) => {
+                if len(lctx.breaks) > 0 {
+                    let skip_pop = self.emit(OP_JUMP, 0, 0)
+                    let brk_pc = len(self.ins)
+                    discard self.emit(OP_POP_TOP, 0, 0)
+                    var bi = 0
+                    while bi < len(lctx.breaks) {
+                        self.patch_jump(lctx.breaks[bi], brk_pc)
+                        bi += 1
+                    }
+                    self.patch_jump(skip_pop, len(self.ins))
+                }
+            }
+            None => {}
+        }
+        Ok(0)
+    }
+
+    fn compile_async_with(inout self, s front.Stmt) Result[Int, Text] {
+        self.compile_expr(s.a)?
+        discard self.emit(OP_DUP_TOP, 0, 0)
+        let ni_aenter = self.add_name("__aenter__")
+        discard self.emit(OP_LOAD_ATTR, self.alloc_ic(), ni_aenter)
+        discard self.emit(OP_CALL, 0, 0)
+        discard self.emit(OP_AWAIT, 0, 0)
+        if !s.name.is_empty() {
+            self.emit_store_name(s.name)
+        } else {
+            discard self.emit(OP_POP_TOP, 0, 0)
+        }
+        let try_pc = self.emit(OP_SETUP_TRY, 0, 0)
+        discard self.compile_stmts(s.body)?
+        discard self.emit(OP_POP_TRY, 0, 0)
+        let ni_aexit = self.add_name("__aexit__")
+        discard self.emit(OP_LOAD_ATTR, self.alloc_ic(), ni_aexit)
+        let c_none = self.add_const(runtime.VAL_NONE)
+        discard self.emit(OP_LOAD_CONST, 0, c_none)
+        discard self.emit(OP_LOAD_CONST, 0, c_none)
+        discard self.emit(OP_LOAD_CONST, 0, c_none)
+        discard self.emit(OP_CALL, 0, 3)
+        discard self.emit(OP_AWAIT, 0, 0)
+        discard self.emit(OP_POP_TOP, 0, 0)
+        let j_done = self.emit(OP_JUMP, 0, 0)
+
+        self.patch_jump(try_pc, len(self.ins))
+        let exc_slot = self.add_local("__aw_exc")
+        discard self.emit(OP_LOAD_EXC, 0, 0)
+        discard self.emit(OP_STORE_FAST, 0, exc_slot)
+        discard self.emit(OP_CLEAR_EXC, 0, 0)
+        discard self.emit(OP_LOAD_ATTR, self.alloc_ic(), ni_aexit)
+        discard self.emit(OP_LOAD_CONST, 0, c_none)
+        discard self.emit(OP_LOAD_FAST, 0, exc_slot)
+        discard self.emit(OP_LOAD_CONST, 0, c_none)
+        discard self.emit(OP_CALL, 0, 3)
+        discard self.emit(OP_AWAIT, 0, 0)
+        let j_sup = self.emit(OP_POP_JUMP_IF_TRUE, 0, 0)
+        discard self.emit(OP_LOAD_FAST, 0, exc_slot)
+        discard self.emit(OP_RAISE_VARARGS, 0, 1)
+        self.patch_jump(j_sup, len(self.ins))
+        self.patch_jump(j_done, len(self.ins))
+        Ok(0)
+    }
+}

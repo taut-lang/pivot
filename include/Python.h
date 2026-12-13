@@ -141,6 +141,8 @@ typedef struct PyModuleDef {
 #define PyBUF_CONTIG_RO      (PyBUF_ND)
 #define PyBUF_FULL           (PyBUF_INDIRECT | PyBUF_WRITABLE | PyBUF_FORMAT)
 #define PyBUF_FULL_RO        (PyBUF_INDIRECT | PyBUF_FORMAT)
+#define PyBUF_READ           0x0100
+#define PyBUF_WRITE          0x0200
 
 typedef struct bufferinfo {
     void       *buf;                   /* +0  */
@@ -229,6 +231,9 @@ typedef struct SpindleCApi {
     PyObject   *(*PyType_GenericAlloc)(PyTypeObject *, Py_ssize_t);          /* 48 */
     void        (*PyObject_Del)(void *);                                     /* 49 */
     int64_t     (*PyModule_AddType)(PyObject *, PyTypeObject *);             /* 50 */
+    /* M2 Extended PEP 3118 C-API (slots 51..52) */
+    int64_t     (*PyObject_CheckBuffer)(PyObject *);                         /* 51 */
+    PyObject   *(*PyMemoryView_FromMemory)(char *, Py_ssize_t, int64_t);     /* 52 */
 } SpindleCApi;
 
 static const SpindleCApi *_spindle_api = NULL;
@@ -362,6 +367,12 @@ static inline int PyObject_GetBuffer(PyObject *exporter, Py_buffer *view, int fl
     return _spindle_check_api() ? (int)_spindle_api->PyObject_GetBuffer(exporter, view, (int64_t)flags) : -1;
 }
 static inline void PyBuffer_Release(Py_buffer *view) { if (_spindle_check_api()) _spindle_api->PyBuffer_Release(view); }
+static inline int PyObject_CheckBuffer(PyObject *obj) {
+    return _spindle_check_api() ? (int)_spindle_api->PyObject_CheckBuffer(obj) : 0;
+}
+static inline PyObject *PyMemoryView_FromMemory(char *mem, Py_ssize_t size, int flags) {
+    return _spindle_check_api() ? _spindle_api->PyMemoryView_FromMemory(mem, size, (int64_t)flags) : NULL;
+}
 
 /* Exceptions & Calls */
 static inline void PyErr_SetString(PyObject *exc, const char *msg) { if (_spindle_check_api()) _spindle_api->PyErr_SetString(exc, msg); }

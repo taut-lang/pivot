@@ -140,20 +140,37 @@ pub fn vm_exec_code_raw(
         }
     }
 
+    let is_coro = gen_ptr != 0 && runtime.obj_kind(gen_ptr) == runtime.KIND_COROUTINE
     let stk = if gen_ptr != 0 { runtime.read_i64(gen_ptr, 72) } else { runtime.mem_alloc(256 * 8) }
     var sp = if gen_ptr != 0 { runtime.read_i64(gen_ptr, 80) } else { 0 }
     var pc = if gen_ptr != 0 { runtime.read_i64(gen_ptr, 48) } else { 0 }
-    var try_buf = 0
-    var try_sp = 0
-    var try_cap = 0
+    var try_buf = if is_coro { runtime.read_i64(gen_ptr, 104) } else { 0 }
+    var try_sp = if is_coro { runtime.read_i64(gen_ptr, 112) } else { 0 }
+    var try_cap = if is_coro { runtime.read_i64(gen_ptr, 120) } else { 0 }
     var with_buf = 0
     var with_sp = 0
     var with_cap = 0
     var result_val = runtime.VAL_NONE
-    var has_err = false
+    var has_err = is_coro && runtime.exc_occurred()
     var yielded = false
     var done = false
     var qsbr_ticks = 0
+
+    if has_err {
+        if try_sp > 0 {
+            try_sp -= 1
+            let h_pc = runtime.read_i64(try_buf, try_sp * 16)
+            let h_sp = runtime.read_i64(try_buf, try_sp * 16 + 8)
+            while sp > h_sp {
+                sp -= 1
+                runtime.py_decref(runtime.read_i64(stk, sp * 8))
+            }
+            pc = h_pc
+            has_err = false
+        } else {
+            done = true
+        }
+    }
 
     while !done && pc < ins_len {
         qsbr_ticks += 1
@@ -315,7 +332,11 @@ pub fn vm_exec_code_raw(
             }
             compiler.OP_LOAD_GLOBAL => {
                 let nval = runtime.read_i64(names_ptr, arg * 8)
-                let v = runtime.py_dict_get_raw(gdict, nval)
+                var v = runtime.py_dict_get_raw(gdict, nval)
+                if v == runtime.VAL_UNBOUND && active_cls != 0 && runtime.val_is_ptr(active_cls)
+                    && runtime.obj_kind(runtime.val_as_ptr(active_cls)) == runtime.KIND_DICT {
+                    v = runtime.py_dict_get_raw(active_cls, nval)
+                }
                 if v != runtime.VAL_UNBOUND {
                     runtime.write_i64(stk, sp * 8, v); sp += 1
                 } else {
@@ -548,6 +569,11 @@ pub fn vm_exec_code_raw(
                     runtime.write_i64(gen_ptr, 88, 2)
                     runtime.write_i64(gen_ptr, 48, pc)
                     runtime.write_i64(gen_ptr, 80, sp)
+                    if is_coro {
+                        runtime.py_incref(result_val)
+                        runtime.write_i64(gen_ptr, 96, result_val)
+                        runtime.write_i64(gen_ptr, 104, 0)
+                    }
                 }
                 done = true
             }
@@ -559,6 +585,22 @@ pub fn vm_exec_code_raw(
                     sp += 1
                     runtime.write_i64(gen_ptr, 48, pc)
                     runtime.write_i64(gen_ptr, 80, sp)
+                    yielded = true
+                }
+                done = true
+            }
+            compiler.OP_AWAIT => {
+                sp -= 1
+                result_val = runtime.read_i64(stk, sp * 8)
+                if gen_ptr != 0 {
+                    runtime.write_i64(gen_ptr, 48, pc)
+                    runtime.write_i64(gen_ptr, 80, sp)
+                    runtime.write_i64(gen_ptr, 88, 1)
+                    if is_coro {
+                        runtime.write_i64(gen_ptr, 104, try_buf)
+                        runtime.write_i64(gen_ptr, 112, try_sp)
+                        runtime.write_i64(gen_ptr, 120, try_cap)
+                    }
                     yielded = true
                 }
                 done = true
@@ -951,7 +993,8 @@ pub fn vm_exec_code_raw(
                 runtime.write_i64(stk, sp * 8, fnv); sp += 1
             }
             compiler.OP_BUILD_CLASS => {
-                let base = sp - arg - 2
+                let nkw = aux
+                let base = sp - nkw * 2 - arg - 2
                 let co_val = runtime.read_i64(stk, base * 8)
                 let nm_val = runtime.read_i64(stk, (base + 1) * 8)
                 let bases = runtime.py_tuple_new(arg)
@@ -960,31 +1003,91 @@ pub fn vm_exec_code_raw(
                     let bv = runtime.read_i64(stk, (base + 2 + i) * 8)
                     runtime.py_tuple_set_init(bases, i, bv); runtime.py_decref(bv); i += 1
                 }
+                var ckwn List[Text] = []
+                var ckwv List[Int] = []
+                var ki = 0
+                while ki < nkw {
+                    let kv_k = runtime.read_i64(stk, (base + 2 + arg + ki * 2) * 8)
+                    let kv_v = runtime.read_i64(stk, (base + 2 + arg + ki * 2 + 1) * 8)
+                    ckwn.push(runtime.py_str_to_text(kv_k)); ckwv.push(kv_v); runtime.py_decref(kv_k); ki += 1
+                }
                 sp = base
                 let cls_co = runtime.py_as_int(co_val)
                 let cls_name = runtime.py_str_to_text(nm_val)
                 runtime.py_decref(co_val); runtime.py_decref(nm_val)
                 let cdict = runtime.py_dict_new()
-                match vm_exec_code(cls_co, cdict, 0, 0, 0, 0, 0) {
+                match vm_exec_code(cls_co, cdict, 0, 0, 0, 0, gdict) {
                     Ok(rv) => {
                         runtime.py_decref(rv)
                         match runtime.py_class_new_checked(cls_name, bases, cdict) {
                             Ok(cls) => {
-                                // Rebind methods/descriptors defined in class body to enclosing `gdict` & set `owner_cls`
-                                let cvals = runtime.py_dict_values_list(cdict)
-                                let vn = runtime.py_list_len(cvals)
+                                let cks = runtime.py_dict_keys_list(cdict)
+                                let vn = runtime.py_list_len(cks)
                                 var vi = 0
                                 while vi < vn {
-                                    let mv = runtime.py_list_get_fast(cvals, vi)
-                                    rebind_class_member(mv, cdict, gdict, cls)
+                                    let ksv = runtime.py_list_get_fast(cks, vi)
+                                    let kname = runtime.py_str_to_text(ksv)
+                                    match runtime.py_dict_get_opt(cdict, ksv) {
+                                        Some(mv) => {
+                                            rebind_class_member(mv, cdict, gdict, cls)
+                                            // Descriptor `__set_name__(owner_cls, attr_name)` hook!
+                                            if runtime.val_is_ptr(mv)
+                                                && runtime.obj_kind(runtime.val_as_ptr(mv)) == runtime.KIND_INSTANCE {
+                                                match runtime.py_getattr_opt(mv, "__set_name__") {
+                                                    Some(snm) => {
+                                                        let an_v = runtime.py_str_new(kname)
+                                                        match vm_call_value(snm, [cls, an_v], [], []) {
+                                                            Ok(sr) => { runtime.py_decref(sr) }
+                                                            Err(_) => {}
+                                                        }
+                                                        runtime.py_decref(an_v)
+                                                        runtime.py_decref(snm)
+                                                    }
+                                                    None => {}
+                                                }
+                                            }
+                                            runtime.py_decref(mv)
+                                        }
+                                        None => {}
+                                    }
                                     vi += 1
                                 }
-                                runtime.py_decref(cvals)
+                                runtime.py_decref(cks)
+                                runtime.py_finalize_enum_class(cls)
+                                // Call base class `__init_subclass__(cls, **kwargs)` hook!
+                                match runtime.py_class_lookup_after(cls, cls, "__init_subclass__") {
+                                    Some(ism) => {
+                                        let fn_to_call = if runtime.val_is_ptr(ism)
+                                            && runtime.obj_kind(runtime.val_as_ptr(ism)) == runtime.KIND_CLASSMETHOD {
+                                            let f = runtime.read_i64(runtime.val_as_ptr(ism), 40)
+                                            runtime.py_incref(f); f
+                                        } else {
+                                            runtime.py_incref(ism); ism
+                                        }
+                                        match vm_call_value(fn_to_call, [cls], ckwn, ckwv) {
+                                            Ok(ir) => { runtime.py_decref(ir) }
+                                            Err(ie) => {
+                                                vm_set_err(ie)
+                                                has_err = true
+                                            }
+                                        }
+                                        runtime.py_decref(fn_to_call)
+                                        runtime.py_decref(ism)
+                                    }
+                                    None => {}
+                                }
+                                ki = 0; while ki < nkw {
+                                    runtime.py_decref(ckwv[ki])
+                                    ki += 1
+                                }
                                 runtime.py_decref(bases); runtime.py_decref(cdict)
-                                runtime.write_i64(stk, sp * 8, cls); sp += 1
+                                if !has_err {
+                                    runtime.write_i64(stk, sp * 8, cls)
+                                    sp += 1
+                                }
+                                else { runtime.py_decref(cls) }
                             }
                             Err(e) => {
-                                // Still rebind cdict->fn->cdict cycle before freeing cdict
                                 let cvals = runtime.py_dict_values_list(cdict)
                                 let vn = runtime.py_list_len(cvals)
                                 var vi = 0
@@ -993,12 +1096,20 @@ pub fn vm_exec_code_raw(
                                     vi += 1
                                 }
                                 runtime.py_decref(cvals)
+                                ki = 0; while ki < nkw {
+                                    runtime.py_decref(ckwv[ki])
+                                    ki += 1
+                                }
                                 runtime.py_decref(bases); runtime.py_decref(cdict)
                                 vm_set_err(e); has_err = true
                             }
                         }
                     }
                     Err(e) => {
+                        ki = 0; while ki < nkw {
+                            runtime.py_decref(ckwv[ki])
+                            ki += 1
+                        }
                         runtime.py_decref(bases)
                         runtime.py_decref(cdict)
                         vm_set_err(e)
@@ -1171,17 +1282,32 @@ pub fn vm_exec_code_raw(
                 }
             }
             compiler.OP_END_WITH => {
+                var suppressed = false
                 if with_sp > 0 {
                     with_sp -= 1
                     let ctx = runtime.read_i64(with_buf, with_sp * 8)
                     match runtime.py_getattr_opt(ctx, "__exit__") {
                         Some(m) => {
-                            discard vm_call_value(m, [runtime.VAL_NONE, runtime.VAL_NONE, runtime.VAL_NONE], [], [])
+                            let ev = if arg != 0 {
+                                let ce = runtime.exc_get()
+                                if ce != 0 { ce } else { runtime.VAL_NONE }
+                            } else { runtime.VAL_NONE }
+                            match vm_call_value(m, [runtime.VAL_NONE, ev, runtime.VAL_NONE], [], []) {
+                                Ok(rv) => {
+                                    suppressed = runtime.py_val_truthy(rv)
+                                    runtime.py_decref(rv)
+                                }
+                                Err(_) => {}
+                            }
                             runtime.py_decref(m)
                         }
                         None => {}
                     }
                     runtime.py_decref(ctx)
+                }
+                if arg != 0 {
+                    runtime.write_i64(stk, sp * 8, runtime.val_bool(suppressed))
+                    sp += 1
                 }
             }
             compiler.OP_MATCH_SEQ_CHECK => {
@@ -1196,6 +1322,87 @@ pub fn vm_exec_code_raw(
                     }
                 }
                 runtime.py_decref(subj); runtime.write_i64(stk, (sp - 1) * 8, runtime.val_bool(ok))
+            }
+            compiler.OP_MATCH_SEQ_STAR_CHECK => {
+                let subj = runtime.read_i64(stk, (sp - 1) * 8)
+                var ok = false
+                if runtime.val_is_ptr(subj) {
+                    let p = runtime.val_as_ptr(subj)
+                    let k = runtime.obj_kind(p)
+                    if (k == runtime.KIND_LIST || k == runtime.KIND_TUPLE)
+                        && runtime.read_i64(p, runtime.OFF_OB_SIZE) >= arg {
+                        ok = true
+                    }
+                }
+                runtime.py_decref(subj); runtime.write_i64(stk, (sp - 1) * 8, runtime.val_bool(ok))
+            }
+            compiler.OP_MATCH_SLICE_STAR => {
+                let subj = runtime.read_i64(stk, (sp - 1) * 8)
+                let sl = vm_match_slice_star(subj, aux, arg)
+                runtime.py_decref(subj); runtime.write_i64(stk, (sp - 1) * 8, sl)
+            }
+            compiler.OP_MATCH_MAP_CHECK => {
+                let subj = runtime.read_i64(stk, (sp - 1) * 8)
+                var ok = false
+                if runtime.val_is_ptr(subj) {
+                    let p = runtime.val_as_ptr(subj)
+                    let k = runtime.obj_kind(p)
+                    if k == runtime.KIND_DICT { ok = runtime.read_i64(p, runtime.OFF_OB_SIZE) >= arg }
+                    else if k == runtime.KIND_DEFAULTDICT { ok = runtime.py_dict_len(runtime.read_i64(p, 48)) >= arg }
+                    else if k == runtime.KIND_COUNTER { ok = runtime.py_dict_len(runtime.read_i64(p, 40)) >= arg }
+                }
+                runtime.py_decref(subj); runtime.write_i64(stk, (sp - 1) * 8, runtime.val_bool(ok))
+            }
+            compiler.OP_MAP_CONTAINS => {
+                sp -= 1
+                let key = runtime.read_i64(stk, sp * 8)
+                let subj = runtime.read_i64(stk, (sp - 1) * 8)
+                var ok = false
+                if runtime.val_is_ptr(subj) {
+                    let p = runtime.val_as_ptr(subj)
+                    let k = runtime.obj_kind(p)
+                    if k == runtime.KIND_DICT { ok = runtime.py_dict_contains(subj, key) }
+                    else if k == runtime.KIND_DEFAULTDICT {
+                        ok = runtime.py_dict_contains(runtime.read_i64(p, 48), key)
+                    }
+                    else if k == runtime.KIND_COUNTER { ok = runtime.py_dict_contains(runtime.read_i64(p, 40), key) }
+                }
+                runtime.py_decref(key); runtime.py_decref(subj)
+                runtime.write_i64(stk, (sp - 1) * 8, runtime.val_bool(ok))
+            }
+            compiler.OP_MATCH_MAP_REST => {
+                let base = sp - arg - 1
+                let subj = runtime.read_i64(stk, base * 8)
+                var excl List[Int] = []
+                var i = 0
+                while i < arg {
+                    excl.push(runtime.read_i64(stk, (base + 1 + i) * 8))
+                    i += 1
+                }
+                let rest = vm_match_map_rest(subj, excl)
+                i = 0; while i < arg {
+                    runtime.py_decref(excl[i])
+                    i += 1
+                }
+                runtime.py_decref(subj)
+                sp = base; runtime.write_i64(stk, sp * 8, rest); sp += 1
+            }
+            compiler.OP_MATCH_CLASS_CHECK => {
+                sp -= 1
+                let cls_obj = runtime.read_i64(stk, sp * 8)
+                let subj = runtime.read_i64(stk, (sp - 1) * 8)
+                let ok = runtime.py_isinstance_check(subj, cls_obj)
+                runtime.py_decref(cls_obj); runtime.py_decref(subj)
+                runtime.write_i64(stk, (sp - 1) * 8, runtime.val_bool(ok))
+            }
+            compiler.OP_MATCH_CLASS_POS_ATTR => {
+                let subj = runtime.read_i64(stk, (sp - 1) * 8)
+                let kname = if aux != 0 { runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8)) } else { "" }
+                let (av, ok) = vm_match_class_attr(subj, aux != 0, arg, kname)
+                runtime.py_decref(subj)
+                runtime.write_i64(stk, (sp - 1) * 8, av)
+                runtime.write_i64(stk, sp * 8, runtime.val_bool(ok))
+                sp += 1
             }
             _ => {}
         }
@@ -1236,7 +1443,7 @@ pub fn vm_exec_code_raw(
         }
         runtime.mem_free(cells_buf)
     }
-    if try_buf != 0 { runtime.mem_free(try_buf) }
+    if try_buf != 0 && !(yielded && is_coro) { runtime.mem_free(try_buf) }
     if with_buf != 0 { runtime.mem_free(with_buf) }
 
     if has_err {
@@ -1255,6 +1462,7 @@ pure fn classify_err_type(msg Text) Int {
     else if msg.starts_with("KeyError") { runtime.EXC_KEY_ERROR }
     else if msg.starts_with("IndexError") { runtime.EXC_INDEX_ERROR }
     else if msg.starts_with("AttributeError") { runtime.EXC_ATTR_ERROR }
+    else if msg.starts_with("StopAsyncIteration") { runtime.EXC_STOP_ASYNC_ITER }
     else if msg.starts_with("StopIteration") { runtime.EXC_STOP_ITER }
     else if msg.starts_with("AssertionError") { runtime.EXC_ASSERT_ERROR }
     else if msg.starts_with("NameError") { runtime.EXC_NAME_ERROR }
