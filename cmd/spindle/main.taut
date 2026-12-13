@@ -1,0 +1,219 @@
+// cmd/spindle/main.taut — Spindle Free-Threaded Python CLI (100% Pure Taut + Kova Tier-2 JIT + C-API)
+//
+// Usage:
+//   spindle [options] [file.py [args...]]
+//   spindle [options] -c "code"
+// Options:
+//   --no-jit     Disable Kova Tier-2 native JIT (run adaptive bytecode VM only)
+//   --jit-stats  Print Tier-2 JIT & inline specialization statistics to stderr on exit
+//   --version    Print Spindle version, ABI, and no-GIL status
+
+import std.os.fs
+import std.os.io
+import std.text
+import spindle.capi
+import spindle.jit
+import spindle.runtime
+import spindle.vm
+
+@target(os = "macos")
+extern "C" fn _NSGetArgc() Ptr[Int32]
+@target(os = "macos")
+extern "C" fn _NSGetArgv() Ptr[UInt8]
+@target(os = "windows")
+extern "C" fn __p___argc() Ptr[Int32]
+@target(os = "windows")
+extern "C" fn __p___argv() Ptr[UInt8]
+
+fn read_c_argv_table(argc Int, argv_ptr Int) List[Text] {
+    var out List[Text] = []
+    if argc <= 0 || argv_ptr == 0 { return out }
+    var i = 0
+    while i < argc {
+        let s_ptr = unsafe { ((argv_ptr + i * 8) as Ptr[Int]).read() }
+        if s_ptr != 0 {
+            var tb = text.TextBuilder.new()
+            var j = 0
+            while true {
+                let b = unsafe { ((s_ptr + j) as Ptr[UInt8]).read() as Int }
+                if b == 0 { break }
+                tb.push_byte(b)
+                j += 1
+            }
+            out.push(tb.finish())
+        }
+        i += 1
+    }
+    out
+}
+
+@target(os = "macos")
+fn read_cli_argv() List[Text] {
+    let p_argc = unsafe { _NSGetArgc() }
+    let p_argv = unsafe { _NSGetArgv() }
+    if (p_argc as Int) == 0 || (p_argv as Int) == 0 { return [] }
+    let argc = unsafe { p_argc.read() as Int }
+    let argv_ptr = unsafe { ((p_argv as Int) as Ptr[Int]).read() }
+    read_c_argv_table(argc, argv_ptr)
+}
+
+@target(os = "linux")
+fn read_cli_argv() List[Text] {
+    var out List[Text] = []
+    let Ok(f) = fs.File.open("/proc/self/cmdline", "r") else { return out }
+    let raw = f.read(65536)
+    var cur = text.TextBuilder.new()
+    var i = 0
+    while i < raw.len() {
+        let b = raw[i] as Int
+        if b == 0 {
+            out.push(cur.finish())
+            cur = text.TextBuilder.new()
+        } else {
+            cur.push_byte(b)
+        }
+        i += 1
+    }
+    out
+}
+
+@target(os = "windows")
+fn read_cli_argv() List[Text] {
+    let p_argc = unsafe { __p___argc() }
+    let p_argv = unsafe { __p___argv() }
+    if (p_argc as Int) == 0 || (p_argv as Int) == 0 { return [] }
+    let argc = unsafe { p_argc.read() as Int }
+    let argv_ptr = unsafe { ((p_argv as Int) as Ptr[Int]).read() }
+    read_c_argv_table(argc, argv_ptr)
+}
+
+fn dir_of_path(path Text) Text {
+    var last_sep = -1
+    var i = 0
+    while i < path.len() {
+        let b = path.byte_at(i)
+        if b == 47 || b == 92 { last_sep = i }
+        i += 1
+    }
+    if last_sep < 0 { "." }
+    else if last_sep == 0 { "/" }
+    else { path[0..last_sep] }
+}
+
+fn print_jit_stats() {
+    let ctrl = runtime.rt_ctrl()
+    let enabled = runtime.read_i64(ctrl, runtime.CTRL_JIT_ENABLED)
+    let compiled = runtime.atomic_load64(ctrl, runtime.CTRL_JIT_COMPILED)
+    let calls = runtime.atomic_load64(ctrl, runtime.CTRL_JIT_CALLS)
+    let deopts = runtime.atomic_load64(ctrl, runtime.CTRL_JIT_DEOPTS)
+    let cbytes = runtime.atomic_load64(ctrl, runtime.CTRL_JIT_CODE_BYTES)
+    let specs = runtime.atomic_load64(ctrl, runtime.CTRL_SPEC_OPS)
+    let avail = if jit.kova_jit_available() { f"yes (ABI {jit.kova_jit_abi()})" } else { "no" }
+    io.eprintln(
+        f"[spindle-jit] enabled={enabled} libkova={avail} compiled_fns={compiled} jit_calls={calls} jit_deopts={deopts} code_bytes={cbytes} specialized_ops={specs}"
+    )
+}
+
+pub fn main() Int {
+    let argv = read_cli_argv()
+    vm.vm_init()
+    capi.capi_init()
+
+    var no_jit = false
+    var show_stats = false
+    var inline_code = ""
+    var has_inline = false
+    var script_path = ""
+    var script_args List[Text] = []
+
+    var i = 1
+    while i < len(argv) {
+        let a = argv[i]
+        if !script_path.is_empty() || has_inline {
+            script_args.push(a)
+            i += 1
+            continue
+        }
+        if a == "--version" || a == "-V" {
+            let kova_str = if jit.kova_jit_available() { f"libkova ABI {jit.kova_jit_abi()}" } else { "interpreter-only" }
+            io.println(f"Spindle 0.1.0 (Python 3.14t free-threading, Py_GIL_DISABLED=1, Pure-Taut + Kova Tier-2 JIT [{kova_str}])")
+            return 0
+        }
+        if a == "--help" || a == "-h" {
+            io.println("Usage: spindle [--no-jit] [--jit-stats] [--version] [-c CODE | FILE.py [args...]]")
+            return 0
+        }
+        if a == "--no-jit" {
+            no_jit = true
+            i += 1
+            continue
+        }
+        if a == "--jit-stats" {
+            show_stats = true
+            i += 1
+            continue
+        }
+        if a == "-c" && i + 1 < len(argv) {
+            has_inline = true
+            inline_code = argv[i + 1]
+            i += 2
+            continue
+        }
+        script_path = a
+        i += 1
+    }
+
+    let ctrl = runtime.rt_ctrl()
+    if no_jit {
+        runtime.write_i64(ctrl, runtime.CTRL_JIT_ENABLED, 0)
+    }
+
+    // Populate sys.argv and sys.path
+    let sys_argv = runtime.read_i64(ctrl, runtime.CTRL_SYS_ARGV)
+    let sys_path = runtime.read_i64(ctrl, runtime.CTRL_SYS_PATH)
+    if sys_argv != 0 {
+        let arg0 = if has_inline { "-c" } else if !script_path.is_empty() { script_path } else { "" }
+        runtime.py_list_append(sys_argv, runtime.py_str_new(arg0))
+        var si = 0
+        while si < len(script_args) {
+            runtime.py_list_append(sys_argv, runtime.py_str_new(script_args[si]))
+            si += 1
+        }
+    }
+
+    if !has_inline && script_path.is_empty() {
+        io.println("Spindle 0.1.0 (Python 3.14t free-threading, Py_GIL_DISABLED=1). Pass a script or `-c \"code\"`.")
+        return 0
+    }
+
+    var src = inline_code
+    var mod_name = "<string>"
+    if !has_inline {
+        if sys_path != 0 {
+            let sdir = dir_of_path(script_path)
+            runtime.py_list_insert(sys_path, 0, runtime.py_str_new(sdir))
+        }
+        src = match fs.read(script_path) {
+            Ok(s) => s
+            Err(e) => {
+                io.eprintln(f"spindle: can't open file '{script_path}': {e.message()}")
+                return 2
+            }
+        }
+        mod_name = script_path
+    }
+
+    match vm.vm_run_source(src, mod_name) {
+        Ok(rv) => {
+            runtime.py_decref(rv)
+            if show_stats { print_jit_stats() }
+            0
+        }
+        Err(msg) => {
+            if show_stats { print_jit_stats() }
+            if msg == "SystemExit" { return 0 }
+            io.eprintln(f"Traceback (most recent call last):\n  File \"{mod_name}\"\n{msg}")
+            1
+        }
+    }
+}

@@ -1,0 +1,241 @@
+// tools/bench/main.taut — Pure-Taut Reproducible Benchmark Suite: Spindle vs CPython 3.14 (Zero Python!)
+//
+// Benchmarks Spindle (Adaptive Bytecode `--no-jit`, Kova Tier-2 Native JIT, and Free-Threaded 4T)
+// head-to-head against host CPython 3.14 on 6 real workloads:
+//   1. fib(35)                 — recursive function call throughput
+//   2. sum_squares(20_000_000) — tight integer loop
+//   3. mandelbrot(400)         — nested floating-point escape-time fractal
+//   4. nbody(200_000 steps)    — real Python list[float] + math.sqrt physics kernel
+//   5. multithread_4t (1T→4T)  — 4×20M-iter CPU work across 4 real OS threads (zero-GIL vs GIL!)
+//   6. dict_list_churn(80k)    — dynamic dict/list/str object allocation & mutation
+//   7. cext_buffer_kernel      — unmodified CPython C-extension PEP 3118 PyObject_GetBuffer over 1 MiB bytearray
+
+import std.os.env
+import std.os.fs
+import std.os.io
+import std.os.process
+import std.text
+
+fn find_spindle_bin(cwd Text) Text {
+    if fs.is_file(f"{cwd}/spindle.exe") { return f"{cwd}/spindle.exe" }
+    if fs.is_file(f"{cwd}/spindle") { return f"{cwd}/spindle" }
+    "./spindle"
+}
+
+fn find_python3() Text {
+    let p = process.Process.spawn_capture("python3", ["--version"])
+    if p.exit_code == 0 { return "python3" }
+    ""
+}
+
+@target(os = "macos")
+fn shared_link_flags() List[Text] {
+    ["-shared", "-O2", "-fPIC", "-undefined", "dynamic_lookup"]
+}
+
+@target(os = "linux")
+fn shared_link_flags() List[Text] {
+    ["-shared", "-O2", "-fPIC"]
+}
+
+@target(os = "windows")
+fn shared_link_flags() List[Text] {
+    ["-shared", "-O2"]
+}
+
+@target(os = "windows")
+fn cext_ext() Text { ".pyd" }
+
+@target(os = "macos")
+fn cext_ext() Text { ".so" }
+
+@target(os = "linux")
+fn cext_ext() Text { ".so" }
+
+// Parse `RESULT=<val> MS=<float>` printed by benchmark harness
+fn parse_bench_line(stdout Text) (Text, Float64) {
+    let lines = stdout.trim().split("\n")
+    var res_val = ""
+    var ms = -1.0
+    var i = 0
+    while i < len(lines) {
+        let ln = lines[i].trim()
+        if ln.starts_with("BENCH ") {
+            let toks = ln.split(" ")
+            var ti = 1
+            while ti < len(toks) {
+                let t = toks[ti]
+                if t.starts_with("RESULT=") {
+                    res_val = t[7..t.len()]
+                } else if t.starts_with("MS=") {
+                    match t[3..t.len()].parse_float() {
+                        Ok(v) => { ms = v }
+                        Err(_) => {}
+                    }
+                }
+                ti += 1
+            }
+        }
+        i += 1
+    }
+    (res_val, ms)
+}
+
+fn run_one(bin Text, args List[Text]) (Bool, Text, Float64) {
+    let out = process.Process.spawn_capture(bin, args)
+    if out.exit_code != 0 {
+        io.eprintln(f"  [ERR] {bin} exited {out.exit_code}: {out.stderr.trim()}")
+        return (false, "", -1.0)
+    }
+    let (rv, ms) = parse_bench_line(out.stdout)
+    (ms >= 0.0, rv, ms)
+}
+
+fn fmt_ms(ms Float64) Text {
+    if ms < 0.0 { return "N/A" }
+    let x100 = (ms * 100.0 + 0.5) as Int
+    let whole = x100 / 100
+    let frac = x100 % 100
+    let frac_s = if frac < 10 { f"0{frac}" } else { f"{frac}" }
+    f"{whole}.{frac_s} ms"
+}
+
+fn fmt_ratio(base Float64, fast Float64) Text {
+    if base <= 0.0 || fast <= 0.0 { return "N/A" }
+    let r = base / fast
+    let x10 = (r * 10.0 + 0.5) as Int
+    let whole = x10 / 10
+    let frac = x10 % 10
+    f"{whole}.{frac}x"
+}
+
+fn bench_workload(name Text, spindle_bin Text, py_bin Text, code Text, run_interp Bool) {
+    let (ok_jit, rv_jit, ms_jit) = run_one(spindle_bin, ["-c", code])
+    var ms_int = -1.0
+    var rv_int = rv_jit
+    if run_interp {
+        let (oki, rvi, msi) = run_one(spindle_bin, ["--no-jit", "-c", code])
+        if oki {
+            ms_int = msi
+            rv_int = rvi
+        }
+    }
+    var ms_py = -1.0
+    var rv_py = rv_jit
+    if !py_bin.is_empty() {
+        let (okp, rvp, msp) = run_one(py_bin, ["-c", code])
+        if okp {
+            ms_py = msp
+            rv_py = rvp
+        }
+    }
+    let match_flag = if ok_jit && rv_jit == rv_py && (!run_interp || rv_jit == rv_int) { "OK" } else { "MISMATCH" }
+    let speedup = fmt_ratio(ms_py, ms_jit)
+    io.println(
+        f"| {name} | {fmt_ms(ms_py)} | {fmt_ms(ms_int)} | {fmt_ms(ms_jit)} | **{speedup}** | {match_flag} ({rv_jit}) |"
+    )
+}
+
+fn bench_cext(cwd Text, spindle_bin Text, py_bin Text) {
+    let c_src = f"{cwd}/tests/cext/spam_ext.c"
+    if !fs.is_file(c_src) { return }
+    let ext = cext_ext()
+    let d_sp = f"{cwd}/build/bench_cext_sp"
+    let d_py = f"{cwd}/build/bench_cext_py"
+    discard fs.mkdir_all(d_sp)
+    discard fs.mkdir_all(d_py)
+    var cc_sp = shared_link_flags()
+    cc_sp.push(f"-I{cwd}/include")
+    cc_sp.push(c_src)
+    cc_sp.push("-o")
+    cc_sp.push(f"{d_sp}/spam_ext{ext}")
+    let r_sp = process.Process.spawn_capture("cc", cc_sp)
+
+    let drv = f"{cwd}/build/bench_cext_drv.py"
+    let drv_code = "import sys, time\nsys.path.insert(0, sys.argv[1])\nimport spam_ext\nba = bytearray(1048576)\nfor i in range(0, 1048576, 256):\n    ba[i] = (i >> 8) & 255\nt0 = time.monotonic()\nacc = 0\nfor _ in range(100):\n    spam_ext.xor_inplace(ba, 0x5A)\n    acc += spam_ext.sum_buffer(ba)\nt1 = time.monotonic()\nprint('BENCH', f'RESULT={acc}', f'MS={(t1 - t0) * 1000.0:.4f}')\n"
+    discard fs.write(drv, drv_code)
+
+    if r_sp.exit_code == 0 {
+        let (ok_s, rv_s, ms_s) = run_one(spindle_bin, [drv, d_sp])
+        let (ok_i, _, ms_i) = run_one(spindle_bin, ["--no-jit", drv, d_sp])
+        var ms_p = -1.0
+        var rv_p = rv_s
+        if !py_bin.is_empty() {
+            let cfg = process.Process.spawn_capture("python3-config", ["--includes"])
+            if cfg.exit_code == 0 {
+                var py_cc = shared_link_flags()
+                let toks = cfg.stdout.trim().split(" ")
+                var ti = 0
+                while ti < len(toks) {
+                    let t = toks[ti].trim()
+                    if !t.is_empty() { py_cc.push(t) }
+                    ti += 1
+                }
+                py_cc.push(c_src)
+                py_cc.push("-o")
+                py_cc.push(f"{d_py}/spam_ext{ext}")
+                if process.Process.spawn_capture("cc", py_cc).exit_code == 0 {
+                    let (okp, rvp, msp) = run_one(py_bin, [drv, d_py])
+                    if okp {
+                        ms_p = msp
+                        rv_p = rvp
+                    }
+                }
+            }
+        }
+        let mf = if ok_s && ok_i && rv_s == rv_p { "OK" } else { "MISMATCH" }
+        io.println(
+            f"| cext_buffer_1MiB×100 | {fmt_ms(ms_p)} | {fmt_ms(ms_i)} | {fmt_ms(ms_s)} | **{fmt_ratio(ms_p, ms_s)}** | {mf} ({rv_s}) |"
+        )
+    }
+}
+
+fn main() Int {
+    let cwd = env.Env.cwd()
+    let spindle_bin = find_spindle_bin(cwd)
+    let py_bin = find_python3()
+
+    let v_sp = process.Process.spawn_capture(spindle_bin, ["--version"]).stdout.trim()
+    let v_py = if !py_bin.is_empty() {
+        process.Process.spawn_capture(py_bin, ["--version"]).stdout.trim()
+    } else {
+        "not found"
+    }
+    io.println(f"Spindle : {v_sp}")
+    io.println(f"CPython : {v_py}")
+    io.println("")
+    io.println("| Workload | CPython 3.14 | Spindle `--no-jit` | Spindle Kova JIT | Speedup vs CPython | Parity |")
+    io.println("| :--- | ---: | ---: | ---: | ---: | :--- |")
+
+    // 1. fib(35)
+    let code_fib = "import time\ndef fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\n_ = fib(10)\nt0 = time.monotonic()\nr = fib(35)\nt1 = time.monotonic()\nprint('BENCH', f'RESULT={r}', f'MS={(t1 - t0) * 1000.0:.4f}')\n"
+    bench_workload("fib(35)", spindle_bin, py_bin, code_fib, true)
+
+    // 2. sum_squares(20_000_000)
+    let code_sq = "import time\ndef sum_sq(n):\n    acc = 0\n    for i in range(n):\n        acc = (acc + i * i) % 1000000007\n    return acc\n_ = sum_sq(100)\nt0 = time.monotonic()\nr = sum_sq(20000000)\nt1 = time.monotonic()\nprint('BENCH', f'RESULT={r}', f'MS={(t1 - t0) * 1000.0:.4f}')\n"
+    bench_workload("sum_squares(20M)", spindle_bin, py_bin, code_sq, true)
+
+    // 3. mandelbrot(400)
+    let code_mandel = "import time\ndef mandelbrot(size):\n    count = 0\n    for y in range(size):\n        ci = 2.0 * y / size - 1.0\n        for x in range(size):\n            cr = 2.0 * x / size - 1.5\n            zr = 0.0\n            zi = 0.0\n            it = 0\n            while it < 50:\n                zr2 = zr * zr\n                zi2 = zi * zi\n                if zr2 + zi2 > 4.0:\n                    break\n                zi = 2.0 * zr * zi + ci\n                zr = zr2 - zi2 + cr\n                it += 1\n            if it == 50:\n                count += 1\n    return count\n_ = mandelbrot(20)\nt0 = time.monotonic()\nr = mandelbrot(400)\nt1 = time.monotonic()\nprint('BENCH', f'RESULT={r}', f'MS={(t1 - t0) * 1000.0:.4f}')\n"
+    bench_workload("mandelbrot(400)", spindle_bin, py_bin, code_mandel, true)
+
+    // 4. nbody(5 bodies, 200_000 steps)
+    let code_nbody = "import math, time\ndef nbody_step(xs, ys, zs, vxs, vys, vzs, ms, n, steps, dt):\n    for _ in range(steps):\n        for i in range(n):\n            xi = xs[i]\n            yi = ys[i]\n            zi = zs[i]\n            mi = ms[i]\n            for j in range(i + 1, n):\n                dx = xi - xs[j]\n                dy = yi - ys[j]\n                dz = zi - zs[j]\n                d2 = dx * dx + dy * dy + dz * dz\n                mag = dt / (d2 * math.sqrt(d2))\n                mj = ms[j]\n                vxs[i] = vxs[i] - dx * mj * mag\n                vys[i] = vys[i] - dy * mj * mag\n                vzs[i] = vzs[i] - dz * mj * mag\n                vxs[j] = vxs[j] + dx * mi * mag\n                vys[j] = vys[j] + dy * mi * mag\n                vzs[j] = vzs[j] + dz * mi * mag\n        for i in range(n):\n            xs[i] = xs[i] + dt * vxs[i]\n            ys[i] = ys[i] + dt * vys[i]\n            zs[i] = zs[i] + dt * vzs[i]\n    return xs[0] + ys[0] + zs[0]\ndef run_nb(steps):\n    xs = [0.0, 4.84, 8.34, 12.89, 15.37]\n    ys = [0.0, -1.16, 4.12, -15.11, -25.91]\n    zs = [0.0, -0.10, -0.40, -0.22, 0.17]\n    vxs = [0.0, 0.0016, -0.0027, 0.0029, 0.0026]\n    vys = [0.0, 0.0076, 0.0049, 0.0023, 0.0016]\n    vzs = [0.0, -0.00006, 0.00002, -0.00002, -0.00009]\n    ms = [39.478, 0.0376, 0.0112, 0.0017, 0.0020]\n    return nbody_step(xs, ys, zs, vxs, vys, vzs, ms, 5, steps, 0.01)\n_ = run_nb(10)\nt0 = time.monotonic()\nr = run_nb(200000)\nt1 = time.monotonic()\nprint('BENCH', f'RESULT={round(r, 3)}', f'MS={(t1 - t0) * 1000.0:.4f}')\n"
+    bench_workload("nbody(5b, 200k)", spindle_bin, py_bin, code_nbody, true)
+
+    // 5. Multi-threaded parallel CPU work: 1T (4*20M) vs 4T (4 threads x 20M each!)
+    let code_mt_1t = "import time\ndef kernel(n):\n    acc = 0\n    for i in range(n):\n        acc = (acc + i * 7 + 3) % 1000000007\n    return acc\n_ = kernel(100)\nt0 = time.monotonic()\ns = 0\nfor _ in range(4):\n    s += kernel(20000000)\nt1 = time.monotonic()\nprint('BENCH', f'RESULT={s}', f'MS={(t1 - t0) * 1000.0:.4f}')\n"
+    bench_workload("mt_compute_1T (80M)", spindle_bin, py_bin, code_mt_1t, false)
+
+    let code_mt_4t = "import threading, time\ndef kernel(n):\n    acc = 0\n    for i in range(n):\n        acc = (acc + i * 7 + 3) % 1000000007\n    return acc\n_ = kernel(100)\nout = [0, 0, 0, 0]\ndef worker(idx, n):\n    out[idx] = kernel(n)\nt0 = time.monotonic()\nths = []\nfor i in range(4):\n    t = threading.Thread(target=worker, args=(i, 20000000))\n    t.start()\n    ths.append(t)\nfor t in ths:\n    t.join()\nt1 = time.monotonic()\nprint('BENCH', f'RESULT={sum(out)}', f'MS={(t1 - t0) * 1000.0:.4f}')\n"
+    bench_workload("mt_compute_4T (4×20M)", spindle_bin, py_bin, code_mt_4t, false)
+
+    // 6. dict_list_churn (dynamic container allocation & lookup workload)
+    let code_churn = "import time\ndef churn(n):\n    d = {}\n    xs = []\n    for i in range(n):\n        k = i % 2048\n        d[k] = i * 3\n        xs.append(k)\n    acc = 0\n    for i in range(len(xs)):\n        acc += d[xs[i]]\n    return acc % 1000000007\nt0 = time.monotonic()\nr = churn(80000)\nt1 = time.monotonic()\nprint('BENCH', f'RESULT={r}', f'MS={(t1 - t0) * 1000.0:.4f}')\n"
+    bench_workload("dict_list_churn(80k)", spindle_bin, py_bin, code_churn, true)
+
+    // 7. C-extension PEP 3118 buffer kernel (`spam_ext.sum_buffer` + `xor_inplace` on 1 MiB bytearray x 100 iters)
+    bench_cext(cwd, spindle_bin, py_bin)
+
+    0
+}

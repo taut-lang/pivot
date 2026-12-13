@@ -1,0 +1,641 @@
+-- proofs/lean4/SpindleMetatheory.lean
+--
+-- Machine-Checked Lean 4 Metatheory for Spindle (Zero-GIL Python Runtime, NaN-Boxing,
+-- PEP 703 Biased Refcounting, Dual-Lock Ordering, QSBR, PEP 3118 Buffers, Bytecode, & PEP 659 / JIT).
+--
+-- Rules:
+--   * ZERO `sorry`, ZERO `admit`, ZERO custom `axiom`, ZERO `unsafe`, ZERO `native_decide`.
+--   * Every audited theorem prints its axiom set via `#print axioms` (must be subset of
+--     `{propext, Classical.choice, Quot.sound}`).
+--   * Checked standalone via `lean proofs/lean4/SpindleMetatheory.lean` and `tools/verify_lean4`.
+
+namespace SpindleMetatheory
+
+-- =========================================================================
+-- 1. NaN-Boxed 64-bit PyVal Tag Disjointness & 48-Bit SmallInt Exactness
+-- =========================================================================
+
+def TAG_SPECIAL_HI : Nat := 65528  -- 0xFFF8
+def TAG_INT_HI     : Nat := 65529  -- 0xFFF9
+def TAG_PTR_HI     : Nat := 65530  -- 0xFFFA
+
+def SMALL_INT_MIN  : Int := -140737488355328  -- -2^47
+def SMALL_INT_MAX  : Int :=  140737488355327  --  2^47 - 1
+def PAYLOAD_48_MOD : Int :=  281474976710656  --  2^48
+def PAYLOAD_48_HI  : Int :=  140737488355328  --  2^47
+
+def tagClass (hi : Nat) : Nat :=
+  if hi < TAG_SPECIAL_HI then 0
+  else if hi == TAG_SPECIAL_HI then 1
+  else if hi == TAG_INT_HI then 2
+  else if hi == TAG_PTR_HI then 3
+  else 4
+
+theorem tag_class_bounded (hi : Nat) : tagClass hi ≤ 4 := by
+  unfold tagClass TAG_SPECIAL_HI TAG_INT_HI TAG_PTR_HI
+  split <;> try omega
+  split <;> try omega
+  split <;> try omega
+  split <;> omega
+
+theorem tag_float_iff (hi : Nat) : tagClass hi = 0 ↔ hi < TAG_SPECIAL_HI := by
+  unfold tagClass TAG_SPECIAL_HI TAG_INT_HI TAG_PTR_HI
+  by_cases h0 : hi < 65528
+  · simp [h0]
+  · by_cases h1 : hi = 65528
+    · subst h1; simp
+    · by_cases h2 : hi = 65529
+      · subst h2; simp
+      · by_cases h3 : hi = 65530
+        · subst h3; simp
+        · simp [h0, h1, h2, h3]
+
+theorem tag_special_iff (hi : Nat) : tagClass hi = 1 ↔ hi = TAG_SPECIAL_HI := by
+  unfold tagClass TAG_SPECIAL_HI TAG_INT_HI TAG_PTR_HI
+  by_cases h0 : hi < 65528
+  · constructor <;> intro h <;> simp [h0] at h ⊢ <;> omega
+  · by_cases h1 : hi = 65528
+    · subst h1; simp
+    · by_cases h2 : hi = 65529
+      · subst h2; simp
+      · by_cases h3 : hi = 65530
+        · subst h3; simp
+        · simp [h0, h1, h2, h3]
+
+theorem tag_int_iff (hi : Nat) : tagClass hi = 2 ↔ hi = TAG_INT_HI := by
+  unfold tagClass TAG_SPECIAL_HI TAG_INT_HI TAG_PTR_HI
+  by_cases h0 : hi < 65528
+  · constructor <;> intro h <;> simp [h0] at h ⊢ <;> omega
+  · by_cases h1 : hi = 65528
+    · subst h1; simp
+    · by_cases h2 : hi = 65529
+      · subst h2; simp
+      · by_cases h3 : hi = 65530
+        · subst h3; simp
+        · simp [h0, h1, h2, h3]
+
+theorem tag_ptr_iff (hi : Nat) : tagClass hi = 3 ↔ hi = TAG_PTR_HI := by
+  unfold tagClass TAG_SPECIAL_HI TAG_INT_HI TAG_PTR_HI
+  by_cases h0 : hi < 65528
+  · constructor <;> intro h <;> simp [h0] at h ⊢ <;> omega
+  · by_cases h1 : hi = 65528
+    · subst h1; simp
+    · by_cases h2 : hi = 65529
+      · subst h2; simp
+      · by_cases h3 : hi = 65530
+        · subst h3; simp
+        · simp [h0, h1, h2, h3]
+
+theorem tag_disjoint_int_ptr : tagClass TAG_INT_HI ≠ tagClass TAG_PTR_HI := by
+  decide
+
+theorem tag_disjoint_special_int : tagClass TAG_SPECIAL_HI ≠ tagClass TAG_INT_HI := by
+  decide
+
+theorem tag_disjoint_special_ptr : tagClass TAG_SPECIAL_HI ≠ tagClass TAG_PTR_HI := by
+  decide
+
+theorem tag_canon_qnan_is_float : tagClass 0x7FF8 = 0 := by
+  decide
+
+def encodeSmallIntLo (n : Int) : Int :=
+  if n < 0 then n + PAYLOAD_48_MOD else n
+
+def decodeSmallIntLo (lo : Int) : Int :=
+  if lo ≥ PAYLOAD_48_HI then lo - PAYLOAD_48_MOD else lo
+
+theorem encodeSmallIntLo_bounds (n : Int)
+    (hlo : SMALL_INT_MIN ≤ n) (hhi : n ≤ SMALL_INT_MAX) :
+    0 ≤ encodeSmallIntLo n ∧ encodeSmallIntLo n < PAYLOAD_48_MOD := by
+  unfold encodeSmallIntLo SMALL_INT_MIN SMALL_INT_MAX PAYLOAD_48_MOD at *
+  split <;> omega
+
+theorem encodeSmallIntLo_neg_high (n : Int)
+    (hlo : SMALL_INT_MIN ≤ n) (hneg : n < 0) :
+    PAYLOAD_48_HI ≤ encodeSmallIntLo n := by
+  unfold encodeSmallIntLo SMALL_INT_MIN PAYLOAD_48_MOD PAYLOAD_48_HI at *
+  simp [hneg]
+  omega
+
+theorem encodeSmallIntLo_nonneg_low (n : Int)
+    (hnn : 0 ≤ n) (hhi : n ≤ SMALL_INT_MAX) :
+    encodeSmallIntLo n < PAYLOAD_48_HI := by
+  unfold encodeSmallIntLo SMALL_INT_MAX PAYLOAD_48_HI at *
+  have hnot : ¬ (n < 0) := by omega
+  simp [hnot]
+  omega
+
+theorem smallInt_roundtrip (n : Int)
+    (hlo : SMALL_INT_MIN ≤ n) (hhi : n ≤ SMALL_INT_MAX) :
+    decodeSmallIntLo (encodeSmallIntLo n) = n := by
+  unfold decodeSmallIntLo encodeSmallIntLo SMALL_INT_MIN SMALL_INT_MAX PAYLOAD_48_MOD PAYLOAD_48_HI at *
+  split <;> split <;> omega
+
+theorem smallInt_decode_bounds (lo : Int)
+    (h0 : 0 ≤ lo) (h1 : lo < PAYLOAD_48_MOD) :
+    SMALL_INT_MIN ≤ decodeSmallIntLo lo ∧ decodeSmallIntLo lo ≤ SMALL_INT_MAX := by
+  unfold decodeSmallIntLo SMALL_INT_MIN SMALL_INT_MAX PAYLOAD_48_MOD PAYLOAD_48_HI at *
+  split <;> omega
+
+theorem smallInt_encode_injective (a b : Int)
+    (ha0 : SMALL_INT_MIN ≤ a) (ha1 : a ≤ SMALL_INT_MAX)
+    (hb0 : SMALL_INT_MIN ≤ b) (hb1 : b ≤ SMALL_INT_MAX)
+    (heq : encodeSmallIntLo a = encodeSmallIntLo b) : a = b := by
+  have h1 := smallInt_roundtrip a ha0 ha1
+  have h2 := smallInt_roundtrip b hb0 hb1
+  rw [← h1, ← h2, heq]
+
+def packNaNBox (hi : Nat) (lo : Nat) : Nat :=
+  hi * (2 ^ 48) + lo
+
+def unpackHi16 (w : Nat) : Nat := w / (2 ^ 48)
+def unpackLo48 (w : Nat) : Nat := w % (2 ^ 48)
+
+theorem nanbox_unpack_hi (hi lo : Nat) (hlo : lo < 2 ^ 48) :
+    unpackHi16 (packNaNBox hi lo) = hi := by
+  unfold unpackHi16 packNaNBox
+  have hpos : 0 < 2 ^ 48 := by decide
+  rw [Nat.mul_comm, Nat.mul_add_div hpos, Nat.div_eq_of_lt hlo, Nat.add_zero]
+
+theorem nanbox_unpack_lo (hi lo : Nat) (hlo : lo < 2 ^ 48) :
+    unpackLo48 (packNaNBox hi lo) = lo := by
+  unfold unpackLo48 packNaNBox
+  rw [Nat.mul_comm, Nat.mul_add_mod, Nat.mod_eq_of_lt hlo]
+
+theorem nanbox_distinct_tags_distinct_words (hi1 hi2 lo1 lo2 : Nat)
+    (hlo1 : lo1 < 2 ^ 48) (hlo2 : lo2 < 2 ^ 48) (hne : hi1 ≠ hi2) :
+    packNaNBox hi1 lo1 ≠ packNaNBox hi2 lo2 := by
+  intro heq
+  have h := congrArg unpackHi16 heq
+  rw [nanbox_unpack_hi hi1 lo1 hlo1, nanbox_unpack_hi hi2 lo2 hlo2] at h
+  exact hne h
+
+-- =========================================================================
+-- 2. PEP 703 Zero-GIL Biased Reference Counting Conservation & UAF-Freedom
+-- =========================================================================
+
+structure BiasedRC where
+  local_rc   : Int
+  shared_rc  : Int
+  merged     : Bool
+  freed      : Bool
+  owner_live : Int
+  other_live : Int
+
+def rcInvariant (s : BiasedRC) : Prop :=
+  0 ≤ s.local_rc ∧
+  0 ≤ s.owner_live ∧
+  0 ≤ s.other_live ∧
+  s.local_rc = s.owner_live ∧
+  (s.merged = true ↔ s.owner_live = 0) ∧
+  (s.freed = true ↔ s.owner_live + s.other_live = 0) ∧
+  (s.freed = false → s.local_rc + s.shared_rc = s.owner_live + s.other_live)
+
+def rcInit : BiasedRC :=
+  { local_rc := 1, shared_rc := 0, merged := false, freed := false, owner_live := 1, other_live := 0 }
+
+theorem rcInit_valid : rcInvariant rcInit := by
+  unfold rcInvariant rcInit
+  simp
+
+def rcOwnerInc (s : BiasedRC) : BiasedRC :=
+  { s with local_rc := s.local_rc + 1, owner_live := s.owner_live + 1 }
+
+def rcOwnerDec (s : BiasedRC) : BiasedRC :=
+  if s.local_rc - 1 = 0 then
+    { s with local_rc := 0, merged := true, freed := decide (s.shared_rc ≤ 0), owner_live := s.owner_live - 1 }
+  else
+    { s with local_rc := s.local_rc - 1, owner_live := s.owner_live - 1 }
+
+def rcOtherInc (s : BiasedRC) : BiasedRC :=
+  { s with shared_rc := s.shared_rc + 1, other_live := s.other_live + 1 }
+
+def rcOtherDec (s : BiasedRC) : BiasedRC :=
+  let ns := s.shared_rc - 1
+  let nother := s.other_live - 1
+  let do_free := s.merged && decide (ns ≤ 0)
+  { s with shared_rc := ns, freed := do_free, other_live := nother }
+
+theorem rcOwnerInc_preserves (s : BiasedRC) (hinv : rcInvariant s)
+    (hlive : s.freed = false) (hunm : s.merged = false) :
+    rcInvariant (rcOwnerInc s) := by
+  unfold rcInvariant rcOwnerInc at *
+  dsimp only
+  rcases hinv with ⟨h1, h2, h3, heq, hmg, hfr, hsum⟩
+  have hs := hsum hlive
+  refine ⟨by omega, by omega, h3, by omega, ?_, ?_, ?_⟩
+  · constructor <;> intro h
+    · rw [hunm] at h; contradiction
+    · omega
+  · constructor <;> intro h
+    · rw [hlive] at h; contradiction
+    · omega
+  · intro _; omega
+
+theorem rcOwnerDec_preserves (s : BiasedRC) (hinv : rcInvariant s)
+    (hlive : s.freed = false) (hunm : s.merged = false) :
+    rcInvariant (rcOwnerDec s) := by
+  unfold rcInvariant rcOwnerDec at *
+  rcases hinv with ⟨h1, h2, h3, heq, hmg, hfr, hsum⟩
+  have hs := hsum hlive
+  have hpos_o : s.owner_live > 0 := by
+    have hne : s.owner_live ≠ 0 := by
+      intro h0
+      have hm := hmg.mpr h0
+      rw [hunm] at hm
+      contradiction
+    omega
+  by_cases hzero : s.local_rc - 1 = 0
+  · simp only [hzero, ↓reduceIte]
+    refine ⟨by omega, by omega, h3, by omega, ?_, ?_, ?_⟩
+    · exact ⟨fun _ => by omega, fun _ => trivial⟩
+    · constructor <;> intro h
+      · have hle : s.shared_rc ≤ 0 := of_decide_eq_true h
+        omega
+      · exact decide_eq_true (by omega)
+    · intro _; omega
+  · simp only [hzero, ↓reduceIte]
+    refine ⟨by omega, by omega, h3, by omega, ?_, ?_, ?_⟩
+    · constructor <;> intro h
+      · rw [hunm] at h; contradiction
+      · omega
+    · constructor <;> intro h
+      · rw [hlive] at h; contradiction
+      · omega
+    · intro _; omega
+
+theorem rcOtherInc_preserves (s : BiasedRC) (hinv : rcInvariant s)
+    (hlive : s.freed = false) :
+    rcInvariant (rcOtherInc s) := by
+  unfold rcInvariant rcOtherInc at *
+  dsimp only
+  rcases hinv with ⟨h1, h2, h3, heq, hmg, hfr, hsum⟩
+  have hs := hsum hlive
+  refine ⟨h1, h2, by omega, heq, hmg, ?_, ?_⟩
+  · constructor <;> intro h
+    · rw [hlive] at h; contradiction
+    · omega
+  · intro _; omega
+
+theorem rcOtherDec_preserves (s : BiasedRC) (hinv : rcInvariant s)
+    (hlive : s.freed = false) (hpos : s.other_live > 0) :
+    rcInvariant (rcOtherDec s) := by
+  unfold rcInvariant rcOtherDec at *
+  dsimp only
+  rcases hinv with ⟨h1, h2, h3, heq, hmg, hfr, hsum⟩
+  have hs := hsum hlive
+  refine ⟨h1, h2, by omega, heq, hmg, ?_, ?_⟩
+  · constructor <;> intro h
+    · cases hm : s.merged
+      · simp [hm] at h
+      · simp [hm] at h
+        have ho0 : s.owner_live = 0 := hmg.mp hm
+        omega
+    · have ho0 : s.owner_live = 0 := by omega
+      have hm : s.merged = true := hmg.mpr ho0
+      simp [hm]
+      omega
+  · intro _; omega
+
+theorem rc_never_frees_with_live_refs (s : BiasedRC) (hinv : rcInvariant s)
+    (hhas : s.owner_live + s.other_live > 0) : s.freed = false := by
+  rcases hinv with ⟨_, _, _, _, _, hfr, _⟩
+  cases hf : s.freed
+  · rfl
+  · have hz := hfr.mp hf
+    omega
+
+theorem rc_frees_when_last_ref_dropped (s : BiasedRC) (hinv : rcInvariant s)
+    (hzero : s.owner_live + s.other_live = 0) : s.freed = true := by
+  rcases hinv with ⟨_, _, _, _, _, hfr, _⟩
+  exact hfr.mpr hzero
+
+inductive RcOp where
+  | ownerInc
+  | ownerDec
+  | otherInc
+  | otherDec
+
+def rcStep (s : BiasedRC) (op : RcOp) : BiasedRC :=
+  if s.freed then s
+  else match op with
+    | .ownerInc => if !s.merged then rcOwnerInc s else s
+    | .ownerDec => if !s.merged then rcOwnerDec s else s
+    | .otherInc => rcOtherInc s
+    | .otherDec => if s.other_live > 0 then rcOtherDec s else s
+
+theorem rcStep_preserves (s : BiasedRC) (op : RcOp) (hinv : rcInvariant s) :
+    rcInvariant (rcStep s op) := by
+  unfold rcStep
+  cases hf : s.freed
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    cases op with
+    | ownerInc =>
+      cases hm : s.merged
+      · simp only [Bool.not_false, ↓reduceIte]
+        exact rcOwnerInc_preserves s hinv hf hm
+      · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+        exact hinv
+    | ownerDec =>
+      cases hm : s.merged
+      · simp only [Bool.not_false, ↓reduceIte]
+        exact rcOwnerDec_preserves s hinv hf hm
+      · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+        exact hinv
+    | otherInc => exact rcOtherInc_preserves s hinv hf
+    | otherDec =>
+      by_cases hpos : s.other_live > 0
+      · simp only [hpos, ↓reduceIte]
+        exact rcOtherDec_preserves s hinv hf hpos
+      · simp only [hpos, ↓reduceIte]
+        exact hinv
+  · simp only [↓reduceIte]
+    exact hinv
+
+def rcRun (s : BiasedRC) : List RcOp → BiasedRC
+  | [] => s
+  | op :: rest => rcRun (rcStep s op) rest
+
+theorem rcRun_preserves (ops : List RcOp) (s : BiasedRC) (hinv : rcInvariant s) :
+    rcInvariant (rcRun s ops) := by
+  induction ops generalizing s with
+  | nil => exact hinv
+  | cons op rest ih =>
+    exact ih (rcStep s op) (rcStep_preserves s op hinv)
+
+-- =========================================================================
+-- 3. Canonical Dual-Object Lock Ordering (Deadlock-Freedom)
+-- =========================================================================
+
+def orderLockAddrs (a b : Nat) : Nat × Nat :=
+  if a ≤ b then (a, b) else (b, a)
+
+theorem orderLockAddrs_sorted (a b : Nat) :
+    (orderLockAddrs a b).1 ≤ (orderLockAddrs a b).2 := by
+  unfold orderLockAddrs
+  split <;> omega
+
+theorem orderLockAddrs_symmetric (a b : Nat) :
+    orderLockAddrs a b = orderLockAddrs b a := by
+  unfold orderLockAddrs
+  by_cases h1 : a ≤ b
+  · by_cases h2 : b ≤ a
+    · have heq : a = b := Nat.le_antisymm h1 h2
+      subst heq; simp
+    · simp [h1, h2]
+  · have h2 : b ≤ a := by omega
+    simp [h1, h2]
+
+theorem orderLockAddrs_preserves_set (a b : Nat) :
+    ((orderLockAddrs a b).1 = a ∧ (orderLockAddrs a b).2 = b) ∨
+    ((orderLockAddrs a b).1 = b ∧ (orderLockAddrs a b).2 = a) := by
+  unfold orderLockAddrs
+  split
+  · left; exact ⟨rfl, rfl⟩
+  · right; exact ⟨rfl, rfl⟩
+
+theorem orderLockAddrs_no_inversion (a b : Nat) (hne : a ≠ b) :
+    (orderLockAddrs a b).1 < (orderLockAddrs a b).2 := by
+  unfold orderLockAddrs
+  split <;> omega
+
+theorem orderLockAddrs_idempotent (a b : Nat) :
+    orderLockAddrs (orderLockAddrs a b).1 (orderLockAddrs a b).2 = orderLockAddrs a b := by
+  unfold orderLockAddrs
+  by_cases h : a ≤ b
+  · simp [h]
+  · have hba : b ≤ a := by omega
+    simp [h, hba]
+
+-- =========================================================================
+-- 4. QSBR Epoch Reclamation Soundness
+-- =========================================================================
+
+def qsbrSafeToReclaim (readerActive : Bool) (readerEp retireEp : Nat) : Bool :=
+  !readerActive || decide (readerEp > retireEp)
+
+theorem qsbr_inactive_always_safe (readerEp retireEp : Nat) :
+    qsbrSafeToReclaim false readerEp retireEp = true := by
+  rfl
+
+theorem qsbr_active_old_reader_blocked (readerEp retireEp : Nat) (hle : readerEp ≤ retireEp) :
+    qsbrSafeToReclaim true readerEp retireEp = false := by
+  unfold qsbrSafeToReclaim
+  simp only [Bool.not_true, Bool.false_or]
+  exact decide_eq_false (by omega)
+
+theorem qsbr_active_new_reader_allowed (readerEp retireEp : Nat) (hgt : readerEp > retireEp) :
+    qsbrSafeToReclaim true readerEp retireEp = true := by
+  unfold qsbrSafeToReclaim
+  simp only [Bool.not_true, Bool.false_or]
+  exact decide_eq_true hgt
+
+theorem qsbr_monotone_in_reader_ep (ep1 ep2 retireEp : Nat) (hle : ep1 ≤ ep2)
+    (hsafe : qsbrSafeToReclaim true ep1 retireEp = true) :
+    qsbrSafeToReclaim true ep2 retireEp = true := by
+  unfold qsbrSafeToReclaim at *
+  simp only [Bool.not_true, Bool.false_or] at *
+  have h1 : ep1 > retireEp := of_decide_eq_true hsafe
+  exact decide_eq_true (by omega)
+
+-- =========================================================================
+-- 5. PEP 3118 Buffer Slice Bounds Overflow-Freedom & Subslice Soundness
+-- =========================================================================
+
+def checkBufSlice (bufLen offset sliceLen : Int) : Bool :=
+  decide (0 ≤ offset) && decide (0 ≤ sliceLen) &&
+  decide (offset ≤ bufLen) && decide (sliceLen ≤ bufLen - offset)
+
+theorem bufSlice_sound (bufLen offset sliceLen : Int)
+    (hok : checkBufSlice bufLen offset sliceLen = true) :
+    0 ≤ offset ∧ 0 ≤ sliceLen ∧ offset + sliceLen ≤ bufLen := by
+  unfold checkBufSlice at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  omega
+
+theorem bufSlice_complete (bufLen offset sliceLen : Int)
+    (h0 : 0 ≤ offset) (h1 : 0 ≤ sliceLen) (h2 : offset + sliceLen ≤ bufLen) :
+    checkBufSlice bufLen offset sliceLen = true := by
+  unfold checkBufSlice
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  omega
+
+theorem bufSlice_neg_offset_rejected (bufLen offset sliceLen : Int) (hneg : offset < 0) :
+    checkBufSlice bufLen offset sliceLen = false := by
+  unfold checkBufSlice
+  have h : decide (0 ≤ offset) = false := decide_eq_false (by omega)
+  simp [h]
+
+theorem bufSlice_neg_len_rejected (bufLen offset sliceLen : Int) (hneg : sliceLen < 0) :
+    checkBufSlice bufLen offset sliceLen = false := by
+  unfold checkBufSlice
+  have h : decide (0 ≤ sliceLen) = false := decide_eq_false (by omega)
+  simp [h]
+
+theorem bufSlice_nested_subslice_valid (bufLen off1 len1 off2 len2 : Int)
+    (h1 : checkBufSlice bufLen off1 len1 = true)
+    (h2 : checkBufSlice len1 off2 len2 = true) :
+    checkBufSlice bufLen (off1 + off2) len2 = true := by
+  have ⟨ha, hb, hc⟩ := bufSlice_sound bufLen off1 len1 h1
+  have ⟨hd, he, hf⟩ := bufSlice_sound len1 off2 len2 h2
+  exact bufSlice_complete bufLen (off1 + off2) len2 (by omega) he (by omega)
+
+-- =========================================================================
+-- 6. Bytecode Instruction Pack/Unpack Invertibility & Jump Target Safety
+-- =========================================================================
+
+def ARG32_MIN : Int := -2147483648
+def ARG32_MAX : Int :=  2147483647
+def ARG32_MOD : Int :=  4294967296
+def ARG32_HI  : Int :=  2147483648
+
+def encodeArg32 (arg : Int) : Int :=
+  if arg < 0 then arg + ARG32_MOD else arg
+
+def decodeArg32 (raw : Int) : Int :=
+  if raw ≥ ARG32_HI then raw - ARG32_MOD else raw
+
+theorem arg32_roundtrip (arg : Int) (hlo : ARG32_MIN ≤ arg) (hhi : arg ≤ ARG32_MAX) :
+    decodeArg32 (encodeArg32 arg) = arg := by
+  unfold decodeArg32 encodeArg32 ARG32_MIN ARG32_MAX ARG32_MOD ARG32_HI at *
+  split <;> split <;> omega
+
+theorem arg32_encode_bounds (arg : Int) (hlo : ARG32_MIN ≤ arg) (hhi : arg ≤ ARG32_MAX) :
+    0 ≤ encodeArg32 arg ∧ encodeArg32 arg < ARG32_MOD := by
+  unfold encodeArg32 ARG32_MIN ARG32_MAX ARG32_MOD at *
+  split <;> omega
+
+def packInstr (op aux argU : Nat) : Nat :=
+  op + aux * 256 + argU * 65536
+
+def unpackOp (ins : Nat) : Nat := ins % 256
+def unpackAux (ins : Nat) : Nat := (ins / 256) % 256
+def unpackArgU (ins : Nat) : Nat := ins / 65536
+
+theorem instr_unpack_op (op aux argU : Nat) (hop : op < 256) :
+    unpackOp (packInstr op aux argU) = op := by
+  unfold unpackOp packInstr
+  omega
+
+theorem instr_unpack_aux (op aux argU : Nat) (hop : op < 256) (haux : aux < 256) :
+    unpackAux (packInstr op aux argU) = aux := by
+  unfold unpackAux packInstr
+  omega
+
+theorem instr_unpack_argU (op aux argU : Nat) (hop : op < 256) (haux : aux < 256) :
+    unpackArgU (packInstr op aux argU) = argU := by
+  unfold unpackArgU packInstr
+  omega
+
+-- =========================================================================
+-- 7. PEP 659 Inline-Cache Specialization & Kova Tier-2 JIT Guard Soundness
+-- =========================================================================
+
+def pep659AddIntFast (lhsTag rhsTag : Nat) (a b : Int) : Option Int :=
+  if lhsTag == 2 && rhsTag == 2 &&
+     decide (SMALL_INT_MIN ≤ a + b) && decide (a + b ≤ SMALL_INT_MAX)
+  then some (a + b)
+  else none
+
+theorem pep659_add_int_exact (lhsTag rhsTag : Nat) (a b res : Int)
+    (h : pep659AddIntFast lhsTag rhsTag a b = some res) :
+    lhsTag = 2 ∧ rhsTag = 2 ∧ res = a + b ∧
+    SMALL_INT_MIN ≤ res ∧ res ≤ SMALL_INT_MAX := by
+  unfold pep659AddIntFast at h
+  split at h
+  · rename_i hc
+    injection h with hres
+    simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hc
+    omega
+  · contradiction
+
+theorem pep659_add_int_deopts_on_float (rhsTag : Nat) (a b : Int) :
+    pep659AddIntFast 0 rhsTag a b = none := by
+  unfold pep659AddIntFast
+  simp
+
+theorem pep659_add_int_deopts_on_overflow (a b : Int) (hov : a + b > SMALL_INT_MAX) :
+    pep659AddIntFast 2 2 a b = none := by
+  unfold pep659AddIntFast
+  have h : decide (a + b ≤ SMALL_INT_MAX) = false := decide_eq_false (by omega)
+  simp [h]
+
+def jitListGuard (idx listLen : Int) : Bool :=
+  decide (0 ≤ idx) && decide (idx < listLen)
+
+theorem jitListGuard_in_bounds (idx listLen : Int)
+    (hok : jitListGuard idx listLen = true) :
+    0 ≤ idx ∧ idx < listLen := by
+  unfold jitListGuard at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  exact hok
+
+theorem jitListGuard_rejects_oob (idx listLen : Int)
+    (hoob : idx < 0 ∨ idx ≥ listLen) :
+    jitListGuard idx listLen = false := by
+  unfold jitListGuard
+  cases hoob with
+  | inl h =>
+    have hf : decide (0 ≤ idx) = false := decide_eq_false (by omega)
+    simp [hf]
+  | inr h =>
+    have hf : decide (idx < listLen) = false := decide_eq_false (by omega)
+    simp [hf]
+
+-- =========================================================================
+-- 8. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
+-- =========================================================================
+
+#print axioms tag_class_bounded
+#print axioms tag_float_iff
+#print axioms tag_special_iff
+#print axioms tag_int_iff
+#print axioms tag_ptr_iff
+#print axioms tag_disjoint_int_ptr
+#print axioms tag_disjoint_special_int
+#print axioms tag_disjoint_special_ptr
+#print axioms tag_canon_qnan_is_float
+#print axioms encodeSmallIntLo_bounds
+#print axioms encodeSmallIntLo_neg_high
+#print axioms encodeSmallIntLo_nonneg_low
+#print axioms smallInt_roundtrip
+#print axioms smallInt_decode_bounds
+#print axioms smallInt_encode_injective
+#print axioms nanbox_unpack_hi
+#print axioms nanbox_unpack_lo
+#print axioms nanbox_distinct_tags_distinct_words
+#print axioms rcInit_valid
+#print axioms rcOwnerInc_preserves
+#print axioms rcOwnerDec_preserves
+#print axioms rcOtherInc_preserves
+#print axioms rcOtherDec_preserves
+#print axioms rc_never_frees_with_live_refs
+#print axioms rc_frees_when_last_ref_dropped
+#print axioms rcStep_preserves
+#print axioms rcRun_preserves
+#print axioms orderLockAddrs_sorted
+#print axioms orderLockAddrs_symmetric
+#print axioms orderLockAddrs_preserves_set
+#print axioms orderLockAddrs_no_inversion
+#print axioms orderLockAddrs_idempotent
+#print axioms qsbr_inactive_always_safe
+#print axioms qsbr_active_old_reader_blocked
+#print axioms qsbr_active_new_reader_allowed
+#print axioms qsbr_monotone_in_reader_ep
+#print axioms bufSlice_sound
+#print axioms bufSlice_complete
+#print axioms bufSlice_neg_offset_rejected
+#print axioms bufSlice_neg_len_rejected
+#print axioms bufSlice_nested_subslice_valid
+#print axioms arg32_roundtrip
+#print axioms arg32_encode_bounds
+#print axioms instr_unpack_op
+#print axioms instr_unpack_aux
+#print axioms instr_unpack_argU
+#print axioms pep659_add_int_exact
+#print axioms pep659_add_int_deopts_on_float
+#print axioms pep659_add_int_deopts_on_overflow
+#print axioms jitListGuard_in_bounds
+#print axioms jitListGuard_rejects_oob
+
+end SpindleMetatheory

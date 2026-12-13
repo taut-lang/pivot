@@ -1,0 +1,275 @@
+// jit/kova_loader.taut — Zero-C Dynamic `libkova` Tier-2 JIT Loader & Cross-OS W^X Code Publisher
+//
+// Uses POSIX `dlopen`/`dlsym` + Taut `c_call_ptr` + direct OS W^X code memory
+// (`MAP_JIT` + `pthread_jit_write_protect_np` + `sys_icache_invalidate` on macOS ARM64,
+// `mmap` + `mprotect` on Linux, `VirtualAlloc` + `VirtualProtect` on Windows).
+// ZERO link-time dependency on libkova and ZERO `.c` shim files.
+
+import std.ffi
+import std.os.env
+import std.os.fs
+import spindle.runtime
+
+pub const MIN_LIBKOVA_ABI Int = 700
+pub const KJIT_MAGIC_U32  UInt32 = 0x54494A4Bu32
+
+// --- Dynamic library bindings ---
+@target(os = "macos")
+extern "C" fn dlopen(path Ptr[UInt8], mode Int32) Int
+@target(os = "macos")
+extern "C" fn dlsym(handle Int, sym Ptr[UInt8]) Int
+@target(os = "macos")
+extern "C" fn dlclose(handle Int) Int32
+
+@target(os = "linux")
+extern "C" fn dlopen(path Ptr[UInt8], mode Int32) Int
+@target(os = "linux")
+extern "C" fn dlsym(handle Int, sym Ptr[UInt8]) Int
+@target(os = "linux")
+extern "C" fn dlclose(handle Int) Int32
+
+// --- Direct OS W^X code memory bindings ---
+@target(os = "macos")
+extern "C" fn mmap(addr MutPtr[UInt8], length USize, prot Int32, flags Int32, fd Int32, offset Int) MutPtr[UInt8]
+@target(os = "macos")
+extern "C" fn mprotect(addr MutPtr[UInt8], length USize, prot Int32) Int32
+@target(os = "macos")
+extern "C" fn munmap(addr MutPtr[UInt8], length USize) Int32
+@target(os = "macos")
+extern "C" fn sys_icache_invalidate(start MutPtr[UInt8], length USize)
+@target(os = "macos", arch = "aarch64")
+extern "C" fn pthread_jit_write_protect_np(enabled Int32)
+
+@target(os = "linux")
+extern "C" fn mmap(addr MutPtr[UInt8], length USize, prot Int32, flags Int32, fd Int32, offset Int) MutPtr[UInt8]
+@target(os = "linux")
+extern "C" fn mprotect(addr MutPtr[UInt8], length USize, prot Int32) Int32
+@target(os = "linux")
+extern "C" fn munmap(addr MutPtr[UInt8], length USize) Int32
+
+@target(os = "macos")
+fn libkova_ext() Text { "dylib" }
+
+@target(os = "linux")
+fn libkova_ext() Text { "so" }
+
+@target(os = "windows")
+fn libkova_ext() Text { "dll" }
+
+@target(os = "macos", arch = "aarch64")
+pub pure fn kova_host_target_id() Int { 1 }
+
+@target(os = "macos", arch = "x86_64")
+pub pure fn kova_host_target_id() Int { 11 }
+
+@target(os = "linux", arch = "x86_64")
+pub pure fn kova_host_target_id() Int { 5 }
+
+@target(os = "linux", arch = "aarch64")
+pub pure fn kova_host_target_id() Int { 7 }
+
+@target(os = "windows", arch = "x86_64")
+pub pure fn kova_host_target_id() Int { 6 }
+
+@target(os = "windows", arch = "aarch64")
+pub pure fn kova_host_target_id() Int { 10 }
+
+@target(os = "macos")
+fn kova_dlopen(path Text) Int {
+    unsafe { dlopen(path.as_cstr_ptr(), 6i32) }
+}
+
+@target(os = "linux")
+fn kova_dlopen(path Text) Int {
+    unsafe { dlopen(path.as_cstr_ptr(), 2i32) }
+}
+
+@target(os = "windows")
+fn kova_dlopen(_path Text) Int { 0 }
+
+@target(os = "macos")
+fn kova_dlsym(handle Int, sym Text) Int {
+    unsafe { dlsym(handle, sym.as_cstr_ptr()) }
+}
+
+@target(os = "linux")
+fn kova_dlsym(handle Int, sym Text) Int {
+    unsafe { dlsym(handle, sym.as_cstr_ptr()) }
+}
+
+@target(os = "windows")
+fn kova_dlsym(_handle Int, _sym Text) Int { 0 }
+
+@target(os = "macos")
+fn kova_dlclose(handle Int) {
+    if handle != 0 { unsafe { discard dlclose(handle) } }
+}
+
+@target(os = "linux")
+fn kova_dlclose(handle Int) {
+    if handle != 0 { unsafe { discard dlclose(handle) } }
+}
+
+@target(os = "windows")
+fn kova_dlclose(_handle Int) {}
+
+// W^X publish helper: maps page-aligned memory, copies machine code, flips to RX, invalidates icache
+pure fn page_align_16k(sz Int) Int {
+    let rem = sz & 16383
+    if rem == 0 { sz } else { sz + (16384 - rem) }
+}
+
+@target(os = "macos", arch = "aarch64")
+fn wx_publish_code(src_ptr Int, code_len Int) Int {
+    let mapped = page_align_16k(code_len)
+    // PROT_READ|PROT_WRITE|PROT_EXEC = 7; MAP_PRIVATE|MAP_ANON|MAP_JIT = 0x1802 (6146)
+    let base = unsafe { mmap(0 as MutPtr[UInt8], mapped as USize, 7i32, 6146i32, -1i32, 0) as Int }
+    if base == 0 || base == -1 { return 0 }
+    unsafe { pthread_jit_write_protect_np(0i32) }
+    runtime.mem_copy(base, src_ptr, code_len)
+    unsafe {
+        pthread_jit_write_protect_np(1i32)
+        sys_icache_invalidate(base as MutPtr[UInt8], mapped as USize)
+    }
+    base
+}
+
+@target(os = "macos", arch = "x86_64")
+fn wx_publish_code(src_ptr Int, code_len Int) Int {
+    let mapped = page_align_16k(code_len)
+    var base = unsafe { mmap(0 as MutPtr[UInt8], mapped as USize, 3i32, 6146i32, -1i32, 0) as Int }
+    if base == 0 || base == -1 {
+        base = unsafe { mmap(0 as MutPtr[UInt8], mapped as USize, 3i32, 4098i32, -1i32, 0) as Int }
+    }
+    if base == 0 || base == -1 { return 0 }
+    runtime.mem_copy(base, src_ptr, code_len)
+    let rc = unsafe { mprotect(base as MutPtr[UInt8], mapped as USize, 5i32) as Int }
+    if rc != 0 {
+        unsafe { discard munmap(base as MutPtr[UInt8], mapped as USize) }
+        return 0
+    }
+    unsafe { sys_icache_invalidate(base as MutPtr[UInt8], mapped as USize) }
+    base
+}
+
+@target(os = "linux")
+fn wx_publish_code(src_ptr Int, code_len Int) Int {
+    let mapped = page_align_16k(code_len)
+    // MAP_PRIVATE|MAP_ANONYMOUS = 0x22 (34) on Linux; PROT_RW = 3 -> mprotect PROT_RX = 5
+    let base = unsafe { mmap(0 as MutPtr[UInt8], mapped as USize, 3i32, 34i32, -1i32, 0) as Int }
+    if base == 0 || base == -1 { return 0 }
+    runtime.mem_copy(base, src_ptr, code_len)
+    let rc = unsafe { mprotect(base as MutPtr[UInt8], mapped as USize, 5i32) as Int }
+    if rc != 0 {
+        unsafe { discard munmap(base as MutPtr[UInt8], mapped as USize) }
+        return 0
+    }
+    base
+}
+
+@target(os = "windows")
+fn wx_publish_code(_src_ptr Int, _code_len Int) Int { 0 }
+
+pub fn kova_jit_init() Bool {
+    let ctrl = runtime.rt_ctrl()
+    let st = runtime.atomic_load64(ctrl, runtime.CTRL_KOVA_STATE)
+    if st == 1 { return true }
+    if st == -1 { return false }
+    if env.Env.get("SPINDLE_NO_JIT").unwrap_or("") == "1" {
+        runtime.atomic_store64(ctrl, runtime.CTRL_KOVA_STATE, -1)
+        return false
+    }
+    let ext = libkova_ext()
+    if ext == "dll" {
+        runtime.atomic_store64(ctrl, runtime.CTRL_KOVA_STATE, -1)
+        return false
+    }
+    let home = env.Env.get("HOME").unwrap_or(".")
+    let cands = [
+        env.Env.get("SPINDLE_LIBKOVA").unwrap_or(""),
+        env.Env.get("ANVIL_LIBKOVA").unwrap_or(""),
+        f"{home}/.local/lib/libkova.{ext}",
+        f"/usr/local/lib/libkova.{ext}",
+        f"/opt/homebrew/lib/libkova.{ext}",
+    ]
+    var i = 0
+    while i < len(cands) {
+        let p = cands[i]
+        if !p.is_empty() && fs.exists(p) {
+            let h = kova_dlopen(p)
+            if h != 0 {
+                let f_abi = kova_dlsym(h, "kova_abi_version")
+                let f_jit = kova_dlsym(h, "kova_jit_compile_kbc_buf")
+                if f_abi != 0 && f_jit != 0 {
+                    let abi = unsafe { c_call_ptr(f_abi) }
+                    if abi >= MIN_LIBKOVA_ABI {
+                        runtime.atomic_store64(ctrl, runtime.CTRL_KOVA_ABI, abi)
+                        runtime.atomic_store64(ctrl, runtime.CTRL_KOVA_FN, f_jit)
+                        runtime.atomic_store64(ctrl, runtime.CTRL_KOVA_STATE, 1)
+                        return true
+                    }
+                }
+                kova_dlclose(h)
+            }
+        }
+        i += 1
+    }
+    runtime.atomic_store64(ctrl, runtime.CTRL_KOVA_STATE, -1)
+    false
+}
+
+pub fn kova_jit_available() Bool {
+    kova_jit_init()
+}
+
+pub fn kova_jit_abi() Int {
+    discard kova_jit_init()
+    runtime.atomic_load64(runtime.rt_ctrl(), runtime.CTRL_KOVA_ABI)
+}
+
+// Compile `.kbc` v1 bytes in-memory via `libkova` -> publish into W^X RX memory!
+// Returns `(exec_base_addr, fn0_entry_addr, code_bytes_len)`.
+pub fn kova_compile_and_publish(kbc Bytes, opt_level Int) Result[(Int, Int, Int), Text] {
+    if !kova_jit_init() {
+        return Err("libkova Tier-2 JIT unavailable")
+    }
+    let fn_compile = runtime.atomic_load64(runtime.rt_ctrl(), runtime.CTRL_KOVA_FN)
+    let tid = kova_host_target_id()
+    let klen = len(kbc)
+    if klen <= 0 { return Err("empty KBC buffer") }
+
+    let code_cap = 131072
+    let meta_cap = 32768
+    let code_buf = runtime.mem_alloc(code_cap)
+    let meta_buf = runtime.mem_alloc(meta_cap)
+
+    let rc = ffi.with_bytes_slice(kbc, |kp, kl| {
+            unsafe { c_call_ptr(fn_compile, kp as Int, kl, tid, opt_level, code_buf, code_cap, meta_buf, meta_cap) }
+    })
+    if rc <= 0 || rc > code_cap {
+        runtime.mem_free(code_buf)
+        runtime.mem_free(meta_buf)
+        return Err(f"libkova kova_jit_compile_kbc_buf failed (rc={rc})")
+    }
+
+    let magic = runtime.read_u32(meta_buf, 0)
+    let ver = runtime.read_u32(meta_buf, 4)
+    let n_fn = runtime.read_u32(meta_buf, 8)
+    let n_rel = runtime.read_u32(meta_buf, 12)
+    if magic != (KJIT_MAGIC_U32 as Int) || ver != 1 || n_fn < 1 || n_rel != 0 {
+        runtime.mem_free(code_buf)
+        runtime.mem_free(meta_buf)
+        return Err(f"invalid KJIT v1 metadata (n_fn={n_fn}, n_rel={n_rel})")
+    }
+    let fn0_off = runtime.read_u32(meta_buf, 20 + 8)
+    runtime.mem_free(meta_buf)
+
+    let base = wx_publish_code(code_buf, rc)
+    runtime.mem_free(code_buf)
+    if base == 0 {
+        return Err("W^X code publication failed")
+    }
+    let ctrl = runtime.rt_ctrl()
+    discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_CODE_BYTES, rc)
+    Ok((base, base + fn0_off, rc))
+}

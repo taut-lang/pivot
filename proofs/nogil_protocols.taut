@@ -1,0 +1,507 @@
+// proofs/nogil_protocols.taut — Tier-2 Formal Concurrency & JIT Protocol Model Checking (`@verify.model_check`)
+//
+// Exhaustively verifies Spindle's 4 core zero-GIL & Tier-2 JIT stateful protocols via Taut's
+// Shared-MIR BFS Model Checker (`taut modelcheck proofs/nogil_protocols.taut`), each paired with
+// a negative-control fault injection proving the invariants catch real bugs fail-closed:
+//   1. `BiasedRefcountState` : PEP 703 biased refcounting (owner local vs non-owner shared + merge)
+//   2. `DualLockOrderState`  : Per-object critical-section canonical lock ordering (deadlock-freedom)
+//   3. `QsbrEpochState`      : Quiescent-State-Based Reclamation epoch safety (zero reader UAF)
+//   4. `JitDeoptState`       : Kova Tier-2 JIT guard failure -> interpreter frame deopt handoff
+
+import std.verify
+
+pub enum ProtoReject {
+    Disabled
+}
+
+// =========================================================================
+// 1. PEP 703 Biased Reference Counting (`BiasedRefcountState`)
+//    Proves zero use-after-free & exact refcount conservation across owner-thread
+//    non-atomic local decrements, non-owner atomic shared inc/dec, and merge.
+// =========================================================================
+pub enum RcEvent {
+    OwnerInc
+    OwnerDec
+    OtherInc
+    OtherDec
+    FaultPrematureFree
+}
+
+pub record BiasedRefcountState {
+    local_rc   Int  // owner-thread non-atomic refcount (0..3)
+    shared_rc  Int  // non-owner atomic shared refcount (-2..3)
+    merged     Bool // true once owner local_rc hit 0 and merged into shared
+    freed      Bool // true once object was retired/freed
+    owner_live Int  // ghost: true live refs held by owner thread
+    other_live Int  // ghost: true live refs held by non-owner threads
+    uaf        Bool // set true if freed while any live reference exists
+    where 0 <= self.local_rc && self.local_rc <= 3
+    where -3 <= self.shared_rc && self.shared_rc <= 3
+    where 0 <= self.owner_live && self.owner_live <= 3
+    where 0 <= self.other_live && self.other_live <= 3
+}
+
+pub pure fn init_rc() BiasedRefcountState {
+    BiasedRefcountState {
+        local_rc = 1, shared_rc = 0, merged = false, freed = false,
+        owner_live = 1, other_live = 0, uaf = false,
+    }
+}
+
+pub pure fn rc_safe_events(s BiasedRefcountState) List[RcEvent] {
+    [OwnerInc, OwnerDec, OtherInc, OtherDec]
+}
+
+pub pure fn rc_fault_events(s BiasedRefcountState) List[RcEvent] {
+    [OwnerInc, OwnerDec, OtherInc, OtherDec, FaultPrematureFree]
+}
+
+pub pure fn inv_rc_safe(s BiasedRefcountState) Bool {
+    let total_live = s.owner_live + s.other_live
+    !s.uaf
+        && (s.freed == (total_live == 0))
+        && (s.freed || (s.local_rc + s.shared_rc == total_live))
+}
+
+@verify.model_check(
+    name = "pep703_biased_rc_safe",
+    init = init_rc,
+    events = rc_safe_events,
+    invariants = [inv_rc_safe],
+    max_states = 512
+)
+@verify.model_check(
+    name = "pep703_biased_rc_fault_uaf",
+    baseline = pep703_biased_rc_safe,
+    fault_action = FaultPrematureFree,
+    init = init_rc,
+    events = rc_fault_events,
+    invariants = [inv_rc_safe],
+    expect_violation = "inv_rc_safe",
+    max_states = 512
+)
+impl StateMachine for BiasedRefcountState {
+    type Event = RcEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev RcEvent) Result[BiasedRefcountState, ProtoReject] {
+        if self.freed { return Err(Disabled) }
+        match ev {
+            OwnerInc => {
+                if !self.merged && self.owner_live > 0 && self.owner_live < 3 && self.local_rc < 3 {
+                    Ok(BiasedRefcountState {
+                            local_rc = self.local_rc + 1, shared_rc = self.shared_rc, merged = false,
+                            freed = false, owner_live = self.owner_live + 1, other_live = self.other_live, uaf = false,
+                    })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            OwnerDec => {
+                if !self.merged && self.owner_live > 0 && self.local_rc > 0 {
+                    let nl = self.local_rc - 1
+                    let nol = self.owner_live - 1
+                    if nl == 0 {
+                        // Local hit 0 -> merge with shared_rc! Free iff shared_rc == 0.
+                        let do_free = self.shared_rc <= 0
+                        let bad_uaf = do_free && (nol + self.other_live > 0)
+                        Ok(BiasedRefcountState {
+                                local_rc = 0, shared_rc = self.shared_rc, merged = true,
+                                freed = do_free, owner_live = nol, other_live = self.other_live, uaf = bad_uaf,
+                        })
+                    } else {
+                        Ok(BiasedRefcountState {
+                                local_rc = nl, shared_rc = self.shared_rc, merged = false,
+                                freed = false, owner_live = nol, other_live = self.other_live, uaf = false,
+                        })
+                    }
+                } else {
+                    Err(Disabled)
+                }
+            }
+            OtherInc => {
+                // Non-owner clones an existing reference from owner or another non-owner
+                if (self.owner_live + self.other_live > 0) && self.other_live < 3 && self.shared_rc < 3 {
+                    Ok(BiasedRefcountState {
+                            local_rc = self.local_rc, shared_rc = self.shared_rc + 1, merged = self.merged,
+                            freed = false, owner_live = self.owner_live, other_live = self.other_live + 1, uaf = false,
+                    })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            OtherDec => {
+                if self.other_live > 0 && self.shared_rc > -3 {
+                    let ns = self.shared_rc - 1
+                    let nother = self.other_live - 1
+                    let do_free = self.merged && ns <= 0
+                    let bad_uaf = do_free && (self.owner_live + nother > 0)
+                    Ok(BiasedRefcountState {
+                            local_rc = self.local_rc, shared_rc = ns, merged = self.merged,
+                            freed = do_free, owner_live = self.owner_live, other_live = nother, uaf = bad_uaf,
+                    })
+                } else {
+                    Err(Disabled)
+                }
+            }
+            FaultPrematureFree => {
+                // Fault: owner frees immediately when local_rc == 1 ignoring non-owner shared_rc > 0!
+                if !self.merged && self.local_rc == 1 && self.other_live > 0 {
+                    Ok(BiasedRefcountState {
+                            local_rc = 0, shared_rc = self.shared_rc, merged = true,
+                            freed = true, owner_live = 0, other_live = self.other_live, uaf = true,
+                    })
+                } else {
+                    Err(Disabled)
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 2. Per-Object Critical-Section Canonical Lock Ordering (`DualLockOrderState`)
+//    Models 2 concurrent threads locking 2 shared containers (A, B) with
+//    canonical address ordering (`py_lock2(a, b)` always locks lo before hi).
+// =========================================================================
+pub enum LockEvent {
+    T0LockA
+    T0LockB
+    T0Unlock
+    T1LockA
+    T1LockB
+    T1Unlock
+    FaultT1ReverseLockB
+}
+
+pub record DualLockOrderState {
+    owner_a Int  // 0=free, 1=T0, 2=T1
+    owner_b Int  // 0=free, 1=T0, 2=T1
+    t0_want Int  // 0=idle, 1=needs_B
+    t1_want Int  // 0=idle, 1=needs_B, 2=needs_A (only via fault!)
+    where 0 <= self.owner_a && self.owner_a <= 2
+    where 0 <= self.owner_b && self.owner_b <= 2
+    where 0 <= self.t0_want && self.t0_want <= 2
+    where 0 <= self.t1_want && self.t1_want <= 2
+}
+
+pub pure fn init_lock() DualLockOrderState {
+    DualLockOrderState { owner_a = 0, owner_b = 0, t0_want = 0, t1_want = 0 }
+}
+
+pub pure fn lock_safe_events(s DualLockOrderState) List[LockEvent] {
+    [T0LockA, T0LockB, T0Unlock, T1LockA, T1LockB, T1Unlock]
+}
+
+pub pure fn lock_fault_events(s DualLockOrderState) List[LockEvent] {
+    [T0LockA, T0LockB, T0Unlock, T1LockA, T1LockB, T1Unlock, FaultT1ReverseLockB]
+}
+
+pub pure fn inv_lock_deadlock_free(s DualLockOrderState) Bool {
+    // Classic AB-BA deadlock: T0 holds A & wants B while T1 holds B & wants A!
+    let deadlock = s.owner_a == 1 && s.t0_want == 1 && s.owner_b == 2 && s.t1_want == 2
+    !deadlock
+}
+
+@verify.model_check(
+    name = "per_object_lock_ordering_safe",
+    init = init_lock,
+    events = lock_safe_events,
+    invariants = [inv_lock_deadlock_free],
+    max_states = 256
+)
+@verify.model_check(
+    name = "per_object_lock_ordering_fault_abba",
+    baseline = per_object_lock_ordering_safe,
+    fault_action = FaultT1ReverseLockB,
+    init = init_lock,
+    events = lock_fault_events,
+    invariants = [inv_lock_deadlock_free],
+    expect_violation = "inv_lock_deadlock_free",
+    max_states = 256
+)
+impl StateMachine for DualLockOrderState {
+    type Event = LockEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev LockEvent) Result[DualLockOrderState, ProtoReject] {
+        match ev {
+            T0LockA => {
+                if self.owner_a == 0 && self.owner_b != 1 {
+                    Ok(DualLockOrderState { owner_a = 1, owner_b = self.owner_b, t0_want = 1, t1_want = self.t1_want })
+                } else { Err(Disabled) }
+            }
+            T0LockB => {
+                if self.owner_a == 1 && self.owner_b == 0 && self.t0_want == 1 {
+                    Ok(DualLockOrderState { owner_a = 1, owner_b = 1, t0_want = 0, t1_want = self.t1_want })
+                } else { Err(Disabled) }
+            }
+            T0Unlock => {
+                if self.owner_a == 1 && self.owner_b == 1 {
+                    Ok(DualLockOrderState { owner_a = 0, owner_b = 0, t0_want = 0, t1_want = self.t1_want })
+                } else { Err(Disabled) }
+            }
+            T1LockA => {
+                if self.owner_a == 0 && self.owner_b != 2 {
+                    Ok(DualLockOrderState { owner_a = 2, owner_b = self.owner_b, t0_want = self.t0_want, t1_want = 1 })
+                } else { Err(Disabled) }
+            }
+            T1LockB => {
+                if self.owner_a == 2 && self.owner_b == 0 && self.t1_want == 1 {
+                    Ok(DualLockOrderState { owner_a = 2, owner_b = 2, t0_want = self.t0_want, t1_want = 0 })
+                } else { Err(Disabled) }
+            }
+            T1Unlock => {
+                if self.owner_a == 2 && self.owner_b == 2 {
+                    Ok(DualLockOrderState { owner_a = 0, owner_b = 0, t0_want = self.t0_want, t1_want = 0 })
+                } else { Err(Disabled) }
+            }
+            FaultT1ReverseLockB => {
+                // Fault: T1 violates canonical ordering by locking B before A!
+                if self.owner_b == 0 && self.owner_a != 2 {
+                    Ok(DualLockOrderState { owner_a = self.owner_a, owner_b = 2, t0_want = self.t0_want, t1_want = 2 })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 3. QSBR Epoch Reclamation (`QsbrEpochState`)
+//    Proves retired objects are NEVER freed while any active reader thread
+//    remains in a read critical section at an epoch <= `retire_ep`.
+// =========================================================================
+pub enum QsbrEvent {
+    ReaderEnter
+    ReaderExit
+    ReaderQuiesce
+    WriterRetire
+    WriterAdvance
+    WriterReclaim
+    FaultPrematureReclaim
+}
+
+pub record QsbrEpochState {
+    global_ep       Int  // 1..4
+    reader_active   Bool
+    reader_ep       Int  // 0 if inactive, else observed epoch (1..4)
+    reader_sees_obj Bool // ghost: reader observed live object before unlink and has not exited/quiesced
+    obj_state       Int  // 0=live/published, 1=unlinked/retired, 2=freed
+    retire_ep       Int  // epoch when retired (0..4)
+    uaf             Bool
+    where 1 <= self.global_ep && self.global_ep <= 4
+    where 0 <= self.reader_ep && self.reader_ep <= 4
+    where 0 <= self.obj_state && self.obj_state <= 2
+    where 0 <= self.retire_ep && self.retire_ep <= 4
+}
+
+pub pure fn init_qsbr() QsbrEpochState {
+    QsbrEpochState {
+        global_ep = 1, reader_active = false, reader_ep = 0, reader_sees_obj = false,
+        obj_state = 0, retire_ep = 0, uaf = false,
+    }
+}
+
+pub pure fn qsbr_safe_events(s QsbrEpochState) List[QsbrEvent] {
+    [ReaderEnter, ReaderExit, ReaderQuiesce, WriterRetire, WriterAdvance, WriterReclaim]
+}
+
+pub pure fn qsbr_fault_events(s QsbrEpochState) List[QsbrEvent] {
+    [ReaderEnter, ReaderExit, ReaderQuiesce, WriterRetire, WriterAdvance, WriterReclaim, FaultPrematureReclaim]
+}
+
+pub pure fn inv_qsbr_no_uaf(s QsbrEpochState) Bool {
+    !s.uaf && !(s.obj_state == 2 && s.reader_sees_obj)
+}
+
+@verify.model_check(
+    name = "qsbr_epoch_reclamation_safe",
+    init = init_qsbr,
+    events = qsbr_safe_events,
+    invariants = [inv_qsbr_no_uaf],
+    max_states = 512
+)
+@verify.model_check(
+    name = "qsbr_epoch_reclamation_fault_uaf",
+    baseline = qsbr_epoch_reclamation_safe,
+    fault_action = FaultPrematureReclaim,
+    init = init_qsbr,
+    events = qsbr_fault_events,
+    invariants = [inv_qsbr_no_uaf],
+    expect_violation = "inv_qsbr_no_uaf",
+    max_states = 512
+)
+impl StateMachine for QsbrEpochState {
+    type Event = QsbrEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev QsbrEvent) Result[QsbrEpochState, ProtoReject] {
+        match ev {
+            ReaderEnter => {
+                if !self.reader_active {
+                    // Reader can only acquire a pointer to the object if it is still published (`obj_state == 0`).
+                    Ok(QsbrEpochState {
+                            global_ep = self.global_ep, reader_active = true, reader_ep = self.global_ep,
+                            reader_sees_obj = self.obj_state == 0,
+                            obj_state = self.obj_state, retire_ep = self.retire_ep, uaf = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            ReaderExit => {
+                if self.reader_active {
+                    Ok(QsbrEpochState {
+                            global_ep = self.global_ep, reader_active = false, reader_ep = 0,
+                            reader_sees_obj = false,
+                            obj_state = self.obj_state, retire_ep = self.retire_ep, uaf = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            ReaderQuiesce => {
+                // Passing a quiescent state drops all references from prior epochs; re-acquires only if still live.
+                if self.reader_active && self.reader_ep < self.global_ep {
+                    Ok(QsbrEpochState {
+                            global_ep = self.global_ep, reader_active = true, reader_ep = self.global_ep,
+                            reader_sees_obj = self.obj_state == 0,
+                            obj_state = self.obj_state, retire_ep = self.retire_ep, uaf = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            WriterRetire => {
+                if self.obj_state == 0 {
+                    Ok(QsbrEpochState {
+                            global_ep = self.global_ep, reader_active = self.reader_active, reader_ep = self.reader_ep,
+                            reader_sees_obj = self.reader_sees_obj,
+                            obj_state = 1, retire_ep = self.global_ep, uaf = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            WriterAdvance => {
+                if self.global_ep < 4 {
+                    Ok(QsbrEpochState {
+                            global_ep = self.global_ep + 1, reader_active = self.reader_active, reader_ep = self.reader_ep,
+                            reader_sees_obj = self.reader_sees_obj,
+                            obj_state = self.obj_state, retire_ep = self.retire_ep, uaf = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            WriterReclaim => {
+                let safe = !self.reader_active || self.reader_ep > self.retire_ep
+                if self.obj_state == 1 && safe {
+                    Ok(QsbrEpochState {
+                            global_ep = self.global_ep, reader_active = self.reader_active, reader_ep = self.reader_ep,
+                            reader_sees_obj = self.reader_sees_obj,
+                            obj_state = 2, retire_ep = self.retire_ep, uaf = self.reader_sees_obj,
+                    })
+                } else { Err(Disabled) }
+            }
+            FaultPrematureReclaim => {
+                // Fault: reclaim immediately without checking active reader epochs!
+                if self.obj_state == 1 && self.reader_sees_obj {
+                    Ok(QsbrEpochState {
+                            global_ep = self.global_ep, reader_active = self.reader_active, reader_ep = self.reader_ep,
+                            reader_sees_obj = self.reader_sees_obj,
+                            obj_state = 2, retire_ep = self.retire_ep, uaf = true,
+                    })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 4. Kova Tier-2 JIT Guard & Deopt Frame Handoff (`JitDeoptState`)
+//    Proves that on any guard failure (bounds/NaN-box tag/div0), native code
+//    sets `deopt_flag = true`, returns cleanly without mutating refcounts, and
+//    the VM re-executes in the interpreter with zero leaked/corrupted frames.
+// =========================================================================
+pub enum DeoptEvent {
+    EnterJit
+    GuardOkReturn
+    GuardFailSetFlag
+    VmObserveDeoptFallback
+    VmInterpFinish
+    FaultIgnoreDeoptFlag
+}
+
+pub record JitDeoptState {
+    phase      Int  // 0=ready, 1=in_jit, 2=jit_returned, 3=in_interp, 4=done
+    deopt_flag Bool
+    env_alloc  Bool // true while env_buf is allocated
+    result_ok  Bool
+    corrupted  Bool
+    where 0 <= self.phase && self.phase <= 4
+}
+
+pub pure fn init_deopt() JitDeoptState {
+    JitDeoptState { phase = 0, deopt_flag = false, env_alloc = false, result_ok = false, corrupted = false }
+}
+
+pub pure fn deopt_safe_events(s JitDeoptState) List[DeoptEvent] {
+    [EnterJit, GuardOkReturn, GuardFailSetFlag, VmObserveDeoptFallback, VmInterpFinish]
+}
+
+pub pure fn deopt_fault_events(s JitDeoptState) List[DeoptEvent] {
+    [EnterJit, GuardOkReturn, GuardFailSetFlag, VmObserveDeoptFallback, VmInterpFinish, FaultIgnoreDeoptFlag]
+}
+
+pub pure fn inv_deopt_sound(s JitDeoptState) Bool {
+    !s.corrupted && (s.phase != 4 || (!s.env_alloc && s.result_ok))
+}
+
+@verify.model_check(
+    name = "jit_deopt_handoff_safe",
+    init = init_deopt,
+    events = deopt_safe_events,
+    invariants = [inv_deopt_sound],
+    max_states = 128
+)
+@verify.model_check(
+    name = "jit_deopt_handoff_fault_corrupt",
+    baseline = jit_deopt_handoff_safe,
+    fault_action = FaultIgnoreDeoptFlag,
+    init = init_deopt,
+    events = deopt_fault_events,
+    invariants = [inv_deopt_sound],
+    expect_violation = "inv_deopt_sound",
+    max_states = 128
+)
+impl StateMachine for JitDeoptState {
+    type Event = DeoptEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev DeoptEvent) Result[JitDeoptState, ProtoReject] {
+        match ev {
+            EnterJit => {
+                if self.phase == 0 {
+                    Ok(JitDeoptState { phase = 1, deopt_flag = false, env_alloc = true, result_ok = false, corrupted = false })
+                } else { Err(Disabled) }
+            }
+            GuardOkReturn => {
+                if self.phase == 1 {
+                    Ok(JitDeoptState { phase = 4, deopt_flag = false, env_alloc = false, result_ok = true, corrupted = false })
+                } else { Err(Disabled) }
+            }
+            GuardFailSetFlag => {
+                if self.phase == 1 {
+                    Ok(JitDeoptState { phase = 2, deopt_flag = true, env_alloc = true, result_ok = false, corrupted = false })
+                } else { Err(Disabled) }
+            }
+            VmObserveDeoptFallback => {
+                if self.phase == 2 && self.deopt_flag {
+                    Ok(JitDeoptState { phase = 3, deopt_flag = false, env_alloc = false, result_ok = false, corrupted = false })
+                } else { Err(Disabled) }
+            }
+            VmInterpFinish => {
+                if self.phase == 3 {
+                    Ok(JitDeoptState { phase = 4, deopt_flag = false, env_alloc = false, result_ok = true, corrupted = false })
+                } else { Err(Disabled) }
+            }
+            FaultIgnoreDeoptFlag => {
+                // Fault: VM ignores deopt_flag and returns bogus 0 result!
+                if self.phase == 2 && self.deopt_flag {
+                    Ok(JitDeoptState { phase = 4, deopt_flag = true, env_alloc = false, result_ok = false, corrupted = true })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}
