@@ -363,7 +363,94 @@ pub fn capi_pybuffer_release(view_ptr Int) {
     }
 }
 
-// Pure-Taut PyArg_ParseTuple format parser (`l`, `L`, `i`, `n`, `d`, `f`, `s`, `s#`, `O`, `p`, `y*`, `s*`, `w*`, `|`)
+// Shared helper: decode a single PyArg format specifier starting at `fmt[fi]` into `out_ptrs[pi..]`.
+// Returns `Ok((next_fi, next_pi))` or `Err(0)` with thread-local Python exception set.
+fn parse_one_capi_arg(
+    arg_val Int,
+    fmt Text,
+    fi Int,
+    flen Int,
+    out_ptrs Int,
+    pi Int,
+    n_ptrs Int
+) Result[(Int, Int), Int] {
+    if pi >= n_ptrs { return Err(0) }
+    let ch = fmt.byte_at(fi)
+    let dst_ptr = runtime.read_i64(out_ptrs, pi * 8)
+
+    // Check two-char buffer specifiers `y*`, `s*`, `w*`, `s#`, `y#`
+    if fi + 1 < flen && (fmt.byte_at(fi + 1) == 42 || fmt.byte_at(fi + 1) == 35) {
+        let nxt = fmt.byte_at(fi + 1)
+        if nxt == 42 {
+            // `y*`, `s*`, `w*` -> Py_buffer*
+            let bflags = if ch == 119 { 1 } else { 0 } // 'w*' requires writable
+            let cobj = runtime.val_to_cobj(arg_val)
+            let rc = capi_pyobject_get_buffer(cobj, dst_ptr, bflags)
+            runtime.py_decref_ptr(cobj)
+            if rc != 0 { return Err(0) }
+            return Ok((fi + 2, pi + 1))
+        } else {
+            // `s#` / `y#` -> (const char**, Py_ssize_t*)
+            if pi + 1 >= n_ptrs { return Err(0) }
+            let len_ptr = runtime.read_i64(out_ptrs, (pi + 1) * 8)
+            if runtime.val_is_ptr(arg_val) {
+                let p = runtime.val_as_ptr(arg_val)
+                runtime.write_i64(dst_ptr, 0, runtime.read_i64(p, 48))
+                runtime.write_i64(len_ptr, 0, runtime.read_i64(p, runtime.OFF_OB_SIZE))
+                return Ok((fi + 2, pi + 2))
+            }
+            discard runtime.py_exc_raise(runtime.EXC_TYPE_ERROR, "expected str or bytes")
+            return Err(0)
+        }
+    }
+
+    if ch == 108 || ch == 76 || ch == 110 { // 'l' (long: 32-bit on Win64 LLP64, 64-bit on Unix LP64), 'L' (i64), 'n' (ssize_t)
+        if !runtime.py_is_int(arg_val) {
+            discard runtime.py_exc_raise(runtime.EXC_TYPE_ERROR, "an integer is required")
+            return Err(0)
+        }
+        if ch == 108 && c_long_is_32bit() {
+            runtime.write_u32(dst_ptr, 0, runtime.py_as_int(arg_val))
+        } else {
+            runtime.write_i64(dst_ptr, 0, runtime.py_as_int(arg_val))
+        }
+    } else if ch == 105 || ch == 112 { // 'i', 'p' -> int32_t*
+        let iv = if ch == 112 { if runtime.py_val_truthy(arg_val) { 1 } else { 0 } } else { runtime.py_as_int(arg_val) }
+        runtime.write_u32(dst_ptr, 0, iv)
+    } else if ch == 100 { // 'd' -> double*
+        if !runtime.py_is_int(arg_val) && !runtime.py_is_float(arg_val) {
+            discard runtime.py_exc_raise(runtime.EXC_TYPE_ERROR, "must be real number")
+            return Err(0)
+        }
+        runtime.write_f64(dst_ptr, 0, runtime.py_as_float(arg_val))
+    } else if ch == 115 || ch == 122 { // 's', 'z' -> const char**
+        if ch == 122 && arg_val == runtime.VAL_NONE {
+            runtime.write_i64(dst_ptr, 0, 0)
+        } else if runtime.val_is_ptr(arg_val) && runtime.obj_kind(runtime.val_as_ptr(arg_val)) == runtime.KIND_STR {
+            runtime.write_i64(dst_ptr, 0, runtime.read_i64(runtime.val_as_ptr(arg_val), 48))
+        } else {
+            discard runtime.py_exc_raise(runtime.EXC_TYPE_ERROR, "argument must be str")
+            return Err(0)
+        }
+    } else if ch == 79 { // 'O' -> PyObject** (borrowed ref)
+        runtime.write_i64(dst_ptr, 0, runtime.val_to_cobj(arg_val))
+    } else {
+        discard runtime.py_exc_raise(runtime.EXC_VALUE_ERROR, f"unsupported PyArg_ParseTuple format char {ch}")
+        return Err(0)
+    }
+    Ok((fi + 1, pi + 1))
+}
+
+pure fn format_spec_step(fmt Text, fi Int, flen Int) (Int, Int) {
+    if fi + 1 < flen {
+        let nxt = fmt.byte_at(fi + 1)
+        if nxt == 42 { return (fi + 2, 1) }
+        if nxt == 35 { return (fi + 2, 2) }
+    }
+    (fi + 1, 1)
+}
+
+// Pure-Taut PyArg_ParseTuple format parser (`l`, `L`, `i`, `n`, `d`, `s`, `s#`, `O`, `p`, `y*`, `s*`, `w*`, `|`)
 @ffi.export("PyArg_ParseTupleArray")
 pub fn capi_pyarg_parse_tuple_array(args_cobj Int, fmt_ptr Int, out_ptrs Int, n_ptrs Int) Int {
     if args_cobj == 0 || fmt_ptr == 0 { return 0 }
@@ -377,8 +464,8 @@ pub fn capi_pyarg_parse_tuple_array(args_cobj Int, fmt_ptr Int, out_ptrs Int, n_
     let flen = fmt.len()
     while fi < flen {
         let ch = fmt.byte_at(fi)
-        if ch == 58 || ch == 59 { break } // ':' or ';'
-        if ch == 124 { // '|'
+        if ch == 58 || ch == 59 { break }
+        if ch == 124 {
             optional = true
             fi += 1
             continue
@@ -392,74 +479,133 @@ pub fn capi_pyarg_parse_tuple_array(args_cobj Int, fmt_ptr Int, out_ptrs Int, n_
             discard runtime.py_exc_raise(runtime.EXC_TYPE_ERROR, f"function takes more arguments ({nargs} given)")
             return 0
         }
-        if pi >= n_ptrs { return 0 }
         let arg_val = runtime.read_i64(items, ai * 8)
-        let dst_ptr = runtime.read_i64(out_ptrs, pi * 8)
-
-        // Check two-char buffer specifiers `y*`, `s*`, `w*`, `s#`
-        if fi + 1 < flen && (fmt.byte_at(fi + 1) == 42 || fmt.byte_at(fi + 1) == 35) {
-            let nxt = fmt.byte_at(fi + 1)
-            if nxt == 42 {
-                // `y*`, `s*`, `w*` -> Py_buffer*
-                let bflags = if ch == 119 { 1 } else { 0 } // 'w*' requires writable
-                let cobj = runtime.val_to_cobj(arg_val)
-                let rc = capi_pyobject_get_buffer(cobj, dst_ptr, bflags)
-                runtime.py_decref_ptr(cobj)
-                if rc != 0 { return 0 }
-                ai += 1; pi += 1; fi += 2
-                continue
-            } else {
-                // `s#` / `y#` -> (const char**, Py_ssize_t*)
-                if pi + 1 >= n_ptrs { return 0 }
-                let len_ptr = runtime.read_i64(out_ptrs, (pi + 1) * 8)
-                if runtime.val_is_ptr(arg_val) {
-                    let p = runtime.val_as_ptr(arg_val)
-                    runtime.write_i64(dst_ptr, 0, runtime.read_i64(p, 48))
-                    runtime.write_i64(len_ptr, 0, runtime.read_i64(p, runtime.OFF_OB_SIZE))
-                } else {
-                    discard runtime.py_exc_raise(runtime.EXC_TYPE_ERROR, "expected str or bytes")
-                    return 0
-                }
-                ai += 1; pi += 2; fi += 2
-                continue
+        match parse_one_capi_arg(arg_val, fmt, fi, flen, out_ptrs, pi, n_ptrs) {
+            Ok((nfi, npi)) => {
+                fi = nfi
+                pi = npi
+                ai += 1
             }
+            Err(_) => { return 0 }
         }
-
-        if ch == 108 || ch == 76 || ch == 110 { // 'l' (long: 32-bit on Win64 LLP64, 64-bit on Unix LP64), 'L' (i64), 'n' (ssize_t)
-            if !runtime.py_is_int(arg_val) {
-                discard runtime.py_exc_raise(runtime.EXC_TYPE_ERROR, "an integer is required")
-                return 0
-            }
-            if ch == 108 && c_long_is_32bit() {
-                runtime.write_u32(dst_ptr, 0, runtime.py_as_int(arg_val))
-            } else {
-                runtime.write_i64(dst_ptr, 0, runtime.py_as_int(arg_val))
-            }
-        } else if ch == 105 || ch == 112 { // 'i', 'p' -> int32_t*
-            let iv = if ch == 112 { if runtime.py_val_truthy(arg_val) { 1 } else { 0 } } else { runtime.py_as_int(arg_val) }
-            runtime.write_u32(dst_ptr, 0, iv)
-        } else if ch == 100 { // 'd' -> double*
-            runtime.write_f64(dst_ptr, 0, runtime.py_as_float(arg_val))
-        } else if ch == 115 || ch == 122 { // 's', 'z' -> const char**
-            if ch == 122 && arg_val == runtime.VAL_NONE {
-                runtime.write_i64(dst_ptr, 0, 0)
-            } else if runtime.val_is_ptr(arg_val) && runtime.obj_kind(runtime.val_as_ptr(arg_val)) == runtime.KIND_STR {
-                runtime.write_i64(dst_ptr, 0, runtime.read_i64(runtime.val_as_ptr(arg_val), 48))
-            } else {
-                discard runtime.py_exc_raise(runtime.EXC_TYPE_ERROR, "argument must be str")
-                return 0
-            }
-        } else if ch == 79 { // 'O' -> PyObject** (borrowed ref)
-            runtime.write_i64(dst_ptr, 0, runtime.val_to_cobj(arg_val))
-        } else {
-            discard runtime.py_exc_raise(runtime.EXC_VALUE_ERROR, f"unsupported PyArg_ParseTuple format char {ch}")
-            return 0
-        }
-        ai += 1; pi += 1; fi += 1
     }
     if ai < nargs {
         discard runtime.py_exc_raise(runtime.EXC_TYPE_ERROR, f"too many arguments ({nargs} given)")
         return 0
+    }
+    1
+}
+
+// Pure-Taut PyArg_ParseTupleAndKeywords engine (`METH_KEYWORDS`)
+@ffi.export("PyArg_ParseTupleAndKeywordsArray")
+pub fn capi_pyarg_parse_tuple_and_keywords_array(
+    args_cobj Int,
+    kwds_cobj Int,
+    fmt_ptr Int,
+    kwlist_ptr Int,
+    out_ptrs Int,
+    n_ptrs Int,
+) Int {
+    if args_cobj == 0 || fmt_ptr == 0 || kwlist_ptr == 0 { return 0 }
+    let fmt = cstr_to_text(fmt_ptr)
+    let nargs = runtime.read_i64(args_cobj, runtime.OFF_OB_SIZE)
+    let items = runtime.read_i64(args_cobj, 48)
+    let kw_val = if kwds_cobj != 0 { runtime.val_ptr(kwds_cobj) } else { 0 }
+
+    // Collect keyword names from NULL-terminated `char *kwlist[]`
+    var kwnames List[Text] = []
+    var ki = 0
+    while ki < 32 {
+        let kp = runtime.read_i64(kwlist_ptr, ki * 8)
+        if kp == 0 { break }
+        kwnames.push(cstr_to_text(kp))
+        ki += 1
+    }
+
+    var fi = 0
+    var slot = 0
+    var pi = 0
+    var optional = false
+    var kwonly = false
+    var used_kw = 0
+    let flen = fmt.len()
+    while fi < flen {
+        let ch = fmt.byte_at(fi)
+        if ch == 58 || ch == 59 { break }
+        if ch == 124 {
+            optional = true
+            fi += 1
+            continue
+        }
+        if ch == 36 {
+            kwonly = true
+            fi += 1
+            continue
+        }
+        if ch == 32 {
+            fi += 1
+            continue
+        }
+
+        let kname = if slot < len(kwnames) { kwnames[slot] } else { "" }
+        var have_val = false
+        var arg_val = runtime.VAL_NONE
+        var decref_after = false
+
+        if !kwonly && slot < nargs {
+            arg_val = runtime.read_i64(items, slot * 8)
+            have_val = true
+            if kw_val != 0 && !kname.is_empty() {
+                match runtime.py_dict_get_str(kw_val, kname) {
+                    Some(dup) => {
+                        runtime.py_decref(dup)
+                        discard runtime.py_exc_raise(runtime.EXC_TYPE_ERROR, f"got multiple values for argument '{kname}'")
+                        return 0
+                    }
+                    None => {}
+                }
+            }
+        } else if kw_val != 0 && !kname.is_empty() {
+            match runtime.py_dict_get_str(kw_val, kname) {
+                Some(kv) => {
+                    arg_val = kv
+                    have_val = true
+                    decref_after = true
+                    used_kw += 1
+                }
+                None => {}
+            }
+        }
+
+        if have_val {
+            match parse_one_capi_arg(arg_val, fmt, fi, flen, out_ptrs, pi, n_ptrs) {
+                Ok((nfi, npi)) => {
+                    if decref_after { runtime.py_decref(arg_val) }
+                    fi = nfi; pi = npi; slot += 1
+                }
+                Err(_) => {
+                    if decref_after { runtime.py_decref(arg_val) }
+                    return 0
+                }
+            }
+        } else if optional {
+            let (nfi, dpn) = format_spec_step(fmt, fi, flen)
+            fi = nfi; pi += dpn; slot += 1
+        } else {
+            discard runtime.py_exc_raise(runtime.EXC_TYPE_ERROR, f"missing required argument '{kname}'")
+            return 0
+        }
+    }
+    if !kwonly && nargs > slot {
+        discard runtime.py_exc_raise(runtime.EXC_TYPE_ERROR, f"function takes at most {slot} positional arguments ({nargs} given)")
+        return 0
+    }
+    if kw_val != 0 {
+        let total_kw = runtime.read_i64(kwds_cobj, runtime.OFF_OB_SIZE)
+        if used_kw < total_kw {
+            discard runtime.py_exc_raise(runtime.EXC_TYPE_ERROR, "unexpected keyword argument")
+            return 0
+        }
     }
     1
 }
@@ -483,10 +629,214 @@ pub fn capi_pyerr_clear() {
 @ffi.export("PyModule_AddObject")
 pub fn capi_pymodule_add_object(m_cobj Int, name_ptr Int, val_cobj Int) Int {
     if m_cobj == 0 || name_ptr == 0 || val_cobj == 0 { return -1 }
+    let name = cstr_to_text(name_ptr)
+    // Detect static `PyTypeObject*` prepared via `PyType_Ready` (immortal KIND_CTYPE header)
+    if runtime.obj_kind(val_cobj) == runtime.KIND_CTYPE && (runtime.obj_gc_bits(val_cobj) & runtime.GC_IMMORTAL) != 0 {
+        let wrap = runtime.py_ctype_new(val_cobj)
+        runtime.py_dict_set_str(runtime.read_i64(m_cobj, 48), name, wrap)
+        runtime.py_decref(wrap)
+        return 0
+    }
     let val = runtime.cobj_to_val(val_cobj)
     runtime.py_decref_ptr(val_cobj)
-    runtime.py_dict_set_str(runtime.read_i64(m_cobj, 48), cstr_to_text(name_ptr), val)
+    runtime.py_dict_set_str(runtime.read_i64(m_cobj, 48), name, val)
     runtime.py_decref(val)
+    0
+}
+
+@ffi.export("PyObject_GetAttrString")
+pub fn capi_pyobject_getattr_string(o_cobj Int, name_ptr Int) Int {
+    if o_cobj == 0 || name_ptr == 0 { return 0 }
+    let name = cstr_to_text(name_ptr)
+    let ov = runtime.cobj_to_val(o_cobj)
+    let res = runtime.py_getattr_opt(ov, name)
+    runtime.py_decref(ov)
+    match res {
+        Some(v) => {
+            let co = runtime.val_to_cobj(v)
+            runtime.py_decref(v)
+            co
+        }
+        None => {
+            discard runtime.py_exc_raise(runtime.EXC_ATTR_ERROR, f"object has no attribute '{name}'")
+            0
+        }
+    }
+}
+
+@ffi.export("PyObject_SetAttrString")
+pub fn capi_pyobject_setattr_string(o_cobj Int, name_ptr Int, v_cobj Int) Int {
+    if o_cobj == 0 || name_ptr == 0 || v_cobj == 0 { return -1 }
+    let name = cstr_to_text(name_ptr)
+    let ov = runtime.cobj_to_val(o_cobj)
+    let vv = runtime.cobj_to_val(v_cobj)
+    let r = runtime.py_setattr_val(ov, name, vv)
+    runtime.py_decref(ov)
+    runtime.py_decref(vv)
+    match r {
+        Ok(_) => 0
+        Err(msg) => {
+            discard runtime.py_exc_raise(runtime.EXC_ATTR_ERROR, msg)
+            -1
+        }
+    }
+}
+
+@ffi.export("PyMem_Malloc")
+pub fn capi_pymem_malloc(n Int) Int {
+    runtime.mem_alloc(if n <= 0 { 1 } else { n })
+}
+
+@ffi.export("PyMem_Calloc")
+pub fn capi_pymem_calloc(nmemb Int, sz Int) Int {
+    let tot = nmemb * sz
+    runtime.mem_alloc(if tot <= 0 { 1 } else { tot })
+}
+
+@ffi.export("PyMem_Realloc")
+pub fn capi_pymem_realloc(p Int, n Int) Int {
+    runtime.mem_realloc(p, if n <= 0 { 1 } else { n })
+}
+
+@ffi.export("PyMem_Free")
+pub fn capi_pymem_free(p Int) {
+    if p != 0 { runtime.mem_free(p) }
+}
+
+@ffi.export("PySequence_Length")
+pub fn capi_pysequence_length(o_cobj Int) Int {
+    if o_cobj == 0 { return -1 }
+    let k = runtime.obj_kind(o_cobj)
+    if k == runtime.KIND_LIST || k == runtime.KIND_TUPLE || k == runtime.KIND_STR
+        || k == runtime.KIND_BYTES || k == runtime.KIND_BYTEARRAY || k == runtime.KIND_ARRAY
+        || k == runtime.KIND_DEQUE || k == runtime.KIND_MEMVIEW {
+        return runtime.read_i64(o_cobj, runtime.OFF_OB_SIZE)
+    }
+    if k == runtime.KIND_RANGE {
+        return runtime.py_range_len(runtime.val_ptr(o_cobj))
+    }
+    discard runtime.py_exc_raise(runtime.EXC_TYPE_ERROR, "object has no len()")
+    -1
+}
+
+@ffi.export("PySequence_GetItem")
+pub fn capi_pysequence_get_item(o_cobj Int, idx Int) Int {
+    if o_cobj == 0 { return 0 }
+    let k = runtime.obj_kind(o_cobj)
+    let ov = runtime.val_ptr(o_cobj)
+    if k == runtime.KIND_LIST {
+        match runtime.py_list_get(ov, idx) {
+            Ok(v) => {
+                let co = runtime.val_to_cobj(v)
+                runtime.py_decref(v)
+                return co
+            }
+            Err(m) => {
+                discard runtime.py_exc_raise(runtime.EXC_INDEX_ERROR, m)
+                return 0
+            }
+        }
+    }
+    if k == runtime.KIND_TUPLE {
+        match runtime.py_tuple_get(ov, idx) {
+            Ok(v) => {
+                let co = runtime.val_to_cobj(v)
+                runtime.py_decref(v)
+                return co
+            }
+            Err(m) => {
+                discard runtime.py_exc_raise(runtime.EXC_INDEX_ERROR, m)
+                return 0
+            }
+        }
+    }
+    if k == runtime.KIND_DEQUE {
+        match runtime.py_deque_get(ov, idx) {
+            Ok(v) => {
+                let co = runtime.val_to_cobj(v)
+                runtime.py_decref(v)
+                return co
+            }
+            Err(m) => {
+                discard runtime.py_exc_raise(runtime.EXC_INDEX_ERROR, m)
+                return 0
+            }
+        }
+    }
+    if k == runtime.KIND_ARRAY {
+        let n = runtime.read_i64(o_cobj, runtime.OFF_OB_SIZE)
+        let ii = if idx < 0 { n + idx } else { idx }
+        if ii < 0 || ii >= n {
+            discard runtime.py_exc_raise(runtime.EXC_INDEX_ERROR, "index out of range")
+            return 0
+        }
+        let v = runtime.py_array_get(ov, ii)
+        let co = runtime.val_to_cobj(v)
+        runtime.py_decref(v)
+        return co
+    }
+    if k == runtime.KIND_BYTES || k == runtime.KIND_BYTEARRAY || k == runtime.KIND_MEMVIEW {
+        let n = runtime.read_i64(o_cobj, runtime.OFF_OB_SIZE)
+        let ii = if idx < 0 { n + idx } else { idx }
+        if ii < 0 || ii >= n {
+            discard runtime.py_exc_raise(runtime.EXC_INDEX_ERROR, "index out of range")
+            return 0
+        }
+        return capi_pylong_from_long(runtime.read_u8(runtime.read_i64(o_cobj, 48), ii))
+    }
+    if k == runtime.KIND_RANGE {
+        let n = runtime.py_range_len(ov)
+        let ii = if idx < 0 { n + idx } else { idx }
+        if ii < 0 || ii >= n {
+            discard runtime.py_exc_raise(runtime.EXC_INDEX_ERROR, "index out of range")
+            return 0
+        }
+        return capi_pylong_from_long(runtime.read_i64(o_cobj, 40) + ii * runtime.read_i64(o_cobj, 56))
+    }
+    discard runtime.py_exc_raise(runtime.EXC_TYPE_ERROR, "object does not support indexing")
+    0
+}
+
+@ffi.export("PyObject_Del")
+pub fn capi_pyobject_del(obj Int) {
+    if obj != 0 { runtime.mem_free(obj) }
+}
+
+@ffi.export("PyType_GenericAlloc")
+pub fn capi_pytype_generic_alloc(type_ptr Int, nitems Int) Int {
+    if type_ptr == 0 { return 0 }
+    let bsz = runtime.read_i64(type_ptr, 56)
+    let isz = runtime.read_i64(type_ptr, 64)
+    let tot = bsz + (if nitems > 0 { nitems * isz } else { 0 })
+    runtime.py_cinst_alloc(type_ptr, tot)
+}
+
+@ffi.export("PyType_Ready")
+pub fn capi_pytype_ready(type_ptr Int) Int {
+    if type_ptr == 0 { return -1 }
+    // Mark static C `PyTypeObject` struct as immortal `KIND_CTYPE` so `Py_INCREF`/`Py_DECREF` are safe no-ops
+    let meta = runtime.KIND_CTYPE | (runtime.GC_IMMORTAL << 16)
+    runtime.write_u32(type_ptr, runtime.OFF_OB_REF_LOCAL, 1)
+    runtime.write_i64(type_ptr, runtime.OFF_OB_META, meta)
+    if runtime.read_i64(type_ptr, 128) == 0 {
+        runtime.write_i64(type_ptr, 128, c_fn_ptr(capi_pytype_generic_alloc) as Int)
+    }
+    if runtime.read_i64(type_ptr, 144) == 0 {
+        runtime.write_i64(type_ptr, 144, c_fn_ptr(capi_pyobject_del) as Int)
+    }
+    0
+}
+
+@ffi.export("PyModule_AddType")
+pub fn capi_pymodule_add_type(m_cobj Int, type_ptr Int) Int {
+    if m_cobj == 0 || type_ptr == 0 { return -1 }
+    if capi_pytype_ready(type_ptr) < 0 { return -1 }
+    let full = cstr_to_text(runtime.read_i64(type_ptr, 48))
+    let parts = full.split(".")
+    let short = parts[len(parts) - 1]
+    let wrap = runtime.py_ctype_new(type_ptr)
+    runtime.py_dict_set_str(runtime.read_i64(m_cobj, 48), short, wrap)
+    runtime.py_decref(wrap)
     0
 }
 
@@ -519,7 +869,7 @@ pub fn build_capi_table() Int {
     let ctrl = runtime.rt_ctrl()
     let existing = runtime.read_i64(ctrl, runtime.CTRL_CAPI_TABLE)
     if existing != 0 { return existing }
-    let tbl = runtime.mem_alloc(38 * 8)
+    let tbl = runtime.mem_alloc(52 * 8)
     runtime.write_i64(tbl, 0 * 8, c_fn_ptr(capi_py_incref) as Int)
     runtime.write_i64(tbl, 1 * 8, c_fn_ptr(capi_py_decref) as Int)
     runtime.write_i64(tbl, 2 * 8, c_fn_ptr(capi_pylong_from_long) as Int)
@@ -558,6 +908,19 @@ pub fn build_capi_table() Int {
     runtime.write_i64(tbl, 35 * 8, c_fn_ptr(capi_pymodule_add_object) as Int)
     runtime.write_i64(tbl, 36 * 8, c_fn_ptr(capi_pymodule_add_int_constant) as Int)
     runtime.write_i64(tbl, 37 * 8, c_fn_ptr(capi_pyobject_call_object) as Int)
+    runtime.write_i64(tbl, 38 * 8, c_fn_ptr(capi_pyarg_parse_tuple_and_keywords_array) as Int)
+    runtime.write_i64(tbl, 39 * 8, c_fn_ptr(capi_pyobject_getattr_string) as Int)
+    runtime.write_i64(tbl, 40 * 8, c_fn_ptr(capi_pyobject_setattr_string) as Int)
+    runtime.write_i64(tbl, 41 * 8, c_fn_ptr(capi_pymem_malloc) as Int)
+    runtime.write_i64(tbl, 42 * 8, c_fn_ptr(capi_pymem_calloc) as Int)
+    runtime.write_i64(tbl, 43 * 8, c_fn_ptr(capi_pymem_realloc) as Int)
+    runtime.write_i64(tbl, 44 * 8, c_fn_ptr(capi_pymem_free) as Int)
+    runtime.write_i64(tbl, 45 * 8, c_fn_ptr(capi_pysequence_length) as Int)
+    runtime.write_i64(tbl, 46 * 8, c_fn_ptr(capi_pysequence_get_item) as Int)
+    runtime.write_i64(tbl, 47 * 8, c_fn_ptr(capi_pytype_ready) as Int)
+    runtime.write_i64(tbl, 48 * 8, c_fn_ptr(capi_pytype_generic_alloc) as Int)
+    runtime.write_i64(tbl, 49 * 8, c_fn_ptr(capi_pyobject_del) as Int)
+    runtime.write_i64(tbl, 50 * 8, c_fn_ptr(capi_pymodule_add_type) as Int)
     runtime.write_i64(ctrl, runtime.CTRL_CAPI_TABLE, tbl)
     tbl
 }

@@ -44,11 +44,23 @@ pub pure fn exc_type_name(id Int) Text {
     }
 }
 
+// Exception layout (72B): +40 exc_id, +48 type_name_str, +56 msg_str, +64 exc_cls_val (0 for built-in)
 pub fn py_exc_new(exc_id Int, msg Text) Int {
-    let obj = obj_alloc(KIND_EXCEPTION, 64)
+    let obj = obj_alloc(KIND_EXCEPTION, 72)
     write_i64(obj, 40, exc_id)
     write_i64(obj, 48, py_str_new(exc_type_name(exc_id)))
     write_i64(obj, 56, py_str_new(msg))
+    write_i64(obj, 64, 0)
+    val_ptr(obj)
+}
+
+pub fn py_exc_new_with_cls(exc_id Int, cls_val Int, tname Text, msg Text) Int {
+    let obj = obj_alloc(KIND_EXCEPTION, 72)
+    py_incref(cls_val)
+    write_i64(obj, 40, exc_id)
+    write_i64(obj, 48, py_str_new(tname))
+    write_i64(obj, 56, py_str_new(msg))
+    write_i64(obj, 64, cls_val)
     val_ptr(obj)
 }
 
@@ -69,7 +81,7 @@ pub fn py_exc_format(ev Int) Text {
 }
 
 // Functions (`KIND_FUNC`)
-// Layout (96B):
+// Layout (104B):
 //   +40: code_ptr
 //   +48: globals_dict_val
 //   +56: defaults_tuple_val
@@ -77,8 +89,9 @@ pub fn py_exc_format(ev Int) Text {
 //   +72: name_str_val
 //   +80: jit_fn_ptr (ExecCodeMem entry address if compiled, else 0)
 //   +88: call_count (atomic)
+//   +96: owner_cls_val (for zero-arg `super()`, 0 for free functions)
 pub fn py_func_new(code_ptr Int, globals_dict Int, defaults Int, closure Int, name Text) Int {
-    let obj = obj_alloc(KIND_FUNC, 96)
+    let obj = obj_alloc(KIND_FUNC, 104)
     py_incref(globals_dict)
     py_incref(defaults)
     py_incref(closure)
@@ -89,7 +102,29 @@ pub fn py_func_new(code_ptr Int, globals_dict Int, defaults Int, closure Int, na
     write_i64(obj, 72, py_str_new(name))
     write_i64(obj, 80, 0)
     write_i64(obj, 88, 0)
+    write_i64(obj, 96, 0)
     val_ptr(obj)
+}
+
+// Re-entrant VM callable invocation helper for runtime descriptors, stdlib (`reduce`, `lru_cache`, `defaultdict`), and dunders
+pub fn py_call_reentrant(fn_v Int, pos List[Int], kw_dict Int) Result[Int, Text] {
+    let hook = read_i64(rt_ctrl(), CTRL_VM_CALL_HOOK)
+    if hook == 0 { return Err("RuntimeError: VM call hook not initialized") }
+    let tup = py_tuple_new(len(pos))
+    var i = 0
+    while i < len(pos) {
+        py_tuple_set_init(tup, i, pos[i])
+        i += 1
+    }
+    exc_clear()
+    let rv = unsafe { c_call_ptr(hook, fn_v, tup, kw_dict) }
+    py_decref(tup)
+    if exc_occurred() {
+        let msg = py_exc_format(exc_get())
+        exc_clear()
+        return Err(msg)
+    }
+    Ok(rv)
 }
 
 // Builtin function / method (`KIND_BUILTIN`)
@@ -137,10 +172,132 @@ pub fn py_cell_set(cell Int, val Int) {
 }
 
 // Classes (`KIND_CLASS`) & Instances (`KIND_INSTANCE`)
-// Class layout (72B): +40 name_str_val, +48 bases_tuple_val, +56 dict_val, +64 class_version
+// Class layout (80B): +40 name_str_val, +48 bases_tuple_val, +56 dict_val, +64 class_version, +72 mro_tuple_val
 // Instance layout (64B): +40 class_val, +48 dict_val, +56 shape_version
-pub fn py_class_new(name Text, bases_tup Int, dict_val Int) Int {
-    let obj = obj_alloc(KIND_CLASS, 72)
+fn c3_in_tail(c Int, seq List[Int]) Bool {
+    var i = 1
+    while i < len(seq) {
+        if seq[i] == c { return true }
+        i += 1
+    }
+    false
+}
+
+fn c3_is_good_head(c Int, seqs List[List[Int]]) Bool {
+    var i = 0
+    while i < len(seqs) {
+        if c3_in_tail(c, seqs[i]) { return false }
+        i += 1
+    }
+    true
+}
+
+fn c3_class_mro_list(cls_val Int) List[Int] {
+    var out List[Int] = []
+    if !val_is_ptr(cls_val) { return out }
+    let cp = val_as_ptr(cls_val)
+    if obj_kind(cp) == KIND_CLASS {
+        let mro_tup = read_i64(cp, 72)
+        if mro_tup != 0 && val_is_ptr(mro_tup) {
+            let n = py_tuple_len(mro_tup)
+            var i = 0
+            while i < n {
+                out.push(py_tuple_get_borrowed(mro_tup, i))
+                i += 1
+            }
+            return out
+        }
+    }
+    out.push(cls_val)
+    out
+}
+
+// Exact C3 MRO linearization matching Lean 4 `SpindleMetatheory` (`isGoodHead` / `stripHeadAll_totalLen_lt`)
+pub fn compute_c3_mro(cls_val Int, bases_tup Int) Result[Int, Text] {
+    var seqs List[List[Int]] = []
+    var base_list List[Int] = []
+    if val_is_ptr(bases_tup) {
+        let nb = py_tuple_len(bases_tup)
+        var i = 0
+        while i < nb {
+            let b = py_tuple_get_borrowed(bases_tup, i)
+            let bmro = c3_class_mro_list(b)
+            if len(bmro) > 0 { seqs.push(bmro) }
+            base_list.push(b)
+            i += 1
+        }
+    }
+    var obj_ref = 0
+    if len(base_list) == 0 && py_str_to_text(read_i64(val_as_ptr(cls_val), 40)) != "object" {
+        match py_dict_get_str(init_builtins_dict(), "object") {
+            Some(ov) => {
+                obj_ref = ov
+                seqs.push([ov])
+                base_list.push(ov)
+            }
+            None => {}
+        }
+    }
+    if len(base_list) > 0 { seqs.push(base_list) }
+
+    var mro List[Int] = [cls_val]
+    while len(seqs) > 0 {
+        var chosen = 0
+        var found = false
+        var si = 0
+        while si < len(seqs) {
+            if len(seqs[si]) > 0 {
+                let cand = seqs[si][0]
+                if c3_is_good_head(cand, seqs) {
+                    chosen = cand
+                    found = true
+                    break
+                }
+            }
+            si += 1
+        }
+        if !found {
+            if obj_ref != 0 { py_decref(obj_ref) }
+            return Err("TypeError: Cannot create a consistent method resolution order (MRO)")
+        }
+        mro.push(chosen)
+        var next_seqs List[List[Int]] = []
+        var j = 0
+        while j < len(seqs) {
+            let s = seqs[j]
+            if len(s) > 0 && s[0] == chosen {
+                if len(s) > 1 {
+                    var rem List[Int] = []
+                    var k = 1
+                    while k < len(s) {
+                        rem.push(s[k])
+                        k += 1
+                    }
+                    next_seqs.push(rem)
+                }
+            } else if len(s) > 0 {
+                next_seqs.push(s)
+            }
+            j += 1
+        }
+        seqs = next_seqs
+    }
+
+    let tup = py_tuple_new(len(mro))
+    var mi = 0
+    while mi < len(mro) {
+        // Store borrowed class reference for self (idx 0) to avoid self-cycle; incref parents
+        let items = read_i64(val_as_ptr(tup), 48)
+        if mi > 0 { py_incref(mro[mi]) }
+        write_i64(items, mi * 8, mro[mi])
+        mi += 1
+    }
+    if obj_ref != 0 { py_decref(obj_ref) }
+    Ok(tup)
+}
+
+pub fn py_class_new_checked(name Text, bases_tup Int, dict_val Int) Result[Int, Text] {
+    let obj = obj_alloc(KIND_CLASS, 80)
     py_incref(bases_tup)
     py_incref(dict_val)
     let ver = atomic_add64(rt_ctrl(), CTRL_CLASS_VER, 1) + 1
@@ -148,30 +305,84 @@ pub fn py_class_new(name Text, bases_tup Int, dict_val Int) Int {
     write_i64(obj, 48, bases_tup)
     write_i64(obj, 56, dict_val)
     write_i64(obj, 64, ver)
-    val_ptr(obj)
+    write_i64(obj, 72, 0)
+    let cls_v = val_ptr(obj)
+    match compute_c3_mro(cls_v, bases_tup) {
+        Ok(mro_tup) => {
+            write_i64(obj, 72, mro_tup)
+            Ok(cls_v)
+        }
+        Err(e) => {
+            py_decref(cls_v)
+            Err(e)
+        }
+    }
+}
+
+pub fn py_class_new(name Text, bases_tup Int, dict_val Int) Int {
+    match py_class_new_checked(name, bases_tup, dict_val) {
+        Ok(v) => v
+        Err(_) => {
+            let obj = obj_alloc(KIND_CLASS, 80)
+            py_incref(bases_tup)
+            py_incref(dict_val)
+            let ver = atomic_add64(rt_ctrl(), CTRL_CLASS_VER, 1) + 1
+            write_i64(obj, 40, py_str_new(name))
+            write_i64(obj, 48, bases_tup)
+            write_i64(obj, 56, dict_val)
+            write_i64(obj, 64, ver)
+            write_i64(obj, 72, 0)
+            val_ptr(obj)
+        }
+    }
 }
 
 pub fn py_class_lookup(cls_val Int, attr_name Text) Option[Int] {
     if !val_is_ptr(cls_val) { return None }
     let cp = val_as_ptr(cls_val)
     if obj_kind(cp) != KIND_CLASS { return None }
-    let cdict = read_i64(cp, 56)
-    match py_dict_get_str(cdict, attr_name) {
-        Some(v) => { return Some(v) }
-        None => {}
-    }
-    let bases = read_i64(cp, 48)
-    if val_is_ptr(bases) {
-        let nb = py_tuple_len(bases)
+    let mro_tup = read_i64(cp, 72)
+    if mro_tup != 0 && val_is_ptr(mro_tup) {
+        let n = py_tuple_len(mro_tup)
         var i = 0
-        while i < nb {
-            let b = py_tuple_get_borrowed(bases, i)
-            match py_class_lookup(b, attr_name) {
-                Some(v) => { return Some(v) }
-                None => {}
+        while i < n {
+            let c = py_tuple_get_borrowed(mro_tup, i)
+            if val_is_ptr(c) && obj_kind(val_as_ptr(c)) == KIND_CLASS {
+                match py_dict_get_str(read_i64(val_as_ptr(c), 56), attr_name) {
+                    Some(v) => { return Some(v) }
+                    None => {}
+                }
             }
             i += 1
         }
+        return None
+    }
+    let cdict = read_i64(cp, 56)
+    py_dict_get_str(cdict, attr_name)
+}
+
+pub fn py_class_lookup_after(cls_val Int, start_cls Int, attr_name Text) Option[Int] {
+    if !val_is_ptr(cls_val) { return None }
+    let cp = val_as_ptr(cls_val)
+    if obj_kind(cp) != KIND_CLASS { return None }
+    let mro_tup = read_i64(cp, 72)
+    if mro_tup == 0 || !val_is_ptr(mro_tup) { return None }
+    let n = py_tuple_len(mro_tup)
+    var found_start = false
+    var i = 0
+    while i < n {
+        let c = py_tuple_get_borrowed(mro_tup, i)
+        if found_start {
+            if val_is_ptr(c) && obj_kind(val_as_ptr(c)) == KIND_CLASS {
+                match py_dict_get_str(read_i64(val_as_ptr(c), 56), attr_name) {
+                    Some(v) => { return Some(v) }
+                    None => {}
+                }
+            }
+        } else if c == start_cls {
+            found_start = true
+        }
+        i += 1
     }
     None
 }
@@ -181,16 +392,76 @@ pub fn py_issubclass(sub_cls Int, target_cls Int) Bool {
     if !val_is_ptr(sub_cls) { return false }
     let cp = val_as_ptr(sub_cls)
     if obj_kind(cp) != KIND_CLASS { return false }
-    let bases = read_i64(cp, 48)
-    if val_is_ptr(bases) {
-        let nb = py_tuple_len(bases)
+    let mro_tup = read_i64(cp, 72)
+    if mro_tup != 0 && val_is_ptr(mro_tup) {
+        let n = py_tuple_len(mro_tup)
         var i = 0
-        while i < nb {
-            if py_issubclass(py_tuple_get_borrowed(bases, i), target_cls) { return true }
+        while i < n {
+            let c = py_tuple_get_borrowed(mro_tup, i)
+            if c == target_cls { return true }
+            // Built-in exception inheritance: any exception subclass matches `Exception`
+            if val_is_ptr(c) && obj_kind(val_as_ptr(c)) == KIND_BUILTIN && val_is_ptr(target_cls)
+                && obj_kind(val_as_ptr(target_cls)) == KIND_BUILTIN {
+                let cid = read_i64(val_as_ptr(c), 40)
+                let tid = read_i64(val_as_ptr(target_cls), 40)
+                if cid == tid || (tid == B_EXC_BASE + EXC_EXCEPTION && cid >= B_EXC_BASE) { return true }
+            }
             i += 1
         }
+        return false
     }
     false
+}
+
+// Descriptors & Metaprogramming (`@property`, `@classmethod`, `@staticmethod`, `super()`)
+// Property layout (64B): +40 fget, +48 fset, +56 fdel
+pub fn py_property_new(fget Int, fset Int, fdel Int) Int {
+    let obj = obj_alloc(KIND_PROPERTY, 64)
+    py_incref(fget)
+    py_incref(fset)
+    py_incref(fdel)
+    write_i64(obj, 40, fget)
+    write_i64(obj, 48, fset)
+    write_i64(obj, 56, fdel)
+    val_ptr(obj)
+}
+
+pub fn py_classmethod_new(fn_val Int) Int {
+    let obj = obj_alloc(KIND_CLASSMETHOD, 48)
+    py_incref(fn_val)
+    write_i64(obj, 40, fn_val)
+    val_ptr(obj)
+}
+
+pub fn py_staticmethod_new(fn_val Int) Int {
+    let obj = obj_alloc(KIND_STATICMETHOD, 48)
+    py_incref(fn_val)
+    write_i64(obj, 40, fn_val)
+    val_ptr(obj)
+}
+
+// Super proxy layout (56B): +40 start_cls, +48 obj_val (instance or subclass)
+pub fn py_super_new(start_cls Int, obj_val Int) Int {
+    let obj = obj_alloc(KIND_SUPER, 56)
+    py_incref(start_cls)
+    py_incref(obj_val)
+    write_i64(obj, 40, start_cls)
+    write_i64(obj, 48, obj_val)
+    val_ptr(obj)
+}
+
+// C-Extension Custom Type (`KIND_CTYPE`, 48B: +40 PyTypeObject* ptr)
+pub fn py_ctype_new(type_ptr Int) Int {
+    let obj = obj_alloc(KIND_CTYPE, 48)
+    write_i64(obj, 40, type_ptr)
+    val_ptr(obj)
+}
+
+pub fn py_cinst_alloc(type_ptr Int, basicsize Int) Int {
+    let sz = if basicsize < 48 { 48 } else { basicsize }
+    let obj = obj_alloc(KIND_CINST, sz)
+    write_i64(obj, OFF_OB_TYPE, type_ptr)
+    obj
 }
 
 pub fn py_instance_new(cls_val Int) Int {

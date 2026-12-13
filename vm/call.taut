@@ -63,7 +63,7 @@ pub fn vm_run_source(src Text, mod_name Text) Result[Int, Text] {
     let co = compiler.compile_source(src, mod_name)?
     let gdict = runtime.py_dict_new_cap(64)
     runtime.py_dict_set_str(gdict, "__name__", runtime.py_str_new("__main__"))
-    let rv = vm_exec_code(co, gdict, 0, 0, 0, 0)?
+    let rv = vm_exec_code(co, gdict, 0, 0, 0, 0, 0)?
     runtime.py_decref(gdict)
     Ok(rv)
 }
@@ -71,7 +71,7 @@ pub fn vm_run_source(src Text, mod_name Text) Result[Int, Text] {
 pub fn vm_run_source_in_globals(src Text, mod_name Text, gdict Int) Result[Int, Text] {
     vm_init()
     let co = compiler.compile_source(src, mod_name)?
-    vm_exec_code(co, gdict, 0, 0, 0, 0)
+    vm_exec_code(co, gdict, 0, 0, 0, 0, 0)
 }
 
 // Zero-allocation positional call fast path for `OP_CALL` (returns `VAL_UNBOUND` on error with thread exception set!)
@@ -104,7 +104,7 @@ pub fn vm_call_pos_raw(callee Int, args_ptr Int, nargs Int, ctrl Int, bdict Int)
                     runtime.write_i64(lbuf, i * 8, av)
                     i += 1
                 }
-                let res = vm_exec_code_raw(co, gdict, lbuf, nlocals, closure, 0, ctrl, bdict)
+                let res = vm_exec_code_raw(co, gdict, lbuf, nlocals, closure, 0, runtime.read_i64(p, 96), ctrl, bdict)
                 free_locals_buf(lbuf, nlocals)
                 return res
             }
@@ -137,10 +137,10 @@ pub fn vm_call_value(callee Int, pos List[Int], kw_names List[Text], kw_vals Lis
     if k == runtime.KIND_BUILTIN {
         let bid = runtime.read_i64(p, 40)
         let self_v = runtime.read_i64(p, 56)
-        if bid >= 300 {
+        if bid >= 300 && bid < 500 {
             return runtime.call_stdlib_fn(bid, pos, kw_names, kw_vals)
         }
-        if bid >= 100 && bid < 300 {
+        if (bid >= 100 && bid < 300) || bid >= 500 {
             return runtime.call_builtin_method(bid, self_v, pos, kw_names, kw_vals)
         }
         if bid == runtime.B_NEXT && len(pos) >= 1 && runtime.val_is_ptr(pos[0])
@@ -235,6 +235,13 @@ pub fn vm_call_value(callee Int, pos List[Int], kw_names List[Text], kw_vals Lis
     }
 
     if k == runtime.KIND_CLASS {
+        // Check if this class inherits from any built-in Exception type
+        let exc_base_id = class_exc_base_id(callee)
+        if exc_base_id > 0 {
+            let cname = runtime.py_str_to_text(runtime.read_i64(p, 40))
+            let msg = if len(pos) > 0 { runtime.py_val_to_str(pos[0]) } else { "" }
+            return Ok(runtime.py_exc_new_with_cls(exc_base_id, callee, cname, msg))
+        }
         let inst = runtime.py_instance_new(callee)
         match runtime.py_class_lookup(callee, "__init__") {
             Some(init_fn) => {
@@ -253,6 +260,119 @@ pub fn vm_call_value(callee Int, pos List[Int], kw_names List[Text], kw_vals Lis
         return Ok(inst)
     }
 
+    if k == runtime.KIND_CTYPE {
+        return vm_call_ctype(p, pos, kw_names, kw_vals)
+    }
+
+    if k == runtime.KIND_PARTIAL {
+        let target = runtime.read_i64(p, 40)
+        let pargs = runtime.read_i64(p, 48)
+        let pkw = runtime.read_i64(p, 56)
+        var merged_pos List[Int] = []
+        let pn = runtime.py_list_len(pargs)
+        var i = 0
+        while i < pn {
+            merged_pos.push(runtime.py_list_get_fast(pargs, i))
+            i += 1
+        }
+        i = 0
+        while i < len(pos) {
+            merged_pos.push(pos[i])
+            i += 1
+        }
+        var mkwn List[Text] = []
+        var mkwv List[Int] = []
+        if pkw != 0 && runtime.val_is_ptr(pkw) && runtime.obj_kind(runtime.val_as_ptr(pkw)) == runtime.KIND_DICT {
+            let dp = runtime.val_as_ptr(pkw)
+            let used = runtime.read_i64(dp, 56)
+            let ents = runtime.read_i64(dp, 48)
+            var ei = 0
+            while ei < used {
+                let ek = runtime.read_i64(ents, ei * 24 + 8)
+                if ek != runtime.VAL_UNBOUND {
+                    let ks = runtime.py_str_to_text(ek)
+                    var overridden = false
+                    var oi = 0
+                    while oi < len(kw_names) {
+                        if kw_names[oi] == ks {
+                            overridden = true
+                            break
+                        }
+                        oi += 1
+                    }
+                    if !overridden {
+                        mkwn.push(ks)
+                        mkwv.push(runtime.read_i64(ents, ei * 24 + 16))
+                    }
+                }
+                ei += 1
+            }
+        }
+        var ki = 0
+        while ki < len(kw_names) {
+            mkwn.push(kw_names[ki])
+            mkwv.push(kw_vals[ki])
+            ki += 1
+        }
+        return vm_call_value(target, merged_pos, mkwn, mkwv)
+    }
+
+    if k == runtime.KIND_LRUCACHE {
+        let target = runtime.read_i64(p, 40)
+        let cdict = runtime.read_i64(p, 48)
+        let maxsize = runtime.read_i64(p, 56)
+        let key_len = len(pos) + len(kw_names) * 2
+        let key = runtime.py_tuple_new(key_len)
+        var i = 0
+        while i < len(pos) {
+            runtime.py_tuple_set_init(key, i, pos[i])
+            i += 1
+        }
+        var ki = 0
+        while ki < len(kw_names) {
+            let ks = runtime.py_str_new(kw_names[ki])
+            runtime.py_tuple_set_init(key, len(pos) + ki * 2, ks)
+            runtime.py_decref(ks)
+            runtime.py_tuple_set_init(key, len(pos) + ki * 2 + 1, kw_vals[ki])
+            ki += 1
+        }
+        if maxsize != 0 {
+            match runtime.py_dict_get_opt(cdict, key) {
+                Some(hit) => {
+                    runtime.write_i64(p, 64, runtime.read_i64(p, 64) + 1)
+                    runtime.py_decref(key)
+                    return Ok(hit)
+                }
+                None => {}
+            }
+        }
+        runtime.write_i64(p, 72, runtime.read_i64(p, 72) + 1)
+        let res = vm_call_value(target, pos, kw_names, kw_vals)?
+        if maxsize != 0 {
+            if maxsize > 0 && runtime.read_i64(runtime.val_as_ptr(cdict), runtime.OFF_OB_SIZE) >= maxsize {
+                // Evict oldest active key in insertion-ordered dict
+                let dp = runtime.val_as_ptr(cdict)
+                let used = runtime.read_i64(dp, 56)
+                let ents = runtime.read_i64(dp, 48)
+                var ei = 0
+                while ei < used {
+                    let ek = runtime.read_i64(ents, ei * 24 + 8)
+                    if ek != runtime.VAL_UNBOUND {
+                        match runtime.py_dict_del(cdict, ek) {
+                            Some(ev) => runtime.py_decref(ev)
+                            None => {}
+                        }
+                        break
+                    }
+                    ei += 1
+                }
+            }
+            runtime.py_dict_set(cdict, key, res)
+        }
+        runtime.py_decref(key)
+        return Ok(res)
+    }
+
     if k == runtime.KIND_INSTANCE {
         match runtime.py_getattr_opt(callee, "__call__") {
             Some(m) => {
@@ -265,7 +385,7 @@ pub fn vm_call_value(callee Int, pos List[Int], kw_names List[Text], kw_vals Lis
     }
 
     if k == runtime.KIND_CMETHOD {
-        return vm_call_cmethod(p, pos)
+        return vm_call_cmethod(p, pos, kw_names, kw_vals)
     }
 
     if k == runtime.KIND_FUNC {
@@ -275,22 +395,115 @@ pub fn vm_call_value(callee Int, pos List[Int], kw_names List[Text], kw_vals Lis
     Err(f"TypeError: '{runtime.py_type_name(callee)}' object is not callable")
 }
 
-// Invoke a CPython C-extension `PyCFunction` (`METH_VARARGS`, `METH_NOARGS`, `METH_O`)!
-fn vm_call_cmethod(cp Int, pos List[Int]) Result[Int, Text] {
+fn class_exc_base_id(cls_val Int) Int {
+    let cp = runtime.val_as_ptr(cls_val)
+    let mro = runtime.read_i64(cp, 72)
+    if mro != 0 && runtime.val_is_ptr(mro) {
+        let n = runtime.py_tuple_len(mro)
+        var i = 1
+        while i < n {
+            let anc = runtime.py_tuple_get_borrowed(mro, i)
+            if runtime.val_is_ptr(anc) && runtime.obj_kind(runtime.val_as_ptr(anc)) == runtime.KIND_BUILTIN {
+                let bid = runtime.read_i64(runtime.val_as_ptr(anc), 40)
+                if bid >= runtime.B_EXC_BASE { return bid - runtime.B_EXC_BASE }
+            }
+            i += 1
+        }
+    }
+    0
+}
+
+fn build_capi_args_kwargs(pos List[Int], kw_names List[Text], kw_vals List[Int]) (Int, Int) {
+    let tup = runtime.py_tuple_new(len(pos))
+    var i = 0
+    while i < len(pos) {
+        runtime.py_tuple_set_init(tup, i, pos[i])
+        i += 1
+    }
+    var kw = 0
+    if len(kw_names) > 0 {
+        kw = runtime.py_dict_new()
+        var ki = 0
+        while ki < len(kw_names) {
+            runtime.py_dict_set_str(kw, kw_names[ki], kw_vals[ki])
+            ki += 1
+        }
+    }
+    (tup, kw)
+}
+
+fn vm_call_ctype(tp_wrap Int, pos List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    let ty_ptr = runtime.read_i64(tp_wrap, 40)
+    let tp_new = runtime.read_i64(ty_ptr, 136)
+    let tp_alloc = runtime.read_i64(ty_ptr, 128)
+    let tp_init = runtime.read_i64(ty_ptr, 120)
+    let (tup, kw) = build_capi_args_kwargs(pos, kw_names, kw_vals)
+    let tup_ptr = runtime.val_as_ptr(tup)
+    let kw_ptr = if kw != 0 { runtime.val_as_ptr(kw) } else { 0 }
+    runtime.exc_clear()
+    var inst_ptr = 0
+    if tp_new != 0 {
+        inst_ptr = unsafe { c_call_ptr(tp_new, ty_ptr, tup_ptr, kw_ptr) }
+    } else if tp_alloc != 0 {
+        inst_ptr = unsafe { c_call_ptr(tp_alloc, ty_ptr, 0) }
+    } else {
+        inst_ptr = runtime.py_cinst_alloc(ty_ptr, runtime.read_i64(ty_ptr, 56))
+    }
+    if inst_ptr == 0 || runtime.exc_occurred() {
+        runtime.py_decref(tup)
+        if kw != 0 { runtime.py_decref(kw) }
+        let msg = if runtime.exc_occurred() { runtime.py_exc_format(runtime.exc_get()) } else { "TypeError: failed to construct C type" }
+        runtime.exc_clear()
+        return Err(msg)
+    }
+    if tp_init != 0 {
+        let rc = unsafe { c_call_ptr(tp_init, inst_ptr, tup_ptr, kw_ptr) }
+        if rc < 0 || runtime.exc_occurred() {
+            runtime.py_decref_ptr(inst_ptr)
+            runtime.py_decref(tup)
+            if kw != 0 { runtime.py_decref(kw) }
+            let msg = if runtime.exc_occurred() { runtime.py_exc_format(runtime.exc_get()) } else { "TypeError: C type __init__ failed" }
+            runtime.exc_clear()
+            return Err(msg)
+        }
+    }
+    runtime.py_decref(tup)
+    if kw != 0 { runtime.py_decref(kw) }
+    Ok(runtime.val_ptr(inst_ptr))
+}
+
+// Invoke a CPython C-extension `PyCFunction` (`METH_VARARGS`, `METH_KEYWORDS`, `METH_NOARGS`, `METH_O`)!
+fn vm_call_cmethod(cp Int, pos List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
     let fn_ptr = runtime.read_i64(cp, 40)
     let flags = runtime.read_i64(cp, 48)
     let self_ptr = runtime.read_i64(cp, 56)
     runtime.exc_clear()
 
     var ret_cobj = 0
-    if (flags & 4) != 0 {
+    if (flags & 2) != 0 {
+        // METH_KEYWORDS (`PyCFunctionWithKeywords`: (self, args_tuple, kwargs_dict_or_NULL))
+        let (tup, kw) = build_capi_args_kwargs(pos, kw_names, kw_vals)
+        let tup_ptr = runtime.val_as_ptr(tup)
+        let kw_ptr = if kw != 0 { runtime.val_as_ptr(kw) } else { 0 }
+        ret_cobj = unsafe { c_call_ptr(fn_ptr, self_ptr, tup_ptr, kw_ptr) }
+        runtime.py_decref(tup)
+        if kw != 0 { runtime.py_decref(kw) }
+    } else if (flags & 4) != 0 {
+        if len(pos) != 0 || len(kw_names) != 0 {
+            return Err("TypeError: C function takes no arguments")
+        }
         ret_cobj = unsafe { c_call_ptr(fn_ptr, self_ptr, 0) }
     } else if (flags & 8) != 0 {
-        if len(pos) != 1 { return Err("TypeError: C function takes exactly one argument") }
+        if len(pos) != 1 || len(kw_names) != 0 {
+            return Err("TypeError: C function takes exactly one argument")
+        }
         let arg_cobj = runtime.val_to_cobj(pos[0])
         ret_cobj = unsafe { c_call_ptr(fn_ptr, self_ptr, arg_cobj) }
         runtime.py_decref_ptr(arg_cobj)
     } else {
+        if len(kw_names) != 0 {
+            return Err("TypeError: C function takes no keyword arguments")
+        }
         let tup = runtime.py_tuple_new(len(pos))
         var i = 0
         while i < len(pos) {
@@ -407,7 +620,7 @@ fn vm_call_pyfunc(fn_val Int, pos List[Int], kw_names List[Text], kw_vals List[I
         return Ok(gen)
     }
 
-    let res = vm_exec_code(co, gdict, lbuf, nlocals, closure, 0)
+    let res = vm_exec_code(co, gdict, lbuf, nlocals, closure, 0, runtime.read_i64(fp, 96))
     free_locals_buf(lbuf, nlocals)
     res
 }
@@ -435,7 +648,7 @@ pub fn vm_gen_next(gen_val Int) Result[Option[Int], Text] {
     let lbuf = runtime.read_i64(gp, 56)
     let nlocals = runtime.read_i64(gp, 64)
     runtime.write_i64(gp, 88, 1)
-    let rv = vm_exec_code(co, gdict, lbuf, nlocals, closure, gp)?
+    let rv = vm_exec_code(co, gdict, lbuf, nlocals, closure, gp, runtime.read_i64(fp, 96))?
     if runtime.read_i64(gp, 88) == 2 {
         runtime.py_decref(rv)
         return Ok(None)
