@@ -1,14 +1,14 @@
 # Spindle Python 3.14t Conformance Matrix (`docs/CONFORMANCE.md`)
 
 **Baseline**: Python **3.13t / 3.14t+ Free-Threaded (`Py_GIL_DISABLED = 1`) ONLY** — zero legacy `< 3.13` Python compatibility baggage.
-**Verification Standard**: Every suite in `tools/run_py_conformance/main.taut` (18 `Lib/test`-aligned suites) and `tools/run_tests/main.taut` (43 E2E + C-extension + `.taut` extension tests) is verified **bit-for-bit** across:
-1. `./spindle` (Automatic Kova Tier-2 Native JIT enabled)
+**Verification Standard**: Every suite in `tools/run_py_conformance/main.taut` (**42 `Lib/test`-aligned suites**) and `tools/run_tests/main.taut` (**51 E2E + C-extension + `.taut` + DLPack tests**) is verified **bit-for-bit** across:
+1. `./spindle` (Automatic Kova Tier-2 Native JIT + Mid-Loop OSR enabled)
 2. `./spindle --no-jit` (Adaptive-specializing bytecode interpreter)
 3. Host `python3` (CPython 3.14 differential oracle)
 
 ---
 
-## 1. `Lib/test`-Aligned Differential Conformance Suites (`18/18 PASS`)
+## 1. `Lib/test`-Aligned Differential Conformance Suites (`42/42 PASS`)
 
 Run via:
 ```bash
@@ -36,25 +36,49 @@ taut build tools/run_py_conformance/main.taut --backend kova --opt O2 -o build/r
 | 16 | `test_re_and_pathlib` | `test_re`, `test_pathlib` | `re.compile`/`search`/`match`/`findall`/`sub`/`split` + `Path` (`/` join, `name`, `stem`, `suffix`, `parent`, `as_posix`, Windows `WindowsPath` parity) | **PASS** |
 | 17 | `test_struct_hashlib_memview` | `test_struct`, `test_hashlib`, `test_memoryview` | `struct.pack`/`unpack`/`calcsize`, `hashlib.sha256`/`md5`, zero-copy contiguous `memoryview` slicing (`mv[2:6]`) | **PASS** |
 | 18 | `test_threading_and_futures` | `test_threading`, `test_concurrent_futures` | Real OS threads (zero-GIL), `Lock`, `RLock` (reentrant), `Event`, `Barrier`, `ThreadPoolExecutor` (`submit`/`result`/`map`) | **PASS** |
+| 19 | `test_pep695_type_params_and_aliases` | `test_type_params`, `test_type_aliases` | PEP 695 `type Alias[T] = ...`, `def f[T, *Ts, **P](...)`, `class Box[T]:`, `__type_params__`, `TypeAliasType.__value__` | **PASS** |
+| 20 | `test_generators_send_throw_close` | `test_generators` | Full generator protocol: `g.send(val)`, `g.throw(exc)`, `g.close()` (`GeneratorExit` cleanup), `StopIteration.value` | **PASS** |
+| 21 | `test_generators_yield_from_return` | `test_generators` | `val = yield from subgen()` returning subgenerator `StopIteration.value`, forwarding `.send()`/`.throw()` | **PASS** |
+| 22 | `test_metaclasses_new_call_type3` | `test_metaclass` | Custom `class Meta(type)` (`__new__`, `__init__`, `__call__`), `metaclass=Meta`, dynamic 3-arg `type(name, bases, namespace)` | **PASS** |
+| 23 | `test_attr_protocol_getattribute_getattr_delattr` | `test_descr` | Full attribute protocol: `__getattribute__`, `__getattr__`, `__setattr__`, `__delattr__`, `object.__getattribute__`/`__setattr__` | **PASS** |
+| 24 | `test_property_deleter_and_index` | `test_property`, `test_index` | `@p.deleter` (`del obj.p`), `__index__` for slicing/indexing/`int()`/`hex()`/`bin()`, `hasattr`/`delattr` | **PASS** |
+| 25 | `test_abc_abstract_methods` | `test_abc` | `abc.ABC`, `abc.ABCMeta`, `@abc.abstractmethod`, unimplemented abstract class instantiation raises `TypeError` | **PASS** |
+| 26 | `test_dataclasses_post_init_and_inheritance` | `test_dataclasses` | `@dataclass` subclass field inheritance, `__post_init__` execution order, default overrides | **PASS** |
+| 27 | `test_enum_flag_and_intflag` | `test_enum` | `enum.Flag` and `enum.IntFlag` bitwise combinations (`\|`, `&`, `^`, `~`), membership (`in`), int interoperability | **PASS** |
+| 28 | `test_asyncio_queue_and_lock` | `test_asyncio` | Stackless `asyncio.Queue` (`put`/`get`/`qsize`/`empty`), `asyncio.Lock`, `asyncio.Event`, `asyncio.Semaphore`, `asyncio.wait_for` | **PASS** |
+| 29 | `test_asyncio_stackless_fanout` | `test_asyncio` | High-fanout stackless coroutine scheduling (`10,000` concurrent coroutines via `asyncio.gather`) | **PASS** |
+| 30 | `test_contextlib_exitstack` | `test_contextlib` | `contextlib.ExitStack` (`enter_context`, `callback`, LIFO unwind order, exception suppression propagation) | **PASS** |
+| 31 | `test_functools_singledispatch_wraps` | `test_functools` | `@functools.singledispatch` (`.register(type)` dispatch) + `@functools.wraps` (`__name__`/`__doc__`/`__wrapped__` preservation) | **PASS** |
+| 32 | `test_itertools_groupby_and_products` | `test_itertools` | `itertools.groupby(data, key=...)`, `starmap`, `filterfalse`, `takewhile`, `dropwhile`, `batched`, `pairwise` | **PASS** |
+| 33 | `test_collections_ordereddict` | `test_ordered_dict` | `collections.OrderedDict` (`move_to_end(last=...)`, `popitem(last=...)`, insertion-order equality) | **PASS** |
+| 34 | `test_collections_namedtuple` | `test_namedtuple` | `collections.namedtuple` (positional + kw construction, indexing, unpacking, `_fields`, `_asdict`, `_replace`, tuple equality) | **PASS** |
+| 35 | `test_heapq` | `test_heapq` | `heapq.heapify`, `heappush`, `heappop`, `heappushpop`, `heapreplace`, `nsmallest`, `nlargest` | **PASS** |
+| 36 | `test_bisect` | `test_bisect` | `bisect.bisect_left`, `bisect_right`, `insort_left`, `insort_right` | **PASS** |
+| 37 | `test_copy_shallow_and_deep` | `test_copy` | `copy.copy` (shallow) and `copy.deepcopy` (recursive with memo cycle safety) across nested containers | **PASS** |
+| 38 | `test_base64_standard_and_urlsafe` | `test_base64` | `base64.b64encode`, `b64decode`, `urlsafe_b64encode`, `urlsafe_b64decode` | **PASS** |
+| 39 | `test_csv_reader_writer_dict` | `test_csv` | `csv.reader`, `csv.writer`, `csv.DictReader`, `csv.DictWriter` (`writeheader`/`writerow`/`writerows`, RFC 4180 quoting) | **PASS** |
+| 40 | `test_datetime_calendar_and_timedelta` | `test_datetime` | `datetime.date`, `time`, `datetime`, `timedelta` (leap-year Hinnant civil calendar, `isoformat`, `strftime`, `weekday`, `total_seconds`) | **PASS** |
+| 41 | `test_fractions_and_decimal` | `test_fractions`, `test_decimal` | `fractions.Fraction` (exact reduced rational arithmetic) + `decimal.Decimal` (exact base-10 arithmetic, division preferred exponent, `quantize` round-half-even) | **PASS** |
+| 42 | `test_unittest_testcase` | `test_unittest` | `unittest.TestCase` (`setUp`/`tearDown`, `assertEqual`, `assertNotEqual`, `assertTrue`/`False`, `assertIn`, `assertAlmostEqual`, `assertRaises`) | **PASS** |
 
 ---
 
-## 2. CPython 3.14t C-API, PEP 3118 Zero-Copy Buffers & Ecosystem Integration
+## 2. CPython 3.14t C-API, DLPack v1.0, Auto-Wrapper `import .taut` & Zero-Annotation JIT
 
 | Integration Surface | Details | Verified Tests |
 | :--- | :--- | :--- |
 | **PEP 3149 ABI Tag Isolation** | `.spindle-314t-<os>-<arch>.so` (Unix) / `.spindle-314t-win-amd64.pyd` (Windows), `sys.implementation.cache_tag`, `importlib.machinery.EXTENSION_SUFFIXES`, `_spindle_api == NULL` non-crash guard | `36_pep3149_abi_tag_and_importlib`, `40_cext_non_spindle_guard_e2e` |
-| **Unmodified CPython 3.14t C-Extensions (Anvil + `cc` + CPython)** | `METH_VARARGS`/`METH_KEYWORDS`/`METH_NOARGS`/`METH_O`, `PyArg_ParseTuple{AndKeywords}`, `PyType_Ready` custom C types, `PyMem_*`, `PySequence_*`, `PyObject_GetAttrString`/`SetAttrString`, `PyObject_GetBuffer`/`PyBuffer_Release`, `PyObject_CheckBuffer`, `PyMemoryView_FromMemory` | `38_cext_spam_ext_e2e`, `39_cext_vecmath_ext_e2e`, `41_cext_buf_zerocopy_e2e` |
-| **Zero-Glue `import <mod>.taut`** | Importing `<mod>.taut` on `sys.path` compiles via `taut build --lib shared --backend kova --opt O3` into content-addressed `__spindlecache__/<mod>.<hash16>.spindle-314t-<os>-<arch>.{so,pyd}` with warm cache hit via `dlopen`/`LoadLibraryA` and zero-copy PEP 3118 buffers | `42_taut_import_zerocopy_e2e` (`tests/taut_ext/fast_buf.taut`) |
-| **`taut-python` Bidirectional C-API** | Exports `Py_IsInitialized`, `Py_InitializeEx`, `Py_GetVersion`, `PyGILState_Ensure`/`Release`, `PyModule_New`, `PyModule_AddFunctions`, `PyModule_GetDict`, `PyImport_AddModule`, dual-layout `PyModule_Create2` (both 40B PEP 703 and 16B `taut-python` `PyModuleDef`), `PyUnicode_FromStringAndSize`/`AsUTF8AndSize`, `PyObject_Length`/`IsTrue`/`Str`/`Repr`/`GetItem`/`SetItem` | `capi/capi.taut`, `capi/capi_ext.taut` |
-| **Automatic Tier-2 Kova JIT + `@spindle.struct` / `@spindle.kernel`** | 0-annotation Tier-2 JIT (`list[float]`/`list[int]`/`array('d'|'q')`/`bytearray`/`memoryview`, `min`/`max`/`abs`/`math.sqrt`/`fabs`/`floor`/`ceil`, `** 2`/`** 0.5`, negative-step `range`, multi-fn intra-module JIT-to-JIT calls with Kova `-O3` inlining) + `@spindle.struct` / `StructArray` / `@spindle.kernel` | `25_jit_mandelbrot_nbody_parity`, `26_jit_deopt_mixed_types_and_oob`, `43_spindle_kernel_struct_and_jit_e2e` |
+| **PEP 489 / PEP 703 Multi-Phase C-API & `PyCapsule`** | `PyModuleDef_Init`, `PyModuleDef_Slot` (`Py_mod_exec`, `Py_mod_gil = Py_MOD_GIL_NOT_USED`), `PyUnstable_Module_SetGIL`, `PyCapsule_New`/`GetPointer`/`SetName` (`60` cross-platform table slots in `include/Python.h`) | `50_m3_pep703_multiphase_cext_e2e` (`tests/cext/pep703_mod_ext.c`) |
+| **DLPack v1.0 Zero-Copy Tensor Interop** | `__dlpack__()` / `__dlpack_device__()` / `spindle.from_dlpack()` (`1D` contiguous `DLManagedTensor` capsule with single-use `"dltensor"` → `"used_dltensor"` guard) — **3-way zero-copy pointer identity Python ↔ Taut ↔ C**! | `48_m3_dlpack_zerocopy_capsule`, `50_m3_pep703_multiphase_cext_e2e` |
+| **Zero-Boilerplate Auto-Wrapper `import <mod>.taut`** | Plain `.taut` files with `pub fn` (`Int`, `Float64`, `Bool`, `Text`, `Buffer`) require **zero** `@ffi.export` / `SpindleInit_` glue; Spindle auto-generates the bridge + zero-copy PEP 3118 `Buffer` view into isolated `__spindlecache__/<mod>.<hash16>.src/` | `42_taut_import_zerocopy_e2e`, `49_m3_auto_taut_import_e2e` (`tests/taut_auto/auto_vec.taut`) |
+| **0-Annotation Ordinary-Class & Mid-Loop OSR Kova Tier-2 JIT** | Ordinary `class` instances (`shape_id` guarded unboxed slot reads/writes with clean dynamic-attr deopt) + mid-loop OSR promotion at backedge 64 (incl. `<module>` top-level loops and hot `dict`/`list` loops via `K_OP_CALL_INDIRECT`) | `46_m3_oop_0annot_jit_and_deopt`, `47_m3_osr_single_call_module_loop` |
 
 ---
 
-## 3. Honest M2 Boundaries (Tracked for M3)
+## 3. Honest M3 Boundaries (Tracked for M4)
 
 To stay 100% transparent about current scope vs full CPython 3.14t `Lib/test`:
-- **Arbitrary-precision `int` (> 64-bit)**: currently 48-bit unboxed SmallInt + 64-bit boxed `Int64` (arbitrary-precision BigInt planned for M3).
-- **Cyclic garbage collection**: biased refcounting + QSBR reclaims acyclic graphs deterministically (`live=0`); a stop-the-world cycle collector on top of QSBR for reference cycles is planned for M3.
-- **Async OS I/O**: `asyncio` provides a complete cooperative event loop (`run`, `gather`, `sleep`, `create_task`, `async for`, `async with`), while non-blocking OS socket/selector I/O (`asyncio.start_server`, `open_connection`) is planned for M3.
-- **Additional CPython C-API slots & stdlib**: `tp_as_number`/`tp_as_mapping`/`PyCapsule`, broader stdlib (`urllib`, `http`, `sqlite3`, `ctypes`, `typing` runtime checks, `multiprocessing`), and Windows `libkova.dll` Tier-2 JIT are planned for M3.
+- **Arbitrary-precision `int` (> 64-bit)**: currently 48-bit unboxed SmallInt + 64-bit boxed `Int64` (arbitrary-precision BigInt planned for M4).
+- **Cyclic garbage collection**: biased refcounting + QSBR reclaims acyclic graphs deterministically (`live=0`); a stop-the-world cycle collector on top of QSBR for reference cycles is planned for M4.
+- **Async OS I/O**: `asyncio` provides a complete stackless cooperative event loop (`run`, `gather`, `sleep`, `create_task`, `Queue`, `Lock`, `Event`, `Semaphore`, `wait_for`, `async for`, `async with`), while non-blocking OS socket/selector I/O (`asyncio.start_server`, `open_connection`) is planned for M4.
+- **Additional stdlib & Windows JIT**: broader stdlib (`urllib`, `http`, `sqlite3`, `ctypes`, `multiprocessing`), `tp_as_number`/`tp_as_mapping` C-API slots, and Windows `libkova.dll` Tier-2 JIT are planned for M4.
