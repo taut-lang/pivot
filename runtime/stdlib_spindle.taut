@@ -1,0 +1,365 @@
+// runtime/stdlib_spindle.taut — `import spindle` Builtin Module:
+//   - `@spindle.struct`  : Contiguous unboxed 8-byte-slot value record (`abi_struct_field_offset` verified!)
+//   - `@spindle.kernel`  : Marks Python function for eager unboxed Kova Tier-2 `-O3` native compilation
+//   - `spindle.StructArray(StructType, n)` : Contiguous unboxed AoS buffer (also PEP 3118 buffer-compatible)
+//   - `spindle.f64_buffer(n)` / `spindle.i64_buffer(n)` : Contiguous typed buffers
+//   - `spindle.jit_stats()` / `spindle.abi_tag()`
+
+import std.text
+import spindle.abi
+
+pub const S_SP_STRUCT     Int = 600
+pub const S_SP_KERNEL     Int = 601
+pub const S_SP_STRUCT_ARR Int = 602
+pub const S_SP_F64_BUF    Int = 603
+pub const S_SP_I64_BUF    Int = 604
+pub const S_SP_JIT_STATS  Int = 605
+pub const S_SP_ABI_TAG    Int = 606
+
+// Field kind tags inside `KIND_STRUCT_TYPE.field_kinds_ptr`:
+pub const SFIELD_INT   Int = 1
+pub const SFIELD_FLOAT Int = 2
+pub const SFIELD_BOOL  Int = 3
+
+pub fn register_spindle_module(mods Int) {
+    let m = py_module_new("spindle")
+    let d = py_module_dict(m)
+    reg_s(d, "struct", S_SP_STRUCT)
+    reg_s(d, "kernel", S_SP_KERNEL)
+    reg_s(d, "StructArray", S_SP_STRUCT_ARR)
+    reg_s(d, "f64_buffer", S_SP_F64_BUF)
+    reg_s(d, "i64_buffer", S_SP_I64_BUF)
+    reg_s(d, "jit_stats", S_SP_JIT_STATS)
+    reg_s(d, "abi_tag", S_SP_ABI_TAG)
+    py_dict_set_str(mods, "spindle", m)
+    py_decref(m)
+}
+
+fn infer_sfield_kind(ann_val Int) Int {
+    if val_is_ptr(ann_val) {
+        let p = val_as_ptr(ann_val)
+        let k = obj_kind(p)
+        if k == KIND_BUILTIN {
+            let bid = read_i64(p, 40)
+            if bid == B_FLOAT { return SFIELD_FLOAT }
+            if bid == B_BOOL { return SFIELD_BOOL }
+            return SFIELD_INT
+        }
+        if k == KIND_STR {
+            let s = py_str_to_text(ann_val)
+            if s == "float" || s == "f64" { return SFIELD_FLOAT }
+            if s == "bool" { return SFIELD_BOOL }
+            return SFIELD_INT
+        }
+    }
+    SFIELD_INT
+}
+
+// `@spindle.struct` decorator: converts annotated Python `class` -> unboxed `KIND_STRUCT_TYPE`!
+// Layout (72B): +40 name_str, +48 field_names_tup, +56 field_kinds_ptr (Int*), +64 nfields
+pub fn py_struct_type_from_class(cls_val Int) Result[Int, Text] {
+    if !val_is_ptr(cls_val) || obj_kind(val_as_ptr(cls_val)) != KIND_CLASS {
+        return Err("TypeError: @spindle.struct must decorate a class")
+    }
+    let cp = val_as_ptr(cls_val)
+    let cname = py_str_to_text(read_i64(cp, 40))
+    let cdict = read_i64(cp, 56)
+
+    var fnames List[Text] = []
+    var fkinds List[Int] = []
+    match py_dict_get_str(cdict, "__annotations__") {
+        Some(ann) => {
+            if val_is_ptr(ann) && obj_kind(val_as_ptr(ann)) == KIND_DICT {
+                let dp = val_as_ptr(ann)
+                let used = read_i64(dp, 56)
+                let ents = read_i64(dp, 48)
+                var i = 0
+                while i < used {
+                    let ek = read_i64(ents, i * 24 + 8)
+                    if ek != VAL_UNBOUND {
+                        fnames.push(py_str_to_text(ek))
+                        fkinds.push(infer_sfield_kind(read_i64(ents, i * 24 + 16)))
+                    }
+                    i += 1
+                }
+            }
+            py_decref(ann)
+        }
+        None => {}
+    }
+
+    let nf = len(fnames)
+    if nf <= 0 || nf > 4096 {
+        return Err(f"TypeError: @spindle.struct '{cname}' requires 1..4096 annotated fields")
+    }
+    let ftup = py_tuple_new(nf)
+    let fkbuf = mem_alloc(nf * 8)
+    var i = 0
+    while i < nf {
+        let sv = py_str_new(fnames[i])
+        py_tuple_set_init(ftup, i, sv)
+        py_decref(sv)
+        write_i64(fkbuf, i * 8, fkinds[i])
+        i += 1
+    }
+
+    let obj = obj_alloc(KIND_STRUCT_TYPE, 72)
+    write_i64(obj, 40, py_str_new(cname))
+    write_i64(obj, 48, ftup)
+    write_i64(obj, 56, fkbuf)
+    write_i64(obj, 64, nf)
+    Ok(val_ptr(obj))
+}
+
+pub fn py_struct_type_find_field(st_val Int, attr Text) (Int, Int) {
+    let sp = val_as_ptr(st_val)
+    let nf = read_i64(sp, 64)
+    let ftup = read_i64(sp, 48)
+    let fkbuf = read_i64(sp, 56)
+    var i = 0
+    while i < nf {
+        let fn_v = py_tuple_get_borrowed(ftup, i)
+        if py_str_to_text(fn_v) == attr {
+            return (i, read_i64(fkbuf, i * 8))
+        }
+        i += 1
+    }
+    (-1, 0)
+}
+
+pub fn py_struct_inst_new(st_val Int, pos List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    let sp = val_as_ptr(st_val)
+    let nf = read_i64(sp, 64)
+    let fkbuf = read_i64(sp, 56)
+    if nf <= 0 || nf > 4096 { return Err("RuntimeError: invalid struct type") }
+    let db = mem_alloc(nf * 8)
+    let obj = obj_alloc(KIND_STRUCT_INST, 56)
+    py_incref(st_val)
+    write_i64(obj, 40, st_val)
+    write_i64(obj, 48, db)
+    let inst = val_ptr(obj)
+
+    // Initialize positional fields using verified `abi.abi_struct_field_offset`
+    var i = 0
+    while i < len(pos) && i < nf {
+        let off = abi.abi_struct_field_offset(i, nf)
+        let fk = read_i64(fkbuf, i * 8)
+        if fk == SFIELD_FLOAT {
+            write_f64(db, off, py_as_float(pos[i]))
+        } else if fk == SFIELD_BOOL {
+            write_i64(db, off, if py_val_truthy(pos[i]) { 1 } else { 0 })
+        } else {
+            write_i64(db, off, py_as_int(pos[i]))
+        }
+        i += 1
+    }
+    var ki = 0
+    while ki < len(kw_names) {
+        let (idx, fk) = py_struct_type_find_field(st_val, kw_names[ki])
+        if idx < 0 || idx >= nf {
+            py_decref(inst)
+            return Err(f"TypeError: unknown @spindle.struct field '{kw_names[ki]}'")
+        }
+        let off = abi.abi_struct_field_offset(idx, nf)
+        if fk == SFIELD_FLOAT {
+            write_f64(db, off, py_as_float(kw_vals[ki]))
+        } else if fk == SFIELD_BOOL {
+            write_i64(db, off, if py_val_truthy(kw_vals[ki]) { 1 } else { 0 })
+        } else {
+            write_i64(db, off, py_as_int(kw_vals[ki]))
+        }
+        ki += 1
+    }
+    Ok(inst)
+}
+
+pub fn py_struct_inst_getattr(inst Int, attr Text) Option[Int] {
+    let ip = val_as_ptr(inst)
+    let st_val = read_i64(ip, 40)
+    let db = read_i64(ip, 48)
+    let nf = read_i64(val_as_ptr(st_val), 64)
+    if nf <= 0 || nf > 4096 { return None }
+    let (idx, fk) = py_struct_type_find_field(st_val, attr)
+    if idx < 0 || idx >= nf { return None }
+    let off = abi.abi_struct_field_offset(idx, nf)
+    if fk == SFIELD_FLOAT { return Some(val_float(read_f64(db, off))) }
+    if fk == SFIELD_BOOL { return Some(val_bool(read_i64(db, off) != 0)) }
+    Some(py_int_val(read_i64(db, off)))
+}
+
+pub fn py_struct_inst_setattr(inst Int, attr Text, val Int) Result[Int, Text] {
+    let ip = val_as_ptr(inst)
+    let st_val = read_i64(ip, 40)
+    let db = read_i64(ip, 48)
+    let nf = read_i64(val_as_ptr(st_val), 64)
+    if nf <= 0 || nf > 4096 { return Err("RuntimeError: invalid struct") }
+    let (idx, fk) = py_struct_type_find_field(st_val, attr)
+    if idx < 0 || idx >= nf {
+        return Err(f"AttributeError: @spindle.struct has no field '{attr}'")
+    }
+    let off = abi.abi_struct_field_offset(idx, nf)
+    if fk == SFIELD_FLOAT { write_f64(db, off, py_as_float(val)) }
+    else if fk == SFIELD_BOOL { write_i64(db, off, if py_val_truthy(val) { 1 } else { 0 }) }
+    else { write_i64(db, off, py_as_int(val)) }
+    Ok(VAL_NONE)
+}
+
+pub fn py_struct_inst_repr(inst Int) Text {
+    let ip = val_as_ptr(inst)
+    let st_val = read_i64(ip, 40)
+    let sp = val_as_ptr(st_val)
+    let cname = py_str_to_text(read_i64(sp, 40))
+    let ftup = read_i64(sp, 48)
+    let fkbuf = read_i64(sp, 56)
+    let nf = read_i64(sp, 64)
+    let db = read_i64(ip, 48)
+    var tb = text.TextBuilder.new()
+    tb.push(cname)
+    tb.push("(")
+    var i = 0
+    while i < nf && nf <= 4096 {
+        if i > 0 { tb.push(", ") }
+        tb.push(py_str_to_text(py_tuple_get_borrowed(ftup, i)))
+        tb.push("=")
+        let off = abi.abi_struct_field_offset(i, nf)
+        let fk = read_i64(fkbuf, i * 8)
+        if fk == SFIELD_FLOAT { tb.push(py_float_to_str(read_f64(db, off))) }
+        else if fk == SFIELD_BOOL { tb.push(if read_i64(db, off) != 0 { "True" } else { "False" }) }
+        else { tb.push(f"{read_i64(db, off)}") }
+        i += 1
+    }
+    tb.push(")")
+    tb.finish()
+}
+
+pub fn py_struct_inst_eq(a Int, b Int) Bool {
+    let pa = val_as_ptr(a)
+    let pb = val_as_ptr(b)
+    let sta = read_i64(pa, 40)
+    let stb = read_i64(pb, 40)
+    if sta != stb { return false }
+    let nf = read_i64(val_as_ptr(sta), 64)
+    let da = read_i64(pa, 48)
+    let db = read_i64(pb, 48)
+    var i = 0
+    while i < nf && nf <= 4096 {
+        let off = abi.abi_struct_field_offset(i, nf)
+        if read_i64(da, off) != read_i64(db, off) { return false }
+        i += 1
+    }
+    true
+}
+
+// Contiguous unboxed `StructArray(StructType, n)` (64B: +40 ob_size, +48 data_buf, +56 struct_type_val)
+pub fn py_struct_array_new(st_val Int, n Int) Result[Int, Text] {
+    if !val_is_ptr(st_val) || obj_kind(val_as_ptr(st_val)) != KIND_STRUCT_TYPE {
+        return Err("TypeError: StructArray expects a @spindle.struct type")
+    }
+    if n < 0 { return Err("ValueError: StructArray length must be >= 0") }
+    let nf = read_i64(val_as_ptr(st_val), 64)
+    let total_bytes = (if n > 0 { n } else { 1 }) * nf * 8
+    let db = mem_alloc(total_bytes)
+    let obj = obj_alloc(KIND_STRUCT_ARRAY, 64)
+    py_incref(st_val)
+    write_i64(obj, OFF_OB_SIZE, n)
+    write_i64(obj, 48, db)
+    write_i64(obj, 56, st_val)
+    Ok(val_ptr(obj))
+}
+
+pub fn py_struct_array_get(arr Int, idx Int) Result[Int, Text] {
+    let p = val_as_ptr(arr)
+    let n = read_i64(p, OFF_OB_SIZE)
+    let ii = if idx < 0 { n + idx } else { idx }
+    if ii < 0 || ii >= n { return Err("IndexError: StructArray index out of range") }
+    let st_val = read_i64(p, 56)
+    let nf = read_i64(val_as_ptr(st_val), 64)
+    let stride = nf * 8
+    let src = read_i64(p, 48) + ii * stride
+    let db = mem_alloc(stride)
+    mem_copy(db, src, stride)
+    let obj = obj_alloc(KIND_STRUCT_INST, 56)
+    py_incref(st_val)
+    write_i64(obj, 40, st_val)
+    write_i64(obj, 48, db)
+    Ok(val_ptr(obj))
+}
+
+pub fn py_struct_array_set(arr Int, idx Int, val Int) Result[Int, Text] {
+    let p = val_as_ptr(arr)
+    let n = read_i64(p, OFF_OB_SIZE)
+    let ii = if idx < 0 { n + idx } else { idx }
+    if ii < 0 || ii >= n { return Err("IndexError: StructArray index out of range") }
+    let st_val = read_i64(p, 56)
+    if !val_is_ptr(val) || obj_kind(val_as_ptr(val)) != KIND_STRUCT_INST
+        || read_i64(val_as_ptr(val), 40) != st_val {
+        return Err("TypeError: StructArray element type mismatch")
+    }
+    let nf = read_i64(val_as_ptr(st_val), 64)
+    let stride = nf * 8
+    mem_copy(read_i64(p, 48) + ii * stride, read_i64(val_as_ptr(val), 48), stride)
+    Ok(VAL_NONE)
+}
+
+pub fn call_spindle_stdlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    discard kw_names
+    discard kw_vals
+    if sid == S_SP_STRUCT {
+        if len(args) == 0 {
+            return Ok(py_builtin_new(S_SP_STRUCT, "struct", 0))
+        }
+        return py_struct_type_from_class(args[0])
+    }
+    if sid == S_SP_KERNEL {
+        if len(args) == 0 {
+            return Ok(py_builtin_new(S_SP_KERNEL, "kernel", 0))
+        }
+        let fn_v = args[0]
+        if val_is_ptr(fn_v) && obj_kind(val_as_ptr(fn_v)) == KIND_FUNC {
+            let co = read_i64(val_as_ptr(fn_v), 40)
+            let cur_fl = read_i64(co, 72)
+            write_i64(co, 72, cur_fl | 64) // CODE_FLAG_KERNEL = 64
+        }
+        py_incref(fn_v)
+        return Ok(fn_v)
+    }
+    if sid == S_SP_STRUCT_ARR {
+        if len(args) < 2 { return Err("TypeError: StructArray(StructType, n) expects 2 arguments") }
+        return py_struct_array_new(args[0], py_as_int(args[1]))
+    }
+    if sid == S_SP_F64_BUF {
+        let n = if len(args) >= 1 { py_as_int(args[0]) } else { 0 }
+        let cap = if n > 8 { n } else { 8 }
+        let arr = py_array_new(100, cap)
+        var i = 0
+        while i < n {
+            py_array_append(arr, val_float(0.0))
+            i += 1
+        }
+        return Ok(arr)
+    }
+    if sid == S_SP_I64_BUF {
+        let n = if len(args) >= 1 { py_as_int(args[0]) } else { 0 }
+        let cap = if n > 8 { n } else { 8 }
+        let arr = py_array_new(113, cap)
+        var i = 0
+        while i < n {
+            py_array_append(arr, py_int_val(0))
+            i += 1
+        }
+        return Ok(arr)
+    }
+    if sid == S_SP_JIT_STATS {
+        let ctrl = rt_ctrl()
+        let d = py_dict_new()
+        py_dict_set_str(d, "compiled", py_int_val(atomic_load64(ctrl, CTRL_JIT_COMPILED)))
+        py_dict_set_str(d, "calls", py_int_val(atomic_load64(ctrl, CTRL_JIT_CALLS)))
+        py_dict_set_str(d, "deopts", py_int_val(atomic_load64(ctrl, CTRL_JIT_DEOPTS)))
+        py_dict_set_str(d, "available", val_bool(read_i64(ctrl, CTRL_KOVA_FN) != 0))
+        return Ok(d)
+    }
+    if sid == S_SP_ABI_TAG {
+        return Ok(py_str_new(spindle_abi_tag()))
+    }
+    Err(f"RuntimeError: unknown spindle fn {sid}")
+}

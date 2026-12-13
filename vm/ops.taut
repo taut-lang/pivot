@@ -1,12 +1,22 @@
 // vm/ops.taut — Binary, Unary, Comparison, Subscript, Slice & Import Operations for Spindle VM
 
+import std.os.env
 import std.os.fs
+import std.os.process
 import std.text
 import spindle.compiler
 import spindle.front
 import spindle.runtime
 
-pub fn vm_binop(op Int, a Int, b Int) Result[Int, Text] {
+pub fn vm_binop(op Int, a_in Int, b_in Int) Result[Int, Text] {
+    let a = match runtime.py_int_enum_value(a_in) {
+        Some(iv) => runtime.py_int_val(iv)
+        None => a_in
+    }
+    let b = match runtime.py_int_enum_value(b_in) {
+        Some(iv) => runtime.py_int_val(iv)
+        None => b_in
+    }
     // Fast unboxed integer path
     if runtime.py_is_int(a) && runtime.py_is_int(b) {
         let ia = runtime.py_as_int(a)
@@ -523,6 +533,9 @@ pub fn vm_load_subscr(obj Int, idx Int) Result[Int, Text] {
             }
             return Ok(runtime.py_str_new(tb.finish()))
         }
+        if k == runtime.KIND_MEMVIEW && step == 1 {
+            return Ok(runtime.py_memview_subslice(obj, lo, hi))
+        }
         if k == runtime.KIND_BYTES || k == runtime.KIND_BYTEARRAY || k == runtime.KIND_MEMVIEW {
             let dp = runtime.read_i64(p, 48)
             let ba = runtime.py_bytearray_new(0)
@@ -566,6 +579,22 @@ pub fn vm_load_subscr(obj Int, idx Int) Result[Int, Text] {
         let ii = if raw_i < 0 { n + raw_i } else { raw_i }
         if ii < 0 || ii >= n { return Err("IndexError: array index out of range") }
         return Ok(runtime.py_array_get(obj, ii))
+    }
+    if k == runtime.KIND_STRUCT_ARRAY {
+        return runtime.py_struct_array_get(obj, runtime.py_as_int(idx))
+    }
+    if k == runtime.KIND_CLASS {
+        match runtime.py_dict_get_str(runtime.read_i64(p, 56), "_member_map_") {
+            Some(mm) => {
+                let r = runtime.py_dict_get_opt(mm, idx)
+                runtime.py_decref(mm)
+                match r {
+                    Some(v) => { return Ok(v) }
+                    None => { return Err(f"KeyError: {runtime.py_val_to_repr(idx)}") }
+                }
+            }
+            None => {}
+        }
     }
     if k == runtime.KIND_RANGE {
         let n = runtime.py_range_len(obj)
@@ -651,6 +680,9 @@ pub fn vm_store_subscr(val Int, obj Int, idx Int) Result[Int, Text] {
         }
         return Ok(runtime.VAL_NONE)
     }
+    if k == runtime.KIND_STRUCT_ARRAY {
+        return runtime.py_struct_array_set(obj, runtime.py_as_int(idx), val)
+    }
     if k == runtime.KIND_INSTANCE {
         match runtime.py_getattr_opt(obj, "__setitem__") {
             Some(m) => {
@@ -698,7 +730,26 @@ fn load_module_in_dirs(
             }
             ei += 1
         }
-        // 2. Check package directory (`<dir>/<leaf_name>/__init__.py`)
+        // 2. Check zero-glue Pure-Taut extension module (`<dir>/<leaf_name>.taut`)!
+        //    Content-addressed cache under `<dir>/__spindlecache__/<leaf>.<hash16><spindle_ext_suffix>`
+        //    Cold compile via `taut build --lib shared --backend kova --opt O3`, warm hit via `dlopen`/`LoadLibraryA`!
+        let taut_cand = f"{dir}/{leaf_name}.taut"
+        if fs.is_file(taut_cand) && cext_hook != 0 {
+            let so_path = compile_or_cache_taut_module(dir, leaf_name, taut_cand)?
+            let mod_sv = runtime.py_str_new(leaf_name)
+            let path_sv = runtime.py_str_new(so_path)
+            let loaded = unsafe { c_call_ptr(cext_hook, mod_sv, path_sv) }
+            runtime.py_decref(mod_sv)
+            runtime.py_decref(path_sv)
+            if loaded != 0 && loaded != runtime.VAL_UNBOUND {
+                runtime.py_dict_set_str(mods, full_name, loaded)
+                return Ok(Some(loaded))
+            }
+            if runtime.exc_occurred() {
+                return Err(runtime.py_exc_format(runtime.exc_get()))
+            }
+        }
+        // 3. Check package directory (`<dir>/<leaf_name>/__init__.py`)
         let pkg_dir = f"{dir}/{leaf_name}"
         let pkg_init = f"{pkg_dir}/__init__.py"
         if fs.is_file(pkg_init) {
@@ -846,4 +897,190 @@ pub fn vm_import_module(mod_name Text, want_leaf Bool) Result[Int, Text] {
     }
     if parent_mod != top_mod { runtime.py_decref(parent_mod) }
     Ok(top_mod)
+}
+
+// =========================================================================
+// Zero-Glue `.taut` Module Importer (Content-Addressed `__spindlecache__`)
+// =========================================================================
+pure fn fnv1a_hex16(s Text) Text {
+    var h UInt64 = 14695981039346656037u64
+    var i = 0
+    while i < s.len() {
+        h = (h ^ (s.byte_at(i) as UInt64)).wrapping_mul(1099511628211u64)
+        i += 1
+    }
+    let hx = "0123456789abcdef"
+    var tb = text.TextBuilder.new()
+    var sh = 60
+    while sh >= 0 {
+        let nib = ((h >> (sh as UInt64)) & 15u64) as Int
+        tb.push_byte(hx.byte_at(nib))
+        sh -= 4
+    }
+    tb.finish()
+}
+
+fn find_taut_compiler_bin() Text {
+    match env.Env.get("SPINDLE_TAUT_BIN") {
+        Some(p) => { if !p.is_empty() && fs.is_file(p) { return p } }
+        None => {}
+    }
+    let home = env.Env.get("HOME").unwrap_or("")
+    if !home.is_empty() {
+        let loc = f"{home}/.local/bin/taut"
+        if fs.is_file(loc) { return loc }
+        let loc_exe = f"{home}/.local/bin/taut.exe"
+        if fs.is_file(loc_exe) { return loc_exe }
+    }
+    "taut"
+}
+
+fn compile_or_cache_taut_module(dir Text, leaf_name Text, taut_path Text) Result[Text, Text] {
+    let src = match fs.read(taut_path) {
+        Ok(s) => s
+        Err(e) => { return Err(f"ImportError: cannot read '{taut_path}': {e.message()}") }
+    }
+    let h16 = fnv1a_hex16(f"{src}\nABI={runtime.spindle_abi_tag()}")
+    let cache_dir = f"{dir}/__spindlecache__"
+    let so_path = f"{cache_dir}/{leaf_name}.{h16}{runtime.spindle_ext_suffix()}"
+    if fs.is_file(so_path) {
+        return Ok(so_path)
+    }
+    discard fs.mkdir_all(cache_dir)
+    let taut_bin = find_taut_compiler_bin()
+    let r = process.Process.spawn_capture(
+        taut_bin,
+        ["build", taut_path, "--lib", "shared", "--backend", "kova", "--opt", "O3", "-o", so_path],
+    )
+    if r.exit_code != 0 || !fs.is_file(so_path) {
+        let r2 = process.Process.spawn_capture(
+            taut_bin,
+            ["build", taut_path, "--lib", "shared", "--backend", "llvm", "--opt", "O3", "-o", so_path],
+        )
+        if r2.exit_code != 0 || !fs.is_file(so_path) {
+            return Err(f"ImportError: failed to compile '{taut_path}': {r.stderr} {r.stdout} {r2.stderr}")
+        }
+    }
+    Ok(so_path)
+}
+
+// =========================================================================
+// PEP 634 Structural Pattern Matching Runtime Helpers
+// =========================================================================
+pub fn vm_match_slice_star(subj Int, before_n Int, after_n Int) Int {
+    let out = runtime.py_list_new(4)
+    if !runtime.val_is_ptr(subj) { return out }
+    let p = runtime.val_as_ptr(subj)
+    let k = runtime.obj_kind(p)
+    if k != runtime.KIND_LIST && k != runtime.KIND_TUPLE { return out }
+    let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
+    let items = runtime.read_i64(p, 48)
+    let end = n - after_n
+    var i = before_n
+    while i < end && i < n {
+        if i >= 0 {
+            runtime.py_list_append(out, runtime.read_i64(items, i * 8))
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn vm_match_map_rest(subj Int, excl_keys List[Int]) Int {
+    let out = runtime.py_dict_new()
+    if !runtime.val_is_ptr(subj) { return out }
+    let p = runtime.val_as_ptr(subj)
+    let k = runtime.obj_kind(p)
+    let d = if k == runtime.KIND_DICT { subj }
+    else if k == runtime.KIND_DEFAULTDICT { runtime.read_i64(p, 48) }
+    else if k == runtime.KIND_COUNTER { runtime.read_i64(p, 40) }
+    else { return out }
+    let dp = runtime.val_as_ptr(d)
+    let used = runtime.read_i64(dp, 56)
+    let ents = runtime.read_i64(dp, 48)
+    var i = 0
+    while i < used {
+        let ek = runtime.read_i64(ents, i * 24 + 8)
+        if ek != runtime.VAL_UNBOUND {
+            var skip = false
+            var j = 0
+            while j < len(excl_keys) {
+                if runtime.py_val_eq(ek, excl_keys[j]) {
+                    skip = true
+                    break
+                }
+                j += 1
+            }
+            if !skip {
+                runtime.py_dict_set(out, ek, runtime.read_i64(ents, i * 24 + 16))
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn vm_match_class_attr(subj Int, is_kw Bool, pos_idx Int, kw_name Text) (Int, Bool) {
+    if is_kw {
+        match runtime.py_getattr_opt(subj, kw_name) {
+            Some(v) => { return (v, true) }
+            None => { return (runtime.VAL_NONE, false) }
+        }
+    }
+    // Positional class pattern attribute via `__match_args__` (or self-match for builtin primitives)
+    if !runtime.val_is_ptr(subj) {
+        if pos_idx == 0 { return (subj, true) }
+        return (runtime.VAL_NONE, false)
+    }
+    let p = runtime.val_as_ptr(subj)
+    let k = runtime.obj_kind(p)
+    if k == runtime.KIND_STR || k == runtime.KIND_LIST || k == runtime.KIND_TUPLE || k == runtime.KIND_DICT
+        || k == runtime.KIND_SET || k == runtime.KIND_INT_BIG || k == runtime.KIND_FLOAT_BOX
+        || k == runtime.KIND_BOOL_BOX || k == runtime.KIND_BYTES || k == runtime.KIND_BYTEARRAY {
+        if pos_idx == 0 {
+            runtime.py_incref(subj)
+            return (subj, true)
+        }
+        return (runtime.VAL_NONE, false)
+    }
+    if k == runtime.KIND_STRUCT_INST {
+        let st_val = runtime.read_i64(p, 40)
+        let ftup = runtime.read_i64(runtime.val_as_ptr(st_val), 48)
+        if pos_idx >= 0 && pos_idx < runtime.py_tuple_len(ftup) {
+            let fn_s = runtime.py_str_to_text(runtime.py_tuple_get_borrowed(ftup, pos_idx))
+            match runtime.py_struct_inst_getattr(subj, fn_s) {
+                Some(v) => { return (v, true) }
+                None => {}
+            }
+        }
+        return (runtime.VAL_NONE, false)
+    }
+    if k == runtime.KIND_INSTANCE {
+        let cls = runtime.read_i64(p, 40)
+        match runtime.py_class_lookup(cls, "__match_args__") {
+            Some(ma) => {
+                var res_v = runtime.VAL_NONE
+                var ok = false
+                if runtime.val_is_ptr(ma) {
+                    let mp = runtime.val_as_ptr(ma)
+                    let mk = runtime.obj_kind(mp)
+                    if (mk == runtime.KIND_TUPLE || mk == runtime.KIND_LIST)
+                        && pos_idx >= 0 && pos_idx < runtime.read_i64(mp, runtime.OFF_OB_SIZE) {
+                        let an_v = runtime.read_i64(runtime.read_i64(mp, 48), pos_idx * 8)
+                        match runtime.py_getattr_opt(subj, runtime.py_str_to_text(an_v)) {
+                            Some(v) => {
+                                res_v = v
+                                ok = true
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                runtime.py_decref(ma)
+                return (res_v, ok)
+            }
+            None => {}
+        }
+    }
+    (runtime.VAL_NONE, false)
 }

@@ -65,7 +65,7 @@ pub fn py_len_val(v Int) Result[Int, Text] {
     let k = obj_kind(p)
     if k == KIND_STR || k == KIND_BYTES || k == KIND_BYTEARRAY || k == KIND_LIST
         || k == KIND_TUPLE || k == KIND_DICT || k == KIND_SET || k == KIND_ARRAY || k == KIND_MEMVIEW
-        || k == KIND_DEQUE {
+        || k == KIND_DEQUE || k == KIND_STRUCT_ARRAY {
         return Ok(read_i64(p, OFF_OB_SIZE))
     }
     if k == KIND_COUNTER { return Ok(py_dict_len(read_i64(p, 40))) }
@@ -146,6 +146,7 @@ pub fn init_builtins_dict() Int {
     reg_b(d, "ZeroDivisionError", B_EXC_BASE + EXC_ZERO_DIV)
     reg_b(d, "RuntimeError", B_EXC_BASE + EXC_RUNTIME_ERROR)
     reg_b(d, "StopIteration", B_EXC_BASE + EXC_STOP_ITER)
+    reg_b(d, "StopAsyncIteration", B_EXC_BASE + EXC_STOP_ASYNC_ITER)
     reg_b(d, "AssertionError", B_EXC_BASE + EXC_ASSERT_ERROR)
     reg_b(d, "NameError", B_EXC_BASE + EXC_NAME_ERROR)
     reg_b(d, "ImportError", B_EXC_BASE + EXC_IMPORT_ERROR)
@@ -311,6 +312,10 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
         if len(args) == 0 { return Ok(py_int_val(0)) }
         let a = args[0]
         if py_is_int(a) { return Ok(py_int_val(py_as_int(a))) }
+        match py_int_enum_value(a) {
+            Some(iv) => { return Ok(py_int_val(iv)) }
+            None => {}
+        }
         if py_is_float(a) { return Ok(py_int_val(py_as_float(a) as Int)) }
         if val_is_ptr(a) && obj_kind(val_as_ptr(a)) == KIND_STR {
             let base = if len(args) >= 2 { py_as_int(args[1]) } else { 10 }
@@ -845,7 +850,9 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
         if len(args) != 1 { return Err("TypeError: callable() expects 1 argument") }
         if !val_is_ptr(args[0]) { return Ok(VAL_FALSE) }
         let k = obj_kind(val_as_ptr(args[0]))
-        let ok = k == KIND_FUNC || k == KIND_BUILTIN || k == KIND_BOUND_METHOD || k == KIND_CLASS || k == KIND_CMETHOD
+        let ok = k == KIND_FUNC || k == KIND_BUILTIN || k == KIND_BOUND_METHOD || k == KIND_CLASS
+            || k == KIND_CMETHOD || k == KIND_STRUCT_TYPE || k == KIND_CTX_GEN
+            || k == KIND_PARTIAL || k == KIND_LRUCACHE || k == KIND_CTYPE
         return Ok(val_bool(ok))
     }
     if bid == B_ITER {
@@ -963,6 +970,12 @@ pub fn py_isinstance_check(obj Int, ty Int) Bool {
         }
         return false
     }
+    if tk == KIND_STRUCT_TYPE {
+        if val_is_ptr(obj) && obj_kind(val_as_ptr(obj)) == KIND_STRUCT_INST {
+            return read_i64(val_as_ptr(obj), 40) == ty
+        }
+        return false
+    }
     if tk == KIND_CTYPE {
         if val_is_ptr(obj) && obj_kind(val_as_ptr(obj)) == KIND_CINST {
             return read_i64(val_as_ptr(obj), OFF_OB_TYPE) == read_i64(tp, 40)
@@ -1072,6 +1085,27 @@ pub fn py_getattr_opt(obj Int, name Text) Option[Int] {
                         py_decref(cv)
                         return Some(bm)
                     }
+                    if ck == KIND_INSTANCE {
+                        let dcls = read_i64(val_as_ptr(cv), 40)
+                        match py_class_lookup(dcls, "__get__") {
+                            Some(gfn) => {
+                                py_decref(gfn)
+                                match py_getattr_opt(cv, "__get__") {
+                                    Some(gm) => {
+                                        let r = py_call_reentrant(gm, [VAL_NONE, obj], 0)
+                                        py_decref(gm)
+                                        py_decref(cv)
+                                        match r {
+                                            Ok(rv) => { return Some(rv) }
+                                            Err(_) => { return None }
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                            None => {}
+                        }
+                    }
                 }
                 return Some(cv)
             }
@@ -1131,16 +1165,41 @@ pub fn py_getattr_opt(obj Int, name Text) Option[Int] {
         }
         match py_class_lookup(cls, name) {
             Some(cv) => {
-                if val_is_ptr(cv) && obj_kind(val_as_ptr(cv)) == KIND_PROPERTY {
-                    let fget = read_i64(val_as_ptr(cv), 40)
-                    py_decref(cv)
-                    if fget != VAL_NONE {
-                        match py_call_reentrant(fget, [obj], 0) {
-                            Ok(rv) => { return Some(rv) }
-                            Err(_) => { return None }
+                if val_is_ptr(cv) {
+                    let ck = obj_kind(val_as_ptr(cv))
+                    if ck == KIND_PROPERTY {
+                        let fget = read_i64(val_as_ptr(cv), 40)
+                        py_decref(cv)
+                        if fget != VAL_NONE {
+                            match py_call_reentrant(fget, [obj], 0) {
+                                Ok(rv) => { return Some(rv) }
+                                Err(_) => { return None }
+                            }
+                        }
+                        return None
+                    }
+                    if ck == KIND_INSTANCE {
+                        // Data descriptor (defines BOTH `__get__` and `__set__`) takes precedence over instance `__dict__`
+                        let dcls = read_i64(val_as_ptr(cv), 40)
+                        match py_class_lookup(dcls, "__set__") {
+                            Some(sfn) => {
+                                py_decref(sfn)
+                                match py_getattr_opt(cv, "__get__") {
+                                    Some(gm) => {
+                                        let r = py_call_reentrant(gm, [obj, cls], 0)
+                                        py_decref(gm)
+                                        py_decref(cv)
+                                        match r {
+                                            Ok(rv) => { return Some(rv) }
+                                            Err(_) => { return None }
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                            None => {}
                         }
                     }
-                    return None
                 }
                 py_decref(cv)
             }
@@ -1160,6 +1219,12 @@ pub fn py_getattr_opt(obj Int, name Text) Option[Int] {
                         py_decref(cv)
                         return Some(bm)
                     }
+                    if ck == KIND_BUILTIN && read_i64(val_as_ptr(cv), 56) == 0 {
+                        let bid = read_i64(val_as_ptr(cv), 40)
+                        let bn = py_str_to_text(read_i64(val_as_ptr(cv), 48))
+                        py_decref(cv)
+                        return Some(py_builtin_new(bid, bn, obj))
+                    }
                     if ck == KIND_CLASSMETHOD {
                         let fn_v = read_i64(val_as_ptr(cv), 40)
                         let bm = py_bound_method_new(fn_v, cls)
@@ -1172,11 +1237,42 @@ pub fn py_getattr_opt(obj Int, name Text) Option[Int] {
                         py_decref(cv)
                         return Some(fn_v)
                     }
+                    if ck == KIND_INSTANCE {
+                        // Non-data descriptor (`__get__` only)
+                        match py_getattr_opt(cv, "__get__") {
+                            Some(gm) => {
+                                let r = py_call_reentrant(gm, [obj, cls], 0)
+                                py_decref(gm)
+                                py_decref(cv)
+                                match r {
+                                    Ok(rv) => { return Some(rv) }
+                                    Err(_) => { return None }
+                                }
+                            }
+                            None => {}
+                        }
+                    }
                 }
                 return Some(cv)
             }
             None => { return None }
         }
+    }
+    if k == KIND_STRUCT_INST {
+        return py_struct_inst_getattr(obj, name)
+    }
+    if k == KIND_STRUCT_TYPE {
+        if name == "__name__" {
+            let nv = read_i64(p, 40)
+            py_incref(nv)
+            return Some(nv)
+        }
+        if name == "__fields__" {
+            let fv = read_i64(p, 48)
+            py_incref(fv)
+            return Some(fv)
+        }
+        return None
     }
     if k == KIND_CINST {
         return ctype_lookup_method(read_i64(p, OFF_OB_TYPE), p, name)
@@ -1197,26 +1293,56 @@ pub fn py_setattr_val(obj Int, name Text, val Int) Result[Int, Text] {
     let p = val_as_ptr(obj)
     let k = obj_kind(p)
     if k == KIND_INSTANCE {
+        if py_instance_is_frozen_dc(obj) {
+            return Err(f"FrozenInstanceError: cannot assign to field '{name}'")
+        }
         let cls = read_i64(p, 40)
         match py_class_lookup(cls, name) {
             Some(cv) => {
-                if val_is_ptr(cv) && obj_kind(val_as_ptr(cv)) == KIND_PROPERTY {
-                    let fset = read_i64(val_as_ptr(cv), 48)
-                    py_decref(cv)
-                    if fset == VAL_NONE {
-                        return Err(f"AttributeError: property '{name}' has no setter")
+                if val_is_ptr(cv) {
+                    let ck = obj_kind(val_as_ptr(cv))
+                    if ck == KIND_PROPERTY {
+                        let fset = read_i64(val_as_ptr(cv), 48)
+                        py_decref(cv)
+                        if fset == VAL_NONE {
+                            return Err(f"AttributeError: property '{name}' has no setter")
+                        }
+                        let rv = py_call_reentrant(fset, [obj, val], 0)?
+                        py_decref(rv)
+                        return Ok(VAL_NONE)
                     }
-                    let rv = py_call_reentrant(fset, [obj, val], 0)?
-                    py_decref(rv)
-                    return Ok(VAL_NONE)
+                    if ck == KIND_INSTANCE {
+                        match py_getattr_opt(cv, "__set__") {
+                            Some(sm) => {
+                                let r = py_call_reentrant(sm, [obj, val], 0)
+                                py_decref(sm)
+                                py_decref(cv)
+                                match r {
+                                    Ok(rv) => {
+                                        py_decref(rv)
+                                        return Ok(VAL_NONE)
+                                    }
+                                    Err(e) => { return Err(e) }
+                                }
+                            }
+                            None => {}
+                        }
+                    }
                 }
                 py_decref(cv)
             }
             None => {}
         }
+        if !py_class_slot_allowed(cls, name) {
+            let cname = py_str_to_text(read_i64(val_as_ptr(cls), 40))
+            return Err(f"AttributeError: '{cname}' object has no attribute '{name}'")
+        }
         py_dict_set_str(read_i64(p, 48), name, val)
         write_i64(p, 56, read_i64(p, 56) + 1)
         return Ok(VAL_NONE)
+    }
+    if k == KIND_STRUCT_INST {
+        return py_struct_inst_setattr(obj, name, val)
     }
     if k == KIND_MODULE {
         py_dict_set_str(read_i64(p, 48), name, val)

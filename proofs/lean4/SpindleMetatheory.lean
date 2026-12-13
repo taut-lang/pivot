@@ -724,7 +724,89 @@ theorem py314t_accepted : isSupportedPyAbi 3 14 1 = true := by
   decide
 
 -- =========================================================================
--- 10. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
+-- 10. Tier-2 Speculative JIT Deopt Guard Soundness (`abi_t2_deopt_guard_sound`)
+-- =========================================================================
+
+def t2DeoptGuard (elemTag expectedTag : Nat) (idx : Int) (bufLen : Nat) : Bool :=
+  decide (0 ≤ idx) && decide (idx < (bufLen : Int)) && decide (elemTag = expectedTag)
+
+theorem t2DeoptGuard_sound (elemTag expectedTag : Nat) (idx : Int) (bufLen : Nat)
+    (hok : t2DeoptGuard elemTag expectedTag idx bufLen = true) :
+    elemTag = expectedTag ∧ 0 ≤ idx ∧ idx < (bufLen : Int) := by
+  unfold t2DeoptGuard at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  exact ⟨hok.2, hok.1.1, hok.1.2⟩
+
+theorem t2DeoptGuard_rejects_tag_mismatch (elemTag expectedTag : Nat) (idx : Int) (bufLen : Nat)
+    (hne : elemTag ≠ expectedTag) :
+    t2DeoptGuard elemTag expectedTag idx bufLen = false := by
+  unfold t2DeoptGuard
+  have hf : decide (elemTag = expectedTag) = false := decide_eq_false hne
+  simp [hf]
+
+theorem t2DeoptGuard_rejects_oob (elemTag expectedTag : Nat) (idx : Int) (bufLen : Nat)
+    (hoob : idx < 0 ∨ idx ≥ (bufLen : Int)) :
+    t2DeoptGuard elemTag expectedTag idx bufLen = false := by
+  unfold t2DeoptGuard
+  rcases hoob with hneg | hhi
+  · have hf : decide (0 ≤ idx) = false := decide_eq_false (by omega)
+    simp [hf]
+  · have hf : decide (idx < (bufLen : Int)) = false := decide_eq_false (by omega)
+    simp [hf]
+
+-- =========================================================================
+-- 11. Unboxed `@spindle.struct` Field Offset Alignment & Disjointness
+-- =========================================================================
+
+def structFieldOffset (fieldIdx : Nat) : Nat :=
+  fieldIdx * 8
+
+theorem structFieldOffset_aligned (fieldIdx : Nat) :
+    structFieldOffset fieldIdx % 8 = 0 := by
+  unfold structFieldOffset
+  omega
+
+theorem structFieldOffset_in_bounds (fieldIdx numFields : Nat) (hlt : fieldIdx < numFields) :
+    structFieldOffset fieldIdx + 8 ≤ numFields * 8 := by
+  unfold structFieldOffset
+  omega
+
+theorem structFieldOffset_disjoint (i j : Nat) (hlt : i < j) :
+    structFieldOffset i + 8 ≤ structFieldOffset j := by
+  unfold structFieldOffset
+  omega
+
+-- =========================================================================
+-- 12. PEP 3118 Zero-Copy Typed Buffer Element Bounds Safety
+-- =========================================================================
+
+def bufElemInBounds (idx : Int) (elemSize byteLen : Nat) : Bool :=
+  decide (0 ≤ idx) && decide (idx * (elemSize : Int) + (elemSize : Int) ≤ (byteLen : Int))
+
+theorem bufElemInBounds_sound (idx : Int) (elemSize byteLen : Nat)
+    (hsz : elemSize > 0)
+    (hok : bufElemInBounds idx elemSize byteLen = true) :
+    0 ≤ idx ∧ idx * (elemSize : Int) + (elemSize : Int) ≤ (byteLen : Int) := by
+  unfold bufElemInBounds at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  exact ⟨hok.1, hok.2⟩
+
+theorem bufElemInBounds_rejects_neg (idx : Int) (elemSize byteLen : Nat) (hneg : idx < 0) :
+    bufElemInBounds idx elemSize byteLen = false := by
+  unfold bufElemInBounds
+  have hf : decide (0 ≤ idx) = false := decide_eq_false (by omega)
+  simp [hf]
+
+theorem bufElemInBounds_monotone_len (idx : Int) (elemSize len1 len2 : Nat)
+    (hle : len1 ≤ len2)
+    (hok : bufElemInBounds idx elemSize len1 = true) :
+    bufElemInBounds idx elemSize len2 = true := by
+  unfold bufElemInBounds at hok ⊢
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok ⊢
+  exact ⟨hok.1, by omega⟩
+
+-- =========================================================================
+-- 13. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
 
 #print axioms tag_class_bounded
@@ -791,5 +873,14 @@ theorem py314t_accepted : isSupportedPyAbi 3 14 1 = true := by
 #print axioms legacy_py312_rejected
 #print axioms gil_enabled_rejected
 #print axioms py314t_accepted
+#print axioms t2DeoptGuard_sound
+#print axioms t2DeoptGuard_rejects_tag_mismatch
+#print axioms t2DeoptGuard_rejects_oob
+#print axioms structFieldOffset_aligned
+#print axioms structFieldOffset_in_bounds
+#print axioms structFieldOffset_disjoint
+#print axioms bufElemInBounds_sound
+#print axioms bufElemInBounds_rejects_neg
+#print axioms bufElemInBounds_monotone_len
 
 end SpindleMetatheory

@@ -49,12 +49,68 @@ pub fn vm_call_from_rt(callee Int, args_tup Int, kwargs_dict Int) Int {
     }
 }
 
+// Re-entrant coroutine/generator stepping hook registered in `CTRL_CORO_STEP_HOOK`
+//   mode == 0 : step/resume `KIND_COROUTINE` with `send_val`
+//   mode == 1 : advance `KIND_GENERATOR` via `vm_gen_next` (returns VAL_UNBOUND on StopIteration)
+//   mode == 2 : throw active thread exception into suspended `KIND_COROUTINE`
+pub fn vm_coro_step_from_rt(obj_val Int, send_val Int, mode Int) Int {
+    if !runtime.val_is_ptr(obj_val) { return runtime.VAL_UNBOUND }
+    if mode == 1 {
+        match vm_gen_next(obj_val) {
+            Ok(Some(v)) => v
+            Ok(None) => runtime.VAL_UNBOUND
+            Err(msg) => {
+                if !runtime.exc_occurred() {
+                    discard runtime.py_exc_raise(classify_err_type(msg), msg)
+                }
+                runtime.VAL_UNBOUND
+            }
+        }
+    } else {
+        let cp = runtime.val_as_ptr(obj_val)
+        let st = runtime.read_i64(cp, 88)
+        if st == 2 {
+            let rv = runtime.read_i64(cp, 96)
+            runtime.py_incref(rv)
+            return rv
+        }
+        let fn_val = runtime.read_i64(cp, 40)
+        let fp = runtime.val_as_ptr(fn_val)
+        let co = runtime.read_i64(fp, 40)
+        let gdict = runtime.read_i64(fp, 48)
+        let closure = runtime.read_i64(fp, 64)
+        let lbuf = runtime.read_i64(cp, 56)
+        let nlocals = runtime.read_i64(cp, 64)
+        if st == 1 && mode == 0 {
+            let stk = runtime.read_i64(cp, 72)
+            let sp = runtime.read_i64(cp, 80)
+            runtime.py_incref(send_val)
+            runtime.write_i64(stk, sp * 8, send_val)
+            runtime.write_i64(cp, 80, sp + 1)
+        }
+        runtime.write_i64(cp, 88, 1)
+        match vm_exec_code(co, gdict, lbuf, nlocals, closure, cp, runtime.read_i64(fp, 96)) {
+            Ok(rv) => rv
+            Err(msg) => {
+                if !runtime.exc_occurred() {
+                    discard runtime.py_exc_raise(classify_err_type(msg), msg)
+                }
+                runtime.VAL_NONE
+            }
+        }
+    }
+}
+
 pub fn vm_init() {
     discard runtime.init_stdlib_modules()
     let ctrl = runtime.rt_ctrl()
     if runtime.read_i64(ctrl, runtime.CTRL_VM_CALL_HOOK) == 0 {
         let fp = c_fn_ptr(vm_call_from_rt)
         runtime.write_i64(ctrl, runtime.CTRL_VM_CALL_HOOK, fp as Int)
+    }
+    if runtime.read_i64(ctrl, runtime.CTRL_CORO_STEP_HOOK) == 0 {
+        let cfp = c_fn_ptr(vm_coro_step_from_rt)
+        runtime.write_i64(ctrl, runtime.CTRL_CORO_STEP_HOOK, cfp as Int)
     }
 }
 
@@ -85,7 +141,9 @@ pub fn vm_call_pos_raw(callee Int, args_ptr Int, nargs Int, ctrl Int, bdict Int)
             let argcount = runtime.read_i64(co, compiler.CODE_OFF_ARGCOUNT)
             let jit_on = runtime.read_i64(ctrl, runtime.CTRL_JIT_ENABLED) != 0
             if !jit_on
-                && (flags & (compiler.CODE_FLAG_GENERATOR | compiler.CODE_FLAG_VARARG | compiler.CODE_FLAG_KWARG)) == 0
+                && (flags
+                & (compiler.CODE_FLAG_GENERATOR | compiler.CODE_FLAG_COROUTINE | compiler.CODE_FLAG_VARARG
+                    | compiler.CODE_FLAG_KWARG)) == 0
                 && nargs == argcount {
                 let gdict = runtime.read_i64(p, 48)
                 let closure = runtime.read_i64(p, 64)
@@ -137,10 +195,10 @@ pub fn vm_call_value(callee Int, pos List[Int], kw_names List[Text], kw_vals Lis
     if k == runtime.KIND_BUILTIN {
         let bid = runtime.read_i64(p, 40)
         let self_v = runtime.read_i64(p, 56)
-        if bid >= 300 && bid < 500 {
+        if (bid >= 300 && bid < 500) || (bid >= 600 && bid < 700) {
             return runtime.call_stdlib_fn(bid, pos, kw_names, kw_vals)
         }
-        if (bid >= 100 && bid < 300) || bid >= 500 {
+        if (bid >= 100 && bid < 300) || (bid >= 500 && bid < 600) || bid >= 700 {
             return runtime.call_builtin_method(bid, self_v, pos, kw_names, kw_vals)
         }
         if bid == runtime.B_NEXT && len(pos) >= 1 && runtime.val_is_ptr(pos[0])
@@ -235,6 +293,25 @@ pub fn vm_call_value(callee Int, pos List[Int], kw_names List[Text], kw_vals Lis
     }
 
     if k == runtime.KIND_CLASS {
+        // Enum value lookup `Color(1)`
+        match runtime.py_dict_get_str(runtime.read_i64(p, 56), "_value2member_map_") {
+            Some(vm) => {
+                if len(pos) != 1 {
+                    runtime.py_decref(vm)
+                    return Err("TypeError: Enum lookup expects 1 argument")
+                }
+                let found = runtime.py_dict_get_opt(vm, pos[0])
+                runtime.py_decref(vm)
+                match found {
+                    Some(mv) => { return Ok(mv) }
+                    None => {
+                        let cname = runtime.py_str_to_text(runtime.read_i64(p, 40))
+                        return Err(f"ValueError: {runtime.py_val_to_repr(pos[0])} is not a valid {cname}")
+                    }
+                }
+            }
+            None => {}
+        }
         // Check if this class inherits from any built-in Exception type
         let exc_base_id = class_exc_base_id(callee)
         if exc_base_id > 0 {
@@ -245,19 +322,41 @@ pub fn vm_call_value(callee Int, pos List[Int], kw_names List[Text], kw_vals Lis
         let inst = runtime.py_instance_new(callee)
         match runtime.py_class_lookup(callee, "__init__") {
             Some(init_fn) => {
-                var init_args List[Int] = [inst]
-                var i = 0
-                while i < len(pos) {
-                    init_args.push(pos[i])
-                    i += 1
+                if runtime.val_is_ptr(init_fn) && runtime.obj_kind(runtime.val_as_ptr(init_fn)) == runtime.KIND_BUILTIN
+                    && runtime.read_i64(runtime.val_as_ptr(init_fn), 56) == 0 {
+                    let bid = runtime.read_i64(runtime.val_as_ptr(init_fn), 40)
+                    let rv = runtime.call_builtin_method(bid, inst, pos, kw_names, kw_vals)?
+                    runtime.py_decref(rv)
+                    runtime.py_decref(init_fn)
+                } else {
+                    var init_args List[Int] = [inst]
+                    var i = 0
+                    while i < len(pos) {
+                        init_args.push(pos[i])
+                        i += 1
+                    }
+                    let rv = vm_call_value(init_fn, init_args, kw_names, kw_vals)?
+                    runtime.py_decref(rv)
+                    runtime.py_decref(init_fn)
                 }
-                let rv = vm_call_value(init_fn, init_args, kw_names, kw_vals)?
-                runtime.py_decref(rv)
-                runtime.py_decref(init_fn)
             }
             None => {}
         }
         return Ok(inst)
+    }
+
+    if k == runtime.KIND_STRUCT_TYPE {
+        return runtime.py_struct_inst_new(callee, pos, kw_names, kw_vals)
+    }
+
+    if k == runtime.KIND_CTX_GEN {
+        let fn_v = runtime.read_i64(p, 40)
+        let gen_v = vm_call_value(fn_v, pos, kw_names, kw_vals)?
+        let obj = runtime.obj_alloc(runtime.KIND_CTX_GEN, 56)
+        runtime.py_incref(fn_v)
+        runtime.write_i64(obj, 40, fn_v)
+        runtime.write_i64(obj, 48, gen_v)
+        return Ok(runtime.val_ptr(obj))
     }
 
     if k == runtime.KIND_CTYPE {
@@ -529,10 +628,10 @@ fn vm_call_pyfunc(fn_val Int, pos List[Int], kw_names List[Text], kw_vals List[I
     let co = runtime.read_i64(fp, 40)
 
     // Kova Tier-2 Native JIT fast path!
-    let (jit_ok, jit_res) = jit.try_call_jit(co, pos, len(kw_names) > 0)
+    let gdict = runtime.read_i64(fp, 48)
+    let (jit_ok, jit_res) = jit.try_call_jit(co, gdict, pos, len(kw_names) > 0)
     if jit_ok { return Ok(jit_res) }
 
-    let gdict = runtime.read_i64(fp, 48)
     let defs = runtime.read_i64(fp, 56)
     let closure = runtime.read_i64(fp, 64)
     let nlocals = runtime.read_i64(co, compiler.CODE_OFF_NLOCALS)
@@ -618,6 +717,11 @@ fn vm_call_pyfunc(fn_val Int, pos List[Int], kw_names List[Text], kw_vals List[I
         let gen = runtime.py_generator_new(fn_val, nlocals, lbuf)
         free_locals_buf(lbuf, nlocals)
         return Ok(gen)
+    }
+    if (flags & compiler.CODE_FLAG_COROUTINE) != 0 {
+        let coro = runtime.py_coro_new(fn_val, nlocals, lbuf)
+        free_locals_buf(lbuf, nlocals)
+        return Ok(coro)
     }
 
     let res = vm_exec_code(co, gdict, lbuf, nlocals, closure, 0, runtime.read_i64(fp, 96))
