@@ -1,0 +1,643 @@
+// runtime/stdlib_re.taut — Pure-Taut Regular Expression Engine (`re.match`, `search`, `findall`, `sub`, `split`, `compile`)
+//
+// Supports: literals, `.`, `^`, `$`, `\d`/`\D`/`\w`/`\W`/`\s`/`\S`, escaped chars, `[abc]`/`[^a-z]`,
+// capturing groups `(...)`, alternation `a|b`, quantifiers `*`, `+`, `?`, `*?`, `+?`, `??`, `{m,n}`.
+
+import std.text
+
+const RN_SEQ    Int = 1
+const RN_ALT    Int = 2
+const RN_LIT    Int = 3
+const RN_DOT    Int = 4
+const RN_CLASS  Int = 5
+const RN_ANCHOR Int = 6 // aux: 1=^, 2=$
+const RN_GROUP  Int = 7 // aux: group_id (1..15)
+const RN_QUANT  Int = 8 // aux: (min << 16) | (max << 1) | lazy
+
+record ReNode {
+    kind  Int
+    aux   Int
+    a     Int
+    b     Int
+    chars Text
+    kids  List[Int]
+}
+
+record ReProg {
+    nodes   List[ReNode]
+    root    Int
+    ngroups Int
+}
+
+record ReParser {
+    pat     Text
+    pos     Int
+    nodes   List[ReNode]
+    ngroups Int
+}
+
+pure fn is_re_word(b Int) Bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+pure fn is_re_space(b Int) Bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 11
+}
+
+pure fn is_re_digit(b Int) Bool {
+    b >= 48 && b <= 57
+}
+
+impl ReParser {
+    pure fn add(inout self, n ReNode) Int {
+        let id = len(self.nodes)
+        self.nodes.push(n)
+        id
+    }
+
+    pure fn parse_alt(inout self) Int {
+        var alts List[Int] = [self.parse_seq()]
+        while self.pos < self.pat.len() && self.pat.byte_at(self.pos) == 124 { // '|'
+            self.pos += 1
+            alts.push(self.parse_seq())
+        }
+        if len(alts) == 1 { return alts[0] }
+        self.add(ReNode { kind = RN_ALT, aux = 0, a = 0, b = 0, chars = "", kids = alts })
+    }
+
+    pure fn parse_seq(inout self) Int {
+        var seq List[Int] = []
+        while self.pos < self.pat.len() {
+            let c = self.pat.byte_at(self.pos)
+            if c == 124 || c == 41 { break } // '|' or ')'
+            seq.push(self.parse_quant())
+        }
+        if len(seq) == 1 { return seq[0] }
+        self.add(ReNode { kind = RN_SEQ, aux = 0, a = 0, b = 0, chars = "", kids = seq })
+    }
+
+    pure fn parse_quant(inout self) Int {
+        let atom = self.parse_atom()
+        if self.pos >= self.pat.len() { return atom }
+        let c = self.pat.byte_at(self.pos)
+        var qmin = -1
+        var qmax = -1
+        if c == 42 { // '*'
+            qmin = 0
+            qmax = 32767
+            self.pos += 1
+        }
+        else if c == 43 { // '+'
+            qmin = 1
+            qmax = 32767
+            self.pos += 1
+        }
+        else if c == 63 { // '?'
+            qmin = 0
+            qmax = 1
+            self.pos += 1
+        }
+        else if c == 123 { // '{m,n}'
+            let saved = self.pos
+            self.pos += 1
+            var m = 0
+            var has_m = false
+            while self.pos < self.pat.len() && is_re_digit(self.pat.byte_at(self.pos)) {
+                m = m * 10 + (self.pat.byte_at(self.pos) - 48)
+                has_m = true
+                self.pos += 1
+            }
+            if has_m && self.pos < self.pat.len() {
+                if self.pat.byte_at(self.pos) == 125 {
+                    self.pos += 1; qmin = m; qmax = m
+                } else if self.pat.byte_at(self.pos) == 44 {
+                    self.pos += 1
+                    var mx = 0
+                    var has_mx = false
+                    while self.pos < self.pat.len() && is_re_digit(self.pat.byte_at(self.pos)) {
+                        mx = mx * 10 + (self.pat.byte_at(self.pos) - 48)
+                        has_mx = true
+                        self.pos += 1
+                    }
+                    if self.pos < self.pat.len() && self.pat.byte_at(self.pos) == 125 {
+                        self.pos += 1
+                        qmin = m
+                        qmax = if has_mx { mx } else { 32767 }
+                    } else { self.pos = saved }
+                } else { self.pos = saved }
+            } else { self.pos = saved }
+        }
+        if qmin < 0 { return atom }
+        var lazy = 0
+        if self.pos < self.pat.len() && self.pat.byte_at(self.pos) == 63 {
+            lazy = 1
+            self.pos += 1
+        }
+        let packed = (qmin << 16) | (qmax << 1) | lazy
+        self.add(ReNode { kind = RN_QUANT, aux = packed, a = atom, b = 0, chars = "", kids = [] })
+    }
+
+    pure fn parse_atom(inout self) Int {
+        let c = self.pat.byte_at(self.pos)
+        if c == 40 { // '('
+            self.pos += 1
+            var is_noncap = false
+            if self.pos + 1 < self.pat.len() && self.pat.byte_at(self.pos) == 63
+                && self.pat.byte_at(self.pos + 1) == 58 {
+                is_noncap = true
+                self.pos += 2
+            }
+            var gid = 0
+            if !is_noncap {
+                self.ngroups += 1
+                gid = self.ngroups
+            }
+            let inner = self.parse_alt()
+            if self.pos < self.pat.len() && self.pat.byte_at(self.pos) == 41 { self.pos += 1 }
+            if is_noncap { return inner }
+            return self.add(ReNode { kind = RN_GROUP, aux = gid, a = inner, b = 0, chars = "", kids = [] })
+        }
+        if c == 91 { // '[' character class
+            self.pos += 1
+            var neg = 0
+            if self.pos < self.pat.len() && self.pat.byte_at(self.pos) == 94 {
+                neg = 1
+                self.pos += 1
+            }
+            var tb = text.TextBuilder.new()
+            while self.pos < self.pat.len() && self.pat.byte_at(self.pos) != 93 {
+                let ch = self.pat.byte_at(self.pos)
+                if ch == 92 && self.pos + 1 < self.pat.len() {
+                    tb.push_byte(92)
+                    tb.push_byte(self.pat.byte_at(self.pos + 1))
+                    self.pos += 2
+                } else {
+                    tb.push_byte(ch)
+                    self.pos += 1
+                }
+            }
+            if self.pos < self.pat.len() && self.pat.byte_at(self.pos) == 93 { self.pos += 1 }
+            return self.add(ReNode { kind = RN_CLASS, aux = neg, a = 0, b = 0, chars = tb.finish(), kids = [] })
+        }
+        if c == 46 {
+            self.pos += 1
+            return self.add(ReNode { kind = RN_DOT, aux = 0, a = 0, b = 0, chars = "", kids = [] })
+        }
+        if c == 94 {
+            self.pos += 1
+            return self.add(ReNode { kind = RN_ANCHOR, aux = 1, a = 0, b = 0, chars = "", kids = [] })
+        }
+        if c == 36 {
+            self.pos += 1
+            return self.add(ReNode { kind = RN_ANCHOR, aux = 2, a = 0, b = 0, chars = "", kids = [] })
+        }
+        if c == 92 && self.pos + 1 < self.pat.len() {
+            let esc = self.pat.byte_at(self.pos + 1)
+            self.pos += 2
+            if esc == 100 {
+                return self.add(ReNode { kind = RN_CLASS, aux = 0, a = 0, b = 0, chars = "\\d", kids = [] })
+            }
+            if esc == 68 {
+                return self.add(ReNode { kind = RN_CLASS, aux = 1, a = 0, b = 0, chars = "\\d", kids = [] })
+            }
+            if esc == 119 {
+                return self.add(ReNode { kind = RN_CLASS, aux = 0, a = 0, b = 0, chars = "\\w", kids = [] })
+            }
+            if esc == 87 {
+                return self.add(ReNode { kind = RN_CLASS, aux = 1, a = 0, b = 0, chars = "\\w", kids = [] })
+            }
+            if esc == 115 {
+                return self.add(ReNode { kind = RN_CLASS, aux = 0, a = 0, b = 0, chars = "\\s", kids = [] })
+            }
+            if esc == 83 {
+                return self.add(ReNode { kind = RN_CLASS, aux = 1, a = 0, b = 0, chars = "\\s", kids = [] })
+            }
+            let lit = if esc == 110 { 10 } else if esc == 116 { 9 } else if esc == 114 { 13 } else { esc }
+            return self.add(ReNode { kind = RN_LIT, aux = lit, a = 0, b = 0, chars = "", kids = [] })
+        }
+        self.pos += 1
+        self.add(ReNode { kind = RN_LIT, aux = c, a = 0, b = 0, chars = "", kids = [] })
+    }
+}
+
+pure fn compile_re_prog(pat Text) ReProg {
+    var p = ReParser { pat = pat, pos = 0, nodes = [], ngroups = 0 }
+    let root = p.parse_alt()
+    ReProg { nodes = p.nodes, root = root, ngroups = p.ngroups }
+}
+
+pure fn match_char_class(spec Text, neg Int, b Int) Bool {
+    var matched = false
+    var i = 0
+    let n = spec.len()
+    while i < n {
+        let c = spec.byte_at(i)
+        if c == 92 && i + 1 < n {
+            let e = spec.byte_at(i + 1)
+            if e == 100 && is_re_digit(b) { matched = true }
+            else if e == 68 && !is_re_digit(b) { matched = true }
+            else if e == 119 && is_re_word(b) { matched = true }
+            else if e == 87 && !is_re_word(b) { matched = true }
+            else if e == 115 && is_re_space(b) { matched = true }
+            else if e == 83 && !is_re_space(b) { matched = true }
+            else if e == b { matched = true }
+            i += 2
+            continue
+        }
+        if i + 2 < n && spec.byte_at(i + 1) == 45 {
+            let hi = spec.byte_at(i + 2)
+            if b >= c && b <= hi { matched = true }
+            i += 3
+            continue
+        }
+        if b == c { matched = true }
+        i += 1
+    }
+    if neg != 0 { !matched } else { matched }
+}
+
+// Backtracking matcher returning all candidate end positions + group spans
+record MatchState {
+    pos    Int
+    gstart List[Int]
+    gend   List[Int]
+}
+
+pure fn re_eval(prog ReProg, nid Int, s Text, st MatchState, depth Int) List[MatchState] {
+    if depth > 256 { return [] }
+    let nd = prog.nodes[nid]
+    let k = nd.kind
+    if k == RN_LIT {
+        if st.pos < s.len() && s.byte_at(st.pos) == nd.aux {
+            return [MatchState { pos = st.pos + 1, gstart = st.gstart, gend = st.gend }]
+        }
+        return []
+    }
+    if k == RN_DOT {
+        if st.pos < s.len() && s.byte_at(st.pos) != 10 {
+            return [MatchState { pos = st.pos + 1, gstart = st.gstart, gend = st.gend }]
+        }
+        return []
+    }
+    if k == RN_CLASS {
+        if st.pos < s.len() && match_char_class(nd.chars, nd.aux, s.byte_at(st.pos)) {
+            return [MatchState { pos = st.pos + 1, gstart = st.gstart, gend = st.gend }]
+        }
+        return []
+    }
+    if k == RN_ANCHOR {
+        if nd.aux == 1 && st.pos == 0 { return [st] }
+        if nd.aux == 2 && st.pos == s.len() { return [st] }
+        return []
+    }
+    if k == RN_SEQ {
+        var cur List[MatchState] = [st]
+        var ki = 0
+        while ki < len(nd.kids) {
+            var nxt List[MatchState] = []
+            var ci = 0
+            while ci < len(cur) {
+                let res = re_eval(prog, nd.kids[ki], s, cur[ci], depth + 1)
+                var ri = 0
+                while ri < len(res) {
+                    if len(nxt) < 128 { nxt.push(res[ri]) }
+                    ri += 1
+                }
+                ci += 1
+            }
+            cur = nxt
+            if len(cur) == 0 { return [] }
+            ki += 1
+        }
+        return cur
+    }
+    if k == RN_ALT {
+        var out List[MatchState] = []
+        var ki = 0
+        while ki < len(nd.kids) {
+            let res = re_eval(prog, nd.kids[ki], s, st, depth + 1)
+            var ri = 0
+            while ri < len(res) {
+                if len(out) < 128 { out.push(res[ri]) }
+                ri += 1
+            }
+            ki += 1
+        }
+        return out
+    }
+    if k == RN_GROUP {
+        let gid = nd.aux
+        let start_pos = st.pos
+        let res = re_eval(prog, nd.a, s, st, depth + 1)
+        var out List[MatchState] = []
+        var ri = 0
+        while ri < len(res) {
+            let r = res[ri]
+            var gs = r.gstart
+            var ge = r.gend
+            if gid > 0 && gid < len(gs) {
+                gs[gid] = start_pos
+                ge[gid] = r.pos
+            }
+            out.push(MatchState { pos = r.pos, gstart = gs, gend = ge })
+            ri += 1
+        }
+        return out
+    }
+    if k == RN_QUANT {
+        let qmin = nd.aux >> 16
+        let qmax = (nd.aux >> 1) & 32767
+        let lazy = (nd.aux & 1) != 0
+        // Collect states at each repetition count 0..qmax
+        var levels List[List[MatchState]] = [[st]]
+        var rep = 0
+        while rep < qmax {
+            let prev = levels[rep]
+            var nxt List[MatchState] = []
+            var pi = 0
+            while pi < len(prev) {
+                let ps = prev[pi]
+                let sub = re_eval(prog, nd.a, s, ps, depth + 1)
+                var si = 0
+                while si < len(sub) {
+                    if sub[si].pos > ps.pos || rep < qmin {
+                        if len(nxt) < 64 { nxt.push(sub[si]) }
+                    }
+                    si += 1
+                }
+                pi += 1
+            }
+            if len(nxt) == 0 { break }
+            levels.push(nxt)
+            rep += 1
+        }
+        var out List[MatchState] = []
+        if lazy {
+            var lv = qmin
+            while lv < len(levels) {
+                let arr = levels[lv]
+                var ai = 0
+                while ai < len(arr) {
+                    if len(out) < 128 { out.push(arr[ai]) }
+                    ai += 1
+                }
+                lv += 1
+            }
+        } else {
+            var lv = len(levels) - 1
+            while lv >= qmin {
+                let arr = levels[lv]
+                var ai = 0
+                while ai < len(arr) {
+                    if len(out) < 128 { out.push(arr[ai]) }
+                    ai += 1
+                }
+                lv -= 1
+            }
+        }
+        return out
+    }
+    []
+}
+
+pure fn re_run_at(prog ReProg, s Text, start_pos Int) Option[MatchState] {
+    let ng = prog.ngroups + 1
+    var gs = List.filled(ng, -1)
+    var ge = List.filled(ng, -1)
+    gs[0] = start_pos
+    let res = re_eval(prog, prog.root, s, MatchState { pos = start_pos, gstart = gs, gend = ge }, 0)
+    if len(res) == 0 { return None }
+    let best = res[0]
+    var bgs = best.gstart
+    var bge = best.gend
+    bgs[0] = start_pos
+    bge[0] = best.pos
+    Some(MatchState { pos = best.pos, gstart = bgs, gend = bge })
+}
+
+// Regex Pattern layout (48B): +40 pat_str_val
+pub fn py_regex_new(pat Text) Int {
+    let obj = obj_alloc(KIND_REGEX, 48)
+    write_i64(obj, 40, py_str_new(pat))
+    val_ptr(obj)
+}
+
+// Regex Match layout (56B): +40 src_str_val, +48 spans_list_val (list of (start, end) tuples for group 0..N)
+pub fn py_match_new(src Text, ms MatchState) Int {
+    let obj = obj_alloc(KIND_MATCH, 56)
+    write_i64(obj, 40, py_str_new(src))
+    let spans = py_list_new(len(ms.gstart))
+    var i = 0
+    while i < len(ms.gstart) {
+        let tup = py_tuple_new(2)
+        py_tuple_set_init(tup, 0, py_int_val(ms.gstart[i]))
+        py_tuple_set_init(tup, 1, py_int_val(ms.gend[i]))
+        py_list_append(spans, tup)
+        py_decref(tup)
+        i += 1
+    }
+    write_i64(obj, 48, spans)
+    val_ptr(obj)
+}
+
+fn re_do_match(pat Text, s Text, anchored Bool) Int {
+    let prog = compile_re_prog(pat)
+    if anchored {
+        match re_run_at(prog, s, 0) {
+            Some(ms) => { return py_match_new(s, ms) }
+            None => { return VAL_NONE }
+        }
+    }
+    var pos = 0
+    while pos <= s.len() {
+        match re_run_at(prog, s, pos) {
+            Some(ms) => { return py_match_new(s, ms) }
+            None => {}
+        }
+        pos += 1
+    }
+    VAL_NONE
+}
+
+fn re_do_findall(pat Text, s Text) Int {
+    let prog = compile_re_prog(pat)
+    let out = py_list_new(8)
+    var pos = 0
+    while pos <= s.len() {
+        match re_run_at(prog, s, pos) {
+            Some(ms) => {
+                if prog.ngroups == 0 {
+                    let sv = py_str_new(s[ms.gstart[0]..ms.gend[0]])
+                    py_list_append(out, sv)
+                    py_decref(sv)
+                } else if prog.ngroups == 1 {
+                    let gs = ms.gstart[1]
+                    let ge = ms.gend[1]
+                    let sv = py_str_new(if gs >= 0 && ge >= gs { s[gs..ge] } else { "" })
+                    py_list_append(out, sv)
+                    py_decref(sv)
+                } else {
+                    let tup = py_tuple_new(prog.ngroups)
+                    var g = 1
+                    while g <= prog.ngroups {
+                        let gs = ms.gstart[g]
+                        let ge = ms.gend[g]
+                        let sv = py_str_new(if gs >= 0 && ge >= gs { s[gs..ge] } else { "" })
+                        py_tuple_set_init(tup, g - 1, sv)
+                        py_decref(sv)
+                        g += 1
+                    }
+                    py_list_append(out, tup)
+                    py_decref(tup)
+                }
+                pos = if ms.gend[0] > pos { ms.gend[0] } else { pos + 1 }
+            }
+            None => { pos += 1 }
+        }
+    }
+    out
+}
+
+fn re_do_sub(pat Text, repl_val Int, s Text, max_cnt Int) Result[Int, Text] {
+    let prog = compile_re_prog(pat)
+    let is_str_repl = val_is_ptr(repl_val) && obj_kind(val_as_ptr(repl_val)) == KIND_STR
+    let repl_str = if is_str_repl { py_str_to_text(repl_val) } else { "" }
+    var tb = text.TextBuilder.new()
+    var pos = 0
+    var count = 0
+    while pos <= s.len() {
+        if max_cnt > 0 && count >= max_cnt {
+            tb.push(s[pos..s.len()])
+            break
+        }
+        match re_run_at(prog, s, pos) {
+            Some(ms) => {
+                if is_str_repl {
+                    tb.push(repl_str)
+                } else {
+                    let mv = py_match_new(s, ms)
+                    let rv = py_call_reentrant(repl_val, [mv], 0)?
+                    py_decref(mv)
+                    tb.push(py_str_to_text(rv))
+                    py_decref(rv)
+                }
+                count += 1
+                if ms.gend[0] > pos {
+                    pos = ms.gend[0]
+                } else {
+                    if pos < s.len() { tb.push_byte(s.byte_at(pos)) }
+                    pos += 1
+                }
+            }
+            None => {
+                if pos < s.len() { tb.push_byte(s.byte_at(pos)) }
+                pos += 1
+            }
+        }
+    }
+    Ok(py_str_new(tb.finish()))
+}
+
+fn re_do_split(pat Text, s Text) Int {
+    let prog = compile_re_prog(pat)
+    let out = py_list_new(8)
+    var last = 0
+    var pos = 0
+    while pos <= s.len() {
+        match re_run_at(prog, s, pos) {
+            Some(ms) => {
+                if ms.gend[0] > pos {
+                    let seg = py_str_new(s[last..pos])
+                    py_list_append(out, seg)
+                    py_decref(seg)
+                    last = ms.gend[0]
+                    pos = ms.gend[0]
+                } else {
+                    pos += 1
+                }
+            }
+            None => { pos += 1 }
+        }
+    }
+    let tail = py_str_new(s[last..s.len()])
+    py_list_append(out, tail)
+    py_decref(tail)
+    out
+}
+
+pub fn call_re_module_fn(sid Int, args List[Int]) Result[Int, Text] {
+    if sid == S_RE_COMPILE {
+        if len(args) < 1 { return Err("TypeError: re.compile() expects pattern") }
+        return Ok(py_regex_new(py_str_to_text(args[0])))
+    }
+    if sid == S_RE_MATCH {
+        if len(args) < 2 { return Err("TypeError: re.match() expects 2 arguments") }
+        return Ok(re_do_match(py_str_to_text(args[0]), py_str_to_text(args[1]), true))
+    }
+    if sid == S_RE_SEARCH {
+        if len(args) < 2 { return Err("TypeError: re.search() expects 2 arguments") }
+        return Ok(re_do_match(py_str_to_text(args[0]), py_str_to_text(args[1]), false))
+    }
+    if sid == S_RE_FINDALL {
+        if len(args) < 2 { return Err("TypeError: re.findall() expects 2 arguments") }
+        return Ok(re_do_findall(py_str_to_text(args[0]), py_str_to_text(args[1])))
+    }
+    if sid == S_RE_SUB {
+        if len(args) < 3 { return Err("TypeError: re.sub() expects 3 arguments") }
+        let cnt = if len(args) >= 4 { py_as_int(args[3]) } else { 0 }
+        return re_do_sub(py_str_to_text(args[0]), args[1], py_str_to_text(args[2]), cnt)
+    }
+    if sid == S_RE_SPLIT {
+        if len(args) < 2 { return Err("TypeError: re.split() expects 2 arguments") }
+        return Ok(re_do_split(py_str_to_text(args[0]), py_str_to_text(args[1])))
+    }
+    Err("RuntimeError: unknown re fn")
+}
+
+pub fn call_re_method(mid Int, self_val Int, args List[Int]) Result[Int, Text] {
+    let p = val_as_ptr(self_val)
+    if mid >= M_RE_P_MATCH && mid <= M_RE_P_SPLIT {
+        let pat = py_str_to_text(read_i64(p, 40))
+        if mid == M_RE_P_MATCH { return Ok(re_do_match(pat, py_str_to_text(args[0]), true)) }
+        if mid == M_RE_P_SEARCH { return Ok(re_do_match(pat, py_str_to_text(args[0]), false)) }
+        if mid == M_RE_P_FINDALL { return Ok(re_do_findall(pat, py_str_to_text(args[0]))) }
+        if mid == M_RE_P_SUB {
+            let cnt = if len(args) >= 3 { py_as_int(args[2]) } else { 0 }
+            return re_do_sub(pat, args[0], py_str_to_text(args[1]), cnt)
+        }
+        if mid == M_RE_P_SPLIT { return Ok(re_do_split(pat, py_str_to_text(args[0]))) }
+    }
+    let src = py_str_to_text(read_i64(p, 40))
+    let spans = read_i64(p, 48)
+    let nsp = py_list_len(spans)
+    if mid == M_RE_M_GROUPS {
+        let tup = py_tuple_new(if nsp > 1 { nsp - 1 } else { 0 })
+        var i = 1
+        while i < nsp {
+            let sp = py_list_get_fast(spans, i)
+            let gs = py_as_int(py_tuple_get_borrowed(sp, 0))
+            let ge = py_as_int(py_tuple_get_borrowed(sp, 1))
+            let v = if gs >= 0 && ge >= gs { py_str_new(src[gs..ge]) } else { VAL_NONE }
+            py_tuple_set_init(tup, i - 1, v)
+            py_decref(v)
+            i += 1
+        }
+        return Ok(tup)
+    }
+    let gid = if len(args) >= 1 { py_as_int(args[0]) } else { 0 }
+    if gid < 0 || gid >= nsp { return Err("IndexError: no such group") }
+    let sp = py_list_get_fast(spans, gid)
+    let gs = py_as_int(py_tuple_get_borrowed(sp, 0))
+    let ge = py_as_int(py_tuple_get_borrowed(sp, 1))
+    if mid == M_RE_M_GROUP {
+        if gs < 0 { return Ok(VAL_NONE) }
+        return Ok(py_str_new(src[gs..ge]))
+    }
+    if mid == M_RE_M_START { return Ok(py_int_val(gs)) }
+    if mid == M_RE_M_END { return Ok(py_int_val(ge)) }
+    if mid == M_RE_M_SPAN {
+        py_incref(sp)
+        return Ok(sp)
+    }
+    Err("RuntimeError: unknown re method")
+}

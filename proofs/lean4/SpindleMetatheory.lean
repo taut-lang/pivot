@@ -583,7 +583,148 @@ theorem jitListGuard_rejects_oob (idx listLen : Int)
     simp [hf]
 
 -- =========================================================================
--- 8. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
+-- 8. C3 MRO Linearization: Good-Head Selection, Tail Preservation & Monotonicity
+-- =========================================================================
+
+def inTail (c : Nat) (seq : List Nat) : Bool :=
+  match seq with
+  | [] => false
+  | _ :: tl => tl.contains c
+
+def isGoodHead (c : Nat) (seqs : List (List Nat)) : Bool :=
+  seqs.all (fun s => !inTail c s)
+
+def stripHead (c : Nat) (seq : List Nat) : List Nat :=
+  match seq with
+  | [] => []
+  | h :: tl => if h == c then tl else h :: tl
+
+def stripHeadAll (c : Nat) (seqs : List (List Nat)) : List (List Nat) :=
+  (seqs.map (stripHead c)).filter (fun s => !s.isEmpty)
+
+def totalLen : List (List Nat) → Nat
+  | [] => 0
+  | s :: rest => s.length + totalLen rest
+
+theorem stripHead_length_le (c : Nat) (seq : List Nat) :
+    (stripHead c seq).length ≤ seq.length := by
+  cases seq with
+  | nil => simp [stripHead]
+  | cons h tl =>
+    unfold stripHead
+    by_cases heq : h == c
+    · simp [heq]
+    · simp [heq]
+
+theorem stripHead_head_strictly_shorter (c : Nat) (tl : List Nat) :
+    (stripHead c (c :: tl)).length < (c :: tl).length := by
+  simp [stripHead]
+
+theorem totalLen_filter_le (p : List Nat → Bool) (seqs : List (List Nat)) :
+    totalLen (seqs.filter p) ≤ totalLen seqs := by
+  induction seqs with
+  | nil => simp [totalLen]
+  | cons s rest ih =>
+    simp only [List.filter, totalLen]
+    cases p s <;> simp [totalLen] <;> omega
+
+theorem totalLen_map_stripHead_le (c : Nat) (seqs : List (List Nat)) :
+    totalLen (seqs.map (stripHead c)) ≤ totalLen seqs := by
+  induction seqs with
+  | nil => simp [totalLen]
+  | cons s rest ih =>
+    simp only [List.map, totalLen]
+    have hle := stripHead_length_le c s
+    omega
+
+theorem totalLen_map_stripHead_lt (c : Nat) (seqs : List (List Nat))
+    (hmem : ∃ tl, (c :: tl) ∈ seqs) :
+    totalLen (seqs.map (stripHead c)) < totalLen seqs := by
+  induction seqs with
+  | nil =>
+    rcases hmem with ⟨_, h⟩
+    cases h
+  | cons s rest ih =>
+    rcases hmem with ⟨tl, h⟩
+    simp only [List.map, totalLen]
+    rcases List.mem_cons.mp h with heq | htail
+    · rw [← heq]
+      have hlt := stripHead_head_strictly_shorter c tl
+      have hrest := totalLen_map_stripHead_le c rest
+      omega
+    · have hle := stripHead_length_le c s
+      have hlt := ih ⟨tl, htail⟩
+      omega
+
+theorem stripHeadAll_totalLen_lt (c : Nat) (seqs : List (List Nat))
+    (hmem : ∃ tl, (c :: tl) ∈ seqs) :
+    totalLen (stripHeadAll c seqs) < totalLen seqs := by
+  unfold stripHeadAll
+  have hfilt := totalLen_filter_le (fun s => !s.isEmpty) (seqs.map (stripHead c))
+  have hmap := totalLen_map_stripHead_lt c seqs hmem
+  omega
+
+theorem goodHead_not_in_any_tail (c : Nat) (seqs : List (List Nat))
+    (hgood : isGoodHead c seqs = true) :
+    ∀ s ∈ seqs, inTail c s = false := by
+  intro s hs
+  unfold isGoodHead at hgood
+  rw [List.all_eq_true] at hgood
+  have h1 := hgood s hs
+  cases ht : inTail c s
+  · rfl
+  · simp [ht] at h1
+
+theorem goodHead_preserves_nonhead_order (c : Nat) (h : Nat) (tl : List Nat)
+    (hne : h ≠ c) :
+    stripHead c (h :: tl) = h :: tl := by
+  unfold stripHead
+  have hbf : (h == c) = false := beq_false_of_ne hne
+  simp [hbf]
+
+-- =========================================================================
+-- 9. PEP 3149 ABI Tag Disjointness & Python 3.13t/3.14t+ Version Gate
+-- =========================================================================
+
+def spindleAbiTagId (osId archId : Nat) : Nat :=
+  osId * 2 + archId + 1
+
+def isSupportedPyAbi (major minor nogil : Nat) : Bool :=
+  (major == 3) && decide (minor ≥ 13) && (nogil == 1)
+
+theorem spindleAbiTagId_range (osId archId : Nat) (hos : osId ≤ 2) (harch : archId ≤ 1) :
+    1 ≤ spindleAbiTagId osId archId ∧ spindleAbiTagId osId archId ≤ 6 := by
+  unfold spindleAbiTagId
+  omega
+
+theorem spindleAbiTagId_injective (os1 arch1 os2 arch2 : Nat)
+    (ha1 : arch1 ≤ 1) (ha2 : arch2 ≤ 1)
+    (heq : spindleAbiTagId os1 arch1 = spindleAbiTagId os2 arch2) :
+    os1 = os2 ∧ arch1 = arch2 := by
+  unfold spindleAbiTagId at heq
+  omega
+
+theorem spindleAbiTagId_disjoint_from_cpython (osId archId : Nat) :
+    spindleAbiTagId osId archId ≠ 0 := by
+  unfold spindleAbiTagId
+  omega
+
+theorem legacy_py312_rejected (minor nogil : Nat) (hleg : minor < 13) :
+    isSupportedPyAbi 3 minor nogil = false := by
+  unfold isSupportedPyAbi
+  have hf : decide (minor ≥ 13) = false := decide_eq_false (by omega)
+  simp [hf]
+
+theorem gil_enabled_rejected (major minor : Nat) :
+    isSupportedPyAbi major minor 0 = false := by
+  unfold isSupportedPyAbi
+  simp
+
+theorem py314t_accepted : isSupportedPyAbi 3 14 1 = true := by
+  decide
+
+-- =========================================================================
+-- 10. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
 
 #print axioms tag_class_bounded
@@ -637,5 +778,18 @@ theorem jitListGuard_rejects_oob (idx listLen : Int)
 #print axioms pep659_add_int_deopts_on_overflow
 #print axioms jitListGuard_in_bounds
 #print axioms jitListGuard_rejects_oob
+#print axioms stripHead_length_le
+#print axioms stripHead_head_strictly_shorter
+#print axioms totalLen_filter_le
+#print axioms totalLen_map_stripHead_le
+#print axioms stripHeadAll_totalLen_lt
+#print axioms goodHead_not_in_any_tail
+#print axioms goodHead_preserves_nonhead_order
+#print axioms spindleAbiTagId_range
+#print axioms spindleAbiTagId_injective
+#print axioms spindleAbiTagId_disjoint_from_cpython
+#print axioms legacy_py312_rejected
+#print axioms gil_enabled_rejected
+#print axioms py314t_accepted
 
 end SpindleMetatheory

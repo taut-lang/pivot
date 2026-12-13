@@ -18,6 +18,35 @@ fn quicken_opcode(ins_ptr Int, pc Int, new_op Int) {
     discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.CTRL_SPEC_OPS, 1)
 }
 
+fn rebind_class_func(fv Int, cdict Int, gdict Int, cls Int) {
+    if fv == 0 || !runtime.val_is_ptr(fv) { return }
+    let fp = runtime.val_as_ptr(fv)
+    if runtime.obj_kind(fp) != runtime.KIND_FUNC { return }
+    if runtime.read_i64(fp, 48) == cdict {
+        runtime.py_incref(gdict)
+        runtime.write_i64(fp, 48, gdict)
+        runtime.py_decref(cdict)
+    }
+    if cls != 0 && runtime.read_i64(fp, 96) == 0 {
+        runtime.write_i64(fp, 96, cls)
+    }
+}
+
+fn rebind_class_member(mv Int, cdict Int, gdict Int, cls Int) {
+    if mv == 0 || !runtime.val_is_ptr(mv) { return }
+    let mp = runtime.val_as_ptr(mv)
+    let mk = runtime.obj_kind(mp)
+    if mk == runtime.KIND_FUNC {
+        rebind_class_func(mv, cdict, gdict, cls)
+    } else if mk == runtime.KIND_CLASSMETHOD || mk == runtime.KIND_STATICMETHOD {
+        rebind_class_func(runtime.read_i64(mp, 40), cdict, gdict, cls)
+    } else if mk == runtime.KIND_PROPERTY {
+        rebind_class_func(runtime.read_i64(mp, 40), cdict, gdict, cls)
+        rebind_class_func(runtime.read_i64(mp, 48), cdict, gdict, cls)
+        rebind_class_func(runtime.read_i64(mp, 56), cdict, gdict, cls)
+    }
+}
+
 pub fn vm_exec_code(
     co Int,
     gdict Int,
@@ -25,10 +54,11 @@ pub fn vm_exec_code(
     nlocals_in Int,
     closure_tup Int,
     gen_ptr Int,
+    active_cls Int,
 ) Result[Int, Text] {
     let ctrl = runtime.rt_ctrl()
     let bdict = runtime.init_builtins_dict()
-    let rv = vm_exec_code_raw(co, gdict, lbuf_in, nlocals_in, closure_tup, gen_ptr, ctrl, bdict)
+    let rv = vm_exec_code_raw(co, gdict, lbuf_in, nlocals_in, closure_tup, gen_ptr, active_cls, ctrl, bdict)
     if rv == runtime.VAL_UNBOUND {
         let msg = if runtime.exc_occurred() { runtime.py_exc_format(runtime.exc_get()) } else { "RuntimeError" }
         return Err(msg)
@@ -43,6 +73,7 @@ pub fn vm_exec_code_raw(
     nlocals_in Int,
     closure_tup Int,
     gen_ptr Int,
+    active_cls Int,
     ctrl Int,
     bdict Int,
 ) Int {
@@ -491,9 +522,11 @@ pub fn vm_exec_code_raw(
                         }
                     }
                 } else {
-                    let tgt = runtime.read_i64(runtime.val_as_ptr(it), 40)
-                    if runtime.val_is_ptr(tgt) && runtime.obj_kind(runtime.val_as_ptr(tgt)) == runtime.KIND_RANGE {
-                        quicken_opcode(ins_ptr, pc - 1, compiler.OP_FOR_ITER_RANGE)
+                    if runtime.obj_kind(runtime.val_as_ptr(it)) == runtime.KIND_ITER {
+                        let tgt = runtime.read_i64(runtime.val_as_ptr(it), 40)
+                        if runtime.val_is_ptr(tgt) && runtime.obj_kind(runtime.val_as_ptr(tgt)) == runtime.KIND_RANGE {
+                            quicken_opcode(ins_ptr, pc - 1, compiler.OP_FOR_ITER_RANGE)
+                        }
                     }
                     match runtime.py_iter_next_builtin(it) {
                         Some(v) => {
@@ -748,7 +781,21 @@ pub fn vm_exec_code_raw(
                 let base = sp - arg - 1
                 let callee = runtime.read_i64(stk, base * 8)
                 let args_ptr = stk + (base + 1) * 8
-                let rv = vm_call_pos_raw(callee, args_ptr, arg, ctrl, bdict)
+                // Zero-arg `super()` inside class method resolves `(active_cls, self)`
+                var rv = runtime.VAL_UNBOUND
+                if arg == 0 && active_cls != 0 && lbuf != 0 && nlocals > 0
+                    && runtime.val_is_ptr(callee)
+                    && runtime.obj_kind(runtime.val_as_ptr(callee)) == runtime.KIND_BUILTIN
+                    && runtime.read_i64(runtime.val_as_ptr(callee), 40) == runtime.B_SUPER {
+                    let self_arg = runtime.read_i64(lbuf, 0)
+                    if self_arg != runtime.VAL_UNBOUND {
+                        rv = runtime.py_super_new(active_cls, self_arg)
+                    } else {
+                        vm_set_err("RuntimeError: super(): no arguments")
+                    }
+                } else {
+                    rv = vm_call_pos_raw(callee, args_ptr, arg, ctrl, bdict)
+                }
                 runtime.py_decref(callee)
                 var i = 0
                 while i < arg {
@@ -918,29 +965,38 @@ pub fn vm_exec_code_raw(
                 let cls_name = runtime.py_str_to_text(nm_val)
                 runtime.py_decref(co_val); runtime.py_decref(nm_val)
                 let cdict = runtime.py_dict_new()
-                match vm_exec_code(cls_co, cdict, 0, 0, 0, 0) {
+                match vm_exec_code(cls_co, cdict, 0, 0, 0, 0, 0) {
                     Ok(rv) => {
                         runtime.py_decref(rv)
-                        // Rebind methods defined in class body to enclosing module `gdict` (and break cdict->fn->cdict cycle)
-                        let cvals = runtime.py_dict_values_list(cdict)
-                        let vn = runtime.py_list_len(cvals)
-                        var vi = 0
-                        while vi < vn {
-                            let mv = runtime.py_list_get_fast(cvals, vi)
-                            if runtime.val_is_ptr(mv) && runtime.obj_kind(runtime.val_as_ptr(mv)) == runtime.KIND_FUNC {
-                                let mp = runtime.val_as_ptr(mv)
-                                if runtime.read_i64(mp, 48) == cdict {
-                                    runtime.py_incref(gdict)
-                                    runtime.write_i64(mp, 48, gdict)
-                                    runtime.py_decref(cdict)
+                        match runtime.py_class_new_checked(cls_name, bases, cdict) {
+                            Ok(cls) => {
+                                // Rebind methods/descriptors defined in class body to enclosing `gdict` & set `owner_cls`
+                                let cvals = runtime.py_dict_values_list(cdict)
+                                let vn = runtime.py_list_len(cvals)
+                                var vi = 0
+                                while vi < vn {
+                                    let mv = runtime.py_list_get_fast(cvals, vi)
+                                    rebind_class_member(mv, cdict, gdict, cls)
+                                    vi += 1
                                 }
+                                runtime.py_decref(cvals)
+                                runtime.py_decref(bases); runtime.py_decref(cdict)
+                                runtime.write_i64(stk, sp * 8, cls); sp += 1
                             }
-                            vi += 1
+                            Err(e) => {
+                                // Still rebind cdict->fn->cdict cycle before freeing cdict
+                                let cvals = runtime.py_dict_values_list(cdict)
+                                let vn = runtime.py_list_len(cvals)
+                                var vi = 0
+                                while vi < vn {
+                                    rebind_class_member(runtime.py_list_get_fast(cvals, vi), cdict, gdict, 0)
+                                    vi += 1
+                                }
+                                runtime.py_decref(cvals)
+                                runtime.py_decref(bases); runtime.py_decref(cdict)
+                                vm_set_err(e); has_err = true
+                            }
                         }
-                        runtime.py_decref(cvals)
-                        let cls = runtime.py_class_new(cls_name, bases, cdict)
-                        runtime.py_decref(bases); runtime.py_decref(cdict)
-                        runtime.write_i64(stk, sp * 8, cls); sp += 1
                     }
                     Err(e) => {
                         runtime.py_decref(bases)
@@ -952,7 +1008,7 @@ pub fn vm_exec_code_raw(
             }
             compiler.OP_IMPORT_NAME => {
                 let mname = runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8))
-                match vm_import_module(mname) {
+                match vm_import_module(mname, aux != 0) {
                     Ok(m) => {
                         runtime.write_i64(stk, sp * 8, m)
                         sp += 1
@@ -997,8 +1053,25 @@ pub fn vm_exec_code_raw(
                             sp += 1
                         }
                         None => {
-                            vm_set_err(f"ImportError: cannot import name '{sym}'")
-                            has_err = true
+                            // Try importing submodule `f"{mod_name}.{sym}"` when `mod_v` is a package module
+                            var loaded_sub = false
+                            if runtime.val_is_ptr(mod_v)
+                                && runtime.obj_kind(runtime.val_as_ptr(mod_v)) == runtime.KIND_MODULE {
+                                let pkg_name = runtime.py_str_to_text(runtime.read_i64(runtime.val_as_ptr(mod_v), 40))
+                                match vm_import_module(f"{pkg_name}.{sym}", true) {
+                                    Ok(subm) => {
+                                        runtime.py_dict_set_str(runtime.py_module_dict(mod_v), sym, subm)
+                                        runtime.write_i64(stk, sp * 8, subm)
+                                        sp += 1
+                                        loaded_sub = true
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            if !loaded_sub {
+                                vm_set_err(f"ImportError: cannot import name '{sym}'")
+                                has_err = true
+                            }
                         }
                     }
                 }
@@ -1028,12 +1101,25 @@ pub fn vm_exec_code_raw(
                         let bid = runtime.read_i64(runtime.val_as_ptr(ev), 40)
                         let eid = if bid >= runtime.B_EXC_BASE { bid - runtime.B_EXC_BASE } else { runtime.EXC_EXCEPTION }
                         let inst = runtime.py_exc_new(eid, "")
+                        runtime.py_decref(ev)
                         runtime.exc_set(inst)
+                    } else if runtime.val_is_ptr(ev) && runtime.obj_kind(runtime.val_as_ptr(ev)) == runtime.KIND_CLASS {
+                        match vm_call_value(ev, [], [], []) {
+                            Ok(inst) => {
+                                runtime.py_decref(ev)
+                                runtime.exc_set(inst)
+                            }
+                            Err(msg) => {
+                                runtime.py_decref(ev)
+                                vm_set_err(msg)
+                            }
+                        }
                     } else if runtime.val_is_ptr(ev)
                         && runtime.obj_kind(runtime.val_as_ptr(ev)) == runtime.KIND_EXCEPTION {
                         runtime.exc_set(ev)
                     } else {
                         let inst = runtime.py_exc_new(runtime.EXC_EXCEPTION, runtime.py_val_to_str(ev))
+                        runtime.py_decref(ev)
                         runtime.exc_set(inst)
                     }
                     has_err = true
@@ -1045,14 +1131,7 @@ pub fn vm_exec_code_raw(
             compiler.OP_MATCH_EXC => {
                 let expected = runtime.read_i64(stk, (sp - 1) * 8)
                 let cur = runtime.exc_get()
-                var matched = false
-                if cur != 0 && runtime.val_is_ptr(cur) && runtime.val_is_ptr(expected) {
-                    let cur_id = runtime.read_i64(runtime.val_as_ptr(cur), 40)
-                    if runtime.obj_kind(runtime.val_as_ptr(expected)) == runtime.KIND_BUILTIN {
-                        let exp_id = runtime.read_i64(runtime.val_as_ptr(expected), 40) - runtime.B_EXC_BASE
-                        matched = exp_id == runtime.EXC_EXCEPTION || exp_id == cur_id
-                    }
-                }
+                let matched = if cur != 0 { runtime.py_isinstance_check(cur, expected) } else { false }
                 runtime.py_decref(expected); runtime.write_i64(stk, (sp - 1) * 8, runtime.val_bool(matched))
             }
             compiler.OP_LOAD_EXC => {
