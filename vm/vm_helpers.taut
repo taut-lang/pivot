@@ -1,0 +1,702 @@
+// vm/vm_helpers.taut — Extracted VM Opcode Helpers:
+//   - Metaclass-aware `OP_BUILD_CLASS` (`class M(type)`, `metaclass=M`, `__set_name__`, `__init_subclass__`)
+//   - `OP_CALL_EX` (*args / **kwargs unpacking calls)
+//   - Full Generator stepping (`next`, `.send(v)`, `.throw(exc)`, `.close()`, `yield from` StopIteration.value)
+
+import spindle.abi
+import spindle.compiler
+import spindle.runtime
+
+pub fn vm_exec_call_ex(
+    callee Int,
+    base_pos Int,
+    star_seq Int,
+    base_kw Int,
+    star_kw Int,
+) Result[Int, Text] {
+    var pos List[Int] = []
+    var i = 0
+    while i < runtime.py_list_len(base_pos) {
+        match runtime.py_list_get(base_pos, i) {
+            Ok(v) => pos.push(v)
+            Err(_) => {}
+        }
+        i += 1
+    }
+    match runtime.py_iter_new(star_seq) {
+        Ok(it) => {
+            while true {
+                match runtime.py_iter_next_builtin(it) {
+                    Some(v) => pos.push(v)
+                    None => { break }
+                }
+            }
+            runtime.py_decref(it)
+        }
+        Err(_) => {}
+    }
+    var kwn List[Text] = []
+    var kwv List[Int] = []
+    let dicts = [base_kw, star_kw]
+    var di = 0
+    while di < 2 {
+        let dd = dicts[di]
+        if runtime.val_is_ptr(dd) && runtime.obj_kind(runtime.val_as_ptr(dd)) == runtime.KIND_DICT {
+            let dp = runtime.val_as_ptr(dd)
+            let used = runtime.read_i64(dp, 56)
+            let ents = runtime.read_i64(dp, 48)
+            var ei = 0
+            while ei < used {
+                let ek = runtime.read_i64(ents, ei * 24 + 8)
+                if ek != runtime.VAL_UNBOUND {
+                    kwn.push(runtime.py_str_to_text(ek))
+                    let ev = runtime.read_i64(ents, ei * 24 + 16)
+                    runtime.py_incref(ev)
+                    kwv.push(ev)
+                }
+                ei += 1
+            }
+        }
+        di += 1
+    }
+    runtime.py_decref(base_pos)
+    runtime.py_decref(star_seq)
+    runtime.py_decref(base_kw)
+    runtime.py_decref(star_kw)
+    let res = vm_call_value(callee, pos, kwn, kwv)
+    runtime.py_decref(callee)
+    i = 0
+    while i < len(pos) {
+        runtime.py_decref(pos[i])
+        i += 1
+    }
+    i = 0
+    while i < len(kwv) {
+        runtime.py_decref(kwv[i])
+        i += 1
+    }
+    res
+}
+
+fn find_inherited_metaclass(bases Int) Int {
+    let nb = runtime.py_tuple_len(bases)
+    var i = 0
+    while i < nb {
+        let b = runtime.py_tuple_get_borrowed(bases, i)
+        if runtime.val_is_ptr(b) && runtime.obj_kind(runtime.val_as_ptr(b)) == runtime.KIND_CLASS {
+            let m = runtime.read_i64(runtime.val_as_ptr(b), 80)
+            if m != 0 { return m }
+        }
+        i += 1
+    }
+    0
+}
+
+pub fn vm_exec_build_class(
+    cls_co Int,
+    cls_name Text,
+    bases Int,
+    ckwn_in List[Text],
+    ckwv_in List[Int],
+    gdict Int,
+) Result[Int, Text] {
+    // Separate `metaclass=...` keyword from `__init_subclass__` kwargs
+    var metaclass = 0
+    var ckwn List[Text] = []
+    var ckwv List[Int] = []
+    var ki = 0
+    while ki < len(ckwn_in) {
+        if ckwn_in[ki] == "metaclass" {
+            metaclass = ckwv_in[ki]
+        } else {
+            ckwn.push(ckwn_in[ki])
+            ckwv.push(ckwv_in[ki])
+        }
+        ki += 1
+    }
+    if metaclass == 0 {
+        metaclass = find_inherited_metaclass(bases)
+    }
+
+    let cdict = runtime.py_dict_new()
+    match vm_exec_code(cls_co, cdict, 0, 0, 0, 0, gdict) {
+        Ok(rv) => { runtime.py_decref(rv) }
+        Err(e) => {
+            runtime.py_decref(cdict)
+            return Err(e)
+        }
+    }
+
+    // Create class via custom metaclass (if present) or default `py_class_new_checked`
+    var cls = 0
+    var used_custom_meta = false
+    if metaclass != 0 && runtime.val_is_ptr(metaclass)
+        && runtime.obj_kind(runtime.val_as_ptr(metaclass)) == runtime.KIND_CLASS {
+        used_custom_meta = true
+        let nm_v = runtime.py_str_new(cls_name)
+        match runtime.py_class_lookup(metaclass, "__new__") {
+            Some(new_fn) => {
+                let r = vm_call_value(new_fn, [metaclass, nm_v, bases, cdict], [], [])
+                runtime.py_decref(new_fn)
+                match r {
+                    Ok(c) => { cls = c }
+                    Err(e) => {
+                        runtime.py_decref(nm_v)
+                        runtime.py_decref(cdict)
+                        return Err(e)
+                    }
+                }
+            }
+            None => {
+                match runtime.py_class_new_checked(cls_name, bases, cdict) {
+                    Ok(c) => { cls = c }
+                    Err(e) => {
+                        runtime.py_decref(nm_v)
+                        runtime.py_decref(cdict)
+                        return Err(e)
+                    }
+                }
+            }
+        }
+        if runtime.val_is_ptr(cls) && runtime.obj_kind(runtime.val_as_ptr(cls)) == runtime.KIND_CLASS {
+            if runtime.read_i64(runtime.val_as_ptr(cls), 80) == 0 {
+                runtime.py_incref(metaclass)
+                runtime.write_i64(runtime.val_as_ptr(cls), 80, metaclass)
+            }
+        }
+        runtime.py_decref(nm_v)
+    } else {
+        match runtime.py_class_new_checked(cls_name, bases, cdict) {
+            Ok(c) => { cls = c }
+            Err(e) => {
+                let cvals = runtime.py_dict_values_list(cdict)
+                let vn = runtime.py_list_len(cvals)
+                var vi = 0
+                while vi < vn {
+                    rebind_class_member(runtime.py_list_get_fast(cvals, vi), cdict, gdict, 0)
+                    vi += 1
+                }
+                runtime.py_decref(cvals)
+                runtime.py_decref(cdict)
+                return Err(e)
+            }
+        }
+    }
+
+    // Rebind class functions' globals -> enclosing module `gdict`, attach owner `cls`, invoke `__set_name__`
+    let cls_dict = if runtime.val_is_ptr(cls) && runtime.obj_kind(runtime.val_as_ptr(cls)) == runtime.KIND_CLASS {
+        runtime.read_i64(runtime.val_as_ptr(cls), 56)
+    } else {
+        cdict
+    }
+    let cks = runtime.py_dict_keys_list(cls_dict)
+    let vn = runtime.py_list_len(cks)
+    var vi = 0
+    while vi < vn {
+        let ksv = runtime.py_list_get_fast(cks, vi)
+        let kname = runtime.py_str_to_text(ksv)
+        match runtime.py_dict_get_opt(cls_dict, ksv) {
+            Some(mv) => {
+                rebind_class_member(mv, cdict, gdict, cls)
+                if runtime.val_is_ptr(mv)
+                    && runtime.obj_kind(runtime.val_as_ptr(mv)) == runtime.KIND_INSTANCE {
+                    match runtime.py_getattr_opt(mv, "__set_name__") {
+                        Some(snm) => {
+                            let an_v = runtime.py_str_new(kname)
+                            match vm_call_value(snm, [cls, an_v], [], []) {
+                                Ok(sr) => { runtime.py_decref(sr) }
+                                Err(_) => {}
+                            }
+                            runtime.py_decref(an_v)
+                            runtime.py_decref(snm)
+                        }
+                        None => {}
+                    }
+                }
+                runtime.py_decref(mv)
+            }
+            None => {}
+        }
+        vi += 1
+    }
+    runtime.py_decref(cks)
+
+    if used_custom_meta {
+        let nm_v = runtime.py_str_new(cls_name)
+        match runtime.py_class_lookup(metaclass, "__init__") {
+            Some(init_fn) => {
+                let r = vm_call_value(init_fn, [cls, nm_v, bases, cdict], [], [])
+                runtime.py_decref(init_fn)
+                runtime.py_decref(nm_v)
+                match r {
+                    Ok(ir) => { runtime.py_decref(ir) }
+                    Err(e) => {
+                        runtime.py_decref(cls)
+                        runtime.py_decref(cdict)
+                        return Err(e)
+                    }
+                }
+            }
+            None => { runtime.py_decref(nm_v) }
+        }
+    }
+
+    runtime.py_finalize_enum_class(cls)
+
+    // Call base class `__init_subclass__(cls, **kwargs)` hook!
+    match runtime.py_class_lookup_after(cls, cls, "__init_subclass__") {
+        Some(ism) => {
+            let fn_to_call = if runtime.val_is_ptr(ism)
+                && runtime.obj_kind(runtime.val_as_ptr(ism)) == runtime.KIND_CLASSMETHOD {
+                let f = runtime.read_i64(runtime.val_as_ptr(ism), 40)
+                runtime.py_incref(f)
+                f
+            } else {
+                runtime.py_incref(ism)
+                ism
+            }
+            let r = vm_call_value(fn_to_call, [cls], ckwn, ckwv)
+            runtime.py_decref(fn_to_call)
+            runtime.py_decref(ism)
+            match r {
+                Ok(ir) => { runtime.py_decref(ir) }
+                Err(ie) => {
+                    runtime.py_decref(cls)
+                    runtime.py_decref(cdict)
+                    return Err(ie)
+                }
+            }
+        }
+        None => {}
+    }
+
+    runtime.py_decref(cdict)
+    Ok(cls)
+}
+
+// =========================================================================
+// Full Generator Stepping: `next(g)`, `g.send(v)`, `g.throw(exc)`, `g.close()`
+//   mode == 0 : next / send(send_val)
+//   mode == 1 : throw(exc_val)
+//   mode == 2 : close()
+// Returns:
+//   Ok((true, yielded_val))  -> generator yielded a value
+//   Ok((false, return_val))  -> generator finished (StopIteration.value = return_val)
+//   Err(msg)                 -> unhandled exception raised inside generator
+// =========================================================================
+pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int), Text] {
+    let gp = runtime.val_as_ptr(gen_val)
+    let st = runtime.read_i64(gp, 88)
+    if st == 2 {
+        if mode == 2 { return Ok((false, runtime.VAL_NONE)) }
+        if mode == 1 {
+            if runtime.val_is_ptr(send_val)
+                && runtime.obj_kind(runtime.val_as_ptr(send_val)) == runtime.KIND_EXCEPTION {
+                runtime.py_incref(send_val)
+                runtime.exc_set(send_val)
+                return Err(runtime.py_exc_format(send_val))
+            }
+            return Err("Exception")
+        }
+        return Ok((false, runtime.VAL_NONE))
+    }
+    if mode == 0 && st == 0 && send_val != runtime.VAL_NONE {
+        return Err("TypeError: can't send non-None value to a just-started generator")
+    }
+    if mode == 2 && st == 0 {
+        runtime.write_i64(gp, 88, 2)
+        return Ok((false, runtime.VAL_NONE))
+    }
+
+    let fn_val = runtime.read_i64(gp, 40)
+    let fp = runtime.val_as_ptr(fn_val)
+    let co = runtime.read_i64(fp, 40)
+    let gdict = runtime.read_i64(fp, 48)
+    let closure = runtime.read_i64(fp, 64)
+    let lbuf = runtime.read_i64(gp, 56)
+    let nlocals = runtime.read_i64(gp, 64)
+
+    if mode == 0 && st == 1 {
+        let stk = runtime.read_i64(gp, 72)
+        let sp = runtime.read_i64(gp, 80)
+        runtime.py_incref(send_val)
+        runtime.write_i64(stk, sp * 8, send_val)
+        runtime.write_i64(gp, 80, sp + 1)
+    } else if mode == 1 {
+        // Construct/throw exception into generator
+        var ev = 0
+        if runtime.val_is_ptr(send_val) {
+            let sk = runtime.obj_kind(runtime.val_as_ptr(send_val))
+            if sk == runtime.KIND_EXCEPTION {
+                runtime.py_incref(send_val)
+                ev = send_val
+            } else if sk == runtime.KIND_BUILTIN {
+                let bid = runtime.read_i64(runtime.val_as_ptr(send_val), 40)
+                let eid = if bid >= runtime.B_EXC_BASE { bid - runtime.B_EXC_BASE } else { runtime.EXC_EXCEPTION }
+                ev = runtime.py_exc_new(eid, "")
+            } else if sk == runtime.KIND_CLASS {
+                ev = vm_call_value(send_val, [], [], [])?
+            }
+        }
+        if ev == 0 { ev = runtime.py_exc_new(runtime.EXC_EXCEPTION, runtime.py_val_to_str(send_val)) }
+        runtime.exc_set(ev)
+    } else if mode == 2 {
+        let ge = runtime.py_exc_new(runtime.EXC_GEN_EXIT, "")
+        runtime.exc_set(ge)
+    }
+
+    runtime.write_i64(gp, 88, 1)
+    let r = vm_exec_code(co, gdict, lbuf, nlocals, closure, gp, runtime.read_i64(fp, 96))
+    match r {
+        Ok(rv) => {
+            if runtime.read_i64(gp, 88) == 2 {
+                // Generator returned `rv` -> StopIteration(value=rv)!
+                return Ok((false, rv))
+            }
+            if mode == 2 {
+                runtime.py_decref(rv)
+                return Err("RuntimeError: generator ignored GeneratorExit")
+            }
+            Ok((true, rv))
+        }
+        Err(msg) => {
+            runtime.write_i64(gp, 88, 2)
+            if mode == 2 && (msg.starts_with("GeneratorExit") || msg.starts_with("StopIteration")) {
+                runtime.exc_clear()
+                return Ok((false, runtime.VAL_NONE))
+            }
+            Err(msg)
+        }
+    }
+}
+
+pub fn vm_match_seq_ok(subj Int, need Int, is_star Bool) Bool {
+    if !runtime.val_is_ptr(subj) { return false }
+    let p = runtime.val_as_ptr(subj)
+    let k = runtime.obj_kind(p)
+    if k != runtime.KIND_LIST && k != runtime.KIND_TUPLE { return false }
+    let sz = runtime.read_i64(p, runtime.OFF_OB_SIZE)
+    if is_star { sz >= need } else { sz == need }
+}
+
+pub fn vm_match_map_ok(subj Int, need Int) Bool {
+    if !runtime.val_is_ptr(subj) { return false }
+    let p = runtime.val_as_ptr(subj)
+    let k = runtime.obj_kind(p)
+    if k == runtime.KIND_DICT { return runtime.read_i64(p, runtime.OFF_OB_SIZE) >= need }
+    if k == runtime.KIND_DEFAULTDICT { return runtime.py_dict_len(runtime.read_i64(p, 48)) >= need }
+    if k == runtime.KIND_COUNTER { return runtime.py_dict_len(runtime.read_i64(p, 40)) >= need }
+    false
+}
+
+pub fn vm_map_contains_key(subj Int, key Int) Bool {
+    if !runtime.val_is_ptr(subj) { return false }
+    let p = runtime.val_as_ptr(subj)
+    let k = runtime.obj_kind(p)
+    if k == runtime.KIND_DICT { return runtime.py_dict_contains(subj, key) }
+    if k == runtime.KIND_DEFAULTDICT { return runtime.py_dict_contains(runtime.read_i64(p, 48), key) }
+    if k == runtime.KIND_COUNTER { return runtime.py_dict_contains(runtime.read_i64(p, 40), key) }
+    false
+}
+
+pub fn vm_unpack_seq_items(seq Int, expected Int) Result[List[Int], Text] {
+    var items List[Int] = []
+    let it = runtime.py_iter_new(seq)?
+    while true {
+        match runtime.py_iter_next_builtin(it) {
+            Some(v) => items.push(v)
+            None => { break }
+        }
+    }
+    runtime.py_decref(it)
+    if len(items) != expected {
+        var j = 0
+        while j < len(items) {
+            runtime.py_decref(items[j])
+            j += 1
+        }
+        return Err(f"ValueError: expected {expected} values to unpack, got {len(items)}")
+    }
+    Ok(items)
+}
+
+pub fn vm_import_from_helper(mod_v Int, sym Text, gdict Int) Result[Int, Text] {
+    if sym == "*" {
+        let mdict = runtime.py_module_dict(mod_v)
+        let ks = runtime.py_dict_keys_list(mdict)
+        var i = 0
+        while i < runtime.py_list_len(ks) {
+            match runtime.py_list_get(ks, i) {
+                Ok(kv) => {
+                    if !runtime.py_str_to_text(kv).starts_with("_") {
+                        match runtime.py_dict_get_opt(mdict, kv) {
+                            Some(vv) => {
+                                runtime.py_dict_set(gdict, kv, vv)
+                                runtime.py_decref(vv)
+                            }
+                            None => {}
+                        }
+                    }
+                    runtime.py_decref(kv)
+                }
+                Err(_) => {}
+            }
+            i += 1
+        }
+        runtime.py_decref(ks)
+        return Ok(runtime.VAL_NONE)
+    }
+    match runtime.py_getattr_opt(mod_v, sym) {
+        Some(v) => { return Ok(v) }
+        None => {}
+    }
+    if runtime.val_is_ptr(mod_v) && runtime.obj_kind(runtime.val_as_ptr(mod_v)) == runtime.KIND_MODULE {
+        let pkg_name = runtime.py_str_to_text(runtime.read_i64(runtime.val_as_ptr(mod_v), 40))
+        match vm_import_module(f"{pkg_name}.{sym}", true) {
+            Ok(subm) => {
+                runtime.py_dict_set_str(runtime.py_module_dict(mod_v), sym, subm)
+                return Ok(subm)
+            }
+            Err(_) => {}
+        }
+    }
+    Err(f"ImportError: cannot import name '{sym}'")
+}
+
+pub fn vm_enter_with(ctx Int, ctrl Int, bdict Int) Int {
+    match runtime.py_getattr_opt(ctx, "__enter__") {
+        Some(m) => {
+            let entered = vm_call_pos_raw(m, 0, 0, ctrl, bdict)
+            runtime.py_decref(m)
+            if entered == runtime.VAL_UNBOUND && !runtime.exc_occurred() {
+                vm_set_err("RuntimeError")
+            }
+            entered
+        }
+        None => {
+            vm_set_err("AttributeError: __enter__")
+            runtime.VAL_UNBOUND
+        }
+    }
+}
+
+pub fn vm_exit_with(ctx Int, has_exc Bool) Bool {
+    var suppressed = false
+    match runtime.py_getattr_opt(ctx, "__exit__") {
+        Some(m) => {
+            let ev = if has_exc {
+                let ce = runtime.exc_get()
+                if ce != 0 { ce } else { runtime.VAL_NONE }
+            } else { runtime.VAL_NONE }
+            match vm_call_value(m, [runtime.VAL_NONE, ev, runtime.VAL_NONE], [], []) {
+                Ok(rv) => {
+                    suppressed = runtime.py_val_truthy(rv)
+                    runtime.py_decref(rv)
+                }
+                Err(_) => {}
+            }
+            runtime.py_decref(m)
+        }
+        None => {}
+    }
+    suppressed
+}
+
+pub pure fn classify_err_type(msg Text) Int {
+    if msg.starts_with("ZeroDivisionError") { runtime.EXC_ZERO_DIV }
+    else if msg.starts_with("TypeError") { runtime.EXC_TYPE_ERROR }
+    else if msg.starts_with("ValueError") { runtime.EXC_VALUE_ERROR }
+    else if msg.starts_with("KeyError") { runtime.EXC_KEY_ERROR }
+    else if msg.starts_with("IndexError") { runtime.EXC_INDEX_ERROR }
+    else if msg.starts_with("AttributeError") { runtime.EXC_ATTR_ERROR }
+    else if msg.starts_with("StopAsyncIteration") { runtime.EXC_STOP_ASYNC_ITER }
+    else if msg.starts_with("StopIteration") { runtime.EXC_STOP_ITER }
+    else if msg.starts_with("AssertionError") { runtime.EXC_ASSERT_ERROR }
+    else if msg.starts_with("NameError") { runtime.EXC_NAME_ERROR }
+    else if msg.starts_with("ImportError") || msg.starts_with("ModuleNotFoundError") { runtime.EXC_IMPORT_ERROR }
+    else if msg.starts_with("BufferError") { runtime.EXC_BUFFER_ERROR }
+    else { runtime.EXC_EXCEPTION }
+}
+
+pub fn rebind_class_func(fv Int, cdict Int, gdict Int, cls Int) {
+    if fv == 0 || !runtime.val_is_ptr(fv) { return }
+    let fp = runtime.val_as_ptr(fv)
+    if runtime.obj_kind(fp) != runtime.KIND_FUNC { return }
+    if runtime.read_i64(fp, 48) == cdict {
+        runtime.py_incref(gdict)
+        runtime.write_i64(fp, 48, gdict)
+        runtime.py_decref(cdict)
+    }
+    if cls != 0 && runtime.read_i64(fp, 96) == 0 {
+        runtime.write_i64(fp, 96, cls)
+    }
+}
+
+pub fn rebind_class_member(mv Int, cdict Int, gdict Int, cls Int) {
+    if mv == 0 || !runtime.val_is_ptr(mv) { return }
+    let mp = runtime.val_as_ptr(mv)
+    let mk = runtime.obj_kind(mp)
+    if mk == runtime.KIND_FUNC {
+        rebind_class_func(mv, cdict, gdict, cls)
+    } else if mk == runtime.KIND_CLASSMETHOD || mk == runtime.KIND_STATICMETHOD {
+        rebind_class_func(runtime.read_i64(mp, 40), cdict, gdict, cls)
+    } else if mk == runtime.KIND_PROPERTY {
+        rebind_class_func(runtime.read_i64(mp, 40), cdict, gdict, cls)
+        rebind_class_func(runtime.read_i64(mp, 48), cdict, gdict, cls)
+        rebind_class_func(runtime.read_i64(mp, 56), cdict, gdict, cls)
+    }
+}
+
+pub fn vm_build_slice_from_vals(v_start Int, v_stop Int, v_step Int) Int {
+    let f1 = if v_start != runtime.VAL_NONE { 1 } else { 0 }
+    let f2 = if v_stop != runtime.VAL_NONE { 2 } else { 0 }
+    let f3 = if v_step != runtime.VAL_NONE { 4 } else { 0 }
+    let sl = runtime.py_slice_new(
+        if f1 != 0 { runtime.py_as_int(v_start) } else { 0 },
+        if f2 != 0 { runtime.py_as_int(v_stop) } else { 0 },
+        if f3 != 0 { runtime.py_as_int(v_step) } else { 1 },
+        f1 | f2 | f3,
+    )
+    runtime.py_decref(v_start)
+    runtime.py_decref(v_stop)
+    runtime.py_decref(v_step)
+    sl
+}
+
+pub pure fn vm_osr_should_promote(cur_tier Int, backedges Int) Bool {
+    if cur_tier < 0 || cur_tier > 2 || backedges < 0 || backedges > 1073741823 {
+        return false
+    }
+    abi.abi_osr_tier_next(cur_tier, backedges, 64) == 2
+}
+
+pub fn vm_init_cells(
+    n_own_cells Int,
+    cmask Int,
+    nlocals Int,
+    lbuf Int,
+    closure_tup Int,
+    gen_ptr Int,
+) (Int, Int) {
+    let nf = if closure_tup != 0 && runtime.val_is_ptr(closure_tup) { runtime.py_tuple_len(closure_tup) } else { 0 }
+    let cap = n_own_cells + nf
+    if cap <= 0 { return (0, 0) }
+    let cells_buf = runtime.mem_alloc(cap * 8)
+    var ci = 0
+    while ci < n_own_cells {
+        runtime.write_i64(cells_buf, ci * 8, runtime.py_cell_new(runtime.VAL_UNBOUND))
+        ci += 1
+    }
+    var cells_len = n_own_cells
+    var slot = 0
+    var cidx = 0
+    while slot < 30 && slot < nlocals && cidx < n_own_cells {
+        if (cmask & (1 << slot)) != 0 {
+            let pv = runtime.read_i64(lbuf, slot * 8)
+            if pv != runtime.VAL_UNBOUND { runtime.py_cell_set(runtime.read_i64(cells_buf, cidx * 8), pv) }
+            cidx += 1
+        }
+        slot += 1
+    }
+    var fi = 0
+    while fi < nf {
+        let c = runtime.py_tuple_get_borrowed(closure_tup, fi)
+        runtime.py_incref(c)
+        runtime.write_i64(cells_buf, cells_len * 8, c)
+        cells_len += 1
+        fi += 1
+    }
+    if gen_ptr != 0 {
+        runtime.write_i64(gen_ptr, 144, cells_buf)
+        runtime.write_i64(gen_ptr, 152, cells_len)
+    }
+    (cells_buf, cells_len)
+}
+
+pub fn vm_exec_call_kw_stk(stk Int, base Int, npos Int, nkw Int) Result[Int, Text] {
+    let callee = runtime.read_i64(stk, base * 8)
+    var pos List[Int] = []
+    var i = 0
+    while i < npos {
+        pos.push(runtime.read_i64(stk, (base + 1 + i) * 8))
+        i += 1
+    }
+    var kwn List[Text] = []
+    var kwv List[Int] = []
+    var ki = 0
+    while ki < nkw {
+        let ksv = runtime.read_i64(stk, (base + 1 + npos + ki * 2) * 8)
+        let vv = runtime.read_i64(stk, (base + 1 + npos + ki * 2 + 1) * 8)
+        kwn.push(runtime.py_str_to_text(ksv)); kwv.push(vv); runtime.py_decref(ksv); ki += 1
+    }
+    let res = vm_call_value(callee, pos, kwn, kwv)
+    runtime.py_decref(callee)
+    i = 0
+    while i < npos {
+        runtime.py_decref(pos[i])
+        i += 1
+    }
+    ki = 0
+    while ki < nkw {
+        runtime.py_decref(kwv[ki])
+        ki += 1
+    }
+    res
+}
+
+pub fn vm_exec_build_class_stk(stk Int, base Int, arg Int, nkw Int, gdict Int) Result[Int, Text] {
+    let co_val = runtime.read_i64(stk, base * 8)
+    let nm_val = runtime.read_i64(stk, (base + 1) * 8)
+    let bases = runtime.py_tuple_new(arg)
+    var i = 0
+    while i < arg {
+        let bv = runtime.read_i64(stk, (base + 2 + i) * 8)
+        runtime.py_tuple_set_init(bases, i, bv); runtime.py_decref(bv); i += 1
+    }
+    var ckwn List[Text] = []
+    var ckwv List[Int] = []
+    var ki = 0
+    while ki < nkw {
+        let kv_k = runtime.read_i64(stk, (base + 2 + arg + ki * 2) * 8)
+        let kv_v = runtime.read_i64(stk, (base + 2 + arg + ki * 2 + 1) * 8)
+        ckwn.push(runtime.py_str_to_text(kv_k)); ckwv.push(kv_v); runtime.py_decref(kv_k); ki += 1
+    }
+    let cls_co = runtime.py_as_int(co_val)
+    let cls_name = runtime.py_str_to_text(nm_val)
+    runtime.py_decref(co_val); runtime.py_decref(nm_val)
+    let br = vm_exec_build_class(cls_co, cls_name, bases, ckwn, ckwv, gdict)
+    ki = 0
+    while ki < nkw {
+        runtime.py_decref(ckwv[ki])
+        ki += 1
+    }
+    runtime.py_decref(bases)
+    br
+}
+
+pub fn vm_exec_raise_one(ev Int) {
+    if runtime.val_is_ptr(ev) && runtime.obj_kind(runtime.val_as_ptr(ev)) == runtime.KIND_BUILTIN {
+        let bid = runtime.read_i64(runtime.val_as_ptr(ev), 40)
+        let eid = if bid >= runtime.B_EXC_BASE { bid - runtime.B_EXC_BASE } else { runtime.EXC_EXCEPTION }
+        let inst = runtime.py_exc_new(eid, "")
+        runtime.py_decref(ev)
+        runtime.exc_set(inst)
+    } else if runtime.val_is_ptr(ev) && runtime.obj_kind(runtime.val_as_ptr(ev)) == runtime.KIND_CLASS {
+        match vm_call_value(ev, [], [], []) {
+            Ok(inst) => {
+                runtime.py_decref(ev)
+                runtime.exc_set(inst)
+            }
+            Err(msg) => {
+                runtime.py_decref(ev)
+                vm_set_err(msg)
+            }
+        }
+    } else if runtime.val_is_ptr(ev) && runtime.obj_kind(runtime.val_as_ptr(ev)) == runtime.KIND_EXCEPTION {
+        runtime.exc_set(ev)
+    } else {
+        let inst = runtime.py_exc_new(runtime.EXC_EXCEPTION, runtime.py_val_to_str(ev))
+        runtime.py_decref(ev)
+        runtime.exc_set(inst)
+    }
+}

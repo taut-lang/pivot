@@ -1,0 +1,696 @@
+// runtime/stdlib_json.taut — Ultra-Fast Direct-Buffer Pure-Taut Native JSON Parser & Serializer
+//
+// Zero intermediate `Text` / `TextBuilder` / `List[UInt8]` copies:
+//   - `json_dumps_fast` writes directly into a single growable C-heap byte buffer with inline i64 formatting
+//     and bulk `mem_copy` for unescaped strings.
+//   - `json_loads_fast` scans directly over `PyStr`'s raw byte pointer (`py_str_data`) with inline integer/float
+//     decoding and single-memcpy string creation (`py_str_from_bytes_raw`).
+
+import std.text
+
+record JsonOutBuf {
+    buf Int
+    len Int
+    cap Int
+}
+
+impl JsonOutBuf {
+    fn new(init_cap Int) JsonOutBuf {
+        let c = if init_cap < 256 { 256 } else { init_cap }
+        JsonOutBuf { buf = mem_alloc_raw(c), len = 0, cap = c }
+    }
+
+    fn ensure(inout self, extra Int) {
+        let need = self.len + extra
+        if need <= self.cap { return }
+        var ncap = self.cap * 2
+        while ncap < need { ncap = ncap * 2 }
+        self.buf = mem_realloc(self.buf, ncap)
+        self.cap = ncap
+    }
+
+    fn push_b(inout self, b Int) {
+        if self.len >= self.cap { self.ensure(64) }
+        write_u8(self.buf, self.len, b)
+        self.len += 1
+    }
+
+    fn push_2(inout self, b0 Int, b1 Int) {
+        if self.len + 2 > self.cap { self.ensure(64) }
+        let p = self.buf + self.len
+        write_u8(p, 0, b0)
+        write_u8(p, 1, b1)
+        self.len += 2
+    }
+
+    fn push_4(inout self, b0 Int, b1 Int, b2 Int, b3 Int) {
+        if self.len + 4 > self.cap { self.ensure(64) }
+        let p = self.buf + self.len
+        write_u8(p, 0, b0); write_u8(p, 1, b1); write_u8(p, 2, b2); write_u8(p, 3, b3)
+        self.len += 4
+    }
+
+    fn push_5(inout self, b0 Int, b1 Int, b2 Int, b3 Int, b4 Int) {
+        if self.len + 5 > self.cap { self.ensure(64) }
+        let p = self.buf + self.len
+        write_u8(p, 0, b0); write_u8(p, 1, b1); write_u8(p, 2, b2); write_u8(p, 3, b3); write_u8(p, 4, b4)
+        self.len += 5
+    }
+
+    fn push_raw(inout self, src Int, n Int) {
+        if n <= 0 { return }
+        self.ensure(n)
+        mem_copy(self.buf + self.len, src, n)
+        self.len += n
+    }
+
+    fn push_cstr_lit(inout self, s Text) {
+        let n = s.len()
+        self.ensure(n)
+        var i = 0
+        while i < n {
+            write_u8(self.buf, self.len + i, s.byte_at(i))
+            i += 1
+        }
+        self.len += n
+    }
+
+    fn push_spaces(inout self, n Int) {
+        if n <= 0 { return }
+        self.ensure(n)
+        var i = 0
+        while i < n {
+            write_u8(self.buf, self.len + i, 32)
+            i += 1
+        }
+        self.len += n
+    }
+
+    fn push_i64(inout self, n_in Int) {
+        self.ensure(24)
+        if n_in == 0 {
+            write_u8(self.buf, self.len, 48)
+            self.len += 1
+            return
+        }
+        var n = n_in
+        if n < 0 {
+            write_u8(self.buf, self.len, 45)
+            self.len += 1
+            if n == -9223372036854775807 - 1 {
+                self.push_cstr_lit("9223372036854775808")
+                return
+            }
+            n = -n
+        }
+        // Write reversed digits into tail scratch area right at `self.buf + self.len`, then reverse in-place!
+        let st = self.len
+        while n > 0 {
+            let d = n % 10
+            write_u8(self.buf, self.len, 48 + d)
+            self.len += 1
+            n = n / 10
+        }
+        var lo = st
+        var hi = self.len - 1
+        while lo < hi {
+            let a = read_u8(self.buf, lo)
+            let b = read_u8(self.buf, hi)
+            write_u8(self.buf, lo, b)
+            write_u8(self.buf, hi, a)
+            lo += 1
+            hi -= 1
+        }
+    }
+
+    fn push_py_str_escaped(inout self, sv Int) {
+        let p = val_as_ptr(sv)
+        let n = read_i64(p, OFF_OB_SIZE)
+        let dp = read_i64(p, 48)
+        self.ensure(n + 2)
+        let dst = self.buf + self.len
+        write_u8(dst, 0, 34)
+        var i = 0
+        while i < n {
+            let b = read_u8(dp, i)
+            if b == 34 || b == 92 || b < 32 {
+                self.len += 1 + i
+                break
+            }
+            write_u8(dst, 1 + i, b)
+            i += 1
+        }
+        if i == n {
+            write_u8(dst, 1 + n, 34)
+            self.len += n + 2
+            return
+        }
+        while i < n {
+            let b = read_u8(dp, i)
+            if b == 34 {
+                self.ensure(2)
+                write_u8(self.buf, self.len, 92)
+                write_u8(self.buf, self.len + 1, 34)
+                self.len += 2
+            } else if b == 92 {
+                self.ensure(2)
+                write_u8(self.buf, self.len, 92)
+                write_u8(self.buf, self.len + 1, 92)
+                self.len += 2
+            } else if b == 10 {
+                self.ensure(2)
+                write_u8(self.buf, self.len, 92)
+                write_u8(self.buf, self.len + 1, 110)
+                self.len += 2
+            } else if b == 13 {
+                self.ensure(2)
+                write_u8(self.buf, self.len, 92)
+                write_u8(self.buf, self.len + 1, 114)
+                self.len += 2
+            } else if b == 9 {
+                self.ensure(2)
+                write_u8(self.buf, self.len, 92)
+                write_u8(self.buf, self.len + 1, 116)
+                self.len += 2
+            } else {
+                self.push_b(b)
+            }
+            i += 1
+        }
+        self.push_b(34)
+    }
+}
+
+fn json_dump_into(inout jb JsonOutBuf, v Int, sort_keys Bool, indent Int, depth Int) {
+    if v == VAL_NONE {
+        jb.push_4(110, 117, 108, 108)
+        return
+    }
+    if v == VAL_TRUE {
+        jb.push_4(116, 114, 117, 101)
+        return
+    }
+    if v == VAL_FALSE {
+        jb.push_5(102, 97, 108, 115, 101)
+        return
+    }
+    if val_is_small_int(v) {
+        jb.push_i64(val_as_small_int(v))
+        return
+    }
+    if val_is_float(v) {
+        let f = val_as_float(v)
+        let fi = f as Int
+        if (fi as Float64) == f && fi > -1000000000000 && fi < 1000000000000 {
+            jb.push_i64(fi)
+            jb.push_2(46, 48)
+        } else {
+            let f10 = f * 10.0
+            let i10 = f10 as Int
+            if (i10 as Float64) == f10 && i10 > -100000000000 && i10 < 100000000000 {
+                if i10 < 0 {
+                    jb.push_b(45)
+                    let pos10 = -i10
+                    jb.push_i64(pos10 / 10)
+                    jb.push_b(46)
+                    jb.push_b(48 + (pos10 % 10))
+                } else {
+                    jb.push_i64(i10 / 10)
+                    jb.push_b(46)
+                    jb.push_b(48 + (i10 % 10))
+                }
+            } else {
+                jb.push_cstr_lit(py_float_to_str(f))
+            }
+        }
+        return
+    }
+    if !val_is_ptr(v) {
+        jb.push_cstr_lit("null")
+        return
+    }
+    let p = val_as_ptr(v)
+    let k = obj_kind(p)
+    if k == KIND_STR {
+        jb.push_py_str_escaped(v)
+        return
+    }
+    if k == KIND_INT_BIG {
+        jb.push_i64(read_i64(p, 40))
+        return
+    }
+    if k == KIND_BOOL_BOX {
+        if read_i64(p, 40) != 0 { jb.push_cstr_lit("true") } else { jb.push_cstr_lit("false") }
+        return
+    }
+    if k == KIND_FLOAT_BOX {
+        jb.push_cstr_lit(py_float_to_str(read_f64(p, 40)))
+        return
+    }
+    if k == KIND_LIST || k == KIND_TUPLE {
+        let n = read_i64(p, OFF_OB_SIZE)
+        if n == 0 {
+            jb.push_2(91, 93)
+            return
+        }
+        let items = read_i64(p, 48)
+        jb.push_b(91)
+        var i = 0
+        while i < n {
+            if i > 0 {
+                if indent >= 0 { jb.push_b(44) } else { jb.push_2(44, 32) }
+            }
+            if indent >= 0 {
+                jb.push_b(10)
+                jb.push_spaces((depth + 1) * indent)
+            }
+            json_dump_into(jb, read_i64(items, i * 8), sort_keys, indent, depth + 1)
+            i += 1
+        }
+        if indent >= 0 {
+            jb.push_b(10)
+            jb.push_spaces(depth * indent)
+        }
+        jb.push_b(93)
+        return
+    }
+    if k == KIND_DICT || k == KIND_ORDERED_DICT {
+        let dp = if k == KIND_ORDERED_DICT { val_as_ptr(read_i64(p, 40)) } else { p }
+        let live = read_i64(dp, OFF_OB_SIZE)
+        if live == 0 {
+            jb.push_2(123, 125)
+            return
+        }
+        let used = read_i64(dp, 56)
+        let ents = read_i64(dp, 48)
+        if !sort_keys {
+            jb.push_b(123)
+            var first = true
+            var i = 0
+            while i < used {
+                let ek = read_i64(ents, i * 24 + 8)
+                if ek != VAL_UNBOUND {
+                    if !first {
+                        if indent >= 0 { jb.push_b(44) } else { jb.push_2(44, 32) }
+                    }
+                    first = false
+                    if indent >= 0 {
+                        jb.push_b(10)
+                        jb.push_spaces((depth + 1) * indent)
+                    }
+                    if val_is_ptr(ek) && obj_kind(val_as_ptr(ek)) == KIND_STR {
+                        jb.push_py_str_escaped(ek)
+                    } else {
+                        let ks = py_str_new(py_val_to_str(ek))
+                        jb.push_py_str_escaped(ks)
+                        py_decref(ks)
+                    }
+                    jb.push_2(58, 32)
+                    json_dump_into(jb, read_i64(ents, i * 24 + 16), false, indent, depth + 1)
+                }
+                i += 1
+            }
+            if indent >= 0 {
+                jb.push_b(10)
+                jb.push_spaces(depth * indent)
+            }
+            jb.push_b(125)
+            return
+        }
+        // Sorted keys path
+        var key_vals List[Int] = []
+        var val_vals List[Int] = []
+        var i = 0
+        while i < used {
+            let ek = read_i64(ents, i * 24 + 8)
+            if ek != VAL_UNBOUND {
+                key_vals.push(ek)
+                val_vals.push(read_i64(ents, i * 24 + 16))
+            }
+            i += 1
+        }
+        let nk = len(key_vals)
+        var a = 0
+        while a < nk {
+            var b = a + 1
+            while b < nk {
+                let ka = key_vals[a]
+                let kb = key_vals[b]
+                let less = if val_is_ptr(ka) && val_is_ptr(kb)
+                    && obj_kind(val_as_ptr(ka)) == KIND_STR && obj_kind(val_as_ptr(kb)) == KIND_STR {
+                    py_str_cmp_ptr(val_as_ptr(kb), val_as_ptr(ka)) < 0
+                } else {
+                    py_val_to_str(kb) < py_val_to_str(ka)
+                }
+                if less {
+                    key_vals[a] = kb; key_vals[b] = ka
+                    let tv = val_vals[a]; val_vals[a] = val_vals[b]; val_vals[b] = tv
+                }
+                b += 1
+            }
+            a += 1
+        }
+        jb.push_b(123)
+        var em = 0
+        while em < nk {
+            if em > 0 {
+                if indent >= 0 { jb.push_b(44) } else { jb.push_cstr_lit(", ") }
+            }
+            if indent >= 0 {
+                jb.push_b(10)
+                jb.push_spaces((depth + 1) * indent)
+            }
+            let ek = key_vals[em]
+            if val_is_ptr(ek) && obj_kind(val_as_ptr(ek)) == KIND_STR {
+                jb.push_py_str_escaped(ek)
+            } else {
+                let ks = py_str_new(py_val_to_str(ek))
+                jb.push_py_str_escaped(ks)
+                py_decref(ks)
+            }
+            jb.push_cstr_lit(": ")
+            json_dump_into(jb, val_vals[em], true, indent, depth + 1)
+            em += 1
+        }
+        if indent >= 0 {
+            jb.push_b(10)
+            jb.push_spaces(depth * indent)
+        }
+        jb.push_b(125)
+        return
+    }
+    let sv = py_str_new(py_val_to_str(v))
+    jb.push_py_str_escaped(sv)
+    py_decref(sv)
+}
+
+pub fn json_dumps_pyval(v Int, sort_keys Bool, indent Int) Int {
+    var jb = JsonOutBuf.new(4096)
+    json_dump_into(jb, v, sort_keys, indent, 0)
+    let out = py_str_from_bytes_raw(jb.buf, jb.len)
+    mem_free(jb.buf)
+    out
+}
+
+// =========================================================================
+// Direct Raw-Pointer JSON Parser (zero Text conversion, zero key re-alloc!)
+// =========================================================================
+record RawJsonParser {
+    base   Int
+    n      Int
+    pos    Int
+    tid    Int
+    icache Int // 64 slots * 16B: (hash, py_str_val) — eliminates repeated key/value mallocs!
+}
+
+impl RawJsonParser {
+    fn skip_ws(inout self) {
+        while self.pos < self.n {
+            let b = read_u8(self.base, self.pos)
+            if b == 32 || b == 9 || b == 10 || b == 13 { self.pos += 1 } else { break }
+        }
+    }
+
+    fn parse_val(inout self) Result[Int, Text] {
+        self.skip_ws()
+        if self.pos >= self.n { return Err("ValueError: unexpected EOF in JSON") }
+        let b = read_u8(self.base, self.pos)
+        if b == 34 { return self.parse_str_py() }
+        if b == 91 { return self.parse_arr() }
+        if b == 123 { return self.parse_obj() }
+        if b == 116 && self.pos + 4 <= self.n
+            && read_u8(self.base, self.pos + 1) == 114
+            && read_u8(self.base, self.pos + 2) == 117
+            && read_u8(self.base, self.pos + 3) == 101 {
+            self.pos += 4
+            return Ok(VAL_TRUE)
+        }
+        if b == 102 && self.pos + 5 <= self.n
+            && read_u8(self.base, self.pos + 1) == 97
+            && read_u8(self.base, self.pos + 2) == 108
+            && read_u8(self.base, self.pos + 3) == 115
+            && read_u8(self.base, self.pos + 4) == 101 {
+            self.pos += 5
+            return Ok(VAL_FALSE)
+        }
+        if b == 110 && self.pos + 4 <= self.n
+            && read_u8(self.base, self.pos + 1) == 117
+            && read_u8(self.base, self.pos + 2) == 108
+            && read_u8(self.base, self.pos + 3) == 108 {
+            self.pos += 4
+            return Ok(VAL_NONE)
+        }
+        self.parse_num()
+    }
+
+    fn parse_str_py(inout self) Result[Int, Text] {
+        self.pos += 1
+        let st = self.pos
+        var has_esc = false
+        var h UInt64 = 14695981039346656037u64
+        while self.pos < self.n {
+            let b = read_u8(self.base, self.pos)
+            if b == 34 {
+                let slen = self.pos - st
+                self.pos += 1
+                if !has_esc {
+                    let hr = (h & 0x7FFFFFFFFFFFFFFFu64) as Int
+                    let hfin = if hr == 0 { 1 } else { hr }
+                    if slen <= 23 && self.icache != 0 {
+                        let slot = hfin & 63
+                        let ch = read_i64(self.icache, slot * 16)
+                        if ch == hfin {
+                            let cv = read_i64(self.icache, slot * 16 + 8)
+                            let cp = val_as_ptr(cv)
+                            if read_i64(cp, OFF_OB_SIZE) == slen {
+                                let cdp = read_i64(cp, 48)
+                                let sdp = self.base + st
+                                var eq = true
+                                var bi = 0
+                                while bi < slen {
+                                    if read_u8(cdp, bi) != read_u8(sdp, bi) {
+                                        eq = false
+                                        break
+                                    }
+                                    bi += 1
+                                }
+                                if eq {
+                                    py_incref_tid(cv, self.tid)
+                                    return Ok(cv)
+                                }
+                            }
+                        }
+                        let sv = py_str_from_bytes_hashed_tid(self.base + st, slen, hfin, self.tid)
+                        let prev = read_i64(self.icache, slot * 16 + 8)
+                        if prev != 0 { py_decref_tid(prev, self.tid) }
+                        py_incref_tid(sv, self.tid)
+                        write_i64(self.icache, slot * 16, hfin)
+                        write_i64(self.icache, slot * 16 + 8, sv)
+                        return Ok(sv)
+                    }
+                    return Ok(py_str_from_bytes_hashed_tid(self.base + st, slen, hfin, self.tid))
+                }
+                break
+            }
+            if b == 92 {
+                has_esc = true
+                self.pos += 2
+                continue
+            }
+            h = (h ^ (b as UInt64)).wrapping_mul(1099511628211u64)
+            self.pos += 1
+        }
+        if !has_esc { return Err("ValueError: unterminated JSON string") }
+        // Slow path with escape sequences
+        let end_quote = self.pos - 1
+        let cap = end_quote - st + 1
+        let buf = mem_alloc(cap)
+        var out_n = 0
+        var i = st
+        while i < end_quote {
+            let b = read_u8(self.base, i)
+            if b == 92 && i + 1 < end_quote {
+                let esc = read_u8(self.base, i + 1)
+                if esc == 110 { write_u8(buf, out_n, 10) }
+                else if esc == 114 { write_u8(buf, out_n, 13) }
+                else if esc == 116 { write_u8(buf, out_n, 9) }
+                else { write_u8(buf, out_n, esc) }
+                out_n += 1
+                i += 2
+            } else {
+                write_u8(buf, out_n, b)
+                out_n += 1
+                i += 1
+            }
+        }
+        let sv = py_str_from_bytes_raw(buf, out_n)
+        mem_free(buf)
+        Ok(sv)
+    }
+
+    fn parse_arr(inout self) Result[Int, Text] {
+        self.pos += 1
+        let out = py_list_new_tid(8, self.tid)
+        self.skip_ws()
+        if self.pos < self.n && read_u8(self.base, self.pos) == 93 {
+            self.pos += 1
+            return Ok(out)
+        }
+        while true {
+            let v = self.parse_val()?
+            py_list_append_move_st(out, v)
+            self.skip_ws()
+            if self.pos < self.n {
+                let c = read_u8(self.base, self.pos)
+                if c == 44 {
+                    self.pos += 1
+                    continue
+                }
+                if c == 93 {
+                    self.pos += 1
+                    return Ok(out)
+                }
+            }
+            py_decref(out)
+            return Err("ValueError: expected ',' or ']' in JSON array")
+        }
+        Ok(out)
+    }
+
+    fn parse_obj(inout self) Result[Int, Text] {
+        self.pos += 1
+        let d = py_dict_new_tid(self.tid)
+        self.skip_ws()
+        if self.pos < self.n && read_u8(self.base, self.pos) == 125 {
+            self.pos += 1
+            return Ok(d)
+        }
+        while true {
+            self.skip_ws()
+            if self.pos >= self.n || read_u8(self.base, self.pos) != 34 {
+                py_decref(d)
+                return Err("ValueError: expected string key in JSON object")
+            }
+            let kv = self.parse_str_py()?
+            self.skip_ws()
+            if self.pos >= self.n || read_u8(self.base, self.pos) != 58 {
+                py_decref(kv)
+                py_decref(d)
+                return Err("ValueError: expected ':' in JSON object")
+            }
+            self.pos += 1
+            let vv = match self.parse_val() {
+                Ok(v) => v
+                Err(e) => {
+                    py_decref(kv)
+                    py_decref(d)
+                    return Err(e)
+                }
+            }
+            py_dict_set_move_st_tid(d, kv, vv, self.tid)
+            self.skip_ws()
+            if self.pos < self.n {
+                let c = read_u8(self.base, self.pos)
+                if c == 44 {
+                    self.pos += 1
+                    continue
+                }
+                if c == 125 {
+                    self.pos += 1
+                    return Ok(d)
+                }
+            }
+            py_decref(d)
+            return Err("ValueError: expected ',' or '}' in JSON object")
+        }
+        Ok(d)
+    }
+
+    fn parse_num(inout self) Result[Int, Text] {
+        let st = self.pos
+        var neg = false
+        if self.pos < self.n && read_u8(self.base, self.pos) == 45 {
+            neg = true
+            self.pos += 1
+        }
+        var iacc = 0
+        var digits = 0
+        while self.pos < self.n {
+            let b = read_u8(self.base, self.pos)
+            if b >= 48 && b <= 57 {
+                iacc = iacc * 10 + (b - 48)
+                digits += 1
+                self.pos += 1
+            } else { break }
+        }
+        var is_flt = false
+        var fval = iacc as Float64
+        if self.pos < self.n && read_u8(self.base, self.pos) == 46 {
+            is_flt = true
+            self.pos += 1
+            var sc = 0.1
+            while self.pos < self.n {
+                let b = read_u8(self.base, self.pos)
+                if b >= 48 && b <= 57 {
+                    fval = fval + ((b - 48) as Float64) * sc
+                    sc = sc * 0.1
+                    digits += 1
+                    self.pos += 1
+                } else { break }
+            }
+        }
+        if self.pos < self.n && (read_u8(self.base, self.pos) == 101 || read_u8(self.base, self.pos) == 69) {
+            is_flt = true
+            self.pos += 1
+            var eneg = false
+            if self.pos < self.n && read_u8(self.base, self.pos) == 45 {
+                eneg = true
+                self.pos += 1
+            }
+            else if self.pos < self.n && read_u8(self.base, self.pos) == 43 { self.pos += 1 }
+            var ev = 0
+            while self.pos < self.n {
+                let b = read_u8(self.base, self.pos)
+                if b >= 48 && b <= 57 {
+                    ev = ev * 10 + (b - 48)
+                    self.pos += 1
+                } else { break }
+            }
+            var p10 = 1.0
+            var base10 = 10.0
+            var e = ev
+            while e > 0 {
+                if (e & 1) != 0 { p10 = p10 * base10 }
+                base10 = base10 * base10
+                e = e >> 1
+            }
+            if eneg { fval = fval / p10 } else { fval = fval * p10 }
+        }
+        if digits == 0 || self.pos == st { return Err("ValueError: invalid JSON number") }
+        if is_flt {
+            return Ok(val_float(if neg { -fval } else { fval }))
+        }
+        Ok(py_int_val(if neg { -iacc } else { iacc }))
+    }
+}
+
+pub fn json_loads_pyval(sv Int) Result[Int, Text] {
+    if !val_is_ptr(sv) { return Err("TypeError: json.loads expects str or bytes") }
+    let p = val_as_ptr(sv)
+    let k = obj_kind(p)
+    if k != KIND_STR && k != KIND_BYTES && k != KIND_BYTEARRAY {
+        return Err("TypeError: json.loads expects str or bytes")
+    }
+    let tid = current_tid()
+    let ic = mem_alloc(64 * 16)
+    var jp = RawJsonParser { base = read_i64(p, 48), n = read_i64(p, OFF_OB_SIZE), pos = 0, tid = tid, icache = ic }
+    let res = jp.parse_val()
+    var si = 0
+    while si < 64 {
+        let cv = read_i64(ic, si * 16 + 8)
+        if cv != 0 { py_decref_tid(cv, tid) }
+        si += 1
+    }
+    mem_free(ic)
+    res
+}

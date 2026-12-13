@@ -1,0 +1,571 @@
+// runtime/object_model_m3.taut — M3 Python 3.14t Object Model Depth:
+//   - Metaclasses (`type(name, bases, ns)`, `class M(type)`, `metaclass=M`)
+//   - Full attribute protocols (`__getattr__`, `__getattribute__`, `__setattr__`, `__delattr__`, `@property.deleter`)
+//   - `object.__getattribute__` / `object.__setattr__` / `object.__delattr__` / `object.__new__`
+//   - `__index__`, PEP 695 `TypeAliasType`/`TypeVar`/`__type_params__`, `StopIteration.value`
+//   - Generator method IDs (`send`, `throw`, `close`) & `abc` abstract-method checks
+
+import std.text
+
+pub const M_GEN_SEND       Int = 800
+pub const M_GEN_THROW      Int = 801
+pub const M_GEN_CLOSE      Int = 802
+pub const M_OBJ_GETATTR    Int = 803
+pub const M_OBJ_SETATTR    Int = 804
+pub const M_OBJ_DELATTR    Int = 805
+pub const M_OBJ_NEW        Int = 806
+pub const M_TYPE_NEW       Int = 807
+pub const M_TYPE_CALL      Int = 808
+
+// Direct `object.__getattribute__`-level lookup on `KIND_INSTANCE` (bypasses custom `__getattribute__` / `__getattr__`)
+pub fn py_instance_raw_getattr(obj Int, name Text) Option[Int] {
+    let p = val_as_ptr(obj)
+    let cls = read_i64(p, 40)
+    if name == "__class__" {
+        py_incref(cls)
+        return Some(cls)
+    }
+    if name == "__dict__" {
+        let idict = read_i64(p, 48)
+        py_incref(idict)
+        return Some(idict)
+    }
+    match py_class_lookup(cls, name) {
+        Some(cv) => {
+            if val_is_ptr(cv) {
+                let ck = obj_kind(val_as_ptr(cv))
+                if ck == KIND_PROPERTY {
+                    let fget = read_i64(val_as_ptr(cv), 40)
+                    py_decref(cv)
+                    if fget != VAL_NONE {
+                        match py_call_reentrant(fget, [obj], 0) {
+                            Ok(rv) => { return Some(rv) }
+                            Err(_) => { return None }
+                        }
+                    }
+                    return None
+                }
+                if ck == KIND_INSTANCE {
+                    let dcls = read_i64(val_as_ptr(cv), 40)
+                    match py_class_lookup(dcls, "__set__") {
+                        Some(sfn) => {
+                            py_decref(sfn)
+                            match py_getattr_opt(cv, "__get__") {
+                                Some(gm) => {
+                                    let r = py_call_reentrant(gm, [obj, cls], 0)
+                                    py_decref(gm)
+                                    py_decref(cv)
+                                    match r {
+                                        Ok(rv) => { return Some(rv) }
+                                        Err(_) => { return None }
+                                    }
+                                }
+                                None => {}
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            py_decref(cv)
+        }
+        None => {}
+    }
+    let idict = read_i64(p, 48)
+    match py_dict_get_str(idict, name) {
+        Some(v) => { return Some(v) }
+        None => {}
+    }
+    match py_class_lookup(cls, name) {
+        Some(cv) => {
+            if val_is_ptr(cv) {
+                let ck = obj_kind(val_as_ptr(cv))
+                if ck == KIND_FUNC {
+                    let bm = py_bound_method_new(cv, obj)
+                    py_decref(cv)
+                    return Some(bm)
+                }
+                if ck == KIND_BUILTIN && read_i64(val_as_ptr(cv), 56) == 0 {
+                    let bid = read_i64(val_as_ptr(cv), 40)
+                    let bn = py_str_to_text(read_i64(val_as_ptr(cv), 48))
+                    py_decref(cv)
+                    return Some(py_builtin_new(bid, bn, obj))
+                }
+                if ck == KIND_CLASSMETHOD {
+                    let fn_v = read_i64(val_as_ptr(cv), 40)
+                    let bm = py_bound_method_new(fn_v, cls)
+                    py_decref(cv)
+                    return Some(bm)
+                }
+                if ck == KIND_STATICMETHOD {
+                    let fn_v = read_i64(val_as_ptr(cv), 40)
+                    py_incref(fn_v)
+                    py_decref(cv)
+                    return Some(fn_v)
+                }
+                if ck == KIND_INSTANCE {
+                    match py_getattr_opt(cv, "__get__") {
+                        Some(gm) => {
+                            let r = py_call_reentrant(gm, [obj, cls], 0)
+                            py_decref(gm)
+                            py_decref(cv)
+                            match r {
+                                Ok(rv) => { return Some(rv) }
+                                Err(_) => { return None }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            return Some(cv)
+        }
+        None => {}
+    }
+    None
+}
+
+// Full instance attribute lookup with `__getattribute__` and `__getattr__` fallback
+pub fn py_instance_full_getattr(obj Int, name Text) Option[Int] {
+    let p = val_as_ptr(obj)
+    let cls = read_i64(p, 40)
+    // Never recurse on dunder lookup itself
+    let is_hook_name = name == "__getattribute__" || name == "__getattr__" || name == "__setattr__"
+        || name == "__delattr__"
+    if !is_hook_name {
+        match py_class_lookup(cls, "__getattribute__") {
+            Some(ga_fn) => {
+                let ctrl = rt_ctrl()
+                let depth = read_i64(ctrl, CTRL_ATTR_DEPTH)
+                if depth < 16 {
+                    write_i64(ctrl, CTRL_ATTR_DEPTH, depth + 1)
+                    let nv = py_str_new(name)
+                    let r = py_call_reentrant(ga_fn, [obj, nv], 0)
+                    py_decref(nv)
+                    py_decref(ga_fn)
+                    write_i64(ctrl, CTRL_ATTR_DEPTH, depth)
+                    match r {
+                        Ok(rv) => { return Some(rv) }
+                        Err(_) => {
+                            // Fall through to `__getattr__` if `__getattribute__` raised AttributeError!
+                            match py_class_lookup(cls, "__getattr__") {
+                                Some(gf) => {
+                                    let nv2 = py_str_new(name)
+                                    let r2 = py_call_reentrant(gf, [obj, nv2], 0)
+                                    py_decref(nv2)
+                                    py_decref(gf)
+                                    match r2 {
+                                        Ok(rv2) => { return Some(rv2) }
+                                        Err(_) => { return None }
+                                    }
+                                }
+                                None => { return None }
+                            }
+                        }
+                    }
+                }
+                py_decref(ga_fn)
+            }
+            None => {}
+        }
+    }
+    match py_instance_raw_getattr(obj, name) {
+        Some(v) => { return Some(v) }
+        None => {}
+    }
+    if !is_hook_name {
+        match py_class_lookup(cls, "__getattr__") {
+            Some(gf) => {
+                let ctrl = rt_ctrl()
+                let depth = read_i64(ctrl, CTRL_ATTR_DEPTH)
+                if depth < 16 {
+                    write_i64(ctrl, CTRL_ATTR_DEPTH, depth + 1)
+                    let nv = py_str_new(name)
+                    let r = py_call_reentrant(gf, [obj, nv], 0)
+                    py_decref(nv)
+                    py_decref(gf)
+                    write_i64(ctrl, CTRL_ATTR_DEPTH, depth)
+                    match r {
+                        Ok(rv) => { return Some(rv) }
+                        Err(_) => { return None }
+                    }
+                }
+                py_decref(gf)
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+// Direct `object.__setattr__` (bypasses custom `__setattr__`, still respects descriptors & `__slots__`)
+pub fn py_instance_raw_setattr(obj Int, name Text, val Int) Result[Int, Text] {
+    if py_instance_is_frozen_dc(obj) {
+        return Err(f"FrozenInstanceError: cannot assign to field '{name}'")
+    }
+    let p = val_as_ptr(obj)
+    let cls = read_i64(p, 40)
+    match py_class_lookup(cls, name) {
+        Some(cv) => {
+            if val_is_ptr(cv) {
+                let ck = obj_kind(val_as_ptr(cv))
+                if ck == KIND_PROPERTY {
+                    let fset = read_i64(val_as_ptr(cv), 48)
+                    py_decref(cv)
+                    if fset == VAL_NONE {
+                        return Err(f"AttributeError: property '{name}' has no setter")
+                    }
+                    let rv = py_call_reentrant(fset, [obj, val], 0)?
+                    py_decref(rv)
+                    return Ok(VAL_NONE)
+                }
+                if ck == KIND_INSTANCE {
+                    match py_getattr_opt(cv, "__set__") {
+                        Some(sm) => {
+                            let r = py_call_reentrant(sm, [obj, val], 0)
+                            py_decref(sm)
+                            py_decref(cv)
+                            match r {
+                                Ok(rv) => {
+                                    py_decref(rv)
+                                    return Ok(VAL_NONE)
+                                }
+                                Err(e) => { return Err(e) }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            py_decref(cv)
+        }
+        None => {}
+    }
+    if !py_class_slot_allowed(cls, name) {
+        let cname = py_str_to_text(read_i64(val_as_ptr(cls), 40))
+        return Err(f"AttributeError: '{cname}' object has no attribute '{name}'")
+    }
+    py_dict_set_str(read_i64(p, 48), name, val)
+    write_i64(p, 56, read_i64(p, 56) + 1)
+    Ok(VAL_NONE)
+}
+
+pub fn py_instance_full_setattr(obj Int, name Text, val Int) Result[Int, Text] {
+    let p = val_as_ptr(obj)
+    let cls = read_i64(p, 40)
+    match py_class_lookup(cls, "__setattr__") {
+        Some(sf) => {
+            let ctrl = rt_ctrl()
+            let depth = read_i64(ctrl, CTRL_ATTR_DEPTH)
+            if depth < 16 {
+                write_i64(ctrl, CTRL_ATTR_DEPTH, depth + 1)
+                let nv = py_str_new(name)
+                let r = py_call_reentrant(sf, [obj, nv, val], 0)
+                py_decref(nv)
+                py_decref(sf)
+                write_i64(ctrl, CTRL_ATTR_DEPTH, depth)
+                match r {
+                    Ok(rv) => {
+                        py_decref(rv)
+                        return Ok(VAL_NONE)
+                    }
+                    Err(e) => { return Err(e) }
+                }
+            }
+            py_decref(sf)
+        }
+        None => {}
+    }
+    py_instance_raw_setattr(obj, name, val)
+}
+
+pub fn py_instance_raw_delattr(obj Int, name Text) Result[Int, Text] {
+    let p = val_as_ptr(obj)
+    let cls = read_i64(p, 40)
+    match py_class_lookup(cls, name) {
+        Some(cv) => {
+            if val_is_ptr(cv) && obj_kind(val_as_ptr(cv)) == KIND_PROPERTY {
+                let fdel = read_i64(val_as_ptr(cv), 56)
+                py_decref(cv)
+                if fdel == VAL_NONE {
+                    return Err(f"AttributeError: property '{name}' has no deleter")
+                }
+                let rv = py_call_reentrant(fdel, [obj], 0)?
+                py_decref(rv)
+                return Ok(VAL_NONE)
+            }
+            py_decref(cv)
+        }
+        None => {}
+    }
+    let k = py_str_new(name)
+    let del_res = py_dict_del(read_i64(p, 48), k)
+    py_decref(k)
+    match del_res {
+        Some(old) => {
+            py_decref(old)
+            write_i64(p, 56, read_i64(p, 56) + 1)
+            Ok(VAL_NONE)
+        }
+        None => Err(f"AttributeError: '{py_type_name(obj)}' object has no attribute '{name}'")
+    }
+}
+
+pub fn py_delattr_val(obj Int, name Text) Result[Int, Text] {
+    if !val_is_ptr(obj) { return Err(f"AttributeError: cannot delete attribute '{name}'") }
+    let p = val_as_ptr(obj)
+    let k = obj_kind(p)
+    if k == KIND_INSTANCE {
+        let cls = read_i64(p, 40)
+        match py_class_lookup(cls, "__delattr__") {
+            Some(df) => {
+                let ctrl = rt_ctrl()
+                let depth = read_i64(ctrl, CTRL_ATTR_DEPTH)
+                if depth < 16 {
+                    write_i64(ctrl, CTRL_ATTR_DEPTH, depth + 1)
+                    let nv = py_str_new(name)
+                    let r = py_call_reentrant(df, [obj, nv], 0)
+                    py_decref(nv)
+                    py_decref(df)
+                    write_i64(ctrl, CTRL_ATTR_DEPTH, depth)
+                    match r {
+                        Ok(rv) => {
+                            py_decref(rv)
+                            return Ok(VAL_NONE)
+                        }
+                        Err(e) => { return Err(e) }
+                    }
+                }
+                py_decref(df)
+            }
+            None => {}
+        }
+        return py_instance_raw_delattr(obj, name)
+    }
+    if k == KIND_CLASS {
+        let ks = py_str_new(name)
+        let dr = py_dict_del(read_i64(p, 56), ks)
+        py_decref(ks)
+        match dr {
+            Some(old) => {
+                py_decref(old)
+                write_i64(p, 64, read_i64(p, 64) + 1)
+                return Ok(VAL_NONE)
+            }
+            None => { return Err(f"AttributeError: type object has no attribute '{name}'") }
+        }
+    }
+    Err(f"AttributeError: object has no deletable attribute '{name}'")
+}
+
+// Check `__index__` on user instances (for `int(obj)`, indexing `xs[obj]`, `hex`/`bin`/`oct`)
+pub fn py_try_index(v Int) Option[Int] {
+    if py_is_int(v) { return Some(py_as_int(v)) }
+    if val_is_ptr(v) && obj_kind(val_as_ptr(v)) == KIND_INSTANCE {
+        match py_int_enum_value(v) {
+            Some(iv) => { return Some(iv) }
+            None => {}
+        }
+        match py_getattr_opt(v, "__index__") {
+            Some(m) => {
+                let r = py_call_reentrant(m, [], 0)
+                py_decref(m)
+                match r {
+                    Ok(iv) => {
+                        let n = py_as_int(iv)
+                        py_decref(iv)
+                        return Some(n)
+                    }
+                    Err(_) => {}
+                }
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+// Lookup M3 attributes on `KIND_TYPE_ALIAS`, `KIND_TYPE_VAR`, `KIND_EXCEPTION`, `KIND_FUNC`, `KIND_GENERATOR`, `object`, `type`
+pub fn py_m3_special_getattr(obj Int, p Int, k Int, name Text) Option[Int] {
+    if k == KIND_TYPE_ALIAS {
+        if name == "__name__" {
+            let v = read_i64(p, 40); py_incref(v); return Some(v)
+        }
+        if name == "__value__" {
+            let v = read_i64(p, 48); py_incref(v); return Some(v)
+        }
+        if name == "__type_params__" {
+            let v = read_i64(p, 56); py_incref(v); return Some(v)
+        }
+        return None
+    }
+    if k == KIND_TYPE_VAR {
+        if name == "__name__" {
+            let v = read_i64(p, 40); py_incref(v); return Some(v)
+        }
+        return None
+    }
+    if k == KIND_EXCEPTION {
+        if name == "value" {
+            let v = read_i64(p, 72)
+            let out = if v != 0 { v } else { VAL_NONE }
+            py_incref(out)
+            return Some(out)
+        }
+        if name == "args" {
+            let msg = read_i64(p, 56)
+            let tup = py_tuple_new(1)
+            py_tuple_set_init(tup, 0, msg)
+            return Some(tup)
+        }
+        return None
+    }
+    if k == KIND_FUNC {
+        if name == "__name__" {
+            let v = read_i64(p, 72); py_incref(v); return Some(v)
+        }
+        if name == "__type_params__" {
+            let tp = read_i64(p, 104)
+            if tp != 0 {
+                py_incref(tp)
+                return Some(tp)
+            }
+            return Some(py_tuple_new(0))
+        }
+        return None
+    }
+    if k == KIND_GENERATOR {
+        if name == "send" { return Some(py_builtin_new(M_GEN_SEND, "send", obj)) }
+        if name == "throw" { return Some(py_builtin_new(M_GEN_THROW, "throw", obj)) }
+        if name == "close" { return Some(py_builtin_new(M_GEN_CLOSE, "close", obj)) }
+        return None
+    }
+    if k == KIND_BUILTIN {
+        let bid = read_i64(p, 40)
+        if bid == B_OBJECT {
+            if name == "__getattribute__" { return Some(py_builtin_new(M_OBJ_GETATTR, "__getattribute__", 0)) }
+            if name == "__setattr__" { return Some(py_builtin_new(M_OBJ_SETATTR, "__setattr__", 0)) }
+            if name == "__delattr__" { return Some(py_builtin_new(M_OBJ_DELATTR, "__delattr__", 0)) }
+            if name == "__new__" { return Some(py_builtin_new(M_OBJ_NEW, "__new__", 0)) }
+        }
+        if bid == B_TYPE {
+            if name == "__new__" { return Some(py_builtin_new(M_TYPE_NEW, "__new__", 0)) }
+            if name == "__call__" { return Some(py_builtin_new(M_TYPE_CALL, "__call__", 0)) }
+        }
+        if name == "__name__" {
+            let nm = read_i64(p, 48); py_incref(nm); return Some(nm)
+        }
+    }
+    None
+}
+
+// `object.__getattribute__`, `object.__setattr__`, `object.__delattr__`, `object.__new__`, `type.__new__`
+pub fn call_m3_obj_method(mid Int, self_v Int, args List[Int]) Result[Int, Text] {
+    discard self_v
+    if mid == M_OBJ_GETATTR {
+        if len(args) < 2 { return Err("TypeError: object.__getattribute__ expects (self, name)") }
+        let aname = py_str_to_text(args[1])
+        if val_is_ptr(args[0]) && obj_kind(val_as_ptr(args[0])) == KIND_INSTANCE {
+            match py_instance_raw_getattr(args[0], aname) {
+                Some(v) => { return Ok(v) }
+                None => { return Err(f"AttributeError: '{py_type_name(args[0])}' object has no attribute '{aname}'") }
+            }
+        }
+        match py_getattr_opt(args[0], aname) {
+            Some(v) => { return Ok(v) }
+            None => { return Err(f"AttributeError: object has no attribute '{aname}'") }
+        }
+    }
+    if mid == M_OBJ_SETATTR {
+        if len(args) < 3 { return Err("TypeError: object.__setattr__ expects (self, name, value)") }
+        if val_is_ptr(args[0]) && obj_kind(val_as_ptr(args[0])) == KIND_INSTANCE {
+            return py_instance_raw_setattr(args[0], py_str_to_text(args[1]), args[2])
+        }
+        return py_setattr_val(args[0], py_str_to_text(args[1]), args[2])
+    }
+    if mid == M_OBJ_DELATTR {
+        if len(args) < 2 { return Err("TypeError: object.__delattr__ expects (self, name)") }
+        if val_is_ptr(args[0]) && obj_kind(val_as_ptr(args[0])) == KIND_INSTANCE {
+            return py_instance_raw_delattr(args[0], py_str_to_text(args[1]))
+        }
+        return py_delattr_val(args[0], py_str_to_text(args[1]))
+    }
+    if mid == M_OBJ_NEW {
+        if len(args) < 1 { return Err("TypeError: object.__new__ expects a class") }
+        return Ok(py_instance_new(args[0]))
+    }
+    if mid == M_TYPE_NEW {
+        // `type.__new__(mcs, name, bases, namespace)` -> builds class with metaclass `mcs`!
+        if len(args) < 4 { return Err("TypeError: type.__new__ expects (mcs, name, bases, dict)") }
+        let mcs = args[0]
+        let cname = py_str_to_text(args[1])
+        let bases = args[2]
+        let ns = args[3]
+        let cls = py_class_new_checked(cname, bases, ns)?
+        if val_is_ptr(mcs) && obj_kind(val_as_ptr(mcs)) == KIND_CLASS {
+            py_incref(mcs)
+            write_i64(val_as_ptr(cls), 80, mcs)
+        }
+        return Ok(cls)
+    }
+    Err(f"RuntimeError: unknown M3 object method {mid}")
+}
+
+// Compute unimplemented `@abstractmethod` names on `cls_val` (for `abc.ABC` / `ABCMeta`)
+pub fn py_class_unimplemented_abstracts(cls_val Int) List[Text] {
+    var out List[Text] = []
+    if !val_is_ptr(cls_val) { return out }
+    let cp = val_as_ptr(cls_val)
+    if obj_kind(cp) != KIND_CLASS { return out }
+    let mro = read_i64(cp, 72)
+    if mro == 0 || !val_is_ptr(mro) { return out }
+    let nmro = py_tuple_len(mro)
+    // Walk MRO from base -> derived tracking abstract status of each method name
+    var abs_names List[Text] = []
+    var i = nmro - 1
+    while i >= 0 {
+        let c = py_tuple_get_borrowed(mro, i)
+        if val_is_ptr(c) && obj_kind(val_as_ptr(c)) == KIND_CLASS {
+            let cd = read_i64(val_as_ptr(c), 56)
+            let dp = val_as_ptr(cd)
+            let used = read_i64(dp, 56)
+            let ents = read_i64(dp, 48)
+            var ei = 0
+            while ei < used {
+                let ek = read_i64(ents, ei * 24 + 8)
+                if ek != VAL_UNBOUND {
+                    let kname = py_str_to_text(ek)
+                    let ev = read_i64(ents, ei * 24 + 16)
+                    var is_abs = false
+                    if val_is_ptr(ev) && obj_kind(val_as_ptr(ev)) == KIND_FUNC {
+                        let co = read_i64(val_as_ptr(ev), 40)
+                        if (read_i64(co, 72) & 128) != 0 { is_abs = true } // CODE_FLAG_ABSTRACT = 128
+                    }
+                    // Check if already in abs_names
+                    var found = -1
+                    var ai = 0
+                    while ai < len(abs_names) {
+                        if abs_names[ai] == kname {
+                            found = ai
+                            break
+                        }
+                        ai += 1
+                    }
+                    if is_abs {
+                        if found < 0 { abs_names.push(kname) }
+                    } else if found >= 0 {
+                        abs_names[found] = ""
+                    }
+                }
+                ei += 1
+            }
+        }
+        i -= 1
+    }
+    var j = 0
+    while j < len(abs_names) {
+        if !abs_names[j].is_empty() { out.push(abs_names[j]) }
+        j += 1
+    }
+    out
+}

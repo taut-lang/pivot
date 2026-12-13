@@ -115,13 +115,28 @@ typedef struct PyModuleDef_Base {
 
 #define PyModuleDef_HEAD_INIT { { 0, 1, 0, 0, NULL, 0 }, NULL, 0, NULL }
 
+typedef struct PyModuleDef_Slot {
+    int   slot;                        /* +0 */
+    void *value;                       /* +8 */
+} PyModuleDef_Slot;
+
+#define Py_mod_create                 1
+#define Py_mod_exec                   2
+#define Py_mod_multiple_interpreters  3
+#define Py_mod_gil                    4
+
+#define Py_MOD_GIL_USED               ((void *)0)
+#define Py_MOD_GIL_NOT_USED           ((void *)1)
+
+typedef void (*PyCapsule_Destructor)(PyObject *);
+
 typedef struct PyModuleDef {
     PyModuleDef_Base m_base;           /* +0..63 */
     const char      *m_name;           /* +64 */
     const char      *m_doc;            /* +72 */
     Py_ssize_t       m_size;           /* +80 */
     PyMethodDef     *m_methods;        /* +88 */
-    void            *m_slots;          /* +96 */
+    PyModuleDef_Slot *m_slots;         /* +96 */
     void            *m_traverse;       /* +104 */
     void            *m_clear;          /* +112 */
     void            *m_free;           /* +120 */
@@ -231,9 +246,17 @@ typedef struct SpindleCApi {
     PyObject   *(*PyType_GenericAlloc)(PyTypeObject *, Py_ssize_t);          /* 48 */
     void        (*PyObject_Del)(void *);                                     /* 49 */
     int64_t     (*PyModule_AddType)(PyObject *, PyTypeObject *);             /* 50 */
-    /* M2 Extended PEP 3118 C-API (slots 51..52) */
+    /* M2 Extended PEP 3118 C-API (slots 51..54) */
     int64_t     (*PyObject_CheckBuffer)(PyObject *);                         /* 51 */
     PyObject   *(*PyMemoryView_FromMemory)(char *, Py_ssize_t, int64_t);     /* 52 */
+    PyObject   *(*Spindle_FloatFromBits)(int64_t);                           /* 53 */
+    int64_t     (*Spindle_FloatAsBits)(PyObject *);                          /* 54 */
+    /* M3 PEP 489/703 Multi-Phase Init & PyCapsule C-API (slots 55..59) */
+    PyObject   *(*PyModuleDef_Init)(PyModuleDef *);                          /* 55 */
+    int64_t     (*PyUnstable_Module_SetGIL)(PyObject *, void *);             /* 56 */
+    PyObject   *(*PyCapsule_New)(void *, const char *, PyCapsule_Destructor);/* 57 */
+    void       *(*PyCapsule_GetPointer)(PyObject *, const char *);           /* 58 */
+    int64_t     (*PyCapsule_SetName)(PyObject *, const char *);              /* 59 */
 } SpindleCApi;
 
 static const SpindleCApi *_spindle_api = NULL;
@@ -360,6 +383,23 @@ static inline int PyModule_AddType(PyObject *m, PyTypeObject *type) {
 }
 static inline int PyModule_AddIntConstant(PyObject *m, const char *n, long v) {
     return _spindle_check_api() ? (int)_spindle_api->PyModule_AddIntConstant(m, n, (int64_t)v) : -1;
+}
+static inline PyObject *PyModuleDef_Init(PyModuleDef *def) {
+    return _spindle_check_api() ? _spindle_api->PyModuleDef_Init(def) : NULL;
+}
+static inline int PyUnstable_Module_SetGIL(PyObject *m, void *gil) {
+    return _spindle_check_api() ? (int)_spindle_api->PyUnstable_Module_SetGIL(m, gil) : -1;
+}
+
+/* PyCapsule (used by DLPack v1.0 & C-extension pointer exchange) */
+static inline PyObject *PyCapsule_New(void *ptr, const char *name, PyCapsule_Destructor dtor) {
+    return _spindle_check_api() ? _spindle_api->PyCapsule_New(ptr, name, dtor) : NULL;
+}
+static inline void *PyCapsule_GetPointer(PyObject *cap, const char *name) {
+    return _spindle_check_api() ? _spindle_api->PyCapsule_GetPointer(cap, name) : NULL;
+}
+static inline int PyCapsule_SetName(PyObject *cap, const char *name) {
+    return _spindle_check_api() ? (int)_spindle_api->PyCapsule_SetName(cap, name) : -1;
 }
 
 /* PEP 3118 Buffer Protocol */

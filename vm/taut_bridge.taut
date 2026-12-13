@@ -1,0 +1,346 @@
+// vm/taut_bridge.taut — Zero-Boilerplate Auto-Wrapper Generator for `import <mod>.taut`
+//
+// Parses plain idiomatic Pure-Taut `pub fn` signatures (`Int`, `Float64`, `Bool`, `Text`, `Buffer`)
+// and generates a thin `SpindleInit_<mod>` bridge module using Spindle's cross-platform C-API table
+// (with zero-copy PEP 3118 `PyObject_GetBuffer`/`PyBuffer_Release` for `Buffer` parameters!).
+
+import std.text
+
+record TautFnParam {
+    name Text
+    ty   Text
+}
+
+record TautFnSig {
+    name   Text
+    params List[TautFnParam]
+    ret_ty Text
+}
+
+pub pure fn taut_src_needs_auto_bridge(src Text) Bool {
+    !src.contains("@ffi.export(\"SpindleInit_") && !src.contains("@ffi.export(\"PyInit_")
+}
+
+pure fn is_ident_byte(b Int) Bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+}
+
+pure fn is_supported_param_ty(ty Text) Bool {
+    ty == "Int" || ty == "Float64" || ty == "Bool" || ty == "Text" || ty == "Buffer"
+}
+
+pure fn is_supported_ret_ty(ty Text) Bool {
+    ty.is_empty() || ty == "Int" || ty == "Float64" || ty == "Bool" || ty == "Text"
+}
+
+fn parse_pub_fn_sigs(src Text) List[TautFnSig] {
+    var sigs List[TautFnSig] = []
+    let lines = src.split("\n")
+    var li = 0
+    while li < len(lines) {
+        let line = lines[li].trim()
+        var rest = ""
+        if line.starts_with("pub fn ") {
+            rest = line[7..line.len()].trim()
+        } else if line.starts_with("pub pure fn ") {
+            rest = line[12..line.len()].trim()
+        }
+        if !rest.is_empty() {
+            // Find `(` and matching `)`
+            var lp = -1
+            var rp = -1
+            var i = 0
+            while i < rest.len() {
+                let b = rest.byte_at(i)
+                if b == 40 && lp < 0 { lp = i }
+                else if b == 41 && lp >= 0 {
+                    rp = i
+                    break
+                }
+                i += 1
+            }
+            if lp > 0 && rp > lp {
+                let fname = rest[0..lp].trim()
+                var valid_name = !fname.is_empty() && !fname.starts_with("_")
+                var ni = 0
+                while ni < fname.len() {
+                    if !is_ident_byte(fname.byte_at(ni)) {
+                        valid_name = false
+                        break
+                    }
+                    ni += 1
+                }
+                if valid_name {
+                    let params_raw = rest[lp + 1..rp].trim()
+                    var params List[TautFnParam] = []
+                    var ok = true
+                    if !params_raw.is_empty() {
+                        let parts = params_raw.split(",")
+                        var pi = 0
+                        while pi < len(parts) {
+                            let seg = parts[pi].trim()
+                            if !seg.is_empty() {
+                                // Split `<name> <Type>` (ignore `self` / `inout`)
+                                var sp = -1
+                                var si = 0
+                                while si < seg.len() {
+                                    if seg.byte_at(si) == 32 || seg.byte_at(si) == 9 {
+                                        sp = si
+                                        break
+                                    }
+                                    si += 1
+                                }
+                                if sp <= 0 {
+                                    ok = false
+                                    break
+                                }
+                                let pname = seg[0..sp].trim()
+                                let pty = seg[sp + 1..seg.len()].trim()
+                                if pname == "self" || pname == "inout" || !is_supported_param_ty(pty) {
+                                    ok = false
+                                    break
+                                }
+                                params.push(TautFnParam { name = pname, ty = pty })
+                            }
+                            pi += 1
+                        }
+                    }
+                    // Extract optional return type before `{`
+                    var after = rest[rp + 1..rest.len()].trim()
+                    var brace = -1
+                    var bi = 0
+                    while bi < after.len() {
+                        if after.byte_at(bi) == 123 {
+                            brace = bi
+                            break
+                        }
+                        bi += 1
+                    }
+                    if brace >= 0 { after = after[0..brace].trim() }
+                    if ok && is_supported_ret_ty(after) {
+                        sigs.push(TautFnSig { name = fname, params = params, ret_ty = after })
+                    }
+                }
+            }
+        }
+        li += 1
+    }
+    sigs
+}
+
+pub fn generate_taut_auto_wrapper(leaf_name Text, src Text) Result[Text, Text] {
+    let sigs = parse_pub_fn_sigs(src)
+    if len(sigs) == 0 {
+        return Err(f"ImportError: '{leaf_name}.taut' has no exportable `pub fn` (supported types: Int, Float64, Bool, Text, Buffer)")
+    }
+    var tb = text.TextBuilder.new()
+    tb.push("// Auto-generated Spindle zero-boilerplate bridge for `")
+    tb.push(leaf_name)
+    tb.push(".taut`\n")
+    if !src.contains("import std.ffi") {
+        tb.push("import std.ffi\n")
+    }
+    if !src.contains("import std.text") {
+        tb.push("import std.text\n")
+    }
+    tb.push("\n")
+    if !src.contains("extern \"C\" fn calloc") {
+        tb.push("extern \"C\" fn calloc(n Int, sz Int) MutPtr[UInt8]\n")
+    }
+    if !src.contains("extern \"C\" fn free") {
+        tb.push("extern \"C\" fn free(p Ptr[UInt8])\n")
+    }
+    tb.push("\n")
+
+    // Inject zero-copy `Buffer` helper record if referenced and not user-defined
+    if src.contains("Buffer") && !src.contains("record Buffer") {
+        tb.push("pub record Buffer {\n")
+        tb.push("    ptr      Int\n")
+        tb.push("    len      Int\n")
+        tb.push("    itemsize Int\n")
+        tb.push("    readonly Bool\n")
+        tb.push("}\n\n")
+        tb.push("impl Buffer {\n")
+        tb.push("    pub fn count_f64(self) Int { self.len / 8 }\n")
+        tb.push("    pub fn count_i64(self) Int { self.len / 8 }\n")
+        tb.push("    pub fn nbytes(self) Int { self.len }\n")
+        tb.push("    pub fn addr(self) Int { self.ptr }\n")
+        tb.push("    pub fn f64_at(self, idx Int) Float64 {\n")
+        tb.push("        Float.from_bits(unsafe { ((self.ptr + idx * 8) as Ptr[Int]).read() })\n")
+        tb.push("    }\n")
+        tb.push("    pub fn set_f64(self, idx Int, v Float64) {\n")
+        tb.push("        unsafe { ((self.ptr + idx * 8) as MutPtr[Int]).write(v.to_bits()) }\n")
+        tb.push("    }\n")
+        tb.push("    pub fn i64_at(self, idx Int) Int {\n")
+        tb.push("        unsafe { ((self.ptr + idx * 8) as Ptr[Int]).read() }\n")
+        tb.push("    }\n")
+        tb.push("    pub fn set_i64(self, idx Int, v Int) {\n")
+        tb.push("        unsafe { ((self.ptr + idx * 8) as MutPtr[Int]).write(v) }\n")
+        tb.push("    }\n")
+        tb.push("    pub fn u8_at(self, idx Int) Int {\n")
+        tb.push("        unsafe { (((self.ptr + idx) as Ptr[UInt8]).read() as Int) & 255 }\n")
+        tb.push("    }\n")
+        tb.push("    pub fn set_u8(self, idx Int, v Int) {\n")
+        tb.push("        unsafe { ((self.ptr + idx) as MutPtr[UInt8]).write(v as UInt8) }\n")
+        tb.push("    }\n")
+        tb.push("}\n\n")
+    }
+
+    // Emit user's original `.taut` source
+    tb.push(src)
+    tb.push("\n\n// --- Auto-generated Spindle C-API Bridge ---\n")
+    tb.push("fn __sp_rd64(p Int, off Int) Int { unsafe { ((p + off) as Ptr[Int]).read() } }\n")
+    tb.push("fn __sp_wr64(p Int, off Int, v Int) { unsafe { ((p + off) as MutPtr[Int]).write(v) } }\n")
+    tb.push("fn __sp_wr32(p Int, off Int, v Int) { unsafe { ((p + off) as MutPtr[UInt32]).write(v as UInt32) } }\n")
+    tb.push("fn __sp_alloc_cstr(s Text) Int {\n")
+    tb.push("    let n = s.len()\n")
+    tb.push("    let p = unsafe { calloc(1, n + 1) as Int }\n")
+    tb.push("    var i = 0\n")
+    tb.push("    while i < n {\n")
+    tb.push("        unsafe { ((p + i) as MutPtr[UInt8]).write(s.byte_at(i) as UInt8) }\n")
+    tb.push("        i += 1\n")
+    tb.push("    }\n")
+    tb.push("    p\n")
+    tb.push("}\n")
+    tb.push("fn __sp_cstr_to_text(ptr Int) Text {\n")
+    tb.push("    if ptr == 0 { return \"\" }\n")
+    tb.push("    var b = text.TextBuilder.new()\n")
+    tb.push("    var i = 0\n")
+    tb.push("    while i < 1048576 {\n")
+    tb.push("        let c = unsafe { (((ptr + i) as Ptr[UInt8]).read() as Int) & 255 }\n")
+    tb.push("        if c == 0 { break }\n")
+    tb.push("        b.push_byte(c)\n")
+    tb.push("        i += 1\n")
+    tb.push("    }\n")
+    tb.push("    b.finish()\n")
+    tb.push("}\n\n")
+
+    // Generate thin wrapper function for each exported `pub fn`
+    var si = 0
+    while si < len(sigs) {
+        let sig = sigs[si]
+        let np = len(sig.params)
+        tb.push(f"fn __sp_wrap_{sig.name}(self_mod Int, args Int) Int {{\n")
+        tb.push("    let api = __sp_rd64(self_mod, 64)\n")
+        tb.push("    let fn_tsize = __sp_rd64(api, 21 * 8)\n")
+        tb.push("    let fn_tget = __sp_rd64(api, 22 * 8)\n")
+        tb.push("    let fn_err = __sp_rd64(api, 32 * 8)\n")
+        tb.push(f"    if unsafe {{ c_call_ptr(fn_tsize, args) }} != {np} {{\n")
+        tb.push(f"        unsafe {{ discard c_call_ptr(fn_err, 2, \"{sig.name}() expects {np} argument(s)\".as_cstr_ptr()) }}\n")
+        tb.push("        return 0\n")
+        tb.push("    }\n")
+
+        var has_buf = false
+        var pi = 0
+        while pi < np {
+            if sig.params[pi].ty == "Buffer" { has_buf = true }
+            pi += 1
+        }
+        if has_buf {
+            tb.push("    let fn_getbuf = __sp_rd64(api, 30 * 8)\n")
+            tb.push("    let fn_relbuf = __sp_rd64(api, 31 * 8)\n")
+        }
+
+        // Unpack each parameter
+        pi = 0
+        while pi < np {
+            let p = sig.params[pi]
+            tb.push(f"    let __o{pi} = unsafe {{ c_call_ptr(fn_tget, args, {pi}) }}\n")
+            if p.ty == "Int" {
+                tb.push(f"    let __a{pi} = unsafe {{ c_call_ptr(__sp_rd64(api, 3 * 8), __o{pi}) }}\n")
+            } else if p.ty == "Float64" {
+                tb.push(f"    let __a{pi} = Float.from_bits(unsafe {{ c_call_ptr(__sp_rd64(api, 54 * 8), __o{pi}) }})\n")
+            } else if p.ty == "Bool" {
+                tb.push(f"    let __a{pi} = unsafe {{ c_call_ptr(__sp_rd64(api, 3 * 8), __o{pi}) }} != 0\n")
+            } else if p.ty == "Text" {
+                tb.push(f"    let __a{pi} = __sp_cstr_to_text(unsafe {{ c_call_ptr(__sp_rd64(api, 11 * 8), __o{pi}) }})\n")
+            } else if p.ty == "Buffer" {
+                tb.push(f"    let __v{pi} = unsafe {{ calloc(1, 80) as Int }}\n")
+                tb.push(f"    if unsafe {{ c_call_ptr(fn_getbuf, __o{pi}, __v{pi}, 0) }} != 0 {{\n")
+                // Release any previously acquired buffers before returning NULL
+                var prev = 0
+                while prev < pi {
+                    if sig.params[prev].ty == "Buffer" {
+                        tb.push(f"        unsafe {{ discard c_call_ptr(fn_relbuf, __v{prev}); free(__v{prev} as Ptr[UInt8]) }}\n")
+                    }
+                    prev += 1
+                }
+                tb.push(f"        unsafe {{ free(__v{pi} as Ptr[UInt8]) }}\n")
+                tb.push("        return 0\n")
+                tb.push("    }\n")
+                tb.push(f"    let __a{pi} = Buffer {{\n")
+                tb.push(f"        ptr = __sp_rd64(__v{pi}, 0),\n")
+                tb.push(f"        len = __sp_rd64(__v{pi}, 16),\n")
+                tb.push(f"        itemsize = __sp_rd64(__v{pi}, 24),\n")
+                tb.push(f"        readonly = (__sp_rd64(__v{pi}, 32) & 255) != 0,\n")
+                tb.push("    }\n")
+            }
+            pi += 1
+        }
+
+        // Invoke user function
+        var call_args = ""
+        pi = 0
+        while pi < np {
+            if pi > 0 { call_args = f"{call_args}, " }
+            call_args = f"{call_args}__a{pi}"
+            pi += 1
+        }
+        if sig.ret_ty.is_empty() {
+            tb.push(f"    {sig.name}({call_args})\n")
+        } else {
+            tb.push(f"    let __res = {sig.name}({call_args})\n")
+        }
+
+        // Release all acquired buffers
+        pi = 0
+        while pi < np {
+            if sig.params[pi].ty == "Buffer" {
+                tb.push(f"    unsafe {{ discard c_call_ptr(fn_relbuf, __v{pi}); free(__v{pi} as Ptr[UInt8]) }}\n")
+            }
+            pi += 1
+        }
+
+        // Box return value via SpindleCApi
+        if sig.ret_ty == "Int" {
+            tb.push("    unsafe { c_call_ptr(__sp_rd64(api, 2 * 8), __res) }\n")
+        } else if sig.ret_ty == "Float64" {
+            tb.push("    unsafe { c_call_ptr(__sp_rd64(api, 53 * 8), __res.to_bits()) }\n")
+        } else if sig.ret_ty == "Bool" {
+            tb.push("    unsafe { c_call_ptr(__sp_rd64(api, 6 * 8), if __res { 1 } else { 0 }) }\n")
+        } else if sig.ret_ty == "Text" {
+            tb.push("    let __cs = __sp_alloc_cstr(__res)\n")
+            tb.push("    let __po = unsafe { c_call_ptr(__sp_rd64(api, 10 * 8), __cs) }\n")
+            tb.push("    unsafe { free(__cs as Ptr[UInt8]) }\n")
+            tb.push("    __po\n")
+        } else {
+            tb.push("    let __none = unsafe { c_call_ptr(__sp_rd64(api, 7 * 8)) }\n")
+            tb.push("    unsafe { discard c_call_ptr(__sp_rd64(api, 0 * 8), __none) }\n")
+            tb.push("    __none\n")
+        }
+        tb.push("}\n\n")
+        si += 1
+    }
+
+    // Generate `@ffi.export("SpindleInit_<leaf_name>")`
+    let ns = len(sigs)
+    tb.push(f"@ffi.export(\"SpindleInit_{leaf_name}\")\n")
+    tb.push(f"pub fn __sp_init_{leaf_name}(api Int) Int {{\n")
+    tb.push(f"    let methods = unsafe {{ calloc({ns + 1}, 32) as Int }}\n")
+    si = 0
+    while si < ns {
+        let sig = sigs[si]
+        tb.push(f"    __sp_wr64(methods, {si} * 32 + 0, __sp_alloc_cstr(\"{sig.name}\"))\n")
+        tb.push(f"    __sp_wr64(methods, {si} * 32 + 8, c_fn_ptr(__sp_wrap_{sig.name}) as Int)\n")
+        tb.push(f"    __sp_wr32(methods, {si} * 32 + 16, 1)\n")
+        si += 1
+    }
+    tb.push("    let mdef = unsafe { calloc(1, 128) as Int }\n")
+    tb.push("    __sp_wr32(mdef, 8, 1)\n")
+    tb.push(f"    __sp_wr64(mdef, 64, __sp_alloc_cstr(\"{leaf_name}\"))\n")
+    tb.push("    __sp_wr64(mdef, 80, -1)\n")
+    tb.push("    __sp_wr64(mdef, 88, methods)\n")
+    tb.push("    unsafe { c_call_ptr(__sp_rd64(api, 28 * 8), mdef, 1013) }\n")
+    tb.push("}\n")
+    Ok(tb.finish())
+}

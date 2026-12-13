@@ -806,7 +806,141 @@ theorem bufElemInBounds_monotone_len (idx : Int) (elemSize len1 len2 : Nat)
   exact ⟨hok.1, by omega⟩
 
 -- =========================================================================
--- 13. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
+-- 13. M3 OSR Tier Transition Monotonicity (Interp -> Tier1Spec -> Tier2OSR)
+-- =========================================================================
+
+def osrTierNext (curTier backedges thresh : Nat) : Nat :=
+  if curTier == 2 then 2
+  else if backedges ≥ thresh then 2
+  else if curTier == 0 && backedges ≥ 4 then 1
+  else curTier
+
+theorem osrTierNext_monotone (curTier backedges thresh : Nat) (hcur : curTier ≤ 2) :
+    curTier ≤ osrTierNext curTier backedges thresh := by
+  unfold osrTierNext
+  by_cases h2 : curTier == 2
+  · simp [h2]; omega
+  · by_cases hge : backedges ≥ thresh
+    · simp [h2, hge]; omega
+    · by_cases h0 : (curTier == 0 && decide (backedges ≥ 4)) = true
+      · simp [h2, hge, h0]
+        simp only [Bool.and_eq_true, beq_iff_eq] at h0
+        omega
+      · simp [h2, hge, h0]
+
+theorem osrTierNext_bounded (curTier backedges thresh : Nat) (hcur : curTier ≤ 2) :
+    osrTierNext curTier backedges thresh ≤ 2 := by
+  unfold osrTierNext
+  by_cases h2 : curTier == 2
+  · simp [h2]
+  · by_cases hge : backedges ≥ thresh
+    · simp [h2, hge]
+    · by_cases h0 : (curTier == 0 && decide (backedges ≥ 4)) = true
+      · simp [h2, hge, h0]
+      · simp [h2, hge, h0]; omega
+
+theorem osrTierNext_promotes_at_thresh (curTier backedges thresh : Nat)
+    (hge : backedges ≥ thresh) :
+    osrTierNext curTier backedges thresh = 2 := by
+  unfold osrTierNext
+  by_cases h2 : curTier == 2
+  · simp [h2]
+  · simp [h2, hge]
+
+theorem osrTierNext_tier2_absorbing (backedges thresh : Nat) :
+    osrTierNext 2 backedges thresh = 2 := by
+  rfl
+
+-- =========================================================================
+-- 14. M3 Fixed-Slot Ordinary-Class Attribute Offset Soundness
+-- =========================================================================
+
+def slotAttrOffset (slotIdx : Nat) : Nat :=
+  slotIdx * 24 + 16
+
+theorem slotAttrOffset_aligned (slotIdx : Nat) :
+    slotAttrOffset slotIdx % 8 = 0 := by
+  unfold slotAttrOffset
+  omega
+
+theorem slotAttrOffset_in_bounds (slotIdx used : Nat) (hlt : slotIdx < used) :
+    slotAttrOffset slotIdx + 8 ≤ used * 24 := by
+  unfold slotAttrOffset
+  omega
+
+theorem slotAttrOffset_disjoint (i j : Nat) (hlt : i < j) :
+    slotAttrOffset i + 8 ≤ slotAttrOffset j := by
+  unfold slotAttrOffset
+  omega
+
+-- =========================================================================
+-- 15. M3 DLPack v1.0 Tensor Byte-Size & Stride Bounds Safety
+-- =========================================================================
+
+def dlpackByteSizeSafe (nelems itemsize maxBytes : Nat) : Option Nat :=
+  let total := nelems * itemsize
+  if total ≤ maxBytes then some total else none
+
+theorem dlpackByteSizeSafe_sound (nelems itemsize maxBytes total : Nat)
+    (hok : dlpackByteSizeSafe nelems itemsize maxBytes = some total) :
+    total = nelems * itemsize ∧ total ≤ maxBytes := by
+  unfold dlpackByteSizeSafe at hok
+  dsimp only at hok
+  by_cases hle : nelems * itemsize ≤ maxBytes
+  · simp [hle] at hok
+    exact ⟨hok.symm, by omega⟩
+  · simp [hle] at hok
+
+theorem dlpackByteSizeSafe_rejects_overflow (nelems itemsize maxBytes : Nat)
+    (hgt : nelems * itemsize > maxBytes) :
+    dlpackByteSizeSafe nelems itemsize maxBytes = none := by
+  unfold dlpackByteSizeSafe
+  have hnot : ¬ (nelems * itemsize ≤ maxBytes) := by omega
+  simp [hnot]
+
+def dlpackStrideInBounds (idx : Int) (shape0 stride0 elemBytes bufBytes : Nat) : Bool :=
+  decide (0 ≤ idx) && decide (idx < (shape0 : Int)) &&
+  decide (idx * (stride0 : Int) * (elemBytes : Int) + (elemBytes : Int) ≤ (bufBytes : Int))
+
+theorem dlpackStrideInBounds_sound (idx : Int) (shape0 stride0 elemBytes bufBytes : Nat)
+    (hok : dlpackStrideInBounds idx shape0 stride0 elemBytes bufBytes = true) :
+    0 ≤ idx ∧ idx < (shape0 : Int) ∧
+    idx * (stride0 : Int) * (elemBytes : Int) + (elemBytes : Int) ≤ (bufBytes : Int) := by
+  unfold dlpackStrideInBounds at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  exact ⟨hok.1.1, hok.1.2, hok.2⟩
+
+-- =========================================================================
+-- 16. M3 Stackless Coroutine State-Machine Safety (`0=Created, 1=Suspended, 2=Done`)
+-- =========================================================================
+
+def coroStepValid (cur next : Nat) : Bool :=
+  if cur == 2 then decide (next == 2)
+  else if cur == 1 then decide (next == 1 ∨ next == 2)
+  else decide (next ≤ 2)
+
+theorem coroStepValid_monotone (cur next : Nat) (hcur : cur ≤ 2)
+    (hok : coroStepValid cur next = true) :
+    cur ≤ next ∧ next ≤ 2 := by
+  unfold coroStepValid at hok
+  by_cases h2 : cur = 2
+  · subst h2; simp at hok; omega
+  · by_cases h1 : cur = 1
+    · subst h1; simp at hok; rcases hok with rfl | rfl <;> omega
+    · have h0 : cur = 0 := by omega
+      subst h0; simp at hok; omega
+
+theorem coroStepValid_done_absorbing (next : Nat) (hne : next ≠ 2) :
+    coroStepValid 2 next = false := by
+  unfold coroStepValid
+  simp [hne]
+
+theorem coroStepValid_no_resurrect_from_suspended :
+    coroStepValid 1 0 = false := by
+  rfl
+
+-- =========================================================================
+-- 17. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
 
 #print axioms tag_class_bounded
@@ -882,5 +1016,18 @@ theorem bufElemInBounds_monotone_len (idx : Int) (elemSize len1 len2 : Nat)
 #print axioms bufElemInBounds_sound
 #print axioms bufElemInBounds_rejects_neg
 #print axioms bufElemInBounds_monotone_len
+#print axioms osrTierNext_monotone
+#print axioms osrTierNext_bounded
+#print axioms osrTierNext_promotes_at_thresh
+#print axioms osrTierNext_tier2_absorbing
+#print axioms slotAttrOffset_aligned
+#print axioms slotAttrOffset_in_bounds
+#print axioms slotAttrOffset_disjoint
+#print axioms dlpackByteSizeSafe_sound
+#print axioms dlpackByteSizeSafe_rejects_overflow
+#print axioms dlpackStrideInBounds_sound
+#print axioms coroStepValid_monotone
+#print axioms coroStepValid_done_absorbing
+#print axioms coroStepValid_no_resurrect_from_suspended
 
 end SpindleMetatheory

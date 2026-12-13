@@ -53,14 +53,15 @@ pub fn vm_call_from_rt(callee Int, args_tup Int, kwargs_dict Int) Int {
 //   mode == 0 : step/resume `KIND_COROUTINE` with `send_val`
 //   mode == 1 : advance `KIND_GENERATOR` via `vm_gen_next` (returns VAL_UNBOUND on StopIteration)
 //   mode == 2 : throw active thread exception into suspended `KIND_COROUTINE`
-pub fn vm_coro_step_from_rt(obj_val Int, send_val Int, mode Int) Int {
+pub fn vm_coro_step_from_rt(obj_val Int, send_val Int, mode Int, ctrl_opt Int) Int {
     if !runtime.val_is_ptr(obj_val) { return runtime.VAL_UNBOUND }
+    let ctrl = if ctrl_opt != 0 { ctrl_opt } else { runtime.rt_ctrl() }
     if mode == 1 {
         match vm_gen_next(obj_val) {
             Ok(Some(v)) => v
             Ok(None) => runtime.VAL_UNBOUND
             Err(msg) => {
-                if !runtime.exc_occurred() {
+                if !runtime.exc_occurred_c(ctrl) {
                     discard runtime.py_exc_raise(classify_err_type(msg), msg)
                 }
                 runtime.VAL_UNBOUND
@@ -89,15 +90,15 @@ pub fn vm_coro_step_from_rt(obj_val Int, send_val Int, mode Int) Int {
             runtime.write_i64(cp, 80, sp + 1)
         }
         runtime.write_i64(cp, 88, 1)
-        match vm_exec_code(co, gdict, lbuf, nlocals, closure, cp, runtime.read_i64(fp, 96)) {
-            Ok(rv) => rv
-            Err(msg) => {
-                if !runtime.exc_occurred() {
-                    discard runtime.py_exc_raise(classify_err_type(msg), msg)
-                }
-                runtime.VAL_NONE
+        let bdict = runtime.read_i64(ctrl, runtime.CTRL_BUILTINS_DICT)
+        let rv = vm_exec_code_raw(co, gdict, lbuf, nlocals, closure, cp, runtime.read_i64(fp, 96), ctrl, bdict)
+        if rv == runtime.VAL_UNBOUND {
+            if !runtime.exc_occurred_c(ctrl) {
+                discard runtime.py_exc_raise(runtime.EXC_RUNTIME_ERROR, "RuntimeError")
             }
+            return runtime.VAL_NONE
         }
+        rv
     }
 }
 
@@ -140,7 +141,7 @@ pub fn vm_call_pos_raw(callee Int, args_ptr Int, nargs Int, ctrl Int, bdict Int)
             let flags = runtime.read_i64(co, compiler.CODE_OFF_FLAGS)
             let argcount = runtime.read_i64(co, compiler.CODE_OFF_ARGCOUNT)
             let jit_on = runtime.read_i64(ctrl, runtime.CTRL_JIT_ENABLED) != 0
-            if !jit_on
+            if (!jit_on || (flags & compiler.CODE_FLAG_NO_JIT) != 0)
                 && (flags
                 & (compiler.CODE_FLAG_GENERATOR | compiler.CODE_FLAG_COROUTINE | compiler.CODE_FLAG_VARARG
                     | compiler.CODE_FLAG_KWARG)) == 0
@@ -178,7 +179,7 @@ pub fn vm_call_pos_raw(callee Int, args_ptr Int, nargs Int, ctrl Int, bdict Int)
         Ok(v) => v
         Err(msg) => {
             if !runtime.exc_occurred() {
-                discard runtime.py_exc_raise(runtime.EXC_RUNTIME_ERROR, msg)
+                vm_set_err(msg)
             }
             runtime.VAL_UNBOUND
         }
@@ -195,22 +196,65 @@ pub fn vm_call_value(callee Int, pos List[Int], kw_names List[Text], kw_vals Lis
     if k == runtime.KIND_BUILTIN {
         let bid = runtime.read_i64(p, 40)
         let self_v = runtime.read_i64(p, 56)
-        if (bid >= 300 && bid < 500) || (bid >= 600 && bid < 700) {
+        if bid == runtime.M_GEN_SEND {
+            let sv = if len(pos) >= 1 { pos[0] } else { runtime.VAL_NONE }
+            match vm_gen_step_full(self_v, sv, 0)? {
+                (true, yv) => { return Ok(yv) }
+                (false, rv) => {
+                    let se = runtime.py_exc_new_with_val(runtime.EXC_STOP_ITER, runtime.py_val_to_str(rv), rv)
+                    runtime.py_decref(rv)
+                    runtime.exc_set(se)
+                    return Err(runtime.py_exc_format(se))
+                }
+            }
+        }
+        if bid == runtime.M_GEN_THROW {
+            let ev = if len(pos) >= 1 { pos[0] } else { runtime.VAL_NONE }
+            match vm_gen_step_full(self_v, ev, 1)? {
+                (true, yv) => { return Ok(yv) }
+                (false, rv) => {
+                    let se = runtime.py_exc_new_with_val(runtime.EXC_STOP_ITER, runtime.py_val_to_str(rv), rv)
+                    runtime.py_decref(rv)
+                    runtime.exc_set(se)
+                    return Err(runtime.py_exc_format(se))
+                }
+            }
+        }
+        if bid == runtime.M_GEN_CLOSE {
+            let (_, rv) = vm_gen_step_full(self_v, runtime.VAL_NONE, 2)?
+            runtime.py_decref(rv)
+            return Ok(runtime.VAL_NONE)
+        }
+        if bid == runtime.M_TYPE_CALL {
+            if len(pos) < 1 { return Err("TypeError: type.__call__ expects a class") }
+            var sub_pos List[Int] = []
+            var si = 1
+            while si < len(pos) {
+                sub_pos.push(pos[si])
+                si += 1
+            }
+            return vm_instantiate_class_direct(pos[0], sub_pos, kw_names, kw_vals)
+        }
+        if (bid >= 300 && bid < 500) || (bid >= 600 && bid < 700) || (bid >= 900 && bid < 1000) {
             return runtime.call_stdlib_fn(bid, pos, kw_names, kw_vals)
         }
-        if (bid >= 100 && bid < 300) || (bid >= 500 && bid < 600) || bid >= 700 {
+        if (bid >= 100 && bid < 300) || (bid >= 500 && bid < 600) || (bid >= 700 && bid < 900) || bid >= 1000 {
             return runtime.call_builtin_method(bid, self_v, pos, kw_names, kw_vals)
         }
         if bid == runtime.B_NEXT && len(pos) >= 1 && runtime.val_is_ptr(pos[0])
             && runtime.obj_kind(runtime.val_as_ptr(pos[0])) == runtime.KIND_GENERATOR {
-            match vm_gen_next(pos[0])? {
-                Some(v) => { return Ok(v) }
-                None => {
+            match vm_gen_step_full(pos[0], runtime.VAL_NONE, 0)? {
+                (true, v) => { return Ok(v) }
+                (false, rv) => {
                     if len(pos) >= 2 {
+                        runtime.py_decref(rv)
                         runtime.py_incref(pos[1])
                         return Ok(pos[1])
                     }
-                    return Err("StopIteration")
+                    let se = runtime.py_exc_new_with_val(runtime.EXC_STOP_ITER, runtime.py_val_to_str(rv), rv)
+                    runtime.py_decref(rv)
+                    runtime.exc_set(se)
+                    return Err(runtime.py_exc_format(se))
                 }
             }
         }
@@ -293,56 +337,25 @@ pub fn vm_call_value(callee Int, pos List[Int], kw_names List[Text], kw_vals Lis
     }
 
     if k == runtime.KIND_CLASS {
-        // Enum value lookup `Color(1)`
-        match runtime.py_dict_get_str(runtime.read_i64(p, 56), "_value2member_map_") {
-            Some(vm) => {
-                if len(pos) != 1 {
-                    runtime.py_decref(vm)
-                    return Err("TypeError: Enum lookup expects 1 argument")
-                }
-                let found = runtime.py_dict_get_opt(vm, pos[0])
-                runtime.py_decref(vm)
-                match found {
-                    Some(mv) => { return Ok(mv) }
-                    None => {
-                        let cname = runtime.py_str_to_text(runtime.read_i64(p, 40))
-                        return Err(f"ValueError: {runtime.py_val_to_repr(pos[0])} is not a valid {cname}")
-                    }
-                }
-            }
-            None => {}
-        }
-        // Check if this class inherits from any built-in Exception type
-        let exc_base_id = class_exc_base_id(callee)
-        if exc_base_id > 0 {
-            let cname = runtime.py_str_to_text(runtime.read_i64(p, 40))
-            let msg = if len(pos) > 0 { runtime.py_val_to_str(pos[0]) } else { "" }
-            return Ok(runtime.py_exc_new_with_cls(exc_base_id, callee, cname, msg))
-        }
-        let inst = runtime.py_instance_new(callee)
-        match runtime.py_class_lookup(callee, "__init__") {
-            Some(init_fn) => {
-                if runtime.val_is_ptr(init_fn) && runtime.obj_kind(runtime.val_as_ptr(init_fn)) == runtime.KIND_BUILTIN
-                    && runtime.read_i64(runtime.val_as_ptr(init_fn), 56) == 0 {
-                    let bid = runtime.read_i64(runtime.val_as_ptr(init_fn), 40)
-                    let rv = runtime.call_builtin_method(bid, inst, pos, kw_names, kw_vals)?
-                    runtime.py_decref(rv)
-                    runtime.py_decref(init_fn)
-                } else {
-                    var init_args List[Int] = [inst]
+        // Custom metaclass `__call__(cls, *args, **kwargs)` hook!
+        let meta = runtime.read_i64(p, 80)
+        if meta != 0 && runtime.val_is_ptr(meta) && runtime.obj_kind(runtime.val_as_ptr(meta)) == runtime.KIND_CLASS {
+            match runtime.py_class_lookup(meta, "__call__") {
+                Some(mc_fn) => {
+                    var call_args List[Int] = [callee]
                     var i = 0
                     while i < len(pos) {
-                        init_args.push(pos[i])
+                        call_args.push(pos[i])
                         i += 1
                     }
-                    let rv = vm_call_value(init_fn, init_args, kw_names, kw_vals)?
-                    runtime.py_decref(rv)
-                    runtime.py_decref(init_fn)
+                    let r = vm_call_value(mc_fn, call_args, kw_names, kw_vals)
+                    runtime.py_decref(mc_fn)
+                    return r
                 }
+                None => {}
             }
-            None => {}
         }
-        return Ok(inst)
+        return vm_instantiate_class_direct(callee, pos, kw_names, kw_vals)
     }
 
     if k == runtime.KIND_STRUCT_TYPE {
@@ -472,6 +485,27 @@ pub fn vm_call_value(callee Int, pos List[Int], kw_names List[Text], kw_vals Lis
         return Ok(res)
     }
 
+    if k == runtime.KIND_SINGLEDISP {
+        let def_fn = runtime.read_i64(p, 40)
+        let reg = runtime.read_i64(p, 48)
+        var target = def_fn
+        if len(pos) >= 1 {
+            let dp = runtime.val_as_ptr(reg)
+            let used = runtime.read_i64(dp, 56)
+            let ents = runtime.read_i64(dp, 48)
+            var ei = 0
+            while ei < used {
+                let ek = runtime.read_i64(ents, ei * 24 + 8)
+                if ek != runtime.VAL_UNBOUND && runtime.py_isinstance_check(pos[0], ek) {
+                    target = runtime.read_i64(ents, ei * 24 + 16)
+                    break
+                }
+                ei += 1
+            }
+        }
+        return vm_call_value(target, pos, kw_names, kw_vals)
+    }
+
     if k == runtime.KIND_INSTANCE {
         match runtime.py_getattr_opt(callee, "__call__") {
             Some(m) => {
@@ -492,6 +526,96 @@ pub fn vm_call_value(callee Int, pos List[Int], kw_names List[Text], kw_vals Lis
     }
 
     Err(f"TypeError: '{runtime.py_type_name(callee)}' object is not callable")
+}
+
+fn vm_instantiate_class_direct(callee Int, pos List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    let p = runtime.val_as_ptr(callee)
+    // Enum value lookup `Color(1)`
+    match runtime.py_dict_get_str(runtime.read_i64(p, 56), "_value2member_map_") {
+        Some(vm) => {
+            if len(pos) != 1 {
+                runtime.py_decref(vm)
+                return Err("TypeError: Enum lookup expects 1 argument")
+            }
+            let found = runtime.py_dict_get_opt(vm, pos[0])
+            runtime.py_decref(vm)
+            match found {
+                Some(mv) => { return Ok(mv) }
+                None => {
+                    match runtime.py_dict_get_str(runtime.read_i64(p, 56), "_is_flag_enum") {
+                        Some(fv) => {
+                            let is_fl = fv == runtime.VAL_TRUE
+                            runtime.py_decref(fv)
+                            if is_fl && runtime.py_is_int(pos[0]) {
+                                return Ok(runtime.py_flag_make(callee, runtime.py_as_int(pos[0])))
+                            }
+                        }
+                        None => {}
+                    }
+                    let cname = runtime.py_str_to_text(runtime.read_i64(p, 40))
+                    return Err(f"ValueError: {runtime.py_val_to_repr(pos[0])} is not a valid {cname}")
+                }
+            }
+        }
+        None => {}
+    }
+    // Check `abc` unimplemented `@abstractmethod`s
+    let unimpl = runtime.py_class_unimplemented_abstracts(callee)
+    if len(unimpl) > 0 {
+        let cname = runtime.py_str_to_text(runtime.read_i64(p, 40))
+        return Err(f"TypeError: Can't instantiate abstract class {cname} without an implementation for abstract method '{unimpl[0]}'")
+    }
+    // Check if this class inherits from any built-in Exception type
+    let exc_base_id = class_exc_base_id(callee)
+    if exc_base_id > 0 {
+        let cname = runtime.py_str_to_text(runtime.read_i64(p, 40))
+        let msg = if len(pos) > 0 { runtime.py_val_to_str(pos[0]) } else { "" }
+        return Ok(runtime.py_exc_new_with_cls(exc_base_id, callee, cname, msg))
+    }
+    // Check custom `__new__(cls, *args, **kwargs)`
+    var inst = 0
+    match runtime.py_class_lookup(callee, "__new__") {
+        Some(new_fn) => {
+            var new_args List[Int] = [callee]
+            var i = 0
+            while i < len(pos) {
+                new_args.push(pos[i])
+                i += 1
+            }
+            let nr = vm_call_value(new_fn, new_args, kw_names, kw_vals)
+            runtime.py_decref(new_fn)
+            inst = nr?
+        }
+        None => {
+            inst = runtime.py_instance_new(callee)
+        }
+    }
+    if runtime.val_is_ptr(inst) && runtime.obj_kind(runtime.val_as_ptr(inst)) == runtime.KIND_INSTANCE
+        && runtime.py_issubclass(runtime.read_i64(runtime.val_as_ptr(inst), 40), callee) {
+        match runtime.py_class_lookup(callee, "__init__") {
+            Some(init_fn) => {
+                if runtime.val_is_ptr(init_fn) && runtime.obj_kind(runtime.val_as_ptr(init_fn)) == runtime.KIND_BUILTIN
+                    && runtime.read_i64(runtime.val_as_ptr(init_fn), 56) == 0 {
+                    let bid = runtime.read_i64(runtime.val_as_ptr(init_fn), 40)
+                    let rv = runtime.call_builtin_method(bid, inst, pos, kw_names, kw_vals)?
+                    runtime.py_decref(rv)
+                    runtime.py_decref(init_fn)
+                } else {
+                    var init_args List[Int] = [inst]
+                    var i = 0
+                    while i < len(pos) {
+                        init_args.push(pos[i])
+                        i += 1
+                    }
+                    let rv = vm_call_value(init_fn, init_args, kw_names, kw_vals)?
+                    runtime.py_decref(rv)
+                    runtime.py_decref(init_fn)
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(inst)
 }
 
 fn class_exc_base_id(cls_val Int) Int {
@@ -741,21 +865,11 @@ pub fn free_locals_buf(lbuf Int, nlocals Int) {
 }
 
 pub fn vm_gen_next(gen_val Int) Result[Option[Int], Text] {
-    let gp = runtime.val_as_ptr(gen_val)
-    let st = runtime.read_i64(gp, 88)
-    if st == 2 { return Ok(None) }
-    let fn_val = runtime.read_i64(gp, 40)
-    let fp = runtime.val_as_ptr(fn_val)
-    let co = runtime.read_i64(fp, 40)
-    let gdict = runtime.read_i64(fp, 48)
-    let closure = runtime.read_i64(fp, 64)
-    let lbuf = runtime.read_i64(gp, 56)
-    let nlocals = runtime.read_i64(gp, 64)
-    runtime.write_i64(gp, 88, 1)
-    let rv = vm_exec_code(co, gdict, lbuf, nlocals, closure, gp, runtime.read_i64(fp, 96))?
-    if runtime.read_i64(gp, 88) == 2 {
-        runtime.py_decref(rv)
-        return Ok(None)
+    match vm_gen_step_full(gen_val, runtime.VAL_NONE, 0)? {
+        (true, v) => Ok(Some(v))
+        (false, rv) => {
+            runtime.py_decref(rv)
+            Ok(None)
+        }
     }
-    Ok(Some(rv))
 }

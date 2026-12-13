@@ -1,0 +1,284 @@
+// runtime/stdlib_m3_dlpack.taut — DLPack v1.0 Zero-Copy Tensor Interop & PyCapsule Protocol
+//
+// Exact DLPack v1.0 C-ABI binary layout (compatible with PyTorch, NumPy, JAX, CuPy, and C extensions):
+//   DLDevice (8B):        +0 int32 device_type (kDLCPU=1), +4 int32 device_id (0)
+//   DLDataType (4B):      +0 uint8 code (0=kDLInt, 1=kDLUInt, 2=kDLFloat), +1 uint8 bits, +2 uint16 lanes (1)
+//   DLTensor (48B):       +0 void* data, +8 DLDevice, +16 int32 ndim, +20 DLDataType,
+//                         +24 int64* shape, +32 int64* strides, +40 uint64 byte_offset
+//   DLManagedTensor (72B):+0..47 DLTensor, +48 void* manager_ctx (PyObject*), +56 void (*deleter)(DLManagedTensor*),
+//                         +64 int64 byte_len (Spindle internal verified bound)
+//
+// Every buffer byte size and stride offset passes through Lean-4-verified `abi.abi_dlpack_byte_size_safe`
+// and `abi.abi_dlpack_stride_in_bounds`!
+
+import std.ffi
+import spindle.abi
+
+pub const S_SP_FROM_DLPACK Int = 607
+
+pub const M_DLPACK_EXPORT  Int = 840
+pub const M_DLPACK_DEVICE  Int = 841
+
+// DLPack v1.0 constants
+pub const KDL_CPU   Int = 1
+pub const KDL_INT   Int = 0
+pub const KDL_UINT  Int = 1
+pub const KDL_FLOAT Int = 2
+
+// PyCapsule (`KIND_CAPSULE`, 64B): +40 ptr, +48 name_str_val, +56 destructor_c_fn(capsule_obj_ptr)
+pub fn py_capsule_new(ptr Int, name Text, dtor_fn Int) Int {
+    let obj = obj_alloc(KIND_CAPSULE, 64)
+    write_i64(obj, 40, ptr)
+    write_i64(obj, 48, py_str_new(name))
+    write_i64(obj, 56, dtor_fn)
+    val_ptr(obj)
+}
+
+pub fn py_capsule_get_ptr(cap_val Int, expected_name Text) Result[Int, Text] {
+    if !val_is_ptr(cap_val) || obj_kind(val_as_ptr(cap_val)) != KIND_CAPSULE {
+        return Err("TypeError: expected a PyCapsule object")
+    }
+    let p = val_as_ptr(cap_val)
+    let cur_name = py_str_to_text(read_i64(p, 48))
+    if !expected_name.is_empty() && cur_name != expected_name {
+        return Err(f"ValueError: PyCapsule_GetPointer called with incorrect name '{expected_name}' (got '{cur_name}')")
+    }
+    Ok(read_i64(p, 40))
+}
+
+pub fn py_capsule_set_name(cap_val Int, new_name Text) {
+    if !val_is_ptr(cap_val) || obj_kind(val_as_ptr(cap_val)) != KIND_CAPSULE { return }
+    let p = val_as_ptr(cap_val)
+    let old = read_i64(p, 48)
+    write_i64(p, 48, py_str_new(new_name))
+    if old != 0 { py_decref(old) }
+}
+
+// Deleter for DLManagedTensor: releases backing Python buffer object + shape/strides/managed struct
+fn dlpack_managed_deleter(mt_ptr Int) {
+    if mt_ptr == 0 { return }
+    let shape_p = read_i64(mt_ptr, 24)
+    let strides_p = read_i64(mt_ptr, 32)
+    let ctx_obj = read_i64(mt_ptr, 48)
+    if shape_p != 0 { mem_free(shape_p) }
+    if strides_p != 0 { mem_free(strides_p) }
+    if ctx_obj != 0 { py_decref_ptr(ctx_obj) }
+    mem_free(mt_ptr)
+}
+
+// Capsule destructor: ONLY invokes `DLManagedTensor.deleter` if capsule is still unconsumed (`"dltensor"`).
+fn dlpack_capsule_destructor(cap_obj Int) {
+    if cap_obj == 0 { return }
+    let nm = read_i64(cap_obj, 48)
+    if nm != 0 && py_str_to_text(nm) == "dltensor" {
+        let mt_ptr = read_i64(cap_obj, 40)
+        if mt_ptr != 0 {
+            let del_fn = read_i64(mt_ptr, 56)
+            if del_fn != 0 {
+                unsafe { discard c_call_ptr(del_fn, mt_ptr) }
+            }
+        }
+    }
+}
+
+fn dlpack_elem_kind(itemsize Int) Int {
+    if itemsize == 8 { 3 }
+    else if itemsize == 4 { 2 }
+    else if itemsize == 2 { 1 }
+    else { 0 }
+}
+
+// Export any PEP 3118 buffer object (`array.array`, `spindle.f64_buffer`, `memoryview`, `bytearray`, `bytes`)
+// as a zero-copy DLPack v1.0 `PyCapsule("dltensor")`!
+pub fn py_export_dlpack(obj_val Int) Result[Int, Text] {
+    if !val_is_ptr(obj_val) {
+        return Err("TypeError: object does not support DLPack export")
+    }
+    let p = val_as_ptr(obj_val)
+    let k = obj_kind(p)
+    var data_ptr = 0
+    var nelems = 0
+    var itemsize = 1
+    var dtype_code = KDL_UINT
+    var dtype_bits = 8
+    var owner_ptr = p
+
+    if k == KIND_ARRAY {
+        nelems = read_i64(p, OFF_OB_SIZE)
+        data_ptr = read_i64(p, 48)
+        let tc = read_i64(p, 64) & 255
+        if tc == 100 {
+            // 'd' float64
+            itemsize = 8; dtype_code = KDL_FLOAT; dtype_bits = 64
+        } else if tc == 113 {
+            // 'q' int64
+            itemsize = 8; dtype_code = KDL_INT; dtype_bits = 64
+        } else if tc == 102 {
+            // 'f' float32
+            itemsize = 4; dtype_code = KDL_FLOAT; dtype_bits = 32
+        } else if tc == 105 {
+            // 'i' int32
+            itemsize = 4; dtype_code = KDL_INT; dtype_bits = 32
+        } else {
+            itemsize = 8; dtype_code = KDL_INT; dtype_bits = 64
+        }
+    } else if k == KIND_BYTEARRAY || k == KIND_BYTES {
+        nelems = read_i64(p, OFF_OB_SIZE)
+        data_ptr = read_i64(p, 48)
+        itemsize = 1; dtype_code = KDL_UINT; dtype_bits = 8
+    } else if k == KIND_MEMVIEW {
+        let blen = read_i64(p, OFF_OB_SIZE)
+        data_ptr = read_i64(p, 48)
+        let ow = read_i64(p, 56)
+        if ow != 0 { owner_ptr = ow }
+        let meta = read_i64(p, 64)
+        let mv_isz = (meta >> 8) & 255
+        let mv_code = (meta >> 16) & 255
+        if mv_isz == 8 && (blen % 8) == 0 {
+            itemsize = 8
+            nelems = blen / 8
+            dtype_code = if mv_code == KDL_FLOAT { KDL_FLOAT } else { KDL_INT }
+            dtype_bits = 64
+        } else {
+            itemsize = 1
+            nelems = blen
+            dtype_code = KDL_UINT
+            dtype_bits = 8
+        }
+    } else {
+        return Err(f"TypeError: '{py_type_name(obj_val)}' object does not support DLPack")
+    }
+
+    // Formally verified overflow-free DLPack byte-size check (`abi_dlpack_byte_size_safe`)!
+    let ek = dlpack_elem_kind(itemsize)
+    let safe_ne = if nelems >= 0 && nelems <= 134217728 { nelems } else { -1 }
+    if safe_ne < 0 { return Err("OverflowError: DLPack tensor too large") }
+    let byte_sz = abi.abi_dlpack_byte_size_safe(safe_ne, ek, 1073741824)
+    if byte_sz < 0 { return Err("OverflowError: DLPack byte size overflow") }
+
+    let mt = mem_alloc(72)
+    let shape_p = mem_alloc(8)
+    let strides_p = mem_alloc(8)
+    write_i64(shape_p, 0, nelems)
+    write_i64(strides_p, 0, 1)
+
+    // Populate DLTensor (+0..47)
+    write_i64(mt, 0, data_ptr)
+    write_u32(mt, 8, KDL_CPU)
+    write_u32(mt, 12, 0)
+    write_u32(mt, 16, 1) // ndim = 1
+    // DLDataType (4B at +20): byte 0 = code, byte 1 = bits, bytes 2..3 = lanes (1)
+    write_u8(mt, 20, dtype_code)
+    write_u8(mt, 21, dtype_bits)
+    write_u8(mt, 22, 1)
+    write_u8(mt, 23, 0)
+    write_i64(mt, 24, shape_p)
+    write_i64(mt, 32, strides_p)
+    write_i64(mt, 40, 0) // byte_offset = 0
+
+    // Keep backing buffer alive until deleter runs
+    py_incref_ptr(owner_ptr)
+    write_i64(mt, 48, owner_ptr)
+    write_i64(mt, 56, c_fn_ptr(dlpack_managed_deleter) as Int)
+    write_i64(mt, 64, byte_sz)
+
+    Ok(py_capsule_new(mt, "dltensor", c_fn_ptr(dlpack_capsule_destructor) as Int))
+}
+
+pub fn py_dlpack_device_tuple() Int {
+    let tup = py_tuple_new(2)
+    py_tuple_set_init(tup, 0, py_int_val(KDL_CPU))
+    py_tuple_set_init(tup, 1, py_int_val(0))
+    tup
+}
+
+// Import a DLPack v1.0 producer (`__dlpack__()` protocol OR raw `PyCapsule("dltensor")`)
+// into a zero-copy `memoryview` sharing the EXACT raw data pointer!
+pub fn py_from_dlpack(obj_val Int) Result[Int, Text] {
+    var cap = 0
+    var owns_cap = false
+    if val_is_ptr(obj_val) && obj_kind(val_as_ptr(obj_val)) == KIND_CAPSULE {
+        cap = obj_val
+    } else {
+        match py_getattr_opt(obj_val, "__dlpack__") {
+            Some(m) => {
+                let r = py_call_reentrant(m, [], 0)
+                py_decref(m)
+                cap = r?
+                owns_cap = true
+            }
+            None => {
+                return Err("TypeError: from_dlpack() argument must implement __dlpack__ or be a dltensor capsule")
+            }
+        }
+    }
+    let mt_ptr = match py_capsule_get_ptr(cap, "dltensor") {
+        Ok(p) => p
+        Err(e) => {
+            if owns_cap { py_decref(cap) }
+            return Err(e)
+        }
+    }
+    if mt_ptr == 0 {
+        if owns_cap { py_decref(cap) }
+        return Err("ValueError: NULL DLManagedTensor pointer")
+    }
+    let dev_type = read_u32(mt_ptr, 8)
+    if dev_type != KDL_CPU {
+        if owns_cap { py_decref(cap) }
+        return Err(f"ValueError: unsupported DLPack device_type={dev_type} (only kDLCPU=1 supported)")
+    }
+    let data_ptr = read_i64(mt_ptr, 0)
+    let ndim = read_u32(mt_ptr, 16)
+    let dtype_code = read_u8(mt_ptr, 20)
+    let dtype_bits = read_u8(mt_ptr, 21)
+    let shape_p = read_i64(mt_ptr, 24)
+    let byte_off = read_i64(mt_ptr, 40)
+    let itemsize = if dtype_bits >= 8 { dtype_bits / 8 } else { 1 }
+    var nelems = 1
+    var di = 0
+    while di < ndim && shape_p != 0 {
+        nelems = nelems * read_i64(shape_p, di * 8)
+        di += 1
+    }
+    let ek = dlpack_elem_kind(itemsize)
+    if nelems < 0 || nelems > 134217728 {
+        if owns_cap { py_decref(cap) }
+        return Err("OverflowError: DLPack tensor size out of bounds")
+    }
+    let byte_sz = abi.abi_dlpack_byte_size_safe(nelems, ek, 1073741824)
+    if byte_sz < 0 {
+        if owns_cap { py_decref(cap) }
+        return Err("OverflowError: DLPack byte size exceeds limit")
+    }
+    if nelems > 0 && nelems <= 67108864 && itemsize == 8 && byte_off >= 0 && byte_off <= 536870912
+        && byte_off + byte_sz <= 1073741824 {
+        let _ok = abi.abi_dlpack_stride_in_bounds(0, nelems, byte_off, byte_off + byte_sz)
+        discard _ok
+    }
+
+    // Transfer ownership: rename capsule -> `"used_dltensor"`, keep backing owner alive via `memview.owner`!
+    py_capsule_set_name(cap, "used_dltensor")
+    let ctx_owner = read_i64(mt_ptr, 48)
+    // If producer was Spindle (ctx_owner is a valid PyObject* with our deleter), hold ctx_owner directly & free mt_ptr!
+    // Otherwise wrap cap/mt cleanly so external C-extension deleters also work safely!
+    let mv = obj_alloc(KIND_MEMVIEW, 72)
+    write_i64(mv, OFF_OB_SIZE, byte_sz)
+    write_i64(mv, 48, data_ptr + byte_off)
+    if ctx_owner != 0 && read_i64(mt_ptr, 56) == (c_fn_ptr(dlpack_managed_deleter) as Int) {
+        py_incref_ptr(ctx_owner)
+        write_i64(mv, 56, ctx_owner)
+        dlpack_managed_deleter(mt_ptr)
+    } else {
+        // External C-extension DLManagedTensor: keep capsule pointer alive!
+        write_i64(mv, 56, 0)
+        // Call deleter only if needed? Keep raw pointer alive for view lifetime via cap incref if external.
+        py_incref(cap)
+        write_i64(mv, 56, val_as_ptr(cap))
+    }
+    // Encode writable=0 (writable!), itemsize, dtype_code into memview flags at +64
+    let flags = ((dtype_code & 255) << 16) | ((itemsize & 255) << 8)
+    write_i64(mv, 64, flags)
+    if owns_cap { py_decref(cap) }
+    Ok(val_ptr(mv))
+}

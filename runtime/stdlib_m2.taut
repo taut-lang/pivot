@@ -111,13 +111,15 @@ pub fn register_m2_stdlib_modules(mods Int) {
     // 1. spindle
     register_spindle_module(mods)
 
-    // 2. asyncio
+    // 2. asyncio (stackless cooperative event loop + Queue + Lock!)
     let m_async = py_module_new("asyncio")
     let d_async = py_module_dict(m_async)
     reg_s(d_async, "run", S_ASYNC_RUN)
     reg_s(d_async, "gather", S_ASYNC_GATHER)
     reg_s(d_async, "sleep", S_ASYNC_SLEEP)
     reg_s(d_async, "create_task", S_ASYNC_CREATE_TASK)
+    reg_s(d_async, "Queue", S_ASYNC_QUEUE)
+    reg_s(d_async, "Lock", S_ASYNC_LOCK)
     py_dict_set_str(mods, "asyncio", m_async)
     py_decref(m_async)
 
@@ -157,8 +159,30 @@ pub fn register_m2_stdlib_modules(mods Int) {
     obj_set_immortal(val_as_ptr(cls_int_enum))
     py_decref(ie_bases)
     py_decref(ied_base)
+    let fl_base = py_dict_new()
+    py_dict_set_str(fl_base, "_is_enum_base", VAL_TRUE)
+    py_dict_set_str(fl_base, "_is_int_enum", VAL_FALSE)
+    py_dict_set_str(fl_base, "_is_flag_enum", VAL_TRUE)
+    let fl_bases = py_tuple_new(1)
+    py_tuple_set_init(fl_bases, 0, cls_enum)
+    let cls_flag = py_class_new("Flag", fl_bases, fl_base)
+    obj_set_immortal(val_as_ptr(cls_flag))
+    py_decref(fl_bases)
+    py_decref(fl_base)
+    let ifl_base = py_dict_new()
+    py_dict_set_str(ifl_base, "_is_enum_base", VAL_TRUE)
+    py_dict_set_str(ifl_base, "_is_int_enum", VAL_TRUE)
+    py_dict_set_str(ifl_base, "_is_flag_enum", VAL_TRUE)
+    let ifl_bases = py_tuple_new(1)
+    py_tuple_set_init(ifl_bases, 0, cls_flag)
+    let cls_int_flag = py_class_new("IntFlag", ifl_bases, ifl_base)
+    obj_set_immortal(val_as_ptr(cls_int_flag))
+    py_decref(ifl_bases)
+    py_decref(ifl_base)
     py_dict_set_str(d_enum, "Enum", cls_enum)
     py_dict_set_str(d_enum, "IntEnum", cls_int_enum)
+    py_dict_set_str(d_enum, "Flag", cls_flag)
+    py_dict_set_str(d_enum, "IntFlag", cls_int_flag)
     reg_s(d_enum, "auto", S_ENUM_AUTO)
     py_dict_set_str(mods, "enum", m_enum)
     py_decref(m_enum)
@@ -220,207 +244,23 @@ fn rng_unit_float() Float64 {
 }
 
 // =========================================================================
-// Asyncio Cooperative Event Loop (supports nested await, sleep, tasks, gather)
+// Coroutine / Generator Helper (`coro_step_raw`, used by `@contextmanager`)
 // =========================================================================
 fn coro_step_raw(obj_val Int, send_val Int, mode Int) Result[Int, Text] {
-    let hook = read_i64(rt_ctrl(), CTRL_CORO_STEP_HOOK)
+    let ctrl = rt_ctrl()
+    let hook = read_i64(ctrl, CTRL_CORO_STEP_HOOK)
     if hook == 0 { return Err("RuntimeError: coroutine runner not initialized") }
-    if mode != 2 { exc_clear() }
-    let r = unsafe { c_call_ptr(hook, obj_val, send_val, mode) }
-    if exc_occurred() {
-        let msg = py_exc_format(exc_get())
-        exc_clear()
+    if mode != 2 { exc_clear_c(ctrl) }
+    let r = unsafe { c_call_ptr(hook, obj_val, send_val, mode, ctrl) }
+    if exc_occurred_c(ctrl) {
+        let msg = py_exc_format(exc_get_c(ctrl))
+        exc_clear_c(ctrl)
         return Err(msg)
     }
     Ok(r)
 }
 
-// One cooperative turn of a coroutine call-stack `stack` (bottom = root coro, top = active coro).
-// Returns (done Bool, final_or_none Int).
-fn async_step_stack(inout stack List[Int], inout pending_send Int) Result[(Bool, Int), Text] {
-    if len(stack) == 0 { return Ok((true, VAL_NONE)) }
-    let top = stack[len(stack) - 1]
-    if val_is_ptr(top) && obj_kind(val_as_ptr(top)) == KIND_ASYNC_TASK {
-        let tp = val_as_ptr(top)
-        if read_i64(tp, 48) == 1 {
-            let rv = read_i64(tp, 56)
-            py_incref(rv)
-            discard stack.pop()
-            if len(stack) == 0 { return Ok((true, rv)) }
-            pending_send = rv
-            return Ok((false, VAL_NONE))
-        }
-        let inner_coro = read_i64(tp, 40)
-        py_incref(inner_coro)
-        stack.push(inner_coro)
-        pending_send = VAL_NONE
-        return Ok((false, VAL_NONE))
-    }
-    if val_is_ptr(top) && obj_kind(val_as_ptr(top)) == KIND_SLEEP_AWAIT {
-        let sp = val_as_ptr(top)
-        let ns = read_i64(sp, 40)
-        if ns > 0 {
-            let ms = ns / 1000000
-            if ms > 0 { sync.sleep_ms(ms) }
-        }
-        let rv = read_i64(sp, 48)
-        py_incref(rv)
-        let popped = stack.pop()
-        match popped {
-            Some(v) => { py_decref(v) }
-            None => {}
-        }
-        if len(stack) == 0 { return Ok((true, rv)) }
-        pending_send = rv
-        return Ok((false, VAL_NONE))
-    }
-    if !val_is_ptr(top) || obj_kind(val_as_ptr(top)) != KIND_COROUTINE {
-        return Err("TypeError: object is not awaitable")
-    }
-    let cp = val_as_ptr(top)
-    if read_i64(cp, 88) == 2 {
-        let rv = read_i64(cp, 96)
-        py_incref(rv)
-        discard stack.pop()
-        py_decref(top)
-        if len(stack) == 0 { return Ok((true, rv)) }
-        pending_send = rv
-        return Ok((false, VAL_NONE))
-    }
-    let send_v = pending_send
-    pending_send = VAL_NONE
-    let mode = if send_v == VAL_UNBOUND { 2 } else { 0 }
-    let yielded = match coro_step_raw(top, if mode == 2 { VAL_NONE } else { send_v }, mode) {
-        Ok(y) => y
-        Err(e) => {
-            if mode != 2 { py_decref(send_v) }
-            if len(stack) > 1 {
-                // Propagate exception into awaiting parent coroutine (e.g. `async for` catching `StopAsyncIteration`!)
-                discard stack.pop()
-                py_decref(top)
-                // Re-set typed exception for parent's `try`/`except` handler
-                let eid = if e.starts_with("StopAsyncIteration") { EXC_STOP_ASYNC_ITER }
-                else if e.starts_with("StopIteration") { EXC_STOP_ITER }
-                else if e.starts_with("ValueError") { EXC_VALUE_ERROR }
-                else if e.starts_with("TypeError") { EXC_TYPE_ERROR }
-                else if e.starts_with("KeyError") { EXC_KEY_ERROR }
-                else if e.starts_with("IndexError") { EXC_INDEX_ERROR }
-                else if e.starts_with("ZeroDivisionError") { EXC_ZERO_DIV }
-                else if e.starts_with("RuntimeError") { EXC_RUNTIME_ERROR }
-                else { EXC_EXCEPTION }
-                discard py_exc_raise(eid, e)
-                pending_send = VAL_UNBOUND
-                return Ok((false, VAL_NONE))
-            }
-            return Err(e)
-        }
-    }
-    if mode != 2 { py_decref(send_v) }
-    if read_i64(cp, 88) == 2 {
-        // Coroutine completed with `yielded`
-        discard stack.pop()
-        // If parent on stack is an AsyncTask wrapping this coro, record its result
-        if len(stack) > 0 {
-            let par = stack[len(stack) - 1]
-            if val_is_ptr(par) && obj_kind(val_as_ptr(par)) == KIND_ASYNC_TASK
-                && read_i64(val_as_ptr(par), 40) == top {
-                let tp = val_as_ptr(par)
-                py_incref(yielded)
-                write_i64(tp, 56, yielded)
-                write_i64(tp, 48, 1)
-                discard stack.pop()
-                py_decref(par)
-            }
-        }
-        py_decref(top)
-        if len(stack) == 0 { return Ok((true, yielded)) }
-        pending_send = yielded
-        return Ok((false, VAL_NONE))
-    }
-    // Suspended on `await yielded`
-    if val_is_ptr(yielded) {
-        let yk = obj_kind(val_as_ptr(yielded))
-        if yk == KIND_COROUTINE || yk == KIND_SLEEP_AWAIT || yk == KIND_ASYNC_TASK {
-            stack.push(yielded)
-            return Ok((false, VAL_NONE))
-        }
-        // Custom awaitable with `__await__`
-        match py_getattr_opt(yielded, "__await__") {
-            Some(aw_fn) => {
-                let r = py_call_reentrant(aw_fn, [], 0)
-                py_decref(aw_fn)
-                py_decref(yielded)
-                match r {
-                    Ok(aw_v) => {
-                        stack.push(aw_v)
-                        return Ok((false, VAL_NONE))
-                    }
-                    Err(e) => { return Err(e) }
-                }
-            }
-            None => {}
-        }
-    }
-    // Plain value yielded (e.g. from gather/immediate)
-    pending_send = yielded
-    Ok((false, VAL_NONE))
-}
-
-fn async_run_single(coro_val Int) Result[Int, Text] {
-    py_incref(coro_val)
-    var stk List[Int] = [coro_val]
-    var pend = VAL_NONE
-    while true {
-        let (done, res) = async_step_stack(stk, pend)?
-        if done { return Ok(res) }
-    }
-    Ok(VAL_NONE)
-}
-
-fn async_run_gather(aws List[Int]) Result[Int, Text] {
-    let n = len(aws)
-    if n == 0 { return Ok(py_list_new(0)) }
-    var stacks List[List[Int]] = []
-    var pends List[Int] = []
-    var results List[Int] = []
-    var done_flags List[Bool] = []
-    var i = 0
-    while i < n {
-        py_incref(aws[i])
-        stacks.push([aws[i]])
-        pends.push(VAL_NONE)
-        results.push(VAL_NONE)
-        done_flags.push(false)
-        i += 1
-    }
-    var remaining = n
-    while remaining > 0 {
-        var j = 0
-        while j < n {
-            if !done_flags[j] {
-                var st = stacks[j]
-                var pd = pends[j]
-                let (done, rv) = async_step_stack(st, pd)?
-                stacks[j] = st
-                pends[j] = pd
-                if done {
-                    done_flags[j] = true
-                    results[j] = rv
-                    remaining -= 1
-                }
-            }
-            j += 1
-        }
-    }
-    let out = py_list_new(n)
-    i = 0
-    while i < n {
-        py_list_append(out, results[i])
-        py_decref(results[i])
-        i += 1
-    }
-    Ok(out)
-}
+// (Stackless asyncio event loop, Queue & Lock live in `runtime/stdlib_m3_async.taut`)
 
 // =========================================================================
 // StringIO / BytesIO
@@ -488,10 +328,10 @@ pub fn call_m2_stdlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals L
     // --- asyncio ---
     if sid == S_ASYNC_RUN {
         if len(args) < 1 { return Err("TypeError: asyncio.run() expects a coroutine") }
-        return async_run_single(args[0])
+        return async_stackless_run(args[0])
     }
     if sid == S_ASYNC_GATHER {
-        return async_run_gather(args)
+        return async_stackless_gather(args)
     }
     if sid == S_ASYNC_SLEEP {
         let delay = if len(args) >= 1 { py_as_float(args[0]) } else { 0.0 }
@@ -509,12 +349,14 @@ pub fn call_m2_stdlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals L
     }
     if sid == S_ASYNC_CREATE_TASK {
         if len(args) < 1 { return Err("TypeError: asyncio.create_task() expects a coroutine") }
-        let obj = obj_alloc(KIND_ASYNC_TASK, 64)
-        py_incref(args[0])
-        write_i64(obj, 40, args[0])
-        write_i64(obj, 48, 0)
-        write_i64(obj, 56, VAL_NONE)
-        return Ok(val_ptr(obj))
+        return Ok(py_async_task_new(args[0]))
+    }
+    if sid == S_ASYNC_QUEUE {
+        let ms = if len(args) >= 1 { py_as_int(args[0]) } else { 0 }
+        return Ok(py_async_queue_new(ms))
+    }
+    if sid == S_ASYNC_LOCK {
+        return Ok(py_async_lock_new())
     }
 
     // --- contextlib ---

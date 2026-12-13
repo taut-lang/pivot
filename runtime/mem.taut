@@ -105,6 +105,18 @@ pub const KIND_SUPPRESS     Int = 56
 pub const KIND_DC_FIELD     Int = 57
 pub const KIND_SLEEP_AWAIT  Int = 58
 pub const KIND_ASYNC_TASK   Int = 59
+pub const KIND_TYPE_ALIAS   Int = 60
+pub const KIND_TYPE_VAR     Int = 61
+pub const KIND_ASYNC_QUEUE  Int = 62
+pub const KIND_ASYNC_LOCK   Int = 63
+pub const KIND_EXIT_STACK   Int = 64
+pub const KIND_SINGLEDISP   Int = 65
+pub const KIND_CAPSULE      Int = 66
+pub const KIND_DATETIME     Int = 67
+pub const KIND_FRACTION     Int = 68
+pub const KIND_DECIMAL      Int = 69
+pub const KIND_ORDERED_DICT Int = 70
+pub const KIND_MODDEF       Int = 71
 
 // GC / Refcount flags (bits 16..31 of ob_meta)
 pub const GC_IMMORTAL       Int = 1
@@ -213,6 +225,11 @@ fn fmt_hex_ptr(addr Int) Text {
 pub fn mem_alloc(size Int) Int {
     let sz = if size < 8 { 8 } else { size }
     unsafe { calloc(1, sz) as Int }
+}
+
+pub fn mem_alloc_raw(size Int) Int {
+    let sz = if size < 8 { 8 } else { size }
+    unsafe { malloc(sz) as Int }
 }
 
 pub fn mem_realloc(ptr Int, new_size Int) Int {
@@ -334,6 +351,11 @@ pub const CTRL_KOVA_ABI       Int = 224
 pub const CTRL_THREAD_SLOTS   Int = 232 // 64 slots * 24B: (tid, qsbr_epoch, exc_val)
 pub const CTRL_CORO_STEP_HOOK Int = 240 // c_fn_ptr(obj_val, send_val, mode) -> stepped val
 pub const CTRL_RNG_STATE      Int = 248 // PRNG state for stdlib random module
+pub const CTRL_OSR_COMPILED   Int = 256 // M3 OSR compiled loops count (atomic)
+pub const CTRL_ATTR_DEPTH     Int = 264 // recursion guard for __getattribute__/__getattr__/__setattr__
+pub const CTRL_EVENT_LOOP     Int = 272 // active stackless asyncio loop pointer (0 when idle)
+pub const CTRL_SHAPE_SEQ      Int = 280 // monotonic shape version counter for dict/object shapes
+pub const CTRL_OSR_TABLE      Int = 288 // M3 OSR compiled loop cache table pointer
 
 pub fn rt_bind_thread_ctrl(_ctrl Int) {}
 
@@ -371,6 +393,14 @@ pub fn thread_register_qsbr() {
     let ctrl = rt_ctrl()
     let slot = tid_slot_idx(current_tid())
     discard atomic_add64(ctrl, CTRL_ACTIVE_THREADS, 1)
+    let epochs = read_i64(ctrl, CTRL_THREAD_EPOCHS)
+    let cur_ep = atomic_load64(ctrl, CTRL_QSBR_EPOCH)
+    atomic_store64(epochs, slot * 8, cur_ep)
+}
+
+pub fn thread_register_qsbr_only() {
+    let ctrl = rt_ctrl()
+    let slot = tid_slot_idx(current_tid())
     let epochs = read_i64(ctrl, CTRL_THREAD_EPOCHS)
     let cur_ep = atomic_load64(ctrl, CTRL_QSBR_EPOCH)
     atomic_store64(epochs, slot * 8, cur_ep)
@@ -432,25 +462,38 @@ pub fn py_unlock2(a Int, b Int) {
 }
 
 // Per-OS-thread exception state stored in lock-free tid-indexed slot table (zero GIL!)
-pub fn exc_get() Int {
-    let ctrl = rt_ctrl()
+pub fn exc_get_c(ctrl Int) Int {
     let tslots = read_i64(ctrl, CTRL_THREAD_SLOTS)
     let slot = tid_slot_idx(current_tid())
     atomic_load64(tslots, slot * 24 + 16)
 }
 
-pub fn exc_set(v Int) {
-    let ctrl = rt_ctrl()
+pub fn exc_set_c(ctrl Int, v Int) {
     let tslots = read_i64(ctrl, CTRL_THREAD_SLOTS)
     let slot = tid_slot_idx(current_tid())
     atomic_store64(tslots, slot * 24 + 16, v)
 }
 
-pub fn exc_clear() {
-    let ctrl = rt_ctrl()
+pub fn exc_clear_c(ctrl Int) {
     let tslots = read_i64(ctrl, CTRL_THREAD_SLOTS)
     let slot = tid_slot_idx(current_tid())
     atomic_store64(tslots, slot * 24 + 16, 0)
+}
+
+pub fn exc_occurred_c(ctrl Int) Bool {
+    exc_get_c(ctrl) != 0
+}
+
+pub fn exc_get() Int {
+    exc_get_c(rt_ctrl())
+}
+
+pub fn exc_set(v Int) {
+    exc_set_c(rt_ctrl(), v)
+}
+
+pub fn exc_clear() {
+    exc_clear_c(rt_ctrl())
 }
 
 pub fn exc_occurred() Bool {
@@ -485,6 +528,57 @@ pub fn obj_alloc(kind Int, size Int) Int {
     write_i64(obj, OFF_OB_TYPE, 0)
     write_i64(obj, OFF_OB_META, kind & 65535)
     obj
+}
+
+pub fn obj_alloc_raw_tid(kind Int, size Int, tid Int) Int {
+    let obj = mem_alloc_raw(size)
+    write_i64(obj, OFF_OB_TID, tid)
+    write_u32(obj, OFF_OB_REF_LOCAL, 1)
+    write_u32(obj, OFF_OB_MUTEX, 0)
+    write_i64(obj, OFF_OB_REF_SHARED, 0)
+    write_i64(obj, OFF_OB_TYPE, 0)
+    write_i64(obj, OFF_OB_META, kind & 65535)
+    obj
+}
+
+pub fn obj_alloc_raw(kind Int, size Int) Int {
+    obj_alloc_raw_tid(kind, size, current_tid())
+}
+
+pub fn py_incref_tid(v Int, tid Int) {
+    if !val_is_ptr(v) { return }
+    let obj = val_as_ptr(v)
+    if (obj_gc_bits(obj) & GC_IMMORTAL) != 0 { return }
+    if read_i64(obj, OFF_OB_TID) == tid {
+        let lc = read_u32(obj, OFF_OB_REF_LOCAL)
+        if lc < 4000000000 { write_u32(obj, OFF_OB_REF_LOCAL, lc + 1) }
+    } else {
+        discard atomic_add64(obj, OFF_OB_REF_SHARED, 1 << REF_SHARED_SHIFT)
+    }
+}
+
+pub fn py_decref_tid(v Int, tid Int) {
+    if !val_is_ptr(v) { return }
+    let obj = val_as_ptr(v)
+    if (obj_gc_bits(obj) & GC_IMMORTAL) != 0 { return }
+    if read_i64(obj, OFF_OB_TID) == tid {
+        let lc = read_u32(obj, OFF_OB_REF_LOCAL)
+        if lc > 1 {
+            write_u32(obj, OFF_OB_REF_LOCAL, lc - 1)
+            return
+        }
+        write_u32(obj, OFF_OB_REF_LOCAL, 0)
+        if atomic_load64(obj, OFF_OB_REF_SHARED) == 0 {
+            obj_destroy_payload(obj)
+            return
+        }
+        let prev_sh = atomic_add64(obj, OFF_OB_REF_SHARED, REF_SHARED_MERGED)
+        if (prev_sh >> REF_SHARED_SHIFT) <= 0 { qsbr_retire_or_free(obj) }
+    } else {
+        let prev = atomic_add64(obj, OFF_OB_REF_SHARED, -(1 << REF_SHARED_SHIFT))
+        let nv = prev - (1 << REF_SHARED_SHIFT)
+        if (nv & REF_SHARED_MERGED) != 0 && (nv >> REF_SHARED_SHIFT) <= 0 { qsbr_retire_or_free(obj) }
+    }
 }
 
 // PEP 703 Biased Reference Counting:
@@ -523,7 +617,10 @@ pub fn py_refcount_ptr(obj Int) Int {
 // Destroy object payload and free memory (called ONLY when total biased refcount reaches 0)
 fn obj_destroy_payload(obj Int) {
     let k = obj_kind(obj)
-    if k == KIND_STR || k == KIND_BYTES || k == KIND_BYTEARRAY || k == KIND_ARRAY {
+    if k == KIND_STR {
+        let dp = read_i64(obj, 48)
+        if dp != 0 && dp != obj + 64 { mem_free(dp) }
+    } else if k == KIND_BYTES || k == KIND_BYTEARRAY || k == KIND_ARRAY {
         let dp = read_i64(obj, 48)
         if dp != 0 { mem_free(dp) }
     } else if k == KIND_LIST || k == KIND_TUPLE {
@@ -553,9 +650,9 @@ fn obj_destroy_payload(obj Int) {
                 }
                 i += 1
             }
-            mem_free(ents)
+            if ents != obj + 96 { mem_free(ents) }
         }
-        if bkts != 0 { mem_free(bkts) }
+        if bkts != 0 && bkts != obj + 216 { mem_free(bkts) }
     } else if k == KIND_MEMVIEW {
         let owner = read_i64(obj, 56)
         if owner != 0 { py_decref_ptr(owner) }
@@ -570,10 +667,51 @@ fn obj_destroy_payload(obj Int) {
         if cls != 0 { py_decref(cls) }
         if dp != 0 { py_decref(dp) }
     } else if k == KIND_GENERATOR {
+        let fv = read_i64(obj, 40)
+        if fv != 0 { py_decref(fv) }
         let lp = read_i64(obj, 56)
+        let nloc = read_i64(obj, 64)
         let sp = read_i64(obj, 72)
-        if lp != 0 { mem_free(lp) }
-        if sp != 0 { mem_free(sp) }
+        let depth = read_i64(obj, 80)
+        if lp != 0 {
+            var i = 0
+            while i < nloc {
+                let lv = read_i64(lp, i * 8)
+                if lv != VAL_UNBOUND && lv != 0 { py_decref(lv) }
+                i += 1
+            }
+            mem_free(lp)
+        }
+        if sp != 0 {
+            var j = 0
+            while j < depth {
+                let sv = read_i64(sp, j * 8)
+                if sv != VAL_UNBOUND && sv != 0 { py_decref(sv) }
+                j += 1
+            }
+            mem_free(sp)
+        }
+        let rv = read_i64(obj, 96)
+        if rv != 0 { py_decref(rv) }
+        let tb = read_i64(obj, 104)
+        if tb != 0 { mem_free(tb) }
+        let cb = read_i64(obj, 144)
+        let cl = read_i64(obj, 152)
+        if cb != 0 {
+            var ci = 0
+            while ci < cl {
+                py_decref(read_i64(cb, ci * 8))
+                ci += 1
+            }
+            mem_free(cb)
+        }
+    } else if k == KIND_EXCEPTION {
+        py_decref(read_i64(obj, 48))
+        py_decref(read_i64(obj, 56))
+        let cls_v = read_i64(obj, 64)
+        if cls_v != 0 { py_decref(cls_v) }
+        let ex_v = read_i64(obj, 72)
+        if ex_v != 0 { py_decref(ex_v) }
     } else if k == KIND_PROPERTY {
         py_decref(read_i64(obj, 40))
         py_decref(read_i64(obj, 48))
@@ -654,6 +792,16 @@ fn obj_destroy_payload(obj Int) {
         if rv != 0 { py_decref(rv) }
         let tb = read_i64(obj, 104)
         if tb != 0 { mem_free(tb) }
+        let cb = read_i64(obj, 144)
+        let cl = read_i64(obj, 152)
+        if cb != 0 {
+            var ci = 0
+            while ci < cl {
+                py_decref(read_i64(cb, ci * 8))
+                ci += 1
+            }
+            mem_free(cb)
+        }
     } else if k == KIND_STRUCT_TYPE {
         py_decref(read_i64(obj, 40))
         py_decref(read_i64(obj, 48))
@@ -698,6 +846,35 @@ fn obj_destroy_payload(obj Int) {
         py_decref(read_i64(obj, 40))
         let rv = read_i64(obj, 56)
         if rv != 0 { py_decref(rv) }
+        let wl = read_i64(obj, 64)
+        if wl != 0 { py_decref(wl) }
+    } else if k == KIND_TYPE_ALIAS {
+        py_decref(read_i64(obj, 40))
+        py_decref(read_i64(obj, 48))
+        let tp = read_i64(obj, 56)
+        if tp != 0 { py_decref(tp) }
+    } else if k == KIND_TYPE_VAR {
+        py_decref(read_i64(obj, 40))
+    } else if k == KIND_ASYNC_QUEUE {
+        py_decref(read_i64(obj, 40))
+        py_decref(read_i64(obj, 56))
+        py_decref(read_i64(obj, 64))
+    } else if k == KIND_ASYNC_LOCK {
+        py_decref(read_i64(obj, 48))
+    } else if k == KIND_EXIT_STACK {
+        py_decref(read_i64(obj, 40))
+    } else if k == KIND_SINGLEDISP {
+        py_decref(read_i64(obj, 40))
+        py_decref(read_i64(obj, 48))
+    } else if k == KIND_CAPSULE {
+        let dtor = read_i64(obj, 56)
+        if dtor != 0 {
+            unsafe { discard c_call_ptr(dtor, obj) }
+        }
+        let nm = read_i64(obj, 48)
+        if nm != 0 { py_decref(nm) }
+    } else if k == KIND_ORDERED_DICT {
+        py_decref(read_i64(obj, 40))
     }
     mem_free(obj)
 }
