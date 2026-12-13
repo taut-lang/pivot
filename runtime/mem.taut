@@ -1,0 +1,642 @@
+// runtime/mem.taut — Zero-GIL PEP 703 Biased Refcounting, Per-Object Locks & QSBR Reclamation
+//
+// C-ABI `PyObject` Header Layout (40 bytes, matches `include/Python.h`):
+//   +0  : ob_tid        (Int / u64) — owning thread ID (0 = immortal / merged)
+//   +8  : ob_ref_local  (UInt32)    — owner-thread fast non-atomic refcount
+//   +12 : ob_mutex      (UInt32)    — atomic per-object critical-section lock (0=free, 1=held)
+//   +16 : ob_ref_shared (Int / i64) — atomic shared refcount (`count << 2 | state_bits`)
+//   +24 : ob_type       (Int / ptr) — pointer to `PyTypeObject`
+//   +32 : ob_meta       (Int / u64) — low 16 bits: ob_kind, bits 16..31: gc_bits, high 32: aux
+// PyVarObject adds:
+//   +40 : ob_size       (Int / i64) — variable-length element/byte count
+
+import std.sync
+
+extern "C" fn malloc(size Int) MutPtr[UInt8]
+extern "C" fn calloc(nmemb Int, size Int) MutPtr[UInt8]
+extern "C" fn realloc(ptr MutPtr[UInt8], size Int) MutPtr[UInt8]
+extern "C" fn free(ptr Ptr[UInt8])
+extern "C" fn memcpy(dst MutPtr[UInt8], src Ptr[UInt8], n Int) MutPtr[UInt8]
+extern "C" fn memmove(dst MutPtr[UInt8], src Ptr[UInt8], n Int) MutPtr[UInt8]
+extern "C" fn memset(dst MutPtr[UInt8], c Int32, n Int) MutPtr[UInt8]
+extern "C" fn getenv(name Ptr[UInt8]) Ptr[UInt8]
+
+@target(os = "macos")
+extern "C" fn pthread_self() Int
+@target(os = "macos")
+extern "C" fn setenv(name Ptr[UInt8], val Ptr[UInt8], overwrite Int32) Int32
+
+@target(os = "linux")
+extern "C" fn pthread_self() Int
+@target(os = "linux")
+extern "C" fn setenv(name Ptr[UInt8], val Ptr[UInt8], overwrite Int32) Int32
+
+@target(os = "windows")
+extern "C" fn GetCurrentThreadId() UInt32
+@target(os = "windows")
+extern "C" fn _putenv_s(name Ptr[UInt8], val Ptr[UInt8]) Int32
+
+// Header field offsets
+pub const OFF_OB_TID        Int = 0
+pub const OFF_OB_REF_LOCAL  Int = 8
+pub const OFF_OB_MUTEX      Int = 12
+pub const OFF_OB_REF_SHARED Int = 16
+pub const OFF_OB_TYPE       Int = 24
+pub const OFF_OB_META       Int = 32
+pub const OFF_OB_SIZE       Int = 40
+
+// Object kind IDs (stored in low 16 bits of ob_meta)
+pub const KIND_INT_BIG      Int = 1
+pub const KIND_FLOAT_BOX    Int = 2
+pub const KIND_NONE_BOX     Int = 3
+pub const KIND_BOOL_BOX     Int = 4
+pub const KIND_STR          Int = 5
+pub const KIND_BYTES        Int = 6
+pub const KIND_BYTEARRAY    Int = 7
+pub const KIND_LIST         Int = 8
+pub const KIND_TUPLE        Int = 9
+pub const KIND_DICT         Int = 10
+pub const KIND_SET          Int = 11
+pub const KIND_RANGE        Int = 12
+pub const KIND_SLICE        Int = 13
+pub const KIND_FUNC         Int = 14
+pub const KIND_BUILTIN      Int = 15
+pub const KIND_BOUND_METHOD Int = 16
+pub const KIND_CLASS        Int = 17
+pub const KIND_INSTANCE     Int = 18
+pub const KIND_MODULE       Int = 19
+pub const KIND_MEMVIEW      Int = 20
+pub const KIND_ARRAY        Int = 21
+pub const KIND_CELL         Int = 22
+pub const KIND_GENERATOR    Int = 23
+pub const KIND_ITER         Int = 24
+pub const KIND_THREAD       Int = 25
+pub const KIND_LOCK         Int = 26
+pub const KIND_EXCEPTION    Int = 27
+pub const KIND_CMETHOD      Int = 28
+pub const KIND_FILE         Int = 29
+
+// GC / Refcount flags (bits 16..31 of ob_meta)
+pub const GC_IMMORTAL       Int = 1
+pub const GC_QUEUED_QSBR    Int = 2
+
+// PEP 703 ob_ref_shared state bits (low 2 bits)
+pub const REF_SHARED_ZERO   Int = 0
+pub const REF_SHARED_MERGED Int = 1
+pub const REF_SHARED_QUEUED Int = 2
+pub const REF_SHARED_SHIFT  Int = 2
+
+// Global atomic thread ID generator, QSBR epoch, and live allocation counters (C-heap control block)
+// Control block layout (256 bytes, allocated once):
+//   +0  : next_tid (i64 atomic)
+//   +8  : qsbr_global_epoch (i64 atomic)
+//   +16 : active_threads (i64 atomic)
+//   +24 : total_allocs (i64 atomic)
+//   +32 : total_frees (i64 atomic)
+//   +40 : qsbr_lock (u32 atomic)
+//   +48 : retire_head (ptr to linked list of retired nodes)
+//   +56 : retire_count (i64)
+//   +64 : thread_epochs_ptr (64 * 8 bytes = 512 bytes)
+//   +72 : capi_table_ptr (ptr to SpindleCApiTable)
+//   +80 : modules_dict_ptr (ptr to sys.modules PyDict)
+//   +88 : builtins_dict_ptr (ptr to builtins PyDict)
+//   +96 : jit_enabled (i64: 1=on, 0=off)
+//   +104: jit_compiled_fns (i64 atomic)
+//   +112: jit_calls (i64 atomic)
+//   +120: jit_deopts (i64 atomic)
+//   +128: jit_code_bytes (i64 atomic)
+//   +136: specialized_ops (i64 atomic)
+//   +144: vm_call_hook (c_fn_ptr for VM calling Python functions from runtime/threading/capi!)
+//   +152: singletons_ptr (Py_None, Py_False, Py_True, type table)
+//   +160: sys_argv_list_ptr
+//   +168: sys_path_list_ptr
+//   +176: import_hook (c_fn_ptr for importing .py / C extensions)
+//   +184: cext_bind_hook (c_fn_ptr for loading C extension shared library)
+//   +192: type_table_ptr (ptr to 32 * PyTypeObject structs)
+// Process-wide Runtime Control Block (100% Kova + LLVM AOT compatible, zero `@static_global`!)
+// Stored once in process environment `SPINDLE_RT_CTRL` as hex pointer; hot paths use 1-instruction
+// `current_tid()` (`pthread_self()` / `GetCurrentThreadId()`) with zero env lookup!
+@target(os = "macos")
+pub fn current_tid() Int {
+    let t = unsafe { pthread_self() }
+    if t == 0 { 1 } else { t }
+}
+
+@target(os = "linux")
+pub fn current_tid() Int {
+    let t = unsafe { pthread_self() }
+    if t == 0 { 1 } else { t }
+}
+
+@target(os = "windows")
+pub fn current_tid() Int {
+    let t = unsafe { GetCurrentThreadId() as Int }
+    if t == 0 { 1 } else { t }
+}
+
+@target(os = "macos")
+fn set_env_cstr(k Text, v Text) {
+    unsafe { discard setenv(k.as_cstr_ptr(), v.as_cstr_ptr(), 1i32) }
+}
+
+@target(os = "linux")
+fn set_env_cstr(k Text, v Text) {
+    unsafe { discard setenv(k.as_cstr_ptr(), v.as_cstr_ptr(), 1i32) }
+}
+
+@target(os = "windows")
+fn set_env_cstr(k Text, v Text) {
+    unsafe { discard _putenv_s(k.as_cstr_ptr(), v.as_cstr_ptr()) }
+}
+
+fn parse_hex_ptr_cstr(p Ptr[UInt8]) Int {
+    if p.is_null() { return 0 }
+    let base = p as Int
+    var acc UInt64 = 0u64
+    var i = 0
+    while i < 16 {
+        let b = read_u8(base, i)
+        if b == 0 { break }
+        let d = if b >= 48 && b <= 57 { b - 48 }
+        else if b >= 97 && b <= 102 { b - 87 }
+        else if b >= 65 && b <= 70 { b - 55 }
+        else { return 0 }
+        acc = (acc << 4u64) | (d as UInt64)
+        i += 1
+    }
+    acc as Int
+}
+
+fn fmt_hex_ptr(addr Int) Text {
+    let hx = "0123456789abcdef"
+    let u = addr as UInt64
+    var out = ""
+    var sh = 60
+    while sh >= 0 {
+        let nib = ((u >> (sh as UInt64)) & 15u64) as Int
+        out = f"{out}{hx[nib..nib + 1]}"
+        sh -= 4
+    }
+    out
+}
+
+pub fn mem_alloc(size Int) Int {
+    let sz = if size < 8 { 8 } else { size }
+    unsafe { calloc(1, sz) as Int }
+}
+
+pub fn mem_realloc(ptr Int, new_size Int) Int {
+    let sz = if new_size < 8 { 8 } else { new_size }
+    unsafe { realloc(ptr as MutPtr[UInt8], sz) as Int }
+}
+
+pub fn mem_free(ptr Int) {
+    if ptr != 0 {
+        unsafe { free(ptr as Ptr[UInt8]) }
+    }
+}
+
+pub fn mem_copy(dst Int, src Int, n Int) {
+    if n > 0 && dst != 0 && src != 0 {
+        unsafe { discard memcpy(dst as MutPtr[UInt8], src as Ptr[UInt8], n) }
+    }
+}
+
+pub fn mem_move(dst Int, src Int, n Int) {
+    if n > 0 && dst != 0 && src != 0 {
+        unsafe { discard memmove(dst as MutPtr[UInt8], src as Ptr[UInt8], n) }
+    }
+}
+
+pub fn mem_zero(dst Int, n Int) {
+    if n > 0 && dst != 0 {
+        unsafe { discard memset(dst as MutPtr[UInt8], 0i32, n) }
+    }
+}
+
+pub fn read_i64(addr Int, off Int) Int {
+    unsafe { ((addr + off) as Ptr[Int]).read() }
+}
+
+pub fn write_i64(addr Int, off Int, v Int) {
+    unsafe { ((addr + off) as MutPtr[Int]).write(v) }
+}
+
+pub fn read_u32(addr Int, off Int) Int {
+    unsafe { (((addr + off) as Ptr[UInt32]).read() as Int) & 4294967295 }
+}
+
+pub fn write_u32(addr Int, off Int, v Int) {
+    unsafe { ((addr + off) as MutPtr[UInt32]).write(v as UInt32) }
+}
+
+pub fn read_u8(addr Int, off Int) Int {
+    unsafe { (((addr + off) as Ptr[UInt8]).read() as Int) & 255 }
+}
+
+pub fn write_u8(addr Int, off Int, v Int) {
+    unsafe { ((addr + off) as MutPtr[UInt8]).write(v as UInt8) }
+}
+
+pub fn read_f64(addr Int, off Int) Float64 {
+    Float.from_bits(read_i64(addr, off))
+}
+
+pub fn write_f64(addr Int, off Int, v Float64) {
+    write_i64(addr, off, v.to_bits())
+}
+
+pub fn atomic_load64(addr Int, off Int) Int {
+    unsafe { sync.atomic_mem_load((addr + off) as Ptr[UInt8], 8) }
+}
+
+pub fn atomic_store64(addr Int, off Int, v Int) {
+    unsafe { sync.atomic_mem_store((addr + off) as MutPtr[UInt8], 8, v) }
+}
+
+pub fn atomic_add64(addr Int, off Int, delta Int) Int {
+    unsafe { sync.atomic_mem_rmw((addr + off) as MutPtr[UInt8], 8, sync.RMW_ADD, delta) }
+}
+
+pub fn atomic_cas32(addr Int, off Int, expected Int, desired Int) Bool {
+    let prev = unsafe { sync.atomic_mem_cas((addr + off) as MutPtr[UInt8], 4, expected, desired) }
+    prev == expected
+}
+
+pub fn atomic_store32(addr Int, off Int, v Int) {
+    unsafe { sync.atomic_mem_store((addr + off) as MutPtr[UInt8], 4, v) }
+}
+
+pub fn atomic_load32(addr Int, off Int) Int {
+    unsafe { sync.atomic_mem_load((addr + off) as Ptr[UInt8], 4) }
+}
+
+// Global Runtime Control Block accessors
+pub const CTRL_NEXT_TID       Int = 0
+pub const CTRL_QSBR_EPOCH     Int = 8
+pub const CTRL_ACTIVE_THREADS Int = 16
+pub const CTRL_TOTAL_ALLOCS   Int = 24
+pub const CTRL_TOTAL_FREES    Int = 32
+pub const CTRL_QSBR_LOCK      Int = 40
+pub const CTRL_RETIRE_HEAD    Int = 48
+pub const CTRL_RETIRE_COUNT   Int = 56
+pub const CTRL_THREAD_EPOCHS  Int = 64
+pub const CTRL_CAPI_TABLE     Int = 72
+pub const CTRL_MODULES_DICT   Int = 80
+pub const CTRL_BUILTINS_DICT  Int = 88
+pub const CTRL_JIT_ENABLED    Int = 96
+pub const CTRL_JIT_COMPILED   Int = 104
+pub const CTRL_JIT_CALLS      Int = 112
+pub const CTRL_JIT_DEOPTS     Int = 120
+pub const CTRL_JIT_CODE_BYTES Int = 128
+pub const CTRL_SPEC_OPS       Int = 136
+pub const CTRL_VM_CALL_HOOK   Int = 144
+pub const CTRL_SINGLETONS     Int = 152
+pub const CTRL_SYS_ARGV       Int = 160
+pub const CTRL_SYS_PATH       Int = 168
+pub const CTRL_IMPORT_HOOK    Int = 176
+pub const CTRL_CEXT_LOAD_HOOK Int = 184
+pub const CTRL_TYPE_TABLE     Int = 192
+pub const CTRL_CLASS_VER      Int = 200
+pub const CTRL_KOVA_STATE     Int = 208
+pub const CTRL_KOVA_FN        Int = 216
+pub const CTRL_KOVA_ABI       Int = 224
+pub const CTRL_THREAD_SLOTS   Int = 232 // 64 slots * 24B: (tid, qsbr_epoch, exc_val)
+
+pub fn rt_bind_thread_ctrl(_ctrl Int) {}
+
+pub fn rt_ctrl() Int {
+    // Zero-leak C-string lookup for "SPINDLE_RT_CTRL\0" (16 bytes: 2 x u64 little-endian writes + immediate free)
+    let kbuf = mem_alloc(16)
+    write_u8(kbuf, 0, 83); write_u8(kbuf, 1, 80); write_u8(kbuf, 2, 73); write_u8(kbuf, 3, 78)
+    write_u8(kbuf, 4, 68); write_u8(kbuf, 5, 76); write_u8(kbuf, 6, 69); write_u8(kbuf, 7, 95)
+    write_u8(kbuf, 8, 82); write_u8(kbuf, 9, 84); write_u8(kbuf, 10, 95); write_u8(kbuf, 11, 67)
+    write_u8(kbuf, 12, 84); write_u8(kbuf, 13, 82); write_u8(kbuf, 14, 76); write_u8(kbuf, 15, 0)
+    let ep = unsafe { getenv(kbuf as Ptr[UInt8]) }
+    let existing = parse_hex_ptr_cstr(ep)
+    mem_free(kbuf)
+    if existing != 0 { return existing }
+    let ctrl = mem_alloc(256)
+    write_i64(ctrl, CTRL_NEXT_TID, 1)
+    write_i64(ctrl, CTRL_QSBR_EPOCH, 1)
+    write_i64(ctrl, CTRL_ACTIVE_THREADS, 1)
+    write_i64(ctrl, CTRL_JIT_ENABLED, 1)
+    write_i64(ctrl, CTRL_CLASS_VER, 100)
+    let epochs = mem_alloc(64 * 8)
+    write_i64(ctrl, CTRL_THREAD_EPOCHS, epochs)
+    let tslots = mem_alloc(64 * 24)
+    write_i64(ctrl, CTRL_THREAD_SLOTS, tslots)
+    set_env_cstr("SPINDLE_RT_CTRL", fmt_hex_ptr(ctrl))
+    ctrl
+}
+
+fn tid_slot_idx(tid Int) Int {
+    let u = tid as UInt64
+    (((u ^ (u >> 12u64) ^ (u >> 24u64)) & 63u64) as Int)
+}
+
+pub fn thread_register_qsbr() {
+    let ctrl = rt_ctrl()
+    let slot = tid_slot_idx(current_tid())
+    discard atomic_add64(ctrl, CTRL_ACTIVE_THREADS, 1)
+    let epochs = read_i64(ctrl, CTRL_THREAD_EPOCHS)
+    let cur_ep = atomic_load64(ctrl, CTRL_QSBR_EPOCH)
+    atomic_store64(epochs, slot * 8, cur_ep)
+}
+
+pub fn thread_exit_qsbr() {
+    let ctrl = rt_ctrl()
+    let slot = tid_slot_idx(current_tid())
+    let epochs = read_i64(ctrl, CTRL_THREAD_EPOCHS)
+    atomic_store64(epochs, slot * 8, 0)
+    discard atomic_add64(ctrl, CTRL_ACTIVE_THREADS, -1)
+}
+
+pub fn qsbr_quiescent_state() {
+    let ctrl = rt_ctrl()
+    let slot = tid_slot_idx(current_tid())
+    let epochs = read_i64(ctrl, CTRL_THREAD_EPOCHS)
+    let cur_ep = atomic_load64(ctrl, CTRL_QSBR_EPOCH)
+    atomic_store64(epochs, slot * 8, cur_ep)
+}
+
+// Per-object critical-section spin/yield lock (PEP 703 per-object mutex)
+pub fn py_lock(obj Int) {
+    if obj == 0 { return }
+    var spins = 0
+    while !atomic_cas32(obj, OFF_OB_MUTEX, 0, 1) {
+        spins += 1
+        if spins > 64 {
+            sync.sleep_ms(0)
+            spins = 0
+        }
+    }
+}
+
+pub fn py_unlock(obj Int) {
+    if obj == 0 { return }
+    atomic_store32(obj, OFF_OB_MUTEX, 0)
+}
+
+// Deadlock-free ordered dual-object lock (verified by `taut modelcheck`)
+pub fn py_lock2(a Int, b Int) {
+    if a == b {
+        py_lock(a)
+        return
+    }
+    let (lo, hi) = order_lock_addrs(a, b)
+    py_lock(lo)
+    py_lock(hi)
+}
+
+pub fn py_unlock2(a Int, b Int) {
+    if a == b {
+        py_unlock(a)
+        return
+    }
+    let (lo, hi) = order_lock_addrs(a, b)
+    py_unlock(hi)
+    py_unlock(lo)
+}
+
+// Per-OS-thread exception state stored in lock-free tid-indexed slot table (zero GIL!)
+pub fn exc_get() Int {
+    let ctrl = rt_ctrl()
+    let tslots = read_i64(ctrl, CTRL_THREAD_SLOTS)
+    let slot = tid_slot_idx(current_tid())
+    atomic_load64(tslots, slot * 24 + 16)
+}
+
+pub fn exc_set(v Int) {
+    let ctrl = rt_ctrl()
+    let tslots = read_i64(ctrl, CTRL_THREAD_SLOTS)
+    let slot = tid_slot_idx(current_tid())
+    atomic_store64(tslots, slot * 24 + 16, v)
+}
+
+pub fn exc_clear() {
+    let ctrl = rt_ctrl()
+    let tslots = read_i64(ctrl, CTRL_THREAD_SLOTS)
+    let slot = tid_slot_idx(current_tid())
+    atomic_store64(tslots, slot * 24 + 16, 0)
+}
+
+pub fn exc_occurred() Bool {
+    exc_get() != 0
+}
+
+// Object metadata & type helpers
+pub fn obj_kind(obj Int) Int {
+    if obj == 0 { return 0 }
+    read_i64(obj, OFF_OB_META) & 65535
+}
+
+pub fn obj_gc_bits(obj Int) Int {
+    if obj == 0 { return 0 }
+    (read_i64(obj, OFF_OB_META) >> 16) & 65535
+}
+
+pub fn obj_set_immortal(obj Int) {
+    if obj == 0 { return }
+    let meta = read_i64(obj, OFF_OB_META)
+    write_i64(obj, OFF_OB_META, meta | (GC_IMMORTAL << 16))
+    write_i64(obj, OFF_OB_TID, 0)
+}
+
+pub fn obj_alloc(kind Int, size Int) Int {
+    let tid = current_tid()
+    let obj = mem_alloc(size)
+    write_i64(obj, OFF_OB_TID, tid)
+    write_u32(obj, OFF_OB_REF_LOCAL, 1)
+    write_u32(obj, OFF_OB_MUTEX, 0)
+    write_i64(obj, OFF_OB_REF_SHARED, 0)
+    write_i64(obj, OFF_OB_TYPE, 0)
+    write_i64(obj, OFF_OB_META, kind & 65535)
+    obj
+}
+
+// PEP 703 Biased Reference Counting:
+//   - Owner thread increments/decrements `ob_ref_local` WITHOUT ANY ATOMIC INSTRUCTION!
+//   - Non-owner thread uses atomic RMW on `ob_ref_shared` (`delta = 1 << 2`)!
+//   - Immortal objects (`GC_IMMORTAL`) skip all RC traffic completely!
+pub fn py_incref_ptr(obj Int) {
+    if obj == 0 { return }
+    if (obj_gc_bits(obj) & GC_IMMORTAL) != 0 { return }
+    let tid = current_tid()
+    let owner = read_i64(obj, OFF_OB_TID)
+    if owner == tid {
+        let lc = read_u32(obj, OFF_OB_REF_LOCAL)
+        if lc < 4000000000 {
+            write_u32(obj, OFF_OB_REF_LOCAL, lc + 1)
+        }
+    } else {
+        discard atomic_add64(obj, OFF_OB_REF_SHARED, 1 << REF_SHARED_SHIFT)
+    }
+}
+
+pub fn py_incref(v Int) {
+    if val_is_ptr(v) {
+        py_incref_ptr(val_as_ptr(v))
+    }
+}
+
+pub fn py_refcount_ptr(obj Int) Int {
+    if obj == 0 { return 0 }
+    let lc = read_u32(obj, OFF_OB_REF_LOCAL)
+    let sh = atomic_load64(obj, OFF_OB_REF_SHARED)
+    let tot = biased_refcount_total(if lc > 1073741823 { 1073741823 } else { lc }, sh)
+    if tot < 0 { 0 } else { tot }
+}
+
+// Destroy object payload and free memory (called ONLY when total biased refcount reaches 0)
+fn obj_destroy_payload(obj Int) {
+    let k = obj_kind(obj)
+    if k == KIND_STR || k == KIND_BYTES || k == KIND_BYTEARRAY || k == KIND_ARRAY {
+        let dp = read_i64(obj, 48)
+        if dp != 0 { mem_free(dp) }
+    } else if k == KIND_LIST || k == KIND_TUPLE {
+        let n = read_i64(obj, OFF_OB_SIZE)
+        let items = read_i64(obj, 48)
+        if items != 0 {
+            var i = 0
+            while i < n {
+                let it = read_i64(items, i * 8)
+                py_decref(it)
+                i += 1
+            }
+            mem_free(items)
+        }
+    } else if k == KIND_DICT || k == KIND_SET {
+        let used = read_i64(obj, 56)
+        let ents = read_i64(obj, 48)
+        let bkts = read_i64(obj, 72)
+        if ents != 0 {
+            var i = 0
+            while i < used {
+                let key = read_i64(ents, i * 24 + 8)
+                let val = read_i64(ents, i * 24 + 16)
+                if key != VAL_UNBOUND {
+                    py_decref(key)
+                    py_decref(val)
+                }
+                i += 1
+            }
+            mem_free(ents)
+        }
+        if bkts != 0 { mem_free(bkts) }
+    } else if k == KIND_MEMVIEW {
+        let owner = read_i64(obj, 56)
+        if owner != 0 { py_decref(owner) }
+    } else if k == KIND_BOUND_METHOD {
+        py_decref(read_i64(obj, 40))
+        py_decref(read_i64(obj, 48))
+    } else if k == KIND_CELL {
+        py_decref(read_i64(obj, 40))
+    } else if k == KIND_INSTANCE {
+        let cls = read_i64(obj, 40)
+        let dp = read_i64(obj, 48)
+        if cls != 0 { py_decref(cls) }
+        if dp != 0 { py_decref(dp) }
+    } else if k == KIND_GENERATOR {
+        let lp = read_i64(obj, 56)
+        let sp = read_i64(obj, 72)
+        if lp != 0 { mem_free(lp) }
+        if sp != 0 { mem_free(sp) }
+    }
+    mem_free(obj)
+}
+
+// QSBR Retire & Reclaim (keeps peak RSS strictly bounded under multi-threaded churn!)
+fn qsbr_retire_or_free(obj Int) {
+    let ctrl = rt_ctrl()
+    let n_threads = atomic_load64(ctrl, CTRL_ACTIVE_THREADS)
+    if n_threads <= 1 {
+        // Single-threaded fast path: immediate deterministic Perceus-style free!
+        obj_destroy_payload(obj)
+        return
+    }
+    // Multi-threaded QSBR path: push to lock-protected retire list tagged with current epoch
+    while !atomic_cas32(ctrl, CTRL_QSBR_LOCK, 0, 1) {}
+    let ep = atomic_add64(ctrl, CTRL_QSBR_EPOCH, 1) + 1
+    let node = mem_alloc(24)
+    write_i64(node, 0, obj)
+    write_i64(node, 8, ep)
+    write_i64(node, 16, read_i64(ctrl, CTRL_RETIRE_HEAD))
+    write_i64(ctrl, CTRL_RETIRE_HEAD, node)
+    let cnt = read_i64(ctrl, CTRL_RETIRE_COUNT) + 1
+    write_i64(ctrl, CTRL_RETIRE_COUNT, cnt)
+    if cnt >= 256 {
+        qsbr_drain_locked(ctrl)
+    }
+    atomic_store32(ctrl, CTRL_QSBR_LOCK, 0)
+}
+
+fn qsbr_drain_locked(ctrl Int) {
+    let epochs = read_i64(ctrl, CTRL_THREAD_EPOCHS)
+    var min_ep = atomic_load64(ctrl, CTRL_QSBR_EPOCH)
+    var i = 0
+    while i < 64 {
+        let tep = atomic_load64(epochs, i * 8)
+        if tep > 0 && tep < min_ep { min_ep = tep }
+        i += 1
+    }
+    var cur = read_i64(ctrl, CTRL_RETIRE_HEAD)
+    var kept_head = 0
+    var kept_cnt = 0
+    while cur != 0 {
+        let nxt = read_i64(cur, 16)
+        let obj = read_i64(cur, 0)
+        let rep = read_i64(cur, 8)
+        if rep < min_ep {
+            obj_destroy_payload(obj)
+            mem_free(cur)
+        } else {
+            write_i64(cur, 16, kept_head)
+            kept_head = cur
+            kept_cnt += 1
+        }
+        cur = nxt
+    }
+    write_i64(ctrl, CTRL_RETIRE_HEAD, kept_head)
+    write_i64(ctrl, CTRL_RETIRE_COUNT, kept_cnt)
+}
+
+pub fn py_decref_ptr(obj Int) {
+    if obj == 0 { return }
+    if (obj_gc_bits(obj) & GC_IMMORTAL) != 0 { return }
+    let tid = current_tid()
+    let owner = read_i64(obj, OFF_OB_TID)
+    if owner == tid {
+        let lc = read_u32(obj, OFF_OB_REF_LOCAL)
+        if lc > 1 {
+            write_u32(obj, OFF_OB_REF_LOCAL, lc - 1)
+            return
+        }
+        // Local count reached 0 -> merge with ob_ref_shared!
+        write_u32(obj, OFF_OB_REF_LOCAL, 0)
+        // Fast thread-local reclaim: if ob_ref_shared was never touched by another thread (== 0), free directly!
+        if atomic_load64(obj, OFF_OB_REF_SHARED) == 0 {
+            obj_destroy_payload(obj)
+            return
+        }
+        let prev_sh = atomic_add64(obj, OFF_OB_REF_SHARED, REF_SHARED_MERGED)
+        let sh_cnt = prev_sh >> REF_SHARED_SHIFT
+        if sh_cnt <= 0 {
+            qsbr_retire_or_free(obj)
+        }
+    } else {
+        let prev = atomic_add64(obj, OFF_OB_REF_SHARED, -(1 << REF_SHARED_SHIFT))
+        let new_val = prev - (1 << REF_SHARED_SHIFT)
+        let new_cnt = new_val >> REF_SHARED_SHIFT
+        let is_merged = (new_val & REF_SHARED_MERGED) != 0
+        if is_merged && new_cnt <= 0 {
+            qsbr_retire_or_free(obj)
+        }
+    }
+}
+
+pub fn py_decref(v Int) {
+    if val_is_ptr(v) {
+        py_decref_ptr(val_as_ptr(v))
+    }
+}

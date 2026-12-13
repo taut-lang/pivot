@@ -1,0 +1,1443 @@
+// compiler/compile.taut — Python 3.13t/3.14t AST -> Adaptive-Specializing Bytecode Compiler
+//
+// Compiles `front.AstModule` into thread-safe C-heap `CodeObj` trees supporting:
+//   - Lexical scopes (fast locals, cell/free closure variables, `global`, `nonlocal`)
+//   - All statements (`def`, `class`, `if`/`elif`/`else`, `while`/`else`, `for`/`else`,
+//     `match`/`case`, `try`/`except`/`else`/`finally`, `with`, `return`, `yield`, `raise`, `assert`, `del`, `import`)
+//   - All expressions (walrus `:=`, ternary, `lambda`, short-circuit `and`/`or`, chained comparisons,
+//     list/set/dict comprehensions, generator expressions, f-strings, slices, `*args`/`**kwargs`)
+
+import std.collections
+import spindle.front
+import spindle.runtime
+
+record LoopCtx {
+    start_pc  Int
+    breaks    List[Int]
+}
+
+record FnCompiler {
+    ast         front.AstModule
+    name        Text
+    is_module   Bool
+    is_class    Bool
+    is_gen      Bool
+    ins         List[Int]
+    consts      List[Int]
+    names       List[Text]
+    varnames    List[Text]
+    globals     collections.Set[Text]
+    nonlocals   collections.Set[Text]
+    cellvars    List[Text]
+    freevars    List[Text]
+    outer_vars  collections.Set[Text]
+    argcount    Int
+    vararg_slot Int
+    kwarg_slot  Int
+    ic_count    Int
+    loops       List[LoopCtx]
+}
+
+impl FnCompiler {
+    fn new(ast front.AstModule, name Text, is_module Bool, is_class Bool, outer collections.Set[Text]) FnCompiler {
+        FnCompiler {
+            ast = ast,
+            name = name,
+            is_module = is_module,
+            is_class = is_class,
+            is_gen = false,
+            ins = [],
+            consts = [],
+            names = [],
+            varnames = [],
+            globals = collections.Set[Text].new(),
+            nonlocals = collections.Set[Text].new(),
+            cellvars = [],
+            freevars = [],
+            outer_vars = outer,
+            argcount = 0,
+            vararg_slot = -1,
+            kwarg_slot = -1,
+            ic_count = 0,
+            loops = [],
+        }
+    }
+
+    fn emit(inout self, op Int, aux Int, arg Int) Int {
+        let pc = len(self.ins)
+        let sop = op & 255
+        let saux = aux & 255
+        let sarg = if arg < -2147483648 { -2147483648 } else if arg > 2147483647 { 2147483647 } else { arg }
+        if sop >= 0 && sop <= 255 && saux >= 0 && saux <= 255 && sarg >= -2147483648 && sarg <= 2147483647 {
+            self.ins.push(encode_instr(sop, saux, sarg))
+        }
+        pc
+    }
+
+    fn patch_jump(inout self, pc Int, target Int) {
+        if pc >= 0 && pc < len(self.ins) {
+            let old = self.ins[pc]
+            let dop = decode_op(old)
+            let daux = decode_aux(old)
+            let stgt = if target < -2147483648 { -2147483648 } else if target > 2147483647 { 2147483647 } else { target }
+            if dop >= 0 && dop <= 255 && daux >= 0 && daux <= 255 && stgt >= -2147483648 && stgt <= 2147483647 {
+                self.ins[pc] = encode_instr(dop, daux, stgt)
+            }
+        }
+    }
+
+    fn add_const(inout self, v Int) Int {
+        var i = 0
+        while i < len(self.consts) {
+            if self.consts[i] == v { return i }
+            i += 1
+        }
+        let idx = len(self.consts)
+        self.consts.push(v)
+        idx
+    }
+
+    fn add_name(inout self, s Text) Int {
+        var i = 0
+        while i < len(self.names) {
+            if self.names[i] == s { return i }
+            i += 1
+        }
+        let idx = len(self.names)
+        self.names.push(s)
+        idx
+    }
+
+    fn find_local(self, s Text) Int {
+        var i = 0
+        while i < len(self.varnames) {
+            if self.varnames[i] == s { return i }
+            i += 1
+        }
+        -1
+    }
+
+    fn add_local(inout self, s Text) Int {
+        let ex = self.find_local(s)
+        if ex >= 0 { return ex }
+        let idx = len(self.varnames)
+        self.varnames.push(s)
+        idx
+    }
+
+    fn find_cell(self, s Text) Int {
+        var i = 0
+        while i < len(self.cellvars) {
+            if self.cellvars[i] == s { return i }
+            i += 1
+        }
+        var j = 0
+        while j < len(self.freevars) {
+            if self.freevars[j] == s { return len(self.cellvars) + j }
+            j += 1
+        }
+        -1
+    }
+
+    fn add_cellvar(inout self, s Text) Int {
+        var i = 0
+        while i < len(self.cellvars) {
+            if self.cellvars[i] == s { return i }
+            i += 1
+        }
+        let idx = len(self.cellvars)
+        self.cellvars.push(s)
+        idx
+    }
+
+    fn add_freevar(inout self, s Text) Int {
+        var i = 0
+        while i < len(self.freevars) {
+            if self.freevars[i] == s { return len(self.cellvars) + i }
+            i += 1
+        }
+        self.freevars.push(s)
+        len(self.cellvars) + len(self.freevars) - 1
+    }
+
+    fn alloc_ic(inout self) Int {
+        let s = self.ic_count
+        if s < 254 {
+            self.ic_count += 1
+            return s
+        }
+        254
+    }
+
+    // Pre-scan body to discover local bindings, `global`, `nonlocal`, `yield`, and nested captured variables
+    fn prescan_stmts(inout self, stmts List[Int], capture_check Bool) {
+        var i = 0
+        while i < len(stmts) {
+            self.prescan_stmt(stmts[i], capture_check)
+            i += 1
+        }
+    }
+
+    fn prescan_target(inout self, ex_id Int) {
+        if ex_id < 0 || ex_id >= len(self.ast.exprs) { return }
+        let e = self.ast.exprs[ex_id]
+        if e.kind == front.EX_NAME {
+            if !self.is_module && !self.is_class && !self.globals.contains(e.sval) && !self.nonlocals.contains(e.sval) {
+                discard self.add_local(e.sval)
+            }
+        } else if e.kind == front.EX_TUPLE || e.kind == front.EX_LIST {
+            var i = 0
+            while i < len(e.args) {
+                self.prescan_target(e.args[i])
+                i += 1
+            }
+        } else if e.kind == front.EX_STARRED {
+            self.prescan_target(e.a)
+        }
+    }
+
+    fn prescan_expr(inout self, ex_id Int) {
+        if ex_id < 0 || ex_id >= len(self.ast.exprs) { return }
+        let e = self.ast.exprs[ex_id]
+        if e.kind == front.EX_YIELD { self.is_gen = true }
+        if e.kind == front.EX_NAMED {
+            if !self.is_module && !self.is_class && !self.globals.contains(e.sval) && !self.nonlocals.contains(e.sval) {
+                discard self.add_local(e.sval)
+            }
+        }
+        if e.kind == front.EX_LAMBDA {
+            // Check if lambda captures any of our locals
+            var nested_names = collections.Set[Text].new()
+            self.collect_expr_names(e.a, nested_names)
+            var pi = 0
+            while pi < len(self.varnames) {
+                let vn = self.varnames[pi]
+                if nested_names.contains(vn) { discard self.add_cellvar(vn) }
+                pi += 1
+            }
+            return
+        }
+        if e.a >= 0 { self.prescan_expr(e.a) }
+        if e.b >= 0 { self.prescan_expr(e.b) }
+        if e.c >= 0 { self.prescan_expr(e.c) }
+        var i = 0
+        while i < len(e.args) {
+            self.prescan_expr(e.args[i])
+            i += 1
+        }
+        i = 0
+        while i < len(e.kw_vals) {
+            self.prescan_expr(e.kw_vals[i])
+            i += 1
+        }
+    }
+
+    fn collect_expr_names(self, ex_id Int, inout out collections.Set[Text]) {
+        if ex_id < 0 || ex_id >= len(self.ast.exprs) { return }
+        let e = self.ast.exprs[ex_id]
+        if e.kind == front.EX_NAME { out.insert(e.sval) }
+        if e.a >= 0 { self.collect_expr_names(e.a, out) }
+        if e.b >= 0 { self.collect_expr_names(e.b, out) }
+        if e.c >= 0 { self.collect_expr_names(e.c, out) }
+        var i = 0
+        while i < len(e.args) {
+            self.collect_expr_names(e.args[i], out)
+            i += 1
+        }
+        i = 0
+        while i < len(e.kw_vals) {
+            self.collect_expr_names(e.kw_vals[i], out)
+            i += 1
+        }
+    }
+
+    fn collect_stmts_names(self, stmts List[Int], inout out collections.Set[Text]) {
+        var i = 0
+        while i < len(stmts) {
+            let sid = stmts[i]
+            if sid >= 0 && sid < len(self.ast.stmts) {
+                let s = self.ast.stmts[sid]
+                if s.a >= 0 { self.collect_expr_names(s.a, out) }
+                if s.b >= 0 { self.collect_expr_names(s.b, out) }
+                var j = 0
+                while j < len(s.targets) {
+                    self.collect_expr_names(s.targets[j], out)
+                    j += 1
+                }
+                if s.kind == front.ST_NONLOCAL {
+                    j = 0
+                    while j < len(s.names) {
+                        out.insert(s.names[j])
+                        j += 1
+                    }
+                }
+                self.collect_stmts_names(s.body, out)
+                self.collect_stmts_names(s.orelse, out)
+                self.collect_stmts_names(s.finalbody, out)
+                j = 0
+                while j < len(s.handlers) {
+                    self.collect_stmts_names(s.handlers[j].body, out)
+                    j += 1
+                }
+                j = 0
+                while j < len(s.cases) {
+                    self.collect_stmts_names(s.cases[j].body, out)
+                    j += 1
+                }
+            }
+            i += 1
+        }
+    }
+
+    fn prescan_stmt(inout self, sid Int, capture_check Bool) {
+        if sid < 0 || sid >= len(self.ast.stmts) { return }
+        let s = self.ast.stmts[sid]
+        if s.kind == front.ST_GLOBAL {
+            var i = 0
+            while i < len(s.names) {
+                self.globals.insert(s.names[i])
+                i += 1
+            }
+            return
+        }
+        if s.kind == front.ST_NONLOCAL {
+            var i = 0
+            while i < len(s.names) {
+                self.nonlocals.insert(s.names[i])
+                discard self.add_freevar(s.names[i])
+                i += 1
+            }
+            return
+        }
+        if s.kind == front.ST_ASSIGN {
+            var i = 0
+            while i < len(s.targets) {
+                self.prescan_target(s.targets[i])
+                i += 1
+            }
+            self.prescan_expr(s.a)
+            return
+        }
+        if s.kind == front.ST_AUGASSIGN {
+            self.prescan_target(s.a)
+            self.prescan_expr(s.b)
+            return
+        }
+        if s.kind == front.ST_FOR {
+            self.prescan_target(s.a)
+            self.prescan_expr(s.b)
+            self.prescan_stmts(s.body, capture_check)
+            self.prescan_stmts(s.orelse, capture_check)
+            return
+        }
+        if s.kind == front.ST_FUNCDEF {
+            if !self.is_module && !self.is_class && !self.globals.contains(s.name) {
+                discard self.add_local(s.name)
+            }
+            if capture_check && !self.is_module && !self.is_class {
+                var nested = collections.Set[Text].new()
+                self.collect_stmts_names(s.body, nested)
+                var pi = 0
+                while pi < len(self.varnames) {
+                    let vn = self.varnames[pi]
+                    if nested.contains(vn) { discard self.add_cellvar(vn) }
+                    pi += 1
+                }
+            }
+            return
+        }
+        if s.kind == front.ST_CLASSDEF {
+            if !self.is_module && !self.is_class && !self.globals.contains(s.name) {
+                discard self.add_local(s.name)
+            }
+            return
+        }
+        if s.kind == front.ST_IMPORT || s.kind == front.ST_IMPORTFROM {
+            var i = 0
+            while i < len(s.aliases) {
+                let al = s.aliases[i]
+                if al != "*" && !self.is_module && !self.is_class {
+                    let top = al.split(".")[0]
+                    discard self.add_local(top)
+                }
+                i += 1
+            }
+            return
+        }
+        if s.kind == front.ST_WITH {
+            self.prescan_expr(s.a)
+            if !s.name.is_empty() && !self.is_module && !self.is_class {
+                discard self.add_local(s.name)
+            }
+            self.prescan_stmts(s.body, capture_check)
+            return
+        }
+        if s.kind == front.ST_TRY {
+            self.prescan_stmts(s.body, capture_check)
+            var hi = 0
+            while hi < len(s.handlers) {
+                let h = s.handlers[hi]
+                if !h.as_name.is_empty() && !self.is_module && !self.is_class {
+                    discard self.add_local(h.as_name)
+                }
+                self.prescan_stmts(h.body, capture_check)
+                hi += 1
+            }
+            self.prescan_stmts(s.orelse, capture_check)
+            self.prescan_stmts(s.finalbody, capture_check)
+            return
+        }
+        if s.kind == front.ST_MATCH {
+            self.prescan_expr(s.a)
+            var ci = 0
+            while ci < len(s.cases) {
+                self.prescan_pat(s.cases[ci].pat_id)
+                self.prescan_stmts(s.cases[ci].body, capture_check)
+                ci += 1
+            }
+            return
+        }
+        if s.a >= 0 { self.prescan_expr(s.a) }
+        if s.b >= 0 { self.prescan_expr(s.b) }
+        self.prescan_stmts(s.body, capture_check)
+        self.prescan_stmts(s.orelse, capture_check)
+    }
+
+    fn prescan_pat(inout self, pid Int) {
+        if pid < 0 || pid >= len(self.ast.pats) { return }
+        let p = self.ast.pats[pid]
+        if p.kind == front.PAT_CAPTURE && !self.is_module && !self.is_class {
+            discard self.add_local(p.name)
+        }
+        var i = 0
+        while i < len(p.sub_pats) {
+            self.prescan_pat(p.sub_pats[i])
+            i += 1
+        }
+    }
+
+    fn emit_load_name(inout self, name Text) {
+        if !self.is_module && !self.is_class {
+            let cs = self.find_cell(name)
+            if cs >= 0 {
+                discard self.emit(OP_LOAD_DEREF, 0, cs)
+                return
+            }
+            let ls = self.find_local(name)
+            if ls >= 0 && !self.globals.contains(name) {
+                discard self.emit(OP_LOAD_FAST, 0, ls)
+                return
+            }
+            if !self.globals.contains(name) && self.outer_vars.contains(name) {
+                let fs = self.add_freevar(name)
+                discard self.emit(OP_LOAD_DEREF, 0, fs)
+                return
+            }
+        }
+        let ni = self.add_name(name)
+        discard self.emit(OP_LOAD_GLOBAL, 0, ni)
+    }
+
+    fn emit_store_name(inout self, name Text) {
+        if !self.is_module && !self.is_class {
+            if self.nonlocals.contains(name) {
+                let cs = self.find_cell(name)
+                if cs >= 0 {
+                    discard self.emit(OP_STORE_DEREF, 0, cs)
+                    return
+                }
+            }
+            if !self.globals.contains(name) {
+                let cs = self.find_cell(name)
+                if cs >= 0 {
+                    discard self.emit(OP_STORE_DEREF, 0, cs)
+                    return
+                }
+                let ls = self.add_local(name)
+                discard self.emit(OP_STORE_FAST, 0, ls)
+                return
+            }
+        }
+        let ni = self.add_name(name)
+        discard self.emit(OP_STORE_GLOBAL, 0, ni)
+    }
+
+    fn emit_store_target(inout self, ex_id Int) Result[Int, Text] {
+        let e = self.ast.exprs[ex_id]
+        if e.kind == front.EX_NAME {
+            self.emit_store_name(e.sval)
+            return Ok(0)
+        }
+        if e.kind == front.EX_ATTR {
+            self.compile_expr(e.a)?
+            let ni = self.add_name(e.sval)
+            discard self.emit(OP_STORE_ATTR, 0, ni)
+            return Ok(0)
+        }
+        if e.kind == front.EX_SUBSCR {
+            self.compile_expr(e.a)?
+            self.compile_expr(e.b)?
+            discard self.emit(OP_STORE_SUBSCR, 0, 0)
+            return Ok(0)
+        }
+        if e.kind == front.EX_TUPLE || e.kind == front.EX_LIST {
+            discard self.emit(OP_UNPACK_SEQ, 0, len(e.args))
+            var i = 0
+            while i < len(e.args) {
+                discard self.emit_store_target(e.args[i])?
+                i += 1
+            }
+            return Ok(0)
+        }
+        Err("SyntaxError: cannot assign to expression")
+    }
+
+    fn compile_stmts(inout self, stmts List[Int]) Result[Int, Text] {
+        var i = 0
+        while i < len(stmts) {
+            discard self.compile_stmt(stmts[i])?
+            i += 1
+        }
+        Ok(0)
+    }
+
+    fn compile_stmt(inout self, sid Int) Result[Int, Text] {
+        let s = self.ast.stmts[sid]
+        let k = s.kind
+        if k == front.ST_PASS || k == front.ST_GLOBAL || k == front.ST_NONLOCAL {
+            return Ok(0)
+        }
+        if k == front.ST_EXPR {
+            self.compile_expr(s.a)?
+            discard self.emit(OP_POP_TOP, 0, 0)
+            return Ok(0)
+        }
+        if k == front.ST_ASSIGN {
+            self.compile_expr(s.a)?
+            var i = 0
+            while i < len(s.targets) {
+                if i + 1 < len(s.targets) { discard self.emit(OP_DUP_TOP, 0, 0) }
+                discard self.emit_store_target(s.targets[i])?
+                i += 1
+            }
+            return Ok(0)
+        }
+        if k == front.ST_AUGASSIGN {
+            let lhs = self.ast.exprs[s.a]
+            if lhs.kind == front.EX_NAME {
+                self.emit_load_name(lhs.sval)
+                self.compile_expr(s.b)?
+                self.emit_binop(s.op)
+                self.emit_store_name(lhs.sval)
+                return Ok(0)
+            }
+            if lhs.kind == front.EX_SUBSCR {
+                self.compile_expr(lhs.a)?
+                self.compile_expr(lhs.b)?
+                discard self.emit(OP_DUP_TOP_TWO, 0, 0)
+                discard self.emit(OP_LOAD_SUBSCR, 0, 0)
+                self.compile_expr(s.b)?
+                self.emit_binop(s.op)
+                // Stack: obj, idx, new_val -> need val, obj, idx for STORE_SUBSCR
+                discard self.emit(OP_ROT_THREE, 0, 0)
+                discard self.emit(OP_STORE_SUBSCR, 0, 0)
+                return Ok(0)
+            }
+            if lhs.kind == front.EX_ATTR {
+                self.compile_expr(lhs.a)?
+                discard self.emit(OP_DUP_TOP, 0, 0)
+                let ni = self.add_name(lhs.sval)
+                discard self.emit(OP_LOAD_ATTR, self.alloc_ic(), ni)
+                self.compile_expr(s.b)?
+                self.emit_binop(s.op)
+                discard self.emit(OP_ROT_TWO, 0, 0)
+                discard self.emit(OP_STORE_ATTR, 0, ni)
+                return Ok(0)
+            }
+            return Err("SyntaxError: invalid augmented assignment target")
+        }
+        if k == front.ST_RETURN {
+            if s.a >= 0 {
+                self.compile_expr(s.a)?
+            } else {
+                let ci = self.add_const(runtime.VAL_NONE)
+                discard self.emit(OP_LOAD_CONST, 0, ci)
+            }
+            discard self.emit(OP_RETURN_VALUE, 0, 0)
+            return Ok(0)
+        }
+        if k == front.ST_IF {
+            self.compile_expr(s.a)?
+            let j_else = self.emit(OP_POP_JUMP_IF_FALSE, 0, 0)
+            discard self.compile_stmts(s.body)?
+            if len(s.orelse) > 0 {
+                let j_end = self.emit(OP_JUMP, 0, 0)
+                self.patch_jump(j_else, len(self.ins))
+                discard self.compile_stmts(s.orelse)?
+                self.patch_jump(j_end, len(self.ins))
+            } else {
+                self.patch_jump(j_else, len(self.ins))
+            }
+            return Ok(0)
+        }
+        if k == front.ST_WHILE {
+            let loop_top = len(self.ins)
+            self.loops.push(LoopCtx { start_pc = loop_top, breaks = [] })
+            self.compile_expr(s.a)?
+            let j_out = self.emit(OP_POP_JUMP_IF_FALSE, 0, 0)
+            discard self.compile_stmts(s.body)?
+            discard self.emit(OP_JUMP, 0, loop_top)
+            self.patch_jump(j_out, len(self.ins))
+            if len(s.orelse) > 0 {
+                discard self.compile_stmts(s.orelse)?
+            }
+            let after_else = len(self.ins)
+            match self.loops.pop() {
+                Some(lctx) => {
+                    var bi = 0
+                    while bi < len(lctx.breaks) {
+                        self.patch_jump(lctx.breaks[bi], after_else)
+                        bi += 1
+                    }
+                }
+                None => {}
+            }
+            return Ok(0)
+        }
+        if k == front.ST_FOR {
+            self.compile_expr(s.b)?
+            discard self.emit(OP_GET_ITER, 0, 0)
+            let loop_top = len(self.ins)
+            self.loops.push(LoopCtx { start_pc = loop_top, breaks = [] })
+            let j_end = self.emit(OP_FOR_ITER, 0, 0)
+            discard self.emit_store_target(s.a)?
+            discard self.compile_stmts(s.body)?
+            discard self.emit(OP_JUMP, 0, loop_top)
+            self.patch_jump(j_end, len(self.ins))
+            if len(s.orelse) > 0 {
+                discard self.compile_stmts(s.orelse)?
+            }
+            let after_else = len(self.ins)
+            match self.loops.pop() {
+                Some(lctx) => {
+                    if len(lctx.breaks) > 0 {
+                        let skip_pop = self.emit(OP_JUMP, 0, 0)
+                        let brk_pc = len(self.ins)
+                        discard self.emit(OP_POP_TOP, 0, 0)
+                        var bi = 0
+                        while bi < len(lctx.breaks) {
+                            self.patch_jump(lctx.breaks[bi], brk_pc)
+                            bi += 1
+                        }
+                        self.patch_jump(skip_pop, len(self.ins))
+                    } else {
+                        discard after_else
+                    }
+                }
+                None => {}
+            }
+            return Ok(0)
+        }
+        if k == front.ST_BREAK {
+            if len(self.loops) == 0 { return Err("SyntaxError: 'break' outside loop") }
+            let j = self.emit(OP_JUMP, 0, 0)
+            let last = len(self.loops) - 1
+            self.loops[last].breaks.push(j)
+            return Ok(0)
+        }
+        if k == front.ST_CONTINUE {
+            if len(self.loops) == 0 { return Err("SyntaxError: 'continue' outside loop") }
+            let top = self.loops[len(self.loops) - 1].start_pc
+            discard self.emit(OP_JUMP, 0, top)
+            return Ok(0)
+        }
+        if k == front.ST_FUNCDEF {
+            // Decorators evaluated outer-to-inner before function object
+            var di = 0
+            while di < len(s.decorators) {
+                self.compile_expr(s.decorators[di])?
+                di += 1
+            }
+            discard self.compile_func_obj(s.name, s.params, s.body, -1)?
+            // Apply decorators inner-to-outer
+            di = len(s.decorators) - 1
+            while di >= 0 {
+                discard self.emit(OP_CALL, 0, 1)
+                di -= 1
+            }
+            self.emit_store_name(s.name)
+            return Ok(0)
+        }
+        if k == front.ST_CLASSDEF {
+            var di = 0
+            while di < len(s.decorators) {
+                self.compile_expr(s.decorators[di])?
+                di += 1
+            }
+            // Compile class body as a code object
+            var body_cc = FnCompiler.new(self.ast, s.name, false, true, self.make_outer_set())
+            discard body_cc.compile_stmts(s.body)?
+            let c_none = body_cc.add_const(runtime.VAL_NONE)
+            discard body_cc.emit(OP_LOAD_CONST, 0, c_none)
+            discard body_cc.emit(OP_RETURN_VALUE, 0, 0)
+            let body_co = body_cc.finalize_code()
+
+            let ci_co = self.add_const(runtime.py_int_val(body_co))
+            discard self.emit(OP_LOAD_CONST, 0, ci_co)
+            let ci_nm = self.add_const(runtime.py_str_new(s.name))
+            discard self.emit(OP_LOAD_CONST, 0, ci_nm)
+            var bi = 0
+            while bi < len(s.targets) {
+                self.compile_expr(s.targets[bi])?
+                bi += 1
+            }
+            discard self.emit(OP_BUILD_CLASS, 0, len(s.targets))
+            di = len(s.decorators) - 1
+            while di >= 0 {
+                discard self.emit(OP_CALL, 0, 1)
+                di -= 1
+            }
+            self.emit_store_name(s.name)
+            return Ok(0)
+        }
+        if k == front.ST_IMPORT {
+            var i = 0
+            while i < len(s.names) {
+                let ni = self.add_name(s.names[i])
+                discard self.emit(OP_IMPORT_NAME, 0, ni)
+                let store_n = if s.aliases[i] == s.names[i] { s.names[i].split(".")[0] } else { s.aliases[i] }
+                self.emit_store_name(store_n)
+                i += 1
+            }
+            return Ok(0)
+        }
+        if k == front.ST_IMPORTFROM {
+            let mi = self.add_name(s.name)
+            discard self.emit(OP_IMPORT_NAME, 0, mi)
+            var i = 0
+            while i < len(s.names) {
+                let sym = s.names[i]
+                if sym == "*" {
+                    let si = self.add_name("*")
+                    discard self.emit(OP_IMPORT_FROM, 0, si)
+                    discard self.emit(OP_POP_TOP, 0, 0)
+                } else {
+                    discard self.emit(OP_DUP_TOP, 0, 0)
+                    let si = self.add_name(sym)
+                    discard self.emit(OP_IMPORT_FROM, 0, si)
+                    self.emit_store_name(s.aliases[i])
+                }
+                i += 1
+            }
+            discard self.emit(OP_POP_TOP, 0, 0)
+            return Ok(0)
+        }
+        if k == front.ST_TRY {
+            let setup_pc = self.emit(OP_SETUP_TRY, 0, 0)
+            discard self.compile_stmts(s.body)?
+            discard self.emit(OP_POP_TRY, 0, 0)
+            if len(s.orelse) > 0 {
+                discard self.compile_stmts(s.orelse)?
+            }
+            let j_to_finally = self.emit(OP_JUMP, 0, 0)
+            // Exception handler entry
+            self.patch_jump(setup_pc, len(self.ins))
+            var end_jumps List[Int] = [j_to_finally]
+            var hi = 0
+            while hi < len(s.handlers) {
+                let h = s.handlers[hi]
+                if h.exc_type >= 0 {
+                    self.compile_expr(h.exc_type)?
+                    discard self.emit(OP_MATCH_EXC, 0, 0)
+                    let j_next = self.emit(OP_POP_JUMP_IF_FALSE, 0, 0)
+                    if !h.as_name.is_empty() {
+                        discard self.emit(OP_LOAD_EXC, 0, 0)
+                        self.emit_store_name(h.as_name)
+                    }
+                    discard self.emit(OP_CLEAR_EXC, 0, 0)
+                    discard self.compile_stmts(h.body)?
+                    end_jumps.push(self.emit(OP_JUMP, 0, 0))
+                    self.patch_jump(j_next, len(self.ins))
+                } else {
+                    if !h.as_name.is_empty() {
+                        discard self.emit(OP_LOAD_EXC, 0, 0)
+                        self.emit_store_name(h.as_name)
+                    }
+                    discard self.emit(OP_CLEAR_EXC, 0, 0)
+                    discard self.compile_stmts(h.body)?
+                    end_jumps.push(self.emit(OP_JUMP, 0, 0))
+                }
+                hi += 1
+            }
+            // If no handler matched, run finally (if any) then re-raise
+            if len(s.finalbody) > 0 {
+                discard self.compile_stmts(s.finalbody)?
+            }
+            discard self.emit(OP_RAISE_VARARGS, 0, 0)
+            let fin_pc = len(self.ins)
+            var ei = 0
+            while ei < len(end_jumps) {
+                self.patch_jump(end_jumps[ei], fin_pc)
+                ei += 1
+            }
+            if len(s.finalbody) > 0 {
+                discard self.compile_stmts(s.finalbody)?
+            }
+            return Ok(0)
+        }
+        if k == front.ST_RAISE {
+            if s.a >= 0 {
+                self.compile_expr(s.a)?
+                discard self.emit(OP_RAISE_VARARGS, 0, 1)
+            } else {
+                discard self.emit(OP_RAISE_VARARGS, 0, 0)
+            }
+            return Ok(0)
+        }
+        if k == front.ST_ASSERT {
+            self.compile_expr(s.a)?
+            let j_ok = self.emit(OP_POP_JUMP_IF_TRUE, 0, 0)
+            let ni = self.add_name("AssertionError")
+            discard self.emit(OP_LOAD_GLOBAL, 0, ni)
+            if s.b >= 0 {
+                self.compile_expr(s.b)?
+                discard self.emit(OP_CALL, 0, 1)
+            } else {
+                discard self.emit(OP_CALL, 0, 0)
+            }
+            discard self.emit(OP_RAISE_VARARGS, 0, 1)
+            self.patch_jump(j_ok, len(self.ins))
+            return Ok(0)
+        }
+        if k == front.ST_DEL {
+            var i = 0
+            while i < len(s.targets) {
+                let te = self.ast.exprs[s.targets[i]]
+                if te.kind == front.EX_SUBSCR {
+                    self.compile_expr(te.a)?
+                    self.compile_expr(te.b)?
+                    discard self.emit(OP_DELETE_SUBSCR, 0, 0)
+                } else if te.kind == front.EX_NAME {
+                    let ls = self.find_local(te.sval)
+                    if ls >= 0 && !self.is_module {
+                        discard self.emit(OP_DELETE_FAST, 0, ls)
+                    } else {
+                        let ni = self.add_name(te.sval)
+                        discard self.emit(OP_DELETE_GLOBAL, 0, ni)
+                    }
+                }
+                i += 1
+            }
+            return Ok(0)
+        }
+        if k == front.ST_WITH {
+            self.compile_expr(s.a)?
+            discard self.emit(OP_SETUP_WITH, 0, 0)
+            if !s.name.is_empty() {
+                self.emit_store_name(s.name)
+            } else {
+                discard self.emit(OP_POP_TOP, 0, 0)
+            }
+            let try_pc = self.emit(OP_SETUP_TRY, 0, 0)
+            discard self.compile_stmts(s.body)?
+            discard self.emit(OP_POP_TRY, 0, 0)
+            discard self.emit(OP_END_WITH, 0, 0)
+            let j_done = self.emit(OP_JUMP, 0, 0)
+            self.patch_jump(try_pc, len(self.ins))
+            discard self.emit(OP_END_WITH, 0, 1)
+            discard self.emit(OP_RAISE_VARARGS, 0, 0)
+            self.patch_jump(j_done, len(self.ins))
+            return Ok(0)
+        }
+        if k == front.ST_MATCH {
+            self.compile_expr(s.a)?
+            var end_jumps List[Int] = []
+            var ci = 0
+            while ci < len(s.cases) {
+                let mc = s.cases[ci]
+                var fail_jumps List[Int] = []
+                self.compile_pattern(mc.pat_id, fail_jumps)?
+                if mc.guard_ex >= 0 {
+                    self.compile_expr(mc.guard_ex)?
+                    fail_jumps.push(self.emit(OP_POP_JUMP_IF_FALSE, 0, 0))
+                }
+                discard self.emit(OP_POP_TOP, 0, 0)
+                discard self.compile_stmts(mc.body)?
+                end_jumps.push(self.emit(OP_JUMP, 0, 0))
+                let next_pc = len(self.ins)
+                var fi = 0
+                while fi < len(fail_jumps) {
+                    self.patch_jump(fail_jumps[fi], next_pc)
+                    fi += 1
+                }
+                ci += 1
+            }
+            discard self.emit(OP_POP_TOP, 0, 0)
+            let done_pc = len(self.ins)
+            var ei = 0
+            while ei < len(end_jumps) {
+                self.patch_jump(end_jumps[ei], done_pc)
+                ei += 1
+            }
+            return Ok(0)
+        }
+        Err(f"CompileError: unsupported statement kind {k}")
+    }
+
+    // Subject sits on top of stack (kept on stack if pattern fails or succeeds)
+    fn compile_pattern(inout self, pid Int, inout fails List[Int]) Result[Int, Text] {
+        let p = self.ast.pats[pid]
+        if p.kind == front.PAT_WILD {
+            return Ok(0)
+        }
+        if p.kind == front.PAT_CAPTURE {
+            discard self.emit(OP_DUP_TOP, 0, 0)
+            self.emit_store_name(p.name)
+            return Ok(0)
+        }
+        if p.kind == front.PAT_VALUE {
+            discard self.emit(OP_DUP_TOP, 0, 0)
+            self.compile_expr(p.val_ex)?
+            discard self.emit(OP_CMP, 0, front.CMP_EQ)
+            fails.push(self.emit(OP_POP_JUMP_IF_FALSE, 0, 0))
+            return Ok(0)
+        }
+        if p.kind == front.PAT_SEQ {
+            discard self.emit(OP_DUP_TOP, 0, 0)
+            discard self.emit(OP_MATCH_SEQ_CHECK, 0, len(p.sub_pats))
+            fails.push(self.emit(OP_POP_JUMP_IF_FALSE, 0, 0))
+            var i = 0
+            while i < len(p.sub_pats) {
+                discard self.emit(OP_DUP_TOP, 0, 0)
+                let ci = self.add_const(runtime.py_int_val(i))
+                discard self.emit(OP_LOAD_CONST, 0, ci)
+                discard self.emit(OP_LOAD_SUBSCR, 0, 0)
+                var sub_fails List[Int] = []
+                discard self.compile_pattern(p.sub_pats[i], sub_fails)?
+                discard self.emit(OP_POP_TOP, 0, 0)
+                if len(sub_fails) > 0 {
+                    let j_ok = self.emit(OP_JUMP, 0, 0)
+                    let fail_clean = len(self.ins)
+                    discard self.emit(OP_POP_TOP, 0, 0)
+                    fails.push(self.emit(OP_JUMP, 0, 0))
+                    var fi = 0
+                    while fi < len(sub_fails) {
+                        self.patch_jump(sub_fails[fi], fail_clean)
+                        fi += 1
+                    }
+                    self.patch_jump(j_ok, len(self.ins))
+                }
+                i += 1
+            }
+            return Ok(0)
+        }
+        if p.kind == front.PAT_OR {
+            var ok_jumps List[Int] = []
+            var i = 0
+            while i < len(p.sub_pats) {
+                var sf List[Int] = []
+                discard self.compile_pattern(p.sub_pats[i], sf)?
+                ok_jumps.push(self.emit(OP_JUMP, 0, 0))
+                let nxt = len(self.ins)
+                var fi = 0
+                while fi < len(sf) {
+                    self.patch_jump(sf[fi], nxt)
+                    fi += 1
+                }
+                i += 1
+            }
+            fails.push(self.emit(OP_JUMP, 0, 0))
+            let ok_pc = len(self.ins)
+            var oi = 0
+            while oi < len(ok_jumps) {
+                self.patch_jump(ok_jumps[oi], ok_pc)
+                oi += 1
+            }
+            return Ok(0)
+        }
+        Ok(0)
+    }
+
+    fn make_outer_set(self) collections.Set[Text] {
+        var s = collections.Set[Text].new()
+        var i = 0
+        while i < len(self.varnames) {
+            s.insert(self.varnames[i])
+            i += 1
+        }
+        i = 0
+        while i < len(self.cellvars) {
+            s.insert(self.cellvars[i])
+            i += 1
+        }
+        i = 0
+        while i < len(self.freevars) {
+            s.insert(self.freevars[i])
+            i += 1
+        }
+        s
+    }
+
+    fn compile_func_obj(
+        inout self,
+        name Text,
+        params List[front.Param],
+        body List[Int],
+        lambda_ex Int
+    ) Result[Int, Text] {
+        var fc = FnCompiler.new(self.ast, name, false, false, self.make_outer_set())
+        var def_exes List[Int] = []
+        var pi = 0
+        while pi < len(params) {
+            let p = params[pi]
+            let slot = fc.add_local(p.name)
+            if p.is_vararg {
+                fc.vararg_slot = slot
+            } else if p.is_kwarg {
+                fc.kwarg_slot = slot
+            } else {
+                fc.argcount += 1
+                if p.default_ex >= 0 { def_exes.push(p.default_ex) }
+            }
+            pi += 1
+        }
+        if lambda_ex >= 0 {
+            fc.prescan_expr(lambda_ex)
+            fc.compile_expr(lambda_ex)?
+            discard fc.emit(OP_RETURN_VALUE, 0, 0)
+        } else {
+            fc.prescan_stmts(body, false)
+            fc.prescan_stmts(body, true)
+            discard fc.compile_stmts(body)?
+            let c_none = fc.add_const(runtime.VAL_NONE)
+            discard fc.emit(OP_LOAD_CONST, 0, c_none)
+            discard fc.emit(OP_RETURN_VALUE, 0, 0)
+        }
+        let child_co = fc.finalize_code()
+
+        // Emit default args tuple if any
+        var flags = 0
+        if len(def_exes) > 0 {
+            flags = flags | 1
+            var di = 0
+            while di < len(def_exes) {
+                self.compile_expr(def_exes[di])?
+                di += 1
+            }
+            discard self.emit(OP_BUILD_TUPLE, 0, len(def_exes))
+        }
+        // Emit closure cells tuple if child captures any freevars
+        if len(fc.freevars) > 0 {
+            flags = flags | 2
+            var fi = 0
+            while fi < len(fc.freevars) {
+                let fv = fc.freevars[fi]
+                var cs = self.find_cell(fv)
+                if cs < 0 {
+                    if self.find_local(fv) >= 0 {
+                        cs = self.add_cellvar(fv)
+                    } else {
+                        cs = self.add_freevar(fv)
+                    }
+                }
+                discard self.emit(OP_LOAD_CLOSURE, 0, cs)
+                fi += 1
+            }
+            discard self.emit(OP_BUILD_TUPLE, 0, len(fc.freevars))
+        }
+        let ci = self.add_const(runtime.py_int_val(child_co))
+        discard self.emit(OP_LOAD_CONST, 0, ci)
+        discard self.emit(OP_MAKE_FUNCTION, 0, flags)
+        Ok(0)
+    }
+
+    fn emit_binop(inout self, op Int) {
+        let ic = self.alloc_ic()
+        let opc = match op {
+            front.BIN_ADD => OP_BIN_ADD
+            front.BIN_SUB => OP_BIN_SUB
+            front.BIN_MUL => OP_BIN_MUL
+            front.BIN_DIV => OP_BIN_DIV
+            front.BIN_FLOORDIV => OP_BIN_FLOORDIV
+            front.BIN_MOD => OP_BIN_MOD
+            front.BIN_POW => OP_BIN_POW
+            front.BIN_MATMUL => OP_BIN_MATMUL
+            front.BIN_LSHIFT => OP_BIN_LSHIFT
+            front.BIN_RSHIFT => OP_BIN_RSHIFT
+            front.BIN_BITAND => OP_BIN_AND
+            front.BIN_BITOR => OP_BIN_OR
+            _ => OP_BIN_XOR
+        }
+        discard self.emit(opc, ic, 0)
+    }
+
+    fn compile_expr(inout self, ex_id Int) Result[Int, Text] {
+        let e = self.ast.exprs[ex_id]
+        let k = e.kind
+        if k == front.EX_NONE {
+            let ci = self.add_const(runtime.VAL_NONE)
+            discard self.emit(OP_LOAD_CONST, 0, ci)
+            return Ok(0)
+        }
+        if k == front.EX_BOOL {
+            let ci = self.add_const(if e.ival != 0 { runtime.VAL_TRUE } else { runtime.VAL_FALSE })
+            discard self.emit(OP_LOAD_CONST, 0, ci)
+            return Ok(0)
+        }
+        if k == front.EX_INT {
+            let ci = self.add_const(runtime.py_int_val(e.ival))
+            discard self.emit(OP_LOAD_CONST, 0, ci)
+            return Ok(0)
+        }
+        if k == front.EX_FLOAT {
+            let ci = self.add_const(runtime.val_float(e.fval))
+            discard self.emit(OP_LOAD_CONST, 0, ci)
+            return Ok(0)
+        }
+        if k == front.EX_STR {
+            let sv = runtime.py_str_new(e.sval)
+            runtime.obj_set_immortal(runtime.val_as_ptr(sv))
+            let ci = self.add_const(sv)
+            discard self.emit(OP_LOAD_CONST, 0, ci)
+            return Ok(0)
+        }
+        if k == front.EX_BYTES {
+            let bv = runtime.py_bytes_from_text(e.sval)
+            runtime.obj_set_immortal(runtime.val_as_ptr(bv))
+            let ci = self.add_const(bv)
+            discard self.emit(OP_LOAD_CONST, 0, ci)
+            return Ok(0)
+        }
+        if k == front.EX_NAME {
+            self.emit_load_name(e.sval)
+            return Ok(0)
+        }
+        if k == front.EX_UNARY {
+            self.compile_expr(e.a)?
+            let opc = match e.op {
+                front.UN_POS => OP_UNARY_POS
+                front.UN_NEG => OP_UNARY_NEG
+                front.UN_INVERT => OP_UNARY_INVERT
+                _ => OP_UNARY_NOT
+            }
+            discard self.emit(opc, 0, 0)
+            return Ok(0)
+        }
+        if k == front.EX_BINOP {
+            self.compile_expr(e.a)?
+            self.compile_expr(e.b)?
+            self.emit_binop(e.op)
+            return Ok(0)
+        }
+        if k == front.EX_BOOLOP {
+            var jumps List[Int] = []
+            let jop = if e.op == 0 { OP_JUMP_IF_FALSE_POP } else { OP_JUMP_IF_TRUE_POP }
+            var i = 0
+            while i < len(e.args) {
+                self.compile_expr(e.args[i])?
+                if i + 1 < len(e.args) {
+                    jumps.push(self.emit(jop, 0, 0))
+                }
+                i += 1
+            }
+            let end_pc = len(self.ins)
+            var ji = 0
+            while ji < len(jumps) {
+                self.patch_jump(jumps[ji], end_pc)
+                ji += 1
+            }
+            return Ok(0)
+        }
+        if k == front.EX_COMPARE {
+            if len(e.ops) == 1 {
+                self.compile_expr(e.a)?
+                self.compile_expr(e.args[0])?
+                discard self.emit(OP_CMP, self.alloc_ic(), e.ops[0])
+                return Ok(0)
+            }
+            // Chained comparison `a < b < c`
+            self.compile_expr(e.a)?
+            var fail_js List[Int] = []
+            var i = 0
+            while i < len(e.ops) {
+                self.compile_expr(e.args[i])?
+                if i + 1 < len(e.ops) {
+                    discard self.emit(OP_DUP_TOP, 0, 0)
+                    discard self.emit(OP_ROT_THREE, 0, 0)
+                    discard self.emit(OP_CMP, self.alloc_ic(), e.ops[i])
+                    fail_js.push(self.emit(OP_POP_JUMP_IF_FALSE, 0, 0))
+                } else {
+                    discard self.emit(OP_CMP, self.alloc_ic(), e.ops[i])
+                }
+                i += 1
+            }
+            let j_done = self.emit(OP_JUMP, 0, 0)
+            let fail_pc = len(self.ins)
+            discard self.emit(OP_POP_TOP, 0, 0)
+            let cf = self.add_const(runtime.VAL_FALSE)
+            discard self.emit(OP_LOAD_CONST, 0, cf)
+            var fi = 0
+            while fi < len(fail_js) {
+                self.patch_jump(fail_js[fi], fail_pc)
+                fi += 1
+            }
+            self.patch_jump(j_done, len(self.ins))
+            return Ok(0)
+        }
+        if k == front.EX_IFEXP {
+            self.compile_expr(e.a)?
+            let j_else = self.emit(OP_POP_JUMP_IF_FALSE, 0, 0)
+            self.compile_expr(e.b)?
+            let j_end = self.emit(OP_JUMP, 0, 0)
+            self.patch_jump(j_else, len(self.ins))
+            self.compile_expr(e.c)?
+            self.patch_jump(j_end, len(self.ins))
+            return Ok(0)
+        }
+        if k == front.EX_NAMED {
+            self.compile_expr(e.a)?
+            discard self.emit(OP_DUP_TOP, 0, 0)
+            self.emit_store_name(e.sval)
+            return Ok(0)
+        }
+        if k == front.EX_YIELD {
+            self.is_gen = true
+            if e.a >= 0 {
+                self.compile_expr(e.a)?
+            } else {
+                let ci = self.add_const(runtime.VAL_NONE)
+                discard self.emit(OP_LOAD_CONST, 0, ci)
+            }
+            discard self.emit(OP_YIELD_VALUE, 0, 0)
+            return Ok(0)
+        }
+        if k == front.EX_CALL {
+            self.compile_expr(e.a)?
+            if e.b >= 0 || e.c >= 0 {
+                // Star/kwstar call (`OP_CALL_EX`): build pos tuple + kw dict
+                var i = 0
+                while i < len(e.args) {
+                    self.compile_expr(e.args[i])?
+                    i += 1
+                }
+                discard self.emit(OP_BUILD_LIST, 0, len(e.args))
+                if e.b >= 0 {
+                    self.compile_expr(e.b)?
+                } else {
+                    discard self.emit(OP_BUILD_TUPLE, 0, 0)
+                }
+                var ki = 0
+                while ki < len(e.kw_names) {
+                    let ks = runtime.py_str_new(e.kw_names[ki])
+                    runtime.obj_set_immortal(runtime.val_as_ptr(ks))
+                    let ci = self.add_const(ks)
+                    discard self.emit(OP_LOAD_CONST, 0, ci)
+                    self.compile_expr(e.kw_vals[ki])?
+                    ki += 1
+                }
+                discard self.emit(OP_BUILD_MAP, 0, len(e.kw_names))
+                if e.c >= 0 {
+                    self.compile_expr(e.c)?
+                } else {
+                    discard self.emit(OP_BUILD_MAP, 0, 0)
+                }
+                discard self.emit(OP_CALL_EX, 0, 0)
+                return Ok(0)
+            }
+            var i = 0
+            while i < len(e.args) {
+                self.compile_expr(e.args[i])?
+                i += 1
+            }
+            if len(e.kw_names) == 0 {
+                discard self.emit(OP_CALL, 0, len(e.args))
+                return Ok(0)
+            }
+            var ki = 0
+            while ki < len(e.kw_names) {
+                let ks = runtime.py_str_new(e.kw_names[ki])
+                runtime.obj_set_immortal(runtime.val_as_ptr(ks))
+                let ci = self.add_const(ks)
+                discard self.emit(OP_LOAD_CONST, 0, ci)
+                self.compile_expr(e.kw_vals[ki])?
+                ki += 1
+            }
+            discard self.emit(OP_CALL_KW, len(e.kw_names), len(e.args))
+            return Ok(0)
+        }
+        if k == front.EX_ATTR {
+            self.compile_expr(e.a)?
+            let ni = self.add_name(e.sval)
+            discard self.emit(OP_LOAD_ATTR, self.alloc_ic(), ni)
+            return Ok(0)
+        }
+        if k == front.EX_SUBSCR {
+            self.compile_expr(e.a)?
+            self.compile_expr(e.b)?
+            discard self.emit(OP_LOAD_SUBSCR, 0, 0)
+            return Ok(0)
+        }
+        if k == front.EX_SLICE {
+            var fl = 0
+            if e.a >= 0 {
+                fl = fl | 1
+                self.compile_expr(e.a)?
+            }
+            else { discard self.emit(OP_LOAD_CONST, 0, self.add_const(runtime.VAL_NONE)) }
+            if e.b >= 0 {
+                fl = fl | 2
+                self.compile_expr(e.b)?
+            }
+            else { discard self.emit(OP_LOAD_CONST, 0, self.add_const(runtime.VAL_NONE)) }
+            if e.c >= 0 {
+                fl = fl | 4
+                self.compile_expr(e.c)?
+            }
+            else { discard self.emit(OP_LOAD_CONST, 0, self.add_const(runtime.VAL_NONE)) }
+            discard self.emit(OP_BUILD_SLICE, 0, fl)
+            return Ok(0)
+        }
+        if k == front.EX_LIST || k == front.EX_TUPLE || k == front.EX_SET {
+            var i = 0
+            while i < len(e.args) {
+                self.compile_expr(e.args[i])?
+                i += 1
+            }
+            let opc = if k == front.EX_LIST { OP_BUILD_LIST } else if k == front.EX_TUPLE { OP_BUILD_TUPLE } else { OP_BUILD_SET }
+            discard self.emit(opc, 0, len(e.args))
+            return Ok(0)
+        }
+        if k == front.EX_DICT {
+            var i = 0
+            while i < len(e.args) {
+                self.compile_expr(e.args[i])?
+                self.compile_expr(e.kw_vals[i])?
+                i += 1
+            }
+            discard self.emit(OP_BUILD_MAP, 0, len(e.args))
+            return Ok(0)
+        }
+        if k == front.EX_LAMBDA {
+            return self.compile_func_obj("<lambda>", e.params, [], e.a)
+        }
+        if k == front.EX_FSTR {
+            var i = 0
+            while i < len(e.args) {
+                self.compile_expr(e.args[i])?
+                let sp = if i < len(e.kw_names) { e.kw_names[i] } else { "" }
+                let sv = runtime.py_str_new(sp)
+                runtime.obj_set_immortal(runtime.val_as_ptr(sv))
+                let ci = self.add_const(sv)
+                discard self.emit(OP_FORMAT_VALUE, 0, ci)
+                i += 1
+            }
+            discard self.emit(OP_BUILD_STRING, 0, len(e.args))
+            return Ok(0)
+        }
+        if k == front.EX_LISTCOMP || k == front.EX_SETCOMP || k == front.EX_DICTCOMP || k == front.EX_GENEXP {
+            return self.compile_comp(e)
+        }
+        Err(f"CompileError: unsupported expression kind {k}")
+    }
+
+    fn compile_comp(inout self, e front.Expr) Result[Int, Text] {
+        // Inline comprehension building result container directly on stack (fast & supports nested clauses!)
+        if e.kind == front.EX_DICTCOMP {
+            discard self.emit(OP_BUILD_MAP, 0, 0)
+        } else if e.kind == front.EX_SETCOMP {
+            discard self.emit(OP_BUILD_SET, 0, 0)
+        } else {
+            discard self.emit(OP_BUILD_LIST, 0, 0)
+        }
+        self.compile_comp_clause(e, 0, 1)?
+        Ok(0)
+    }
+
+    fn compile_comp_clause(inout self, e front.Expr, idx Int, depth Int) Result[Int, Text] {
+        if idx >= len(e.comps) {
+            if e.kind == front.EX_DICTCOMP {
+                self.compile_expr(e.a)?
+                self.compile_expr(e.b)?
+                discard self.emit(OP_MAP_ADD, 0, depth)
+            } else if e.kind == front.EX_SETCOMP {
+                self.compile_expr(e.a)?
+                discard self.emit(OP_SET_ADD, 0, depth)
+            } else {
+                self.compile_expr(e.a)?
+                discard self.emit(OP_LIST_APPEND, 0, depth)
+            }
+            return Ok(0)
+        }
+        let cl = e.comps[idx]
+        self.compile_expr(cl.iter_ex)?
+        discard self.emit(OP_GET_ITER, 0, 0)
+        let loop_top = len(self.ins)
+        let j_end = self.emit(OP_FOR_ITER, 0, 0)
+        self.prescan_target(cl.target_ex)
+        discard self.emit_store_target(cl.target_ex)?
+        var skip_js List[Int] = []
+        var fi = 0
+        while fi < len(cl.ifs) {
+            self.compile_expr(cl.ifs[fi])?
+            skip_js.push(self.emit(OP_POP_JUMP_IF_FALSE, 0, 0))
+            fi += 1
+        }
+        self.compile_comp_clause(e, idx + 1, depth + 1)?
+        let cont_pc = len(self.ins)
+        var si = 0
+        while si < len(skip_js) {
+            self.patch_jump(skip_js[si], cont_pc)
+            si += 1
+        }
+        discard self.emit(OP_JUMP, 0, loop_top)
+        self.patch_jump(j_end, len(self.ins))
+        Ok(0)
+    }
+
+    fn finalize_code(self) Int {
+        var flags = 0
+        if self.is_gen { flags = flags | CODE_FLAG_GENERATOR }
+        if self.vararg_slot >= 0 { flags = flags | CODE_FLAG_VARARG }
+        if self.kwarg_slot >= 0 { flags = flags | CODE_FLAG_KWARG }
+        // Encode local->cell mapping in cell_meta: low 32 = bitmask of local slots needing cells,
+        // high 32 = len(cellvars)
+        var cmask = 0
+        var ci = 0
+        while ci < len(self.cellvars) {
+            let ls = self.find_local(self.cellvars[ci])
+            if ls >= 0 && ls < 30 {
+                cmask = cmask | (1 << ls)
+            }
+            ci += 1
+        }
+        let cmeta = ((len(self.cellvars) & 65535) << 32) | (cmask & 0xFFFFFFFF)
+        code_alloc(
+            self.name,
+            self.ins,
+            self.consts,
+            self.names,
+            self.varnames,
+            self.argcount,
+            flags,
+            self.vararg_slot,
+            self.kwarg_slot,
+            len(self.cellvars) + len(self.freevars),
+            cmeta,
+            self.ic_count,
+        )
+    }
+}
+
+pub fn compile_module(ast front.AstModule, name Text) Result[Int, Text] {
+    var mc = FnCompiler.new(ast, name, true, false, collections.Set[Text].new())
+    discard mc.compile_stmts(ast.body)?
+    let ci = mc.add_const(runtime.VAL_NONE)
+    discard mc.emit(OP_LOAD_CONST, 0, ci)
+    discard mc.emit(OP_RETURN_VALUE, 0, 0)
+    Ok(mc.finalize_code())
+}
+
+pub fn compile_source(src Text, name Text) Result[Int, Text] {
+    let ast = front.parse_python(src)?
+    compile_module(ast, name)
+}

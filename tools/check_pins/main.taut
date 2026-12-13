@@ -1,0 +1,479 @@
+// tools/check_pins/main.taut — Pure-Taut Marmot-Style Source Token-Hash Pin Verifier (Zero Python!)
+//
+// Pins every production `.taut` function modeled in `proofs/lean4/SpindleMetatheory.lean` and
+// `proofs/nogil_protocols.taut` to a whitespace- and comment-insensitive 62-bit dual-prime token hash
+// stored in `verify/pins.txt`.
+//
+// Usage:
+//   ./build/check_pins              # Verify all entries in verify/pins.txt (fails closed on drift)
+//   ./build/check_pins --update     # Recompute hashes in verify/pins.txt from live production code
+//   ./build/check_pins --self-test  # Negative control: 1-token production edit MUST fail closed!
+
+import std.os.fs
+import std.os.io
+import std.text
+
+@target(os = "macos")
+extern "C" fn _NSGetArgc() Ptr[Int32]
+
+@target(os = "macos")
+extern "C" fn _NSGetArgv() Ptr[UInt8]
+
+@target(os = "windows")
+extern "C" fn __p___argc() Ptr[Int32]
+
+@target(os = "windows")
+extern "C" fn __p___argv() Ptr[UInt8]
+
+fn read_c_argv_table(argc Int, argv_ptr Int) List[Text] {
+    var out List[Text] = []
+    if argc <= 0 || argv_ptr == 0 { return out }
+    var i = 0
+    while i < argc {
+        let s_ptr = unsafe { ((argv_ptr + i * 8) as Ptr[Int]).read() }
+        if s_ptr != 0 {
+            let tb = text.TextBuilder.new()
+            var j = 0
+            while true {
+                let b = unsafe { ((s_ptr + j) as Ptr[UInt8]).read() as Int }
+                if b == 0 { break }
+                tb.push_byte(b)
+                j += 1
+            }
+            out.push(tb.finish())
+        }
+        i += 1
+    }
+    out
+}
+
+@target(os = "macos")
+fn read_cli_argv() List[Text] {
+    let p_argc = unsafe { _NSGetArgc() }
+    let p_argv = unsafe { _NSGetArgv() }
+    if (p_argc as Int) == 0 || (p_argv as Int) == 0 { return [] }
+    let argc = unsafe { p_argc.read() as Int }
+    let argv_ptr = unsafe { ((p_argv as Int) as Ptr[Int]).read() }
+    read_c_argv_table(argc, argv_ptr)
+}
+
+@target(os = "linux")
+fn read_cli_argv() List[Text] {
+    var out List[Text] = []
+    let Ok(f) = fs.File.open("/proc/self/cmdline", "r") else { return out }
+    let raw = f.read(65536)
+    var cur = text.TextBuilder.new()
+    var i = 0
+    while i < raw.len() {
+        let b = raw[i] as Int
+        if b == 0 {
+            out.push(cur.finish())
+            cur = text.TextBuilder.new()
+        } else {
+            cur.push_byte(b)
+        }
+        i += 1
+    }
+    out
+}
+
+@target(os = "windows")
+fn read_cli_argv() List[Text] {
+    let p_argc = unsafe { __p___argc() }
+    let p_argv = unsafe { __p___argv() }
+    if (p_argc as Int) == 0 || (p_argv as Int) == 0 { return [] }
+    let argc = unsafe { p_argc.read() as Int }
+    let argv_ptr = unsafe { ((p_argv as Int) as Ptr[Int]).read() }
+    read_c_argv_table(argc, argv_ptr)
+}
+
+record PinEntry {
+    file_path Text
+    fn_name   Text
+    expected  Text
+    proof_ref Text
+}
+
+pure fn is_ident_start(b Int) Bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+pure fn is_ident_cont(b Int) Bool {
+    is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+pure fn is_ws(b Int) Bool {
+    b == 32 || b == 9 || b == 10 || b == 13
+}
+
+/// Tokenizes Taut source into semantic tokens, stripping all whitespace and `//` / `/* ... */` comments.
+pub pure fn tokenize_taut_semantic(src Text) List[Text] {
+    var toks List[Text] = []
+    let n = src.len()
+    var i = 0
+    while i < n {
+        let b = src.byte_at(i)
+        if is_ws(b) {
+            i += 1
+            continue
+        }
+        // Line comment `// ...`
+        if b == 47 && i + 1 < n && src.byte_at(i + 1) == 47 {
+            i += 2
+            while i < n && src.byte_at(i) != 10 {
+                i += 1
+            }
+            continue
+        }
+        // Block comment `/* ... */`
+        if b == 47 && i + 1 < n && src.byte_at(i + 1) == 42 {
+            i += 2
+            while i + 1 < n && !(src.byte_at(i) == 42 && src.byte_at(i + 1) == 47) {
+                i += 1
+            }
+            if i + 1 < n { i += 2 } else { i = n }
+            continue
+        }
+        // String literal `"..."`
+        if b == 34 {
+            let start = i
+            i += 1
+            while i < n {
+                let c = src.byte_at(i)
+                if c == 92 && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                i += 1
+                if c == 34 { break }
+            }
+            toks.push(src[start..i])
+            continue
+        }
+        // Char literal `'...'`
+        if b == 39 {
+            let start = i
+            i += 1
+            while i < n {
+                let c = src.byte_at(i)
+                if c == 92 && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                i += 1
+                if c == 39 { break }
+            }
+            toks.push(src[start..i])
+            continue
+        }
+        // Identifier or number
+        if is_ident_cont(b) {
+            let start = i
+            while i < n && is_ident_cont(src.byte_at(i)) {
+                i += 1
+            }
+            toks.push(src[start..i])
+            continue
+        }
+        // Two-character operators
+        if i + 1 < n {
+            let b2 = src.byte_at(i + 1)
+            let is_two = (b == 61 && (b2 == 61 || b2 == 62))
+                || (b == 33 && b2 == 61)
+                || (b == 60 && (b2 == 61 || b2 == 60))
+                || (b == 62 && (b2 == 61 || b2 == 62))
+                || (b == 38 && b2 == 38)
+                || (b == 124 && b2 == 124)
+                || (b == 45 && (b2 == 62 || b2 == 61))
+                || (b == 43 && b2 == 61)
+                || (b == 46 && b2 == 46)
+                || (b == 58 && b2 == 58)
+            if is_two {
+                toks.push(src[i..i + 2])
+                i += 2
+                continue
+            }
+        }
+        toks.push(src[i..i + 1])
+        i += 1
+    }
+    toks
+}
+
+/// Extracts the exact token slice for `fn <fn_name>(...) ... { ... }` (including `requires`/`ensures` contracts).
+pub pure fn extract_fn_tokens(toks List[Text], fn_name Text) Option[List[Text]] {
+    let n = len(toks)
+    var i = 0
+    while i + 2 < n {
+        if toks[i] == "fn" && toks[i + 1] == fn_name && toks[i + 2] == "(" {
+            var j = i + 2
+            var paren_depth = 0
+            while j < n {
+                let t = toks[j]
+                if t == "(" {
+                    paren_depth += 1
+                } else if t == ")" {
+                    if paren_depth > 0 { paren_depth -= 1 }
+                } else if t == "{" && paren_depth == 0 {
+                    break
+                }
+                j += 1
+            }
+            if j >= n || toks[j] != "{" {
+                return None
+            }
+            var brace_depth = 0
+            var k = j
+            while k < n {
+                if toks[k] == "{" {
+                    brace_depth += 1
+                } else if toks[k] == "}" {
+                    brace_depth -= 1
+                    if brace_depth == 0 {
+                        var slice List[Text] = []
+                        var m = i
+                        while m <= k {
+                            slice.push(toks[m])
+                            m += 1
+                        }
+                        return Some(slice)
+                    }
+                }
+                k += 1
+            }
+            return None
+        }
+        i += 1
+    }
+    None
+}
+
+pure fn hex_nibble(v Int) Text {
+    let d = v & 15
+    if d == 0 { "0" }
+    else if d == 1 { "1" }
+    else if d == 2 { "2" }
+    else if d == 3 { "3" }
+    else if d == 4 { "4" }
+    else if d == 5 { "5" }
+    else if d == 6 { "6" }
+    else if d == 7 { "7" }
+    else if d == 8 { "8" }
+    else if d == 9 { "9" }
+    else if d == 10 { "a" }
+    else if d == 11 { "b" }
+    else if d == 12 { "c" }
+    else if d == 13 { "d" }
+    else if d == 14 { "e" }
+    else { "f" }
+}
+
+pure fn fmt_hex32(v Int) Text {
+    var out = text.TextBuilder.new()
+    var sh = 28
+    while sh >= 0 {
+        out.push(hex_nibble((v >> sh) & 15))
+        sh -= 4
+    }
+    out.finish()
+}
+
+/// Deterministic, overflow-proof 62-bit dual-prime token stream digest (`tok64:<h1:8hex><h2:8hex>`).
+pub pure fn hash_tokens(toks List[Text]) Text {
+    let mod1 = 2147483647
+    let mod2 = 2147483629
+    var h1 = 1469598103 % mod1
+    var h2 = 2166136261 % mod2
+    var ti = 0
+    while ti < len(toks) {
+        let tok = toks[ti]
+        let tn = tok.len()
+        var bi = 0
+        while bi < tn {
+            let b = tok.byte_at(bi)
+            h1 = (h1 * 131 + b + 1) % mod1
+            h2 = (h2 * 257 + b + 3) % mod2
+            bi += 1
+        }
+        h1 = (h1 * 131 + 31) % mod1
+        h2 = (h2 * 257 + 31) % mod2
+        ti += 1
+    }
+    f"tok64:{fmt_hex32(h1)}{fmt_hex32(h2)}"
+}
+
+fn parse_pins_file(raw Text) Result[List[PinEntry], Text] {
+    var entries List[PinEntry] = []
+    let lines = raw.split("\n")
+    var i = 0
+    while i < len(lines) {
+        let ln = lines[i].trim()
+        if ln.is_empty() || ln.starts_with("#") {
+            i += 1
+            continue
+        }
+        let parts = ln.split("|")
+        if len(parts) < 4 {
+            return Err(f"malformed pin line {i + 1}: `{ln}`")
+        }
+        entries.push(PinEntry {
+                file_path = parts[0].trim(),
+                fn_name = parts[1].trim(),
+                expected = parts[2].trim(),
+                proof_ref = parts[3].trim(),
+        })
+        i += 1
+    }
+    Ok(entries)
+}
+
+fn compute_pin_hash(file_path Text, fn_name Text) Result[(Text, List[Text]), Text] {
+    let src = match fs.read(file_path) {
+        Ok(s) => s
+        Err(e) => { return Err(f"cannot read `{file_path}`: {e.message()}") }
+    }
+    let toks = tokenize_taut_semantic(src)
+    match extract_fn_tokens(toks, fn_name) {
+        Some(ftoks) => Ok((hash_tokens(ftoks), ftoks))
+        None => Err(f"function `fn {fn_name}(...)` not found in `{file_path}`")
+    }
+}
+
+fn main() Int {
+    let argv = read_cli_argv()
+    var do_update = false
+    var do_selftest = false
+    var ai = 1
+    while ai < len(argv) {
+        if argv[ai] == "--update" {
+            do_update = true
+        } else if argv[ai] == "--self-test" {
+            do_selftest = true
+        }
+        ai += 1
+    }
+
+    let pins_path = "verify/pins.txt"
+    let raw = match fs.read(pins_path) {
+        Ok(s) => s
+        Err(e) => {
+            io.eprintln(f"FAIL [PINS]: cannot read `{pins_path}`: {e.message()}")
+            return 2
+        }
+    }
+    let entries = match parse_pins_file(raw) {
+        Ok(es) => es
+        Err(msg) => {
+            io.eprintln(f"FAIL [PINS]: {msg}")
+            return 2
+        }
+    }
+    if len(entries) == 0 {
+        io.eprintln("FAIL [PINS]: zero entries in verify/pins.txt")
+        return 2
+    }
+
+    if do_update {
+        var out = text.TextBuilder.new()
+        out.push("# Spindle Marmot-Style Production-to-Proof Token-Hash Pins\n")
+        out.push("# Format: <file_path> | <fn_name> | <tok64_hash> | <proof_model_ref>\n")
+        out.push("# Verified fail-closed by `tools/check_pins` in CI; regenerate ONLY after re-auditing proofs.\n\n")
+        var i = 0
+        while i < len(entries) {
+            let e = entries[i]
+            match compute_pin_hash(e.file_path, e.fn_name) {
+                Ok((h, _)) => {
+                    out.push(f"{e.file_path} | {e.fn_name} | {h} | {e.proof_ref}\n")
+                }
+                Err(msg) => {
+                    io.eprintln(f"FAIL [UPDATE]: {msg}")
+                    return 1
+                }
+            }
+            i += 1
+        }
+        match fs.write(pins_path, out.finish()) {
+            Ok(_) => {
+                io.println(f"UPDATED {len(entries)} production source pins -> `{pins_path}`")
+                return 0
+            }
+            Err(e) => {
+                io.eprintln(f"FAIL [UPDATE]: cannot write `{pins_path}`: {e.message()}")
+                return 1
+            }
+        }
+    }
+
+    if do_selftest {
+        let e0 = entries[0]
+        let (live_h, ftoks) = match compute_pin_hash(e0.file_path, e0.fn_name) {
+            Ok(pair) => pair
+            Err(msg) => {
+                io.eprintln(f"FAIL [SELFTEST]: {msg}")
+                return 1
+            }
+        }
+        if live_h != e0.expected {
+            io.eprintln(f"FAIL [SELFTEST]: baseline pin mismatch on `{e0.file_path}::{e0.fn_name}`")
+            return 1
+        }
+        var mutated List[Text] = []
+        var mi = 0
+        while mi < len(ftoks) {
+            if mi == len(ftoks) / 2 {
+                mutated.push("__MUTATED_TOKEN__")
+            } else {
+                mutated.push(ftoks[mi])
+            }
+            mi += 1
+        }
+        let mut_h = hash_tokens(mutated)
+        if mut_h == e0.expected {
+            io.eprintln("FAIL [SELFTEST]: 1-token mutation produced identical hash!")
+            return 1
+        }
+        let synth_clean = "pub pure fn demo_pin(x Int) Int { return x + 1 }"
+        let synth_commented = "pub  pure  fn   demo_pin( x Int ) Int /* comment */ {\n  // line comment\n  return x + 1\n}\n"
+        let h_a = hash_tokens(tokenize_taut_semantic(synth_clean))
+        let h_b = hash_tokens(tokenize_taut_semantic(synth_commented))
+        if h_a != h_b {
+            io.eprintln(f"FAIL [SELFTEST]: comment/whitespace invariance broken ({h_a} vs {h_b})")
+            return 1
+        }
+        io.println(
+            f"PASS [PINS SELF-TEST]: 1-token drift detected fail-closed (`{live_h}` != `{mut_h}`) + comment/whitespace invariance OK"
+        )
+        return 0
+    }
+
+    var passed = 0
+    var failed = 0
+    var i = 0
+    while i < len(entries) {
+        let e = entries[i]
+        match compute_pin_hash(e.file_path, e.fn_name) {
+            Ok((live_h, _)) => {
+                if live_h == e.expected {
+                    passed += 1
+                } else {
+                    io.eprintln(
+                        f"FAIL [PIN DRIFT] {e.file_path}::{e.fn_name} (proof={e.proof_ref}): pinned={e.expected}, live={live_h}"
+                    )
+                    failed += 1
+                }
+            }
+            Err(msg) => {
+                io.eprintln(f"FAIL [PIN MISSING] {e.file_path}::{e.fn_name}: {msg}")
+                failed += 1
+            }
+        }
+        i += 1
+    }
+
+    if failed > 0 {
+        io.eprintln(f"PINS CHECK FAILED: {passed}/{len(entries)} matched, {failed} drifted/missing.")
+        return 1
+    }
+    io.println(f"PINS CHECK PASSED: {passed}/{len(entries)} production functions match verified proof-model token hashes.")
+    return 0
+}
