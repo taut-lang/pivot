@@ -1116,7 +1116,115 @@ theorem stdlibMountMode_tag_injective (a b : MountModeTag)
   cases a <;> cases b <;> simp [mountModeTagId] at h <;> rfl
 
 -- =========================================================================
--- 19. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
+-- 19. DEF-127 QSBR Full 256-Slot Scan Completeness & Lock-Free Teardown Safety
+-- =========================================================================
+
+def qsbrSlots : Nat := 256
+
+def qsbrSlotIdx (base step : Nat) : Nat :=
+  let s := base + step
+  if s ≥ qsbrSlots then s - qsbrSlots else s
+
+theorem qsbrSlotIdx_in_bounds (base step : Nat) (hb : base < qsbrSlots) (hs : step < qsbrSlots) :
+    qsbrSlotIdx base step < qsbrSlots := by
+  unfold qsbrSlotIdx qsbrSlots at *
+  dsimp only
+  split <;> omega
+
+theorem qsbrSlotIdx_eq_mod (base step : Nat) (hb : base < qsbrSlots) (hs : step < qsbrSlots) :
+    qsbrSlotIdx base step = (base + step) % qsbrSlots := by
+  unfold qsbrSlotIdx qsbrSlots at *
+  dsimp only
+  split <;> omega
+
+theorem qsbrSlotIdx_bijective_probe (base k : Nat) (hb : base < qsbrSlots) (hk : k < qsbrSlots) :
+    ∃ step, step < qsbrSlots ∧ qsbrSlotIdx base step = k := by
+  by_cases hle : base ≤ k
+  · refine ⟨k - base, ?_, ?_⟩
+    · unfold qsbrSlots at *; omega
+    · unfold qsbrSlotIdx qsbrSlots at *; dsimp only; split <;> omega
+  · refine ⟨qsbrSlots + k - base, ?_, ?_⟩
+    · unfold qsbrSlots at *; omega
+    · unfold qsbrSlotIdx qsbrSlots at *; dsimp only; split <;> omega
+
+def qsbrScanComplete (scanned : Nat) : Bool :=
+  decide (scanned = qsbrSlots)
+
+theorem qsbrScanComplete_covers_all (scanned : Nat) (hdone : qsbrScanComplete scanned = true) :
+    ∀ k, k < qsbrSlots → k < scanned := by
+  unfold qsbrScanComplete qsbrSlots at *
+  simp only [decide_eq_true_eq] at hdone
+  intro k hk
+  omega
+
+theorem qsbrPartialScan64_misses_high_slot :
+    qsbrScanComplete 64 = false ∧ ∃ k, k < qsbrSlots ∧ ¬ (k < 64) := by
+  refine ⟨by decide, ⟨64, by decide, by omega⟩⟩
+
+def qsbrMinEpochStep (curMin slotEp : Nat) : Nat :=
+  if 0 < slotEp ∧ slotEp < curMin then slotEp else curMin
+
+theorem qsbrMinEpochStep_le (curMin slotEp : Nat) :
+    qsbrMinEpochStep curMin slotEp ≤ curMin ∧
+    (0 < slotEp → qsbrMinEpochStep curMin slotEp ≤ slotEp) := by
+  unfold qsbrMinEpochStep
+  split <;> constructor <;> omega
+
+def qsbrMinScan (epochs : Nat → Nat) : Nat → Nat → Nat
+  | 0, globalEp => globalEp
+  | n + 1, globalEp => qsbrMinEpochStep (qsbrMinScan epochs n globalEp) (epochs n)
+
+theorem qsbrMinScan_le_global (epochs : Nat → Nat) (n globalEp : Nat) :
+    qsbrMinScan epochs n globalEp ≤ globalEp := by
+  induction n with
+  | zero => simp [qsbrMinScan]
+  | succ m ih =>
+    simp only [qsbrMinScan]
+    have hstep := (qsbrMinEpochStep_le (qsbrMinScan epochs m globalEp) (epochs m)).1
+    omega
+
+theorem qsbrMinScan_le_prefix (epochs : Nat → Nat) (n globalEp : Nat) :
+    ∀ k, k < n → 0 < epochs k → qsbrMinScan epochs n globalEp ≤ epochs k := by
+  induction n with
+  | zero =>
+    intro k hk
+    omega
+  | succ m ih =>
+    intro k hk hpos
+    simp only [qsbrMinScan]
+    have hstep := qsbrMinEpochStep_le (qsbrMinScan epochs m globalEp) (epochs m)
+    by_cases hkm : k = m
+    · subst hkm
+      exact hstep.2 hpos
+    · have hlt : k < m := by omega
+      have hprev := ih k hlt hpos
+      omega
+
+theorem qsbrMinScan_covers_all_slots (epochs : Nat → Nat) (globalEp : Nat) :
+    ∀ k, k < qsbrSlots → 0 < epochs k → qsbrMinScan epochs qsbrSlots globalEp ≤ epochs k :=
+  qsbrMinScan_le_prefix epochs qsbrSlots globalEp
+
+theorem qsbrMinScan_reclaim_safe (epochs : Nat → Nat) (globalEp retireEp : Nat)
+    (hsafe : retireEp < qsbrMinScan epochs qsbrSlots globalEp) :
+    ∀ k, k < qsbrSlots → 0 < epochs k → retireEp < epochs k := by
+  intro k hk hpos
+  have hle := qsbrMinScan_covers_all_slots epochs globalEp k hk hpos
+  omega
+
+def qsbrTeardownAllowed (lockHeld : Nat) : Bool :=
+  decide (lockHeld = 0)
+
+theorem qsbrTeardownOutsideLock_safe (lockHeld : Nat) :
+    qsbrTeardownAllowed lockHeld = true ↔ lockHeld = 0 := by
+  unfold qsbrTeardownAllowed
+  simp only [decide_eq_true_eq]
+
+theorem qsbrTeardownOutsideLock_rejects_held :
+    qsbrTeardownAllowed 1 = false := by
+  decide
+
+-- =========================================================================
+-- 20. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
 
 #print axioms tag_class_bounded
@@ -1221,5 +1329,17 @@ theorem stdlibMountMode_tag_injective (a b : MountModeTag)
 #print axioms confVerdict_pass_requires_executed_nonzero
 #print axioms confVerdict_tag_injective
 #print axioms stdlibMountMode_tag_injective
+#print axioms qsbrSlotIdx_in_bounds
+#print axioms qsbrSlotIdx_eq_mod
+#print axioms qsbrSlotIdx_bijective_probe
+#print axioms qsbrScanComplete_covers_all
+#print axioms qsbrPartialScan64_misses_high_slot
+#print axioms qsbrMinEpochStep_le
+#print axioms qsbrMinScan_le_global
+#print axioms qsbrMinScan_le_prefix
+#print axioms qsbrMinScan_covers_all_slots
+#print axioms qsbrMinScan_reclaim_safe
+#print axioms qsbrTeardownOutsideLock_safe
+#print axioms qsbrTeardownOutsideLock_rejects_held
 
 end PivotMetatheory

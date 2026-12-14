@@ -505,3 +505,430 @@ impl StateMachine for JitDeoptState {
         }
     }
 }
+
+// =========================================================================
+// 5. DEF-127 Multi-Threaded QSBR Full-Slot Drain, Detach-Before-Unlock
+//    Teardown & Thread-Spawn Gate Protocol (`QsbrDrainTeardownState`)
+//    Models the exact 3 multi-threaded hazards fixed by DEF-127:
+//      (a) High-slot (>= 64) active reader visibility during full 256-slot scan
+//          vs `FaultPartialScan64` (scanning only slots 0..63 -> UAF!)
+//      (b) Detach-before-unlock (`QsbrLockGuard.enqueue_and_release` ->
+//          `QsbrDetachedList.destroy_all`) vs `FaultDestroyWhileLocked`
+//          (re-entrant nested `py_decref` under `CTRL_QSBR_LOCK` -> deadlock!)
+//      (c) `os_thread_spawn` parent quiescent-state gate (`qsbr_enter_spawn_gate`)
+//          vs `FaultSpawnBypassGate` (unregistered parent epoch -> UAF!)
+// =========================================================================
+pub enum QsbrDrainEvent {
+    ParentSpawnWithGate
+    WorkerEnterHighSlot
+    WorkerQuiesceHighSlot
+    RetireObj
+    AdvanceEpoch
+    AcquireQsbrLock
+    DrainFullScan256
+    UnlockWithDetached
+    DestroyDetachedNestedRetire
+    FaultPartialScan64
+    FaultDestroyWhileLocked
+    FaultSpawnBypassGate
+}
+
+pub record QsbrDrainTeardownState {
+    global_ep         Int  // 1..3
+    parent_registered Bool // true once parent passed `qsbr_enter_spawn_gate`
+    parent_ep         Int  // 0 if unregistered, else parent slot epoch (1..3)
+    parent_holds_ref  Bool // ghost: parent holds pointer to retired object
+    high_slot_active  Bool // thread hashed into slot >= 64 (missed by 64-slot scan!)
+    high_slot_ep      Int  // 0 if inactive, else high-slot epoch (1..3)
+    high_holds_ref    Bool // ghost: high-slot worker holds pointer to retired object
+    obj_state         Int  // 0=live, 1=retired, 2=detached_pending_destroy, 3=destroyed
+    retire_ep         Int  // 0..3
+    qsbr_lock_held    Bool // true while `CTRL_QSBR_LOCK` is held
+    uaf               Bool
+    reentrant_deadlk  Bool
+    where 1 <= self.global_ep && self.global_ep <= 3
+    where 0 <= self.parent_ep && self.parent_ep <= 3
+    where 0 <= self.high_slot_ep && self.high_slot_ep <= 3
+    where 0 <= self.obj_state && self.obj_state <= 3
+    where 0 <= self.retire_ep && self.retire_ep <= 3
+}
+
+pub pure fn init_qsbr_drain() QsbrDrainTeardownState {
+    QsbrDrainTeardownState {
+        global_ep = 1,
+        parent_registered = false,
+        parent_ep = 0,
+        parent_holds_ref = true,
+        high_slot_active = false,
+        high_slot_ep = 0,
+        high_holds_ref = false,
+        obj_state = 0,
+        retire_ep = 0,
+        qsbr_lock_held = false,
+        uaf = false,
+        reentrant_deadlk = false,
+    }
+}
+
+pub pure fn qsbr_drain_safe_events(s QsbrDrainTeardownState) List[QsbrDrainEvent] {
+    [
+        ParentSpawnWithGate,
+        WorkerEnterHighSlot,
+        WorkerQuiesceHighSlot,
+        RetireObj,
+        AdvanceEpoch,
+        AcquireQsbrLock,
+        DrainFullScan256,
+        UnlockWithDetached,
+        DestroyDetachedNestedRetire,
+    ]
+}
+
+pub pure fn qsbr_drain_fault_scan64_events(s QsbrDrainTeardownState) List[QsbrDrainEvent] {
+    [
+        ParentSpawnWithGate,
+        WorkerEnterHighSlot,
+        WorkerQuiesceHighSlot,
+        RetireObj,
+        AdvanceEpoch,
+        AcquireQsbrLock,
+        DrainFullScan256,
+        UnlockWithDetached,
+        DestroyDetachedNestedRetire,
+        FaultPartialScan64,
+    ]
+}
+
+pub pure fn qsbr_drain_fault_lock_events(s QsbrDrainTeardownState) List[QsbrDrainEvent] {
+    [
+        ParentSpawnWithGate,
+        WorkerEnterHighSlot,
+        WorkerQuiesceHighSlot,
+        RetireObj,
+        AdvanceEpoch,
+        AcquireQsbrLock,
+        DrainFullScan256,
+        UnlockWithDetached,
+        DestroyDetachedNestedRetire,
+        FaultDestroyWhileLocked,
+    ]
+}
+
+pub pure fn qsbr_drain_fault_spawn_events(s QsbrDrainTeardownState) List[QsbrDrainEvent] {
+    [
+        ParentSpawnWithGate,
+        WorkerEnterHighSlot,
+        WorkerQuiesceHighSlot,
+        RetireObj,
+        AdvanceEpoch,
+        AcquireQsbrLock,
+        DrainFullScan256,
+        UnlockWithDetached,
+        DestroyDetachedNestedRetire,
+        FaultSpawnBypassGate,
+    ]
+}
+
+pub pure fn inv_qsbr_drain_teardown_safe(s QsbrDrainTeardownState) Bool {
+    let destroyed_with_reader = s.obj_state >= 2 && (s.parent_holds_ref || s.high_holds_ref)
+    !s.uaf && !s.reentrant_deadlk && !destroyed_with_reader
+}
+
+@verify.model_check(
+    name = "def127_qsbr_drain_teardown_safe",
+    init = init_qsbr_drain,
+    events = qsbr_drain_safe_events,
+    invariants = [inv_qsbr_drain_teardown_safe],
+    max_states = 2048
+)
+@verify.model_check(
+    name = "def127_qsbr_fault_partial_scan64",
+    baseline = def127_qsbr_drain_teardown_safe,
+    fault_action = FaultPartialScan64,
+    init = init_qsbr_drain,
+    events = qsbr_drain_fault_scan64_events,
+    invariants = [inv_qsbr_drain_teardown_safe],
+    expect_violation = "inv_qsbr_drain_teardown_safe",
+    max_states = 2048
+)
+@verify.model_check(
+    name = "def127_qsbr_fault_destroy_while_locked",
+    baseline = def127_qsbr_drain_teardown_safe,
+    fault_action = FaultDestroyWhileLocked,
+    init = init_qsbr_drain,
+    events = qsbr_drain_fault_lock_events,
+    invariants = [inv_qsbr_drain_teardown_safe],
+    expect_violation = "inv_qsbr_drain_teardown_safe",
+    max_states = 2048
+)
+@verify.model_check(
+    name = "def127_qsbr_fault_spawn_bypass_gate",
+    baseline = def127_qsbr_drain_teardown_safe,
+    fault_action = FaultSpawnBypassGate,
+    init = init_qsbr_drain,
+    events = qsbr_drain_fault_spawn_events,
+    invariants = [inv_qsbr_drain_teardown_safe],
+    expect_violation = "inv_qsbr_drain_teardown_safe",
+    max_states = 2048
+)
+impl StateMachine for QsbrDrainTeardownState {
+    type Event = QsbrDrainEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev QsbrDrainEvent) Result[QsbrDrainTeardownState, ProtoReject] {
+        match ev {
+            ParentSpawnWithGate => {
+                // `os_thread_spawn` passes `@verify.gate qsbr_enter_spawn_gate()` -> parent slot records epoch!
+                if !self.parent_registered {
+                    Ok(QsbrDrainTeardownState {
+                            global_ep = self.global_ep,
+                            parent_registered = true,
+                            parent_ep = self.global_ep,
+                            parent_holds_ref = self.obj_state == 0,
+                            high_slot_active = self.high_slot_active,
+                            high_slot_ep = self.high_slot_ep,
+                            high_holds_ref = self.high_holds_ref,
+                            obj_state = self.obj_state,
+                            retire_ep = self.retire_ep,
+                            qsbr_lock_held = self.qsbr_lock_held,
+                            uaf = self.uaf,
+                            reentrant_deadlk = self.reentrant_deadlk,
+                    })
+                } else if self.parent_ep < self.global_ep {
+                    // Parent passes another quiescent state: drops old refs and advances epoch
+                    Ok(QsbrDrainTeardownState {
+                            global_ep = self.global_ep,
+                            parent_registered = true,
+                            parent_ep = self.global_ep,
+                            parent_holds_ref = self.obj_state == 0,
+                            high_slot_active = self.high_slot_active,
+                            high_slot_ep = self.high_slot_ep,
+                            high_holds_ref = self.high_holds_ref,
+                            obj_state = self.obj_state,
+                            retire_ep = self.retire_ep,
+                            qsbr_lock_held = self.qsbr_lock_held,
+                            uaf = self.uaf,
+                            reentrant_deadlk = self.reentrant_deadlk,
+                    })
+                } else { Err(Disabled) }
+            }
+            WorkerEnterHighSlot => {
+                if self.parent_registered && !self.high_slot_active {
+                    Ok(QsbrDrainTeardownState {
+                            global_ep = self.global_ep,
+                            parent_registered = self.parent_registered,
+                            parent_ep = self.parent_ep,
+                            parent_holds_ref = self.parent_holds_ref,
+                            high_slot_active = true,
+                            high_slot_ep = self.global_ep,
+                            high_holds_ref = self.obj_state == 0,
+                            obj_state = self.obj_state,
+                            retire_ep = self.retire_ep,
+                            qsbr_lock_held = self.qsbr_lock_held,
+                            uaf = self.uaf,
+                            reentrant_deadlk = self.reentrant_deadlk,
+                    })
+                } else { Err(Disabled) }
+            }
+            WorkerQuiesceHighSlot => {
+                if self.high_slot_active && self.high_slot_ep < self.global_ep {
+                    Ok(QsbrDrainTeardownState {
+                            global_ep = self.global_ep,
+                            parent_registered = self.parent_registered,
+                            parent_ep = self.parent_ep,
+                            parent_holds_ref = self.parent_holds_ref,
+                            high_slot_active = true,
+                            high_slot_ep = self.global_ep,
+                            high_holds_ref = self.obj_state == 0,
+                            obj_state = self.obj_state,
+                            retire_ep = self.retire_ep,
+                            qsbr_lock_held = self.qsbr_lock_held,
+                            uaf = self.uaf,
+                            reentrant_deadlk = self.reentrant_deadlk,
+                    })
+                } else { Err(Disabled) }
+            }
+            RetireObj => {
+                if self.obj_state == 0 && (self.parent_registered || self.high_slot_active) {
+                    Ok(QsbrDrainTeardownState {
+                            global_ep = self.global_ep,
+                            parent_registered = self.parent_registered,
+                            parent_ep = self.parent_ep,
+                            parent_holds_ref = self.parent_holds_ref,
+                            high_slot_active = self.high_slot_active,
+                            high_slot_ep = self.high_slot_ep,
+                            high_holds_ref = self.high_holds_ref,
+                            obj_state = 1,
+                            retire_ep = self.global_ep,
+                            qsbr_lock_held = self.qsbr_lock_held,
+                            uaf = self.uaf,
+                            reentrant_deadlk = self.reentrant_deadlk,
+                    })
+                } else { Err(Disabled) }
+            }
+            AdvanceEpoch => {
+                if self.global_ep < 3 && !self.qsbr_lock_held {
+                    Ok(QsbrDrainTeardownState {
+                            global_ep = self.global_ep + 1,
+                            parent_registered = self.parent_registered,
+                            parent_ep = self.parent_ep,
+                            parent_holds_ref = self.parent_holds_ref,
+                            high_slot_active = self.high_slot_active,
+                            high_slot_ep = self.high_slot_ep,
+                            high_holds_ref = self.high_holds_ref,
+                            obj_state = self.obj_state,
+                            retire_ep = self.retire_ep,
+                            qsbr_lock_held = false,
+                            uaf = self.uaf,
+                            reentrant_deadlk = self.reentrant_deadlk,
+                    })
+                } else { Err(Disabled) }
+            }
+            AcquireQsbrLock => {
+                if !self.qsbr_lock_held && self.obj_state == 1 {
+                    Ok(QsbrDrainTeardownState {
+                            global_ep = self.global_ep,
+                            parent_registered = self.parent_registered,
+                            parent_ep = self.parent_ep,
+                            parent_holds_ref = self.parent_holds_ref,
+                            high_slot_active = self.high_slot_active,
+                            high_slot_ep = self.high_slot_ep,
+                            high_holds_ref = self.high_holds_ref,
+                            obj_state = self.obj_state,
+                            retire_ep = self.retire_ep,
+                            qsbr_lock_held = true,
+                            uaf = self.uaf,
+                            reentrant_deadlk = self.reentrant_deadlk,
+                    })
+                } else { Err(Disabled) }
+            }
+            DrainFullScan256 => {
+                // Full 256-slot scan observes BOTH parent slot AND high-slot (>= 64) epochs!
+                if self.qsbr_lock_held && self.obj_state == 1 {
+                    var min_ep = self.global_ep
+                    if self.parent_ep > 0 && self.parent_ep < min_ep { min_ep = self.parent_ep }
+                    if self.high_slot_ep > 0 && self.high_slot_ep < min_ep { min_ep = self.high_slot_ep }
+                    if self.retire_ep < min_ep {
+                        let bad_uaf = self.parent_holds_ref || self.high_holds_ref
+                        Ok(QsbrDrainTeardownState {
+                                global_ep = self.global_ep,
+                                parent_registered = self.parent_registered,
+                                parent_ep = self.parent_ep,
+                                parent_holds_ref = self.parent_holds_ref,
+                                high_slot_active = self.high_slot_active,
+                                high_slot_ep = self.high_slot_ep,
+                                high_holds_ref = self.high_holds_ref,
+                                obj_state = 2,
+                                retire_ep = self.retire_ep,
+                                qsbr_lock_held = true,
+                                uaf = bad_uaf,
+                                reentrant_deadlk = false,
+                        })
+                    } else { Err(Disabled) }
+                } else { Err(Disabled) }
+            }
+            UnlockWithDetached => {
+                // `QsbrLockGuard.enqueue_and_release` unlocks BEFORE handing off `QsbrDetachedList`!
+                if self.qsbr_lock_held {
+                    Ok(QsbrDrainTeardownState {
+                            global_ep = self.global_ep,
+                            parent_registered = self.parent_registered,
+                            parent_ep = self.parent_ep,
+                            parent_holds_ref = self.parent_holds_ref,
+                            high_slot_active = self.high_slot_active,
+                            high_slot_ep = self.high_slot_ep,
+                            high_holds_ref = self.high_holds_ref,
+                            obj_state = self.obj_state,
+                            retire_ep = self.retire_ep,
+                            qsbr_lock_held = false,
+                            uaf = self.uaf,
+                            reentrant_deadlk = self.reentrant_deadlk,
+                    })
+                } else { Err(Disabled) }
+            }
+            DestroyDetachedNestedRetire => {
+                // `QsbrDetachedList.destroy_all()` executes strictly when `!qsbr_lock_held`!
+                // Even if nested `py_decref` re-enters `qsbr_lock_acquire`, lock is free -> 0 deadlock!
+                if !self.qsbr_lock_held && self.obj_state == 2 {
+                    Ok(QsbrDrainTeardownState {
+                            global_ep = self.global_ep,
+                            parent_registered = self.parent_registered,
+                            parent_ep = self.parent_ep,
+                            parent_holds_ref = self.parent_holds_ref,
+                            high_slot_active = self.high_slot_active,
+                            high_slot_ep = self.high_slot_ep,
+                            high_holds_ref = self.high_holds_ref,
+                            obj_state = 3,
+                            retire_ep = self.retire_ep,
+                            qsbr_lock_held = false,
+                            uaf = self.uaf,
+                            reentrant_deadlk = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            FaultPartialScan64 => {
+                // Fault (pre-DEF-127): drain scans only slots 0..63, ignoring `high_slot_ep`!
+                if self.qsbr_lock_held && self.obj_state == 1 && self.high_slot_active {
+                    var min_ep = self.global_ep
+                    if self.parent_ep > 0 && self.parent_ep < min_ep { min_ep = self.parent_ep }
+                    if self.retire_ep < min_ep {
+                        Ok(QsbrDrainTeardownState {
+                                global_ep = self.global_ep,
+                                parent_registered = self.parent_registered,
+                                parent_ep = self.parent_ep,
+                                parent_holds_ref = self.parent_holds_ref,
+                                high_slot_active = self.high_slot_active,
+                                high_slot_ep = self.high_slot_ep,
+                                high_holds_ref = self.high_holds_ref,
+                                obj_state = 2,
+                                retire_ep = self.retire_ep,
+                                qsbr_lock_held = true,
+                                uaf = self.high_holds_ref,
+                                reentrant_deadlk = false,
+                        })
+                    } else { Err(Disabled) }
+                } else { Err(Disabled) }
+            }
+            FaultDestroyWhileLocked => {
+                // Fault (pre-DEF-127): destroy object payload while STILL holding `CTRL_QSBR_LOCK` ->
+                // nested `py_decref -> qsbr_retire_or_free` self-deadlocks on `CTRL_QSBR_LOCK`!
+                if self.qsbr_lock_held && self.obj_state == 2 {
+                    Ok(QsbrDrainTeardownState {
+                            global_ep = self.global_ep,
+                            parent_registered = self.parent_registered,
+                            parent_ep = self.parent_ep,
+                            parent_holds_ref = self.parent_holds_ref,
+                            high_slot_active = self.high_slot_active,
+                            high_slot_ep = self.high_slot_ep,
+                            high_holds_ref = self.high_holds_ref,
+                            obj_state = 3,
+                            retire_ep = self.retire_ep,
+                            qsbr_lock_held = true,
+                            uaf = self.uaf,
+                            reentrant_deadlk = true,
+                    })
+                } else { Err(Disabled) }
+            }
+            FaultSpawnBypassGate => {
+                // Fault (pre-DEF-127): worker spawned WITHOUT parent calling `qsbr_enter_spawn_gate()` ->
+                // `parent_ep == 0` is invisible to drain while `parent_holds_ref == true`!
+                if !self.parent_registered && !self.high_slot_active {
+                    Ok(QsbrDrainTeardownState {
+                            global_ep = self.global_ep,
+                            parent_registered = false,
+                            parent_ep = 0,
+                            parent_holds_ref = self.parent_holds_ref,
+                            high_slot_active = true,
+                            high_slot_ep = self.global_ep,
+                            high_holds_ref = self.obj_state == 0,
+                            obj_state = self.obj_state,
+                            retire_ep = self.retire_ep,
+                            qsbr_lock_held = self.qsbr_lock_held,
+                            uaf = self.uaf,
+                            reentrant_deadlk = self.reentrant_deadlk,
+                    })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}

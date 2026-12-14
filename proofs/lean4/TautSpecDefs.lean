@@ -413,6 +413,11 @@ theorem tautPack_shr_hi_lo (tag payload : Int) (s w : Nat)
     rw [hp_msb, ht_msb, Bool.or_false]
     exact (taut_bv_getLsbD_ofInt_zero tag w i (by omega) (by omega) (by omega)).symm
 
+def QSBR_SLOTS : Int := 256
+def QSBR_SLOT_MASK : Int := 255
+def QSBR_SLOT_STRIDE : Int := 32
+def QSBR_EPOCH_STRIDE : Int := 8
+def QSBR_RETIRE_BATCH : Int := 256
 def ABI_PY_OBJ_HDR_SIZE : Int := 40
 def ABI_PY_VAR_HDR_SIZE : Int := 48
 def ABI_OFF_OB_TID : Int := 0
@@ -444,6 +449,7 @@ def ABI_TAG_LINUX_X86_64 : Int := 3
 def ABI_TAG_LINUX_AARCH64 : Int := 4
 def ABI_TAG_WIN_AMD64 : Int := 5
 def ABI_TAG_WIN_ARM64 : Int := 6
+def QsbrSlotIdx := { value : Int // ((0 ≤ value) ∧ (value < QSBR_SLOTS)) }
 def PyObjPtr := { value : Int // (value ≥ 0) }
 def TypeId := { value : Int // (value ≥ 0) }
 def BytecodePc := { value : Int // (value ≥ 0) }
@@ -465,6 +471,13 @@ def ExcTypeId := { value : Int // (value ≥ 0) }
 def ImportLevel := { value : Int // (value ≥ 0) }
 def BigIntLimb := { value : Int // ((value ≥ 0) ∧ (value < 1073741824)) }
 def AccelModId := { value : Int // (value ≥ 0) }
+
+inductive ThreadSlotState where
+  | Empty
+  | Claiming
+  | Active
+  deriving Inhabited, DecidableEq
+open ThreadSlotState
 
 inductive TagClass where
   | Float
@@ -506,6 +519,13 @@ structure PyVarObjectHdr where
   ob_size : Int
   deriving Inhabited
 
+def ThreadSlotState_tag (self : ThreadSlotState) : Int :=
+  (match self with | ThreadSlotState.Empty => 0 | ThreadSlotState.Claiming => 1 | ThreadSlotState.Active => 2)
+
+-- Taut Obligation: ThreadSlotState_tag::ensures_0 [ensures] sha256=8bd95dcbd3120476
+theorem taut_obl_ThreadSlotState_tag_ensures_0 (self : ThreadSlotState) : (let result := (ThreadSlotState_tag self); ((result ≥ 0) ∧ (result ≤ 2))) := by
+  cases self <;> decide
+
 def TagClass_tag (self : TagClass) : Int :=
   (match self with | TagClass.Float => 0 | TagClass.Special => 1 | TagClass.SmallInt => 2 | TagClass.HeapPtr => 3 | TagClass.Reserved => 4)
 
@@ -526,6 +546,9 @@ def ConfVerdict_tag (self : ConfVerdict) : Int :=
 -- Taut Obligation: ConfVerdict_tag::ensures_0 [ensures] sha256=13a0c306a791b7b5
 theorem taut_obl_ConfVerdict_tag_ensures_0 (self : ConfVerdict) : (let result := (ConfVerdict_tag self); ((result ≥ 0) ∧ (result ≤ 4))) := by
   cases self <;> decide
+
+def QsbrSlotIdx_index (self : Int) : Int :=
+  self
 
 def PyObjPtr_is_null (self : Int) : Bool :=
   (self == 0)
@@ -755,6 +778,94 @@ theorem taut_obl_abi_qsbr_can_reclaim_ensures_3 (has_active_reader : Int) (min_r
   dsimp only [abi_qsbr_can_reclaim]
   try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
   repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+
+def abi_qsbr_slot_idx (base_slot : Int) (probe_step : Int) : Int :=
+  (let s := (base_slot + probe_step); (if (s ≥ QSBR_SLOTS) then (s - QSBR_SLOTS) else s))
+
+-- Taut Obligation: abi_qsbr_slot_idx::ensures_0 [ensures] sha256=87f5406454529c26
+theorem taut_obl_abi_qsbr_slot_idx_ensures_0 (base_slot : Int) (probe_step : Int) (h_ref_base_slot : ((0 ≤ base_slot) ∧ (base_slot < 256))) (h_ref_probe_step : ((0 ≤ probe_step) ∧ (probe_step < 256))) : (let result := (abi_qsbr_slot_idx base_slot probe_step); ((result ≥ 0) ∧ (result < QSBR_SLOTS))) := by
+  dsimp only [abi_qsbr_slot_idx, QSBR_SLOTS]
+  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
+  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+
+-- Taut Obligation: abi_qsbr_slot_idx::ensures_1 [ensures] sha256=7090424c4e8fea6b
+theorem taut_obl_abi_qsbr_slot_idx_ensures_1 (base_slot : Int) (probe_step : Int) (h_ref_base_slot : ((0 ≤ base_slot) ∧ (base_slot < 256))) (h_ref_probe_step : ((0 ≤ probe_step) ∧ (probe_step < 256))) : (let result := (abi_qsbr_slot_idx base_slot probe_step); ((¬ ((base_slot + probe_step) < QSBR_SLOTS)) ∨ (result = (base_slot + probe_step)))) := by
+  dsimp only [abi_qsbr_slot_idx, QSBR_SLOTS]
+  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
+  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+
+-- Taut Obligation: abi_qsbr_slot_idx::ensures_2 [ensures] sha256=e5eb63adab983ca4
+theorem taut_obl_abi_qsbr_slot_idx_ensures_2 (base_slot : Int) (probe_step : Int) (h_ref_base_slot : ((0 ≤ base_slot) ∧ (base_slot < 256))) (h_ref_probe_step : ((0 ≤ probe_step) ∧ (probe_step < 256))) : (let result := (abi_qsbr_slot_idx base_slot probe_step); ((¬ ((base_slot + probe_step) ≥ QSBR_SLOTS)) ∨ (result = ((base_slot + probe_step) - QSBR_SLOTS)))) := by
+  dsimp only [abi_qsbr_slot_idx, QSBR_SLOTS]
+  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
+  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+
+def abi_qsbr_scan_complete (scanned : Int) : Int :=
+  (if (scanned = QSBR_SLOTS) then 1 else 0)
+
+-- Taut Obligation: abi_qsbr_scan_complete::ensures_0 [ensures] sha256=a67cb866ceeea5de
+theorem taut_obl_abi_qsbr_scan_complete_ensures_0 (scanned : Int) (h_ref_scanned : ((0 ≤ scanned) ∧ (scanned ≤ 256))) : (let result := (abi_qsbr_scan_complete scanned); ((result = 0) ∨ (result = 1))) := by
+  dsimp only [abi_qsbr_scan_complete, QSBR_SLOTS]
+  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
+  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+
+-- Taut Obligation: abi_qsbr_scan_complete::ensures_1 [ensures] sha256=f7c25cf1e25211d6
+theorem taut_obl_abi_qsbr_scan_complete_ensures_1 (scanned : Int) (h_ref_scanned : ((0 ≤ scanned) ∧ (scanned ≤ 256))) : (let result := (abi_qsbr_scan_complete scanned); ((¬ (result = 1)) ∨ (scanned = QSBR_SLOTS))) := by
+  dsimp only [abi_qsbr_scan_complete, QSBR_SLOTS]
+  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
+  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+
+-- Taut Obligation: abi_qsbr_scan_complete::ensures_2 [ensures] sha256=32add2e0371af12f
+theorem taut_obl_abi_qsbr_scan_complete_ensures_2 (scanned : Int) (h_ref_scanned : ((0 ≤ scanned) ∧ (scanned ≤ 256))) : (let result := (abi_qsbr_scan_complete scanned); ((¬ (scanned < QSBR_SLOTS)) ∨ (result = 0))) := by
+  dsimp only [abi_qsbr_scan_complete, QSBR_SLOTS]
+  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
+  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+
+def abi_qsbr_min_epoch_step (cur_min : Int) (slot_ep : Int) : Int :=
+  (if ((slot_ep > 0) ∧ (slot_ep < cur_min)) then slot_ep else cur_min)
+
+-- Taut Obligation: abi_qsbr_min_epoch_step::ensures_0 [ensures] sha256=38fead243dcc096f
+theorem taut_obl_abi_qsbr_min_epoch_step_ensures_0 (cur_min : Int) (slot_ep : Int) (h_ref_cur_min : ((0 ≤ cur_min) ∧ (cur_min ≤ 1073741823))) (h_ref_slot_ep : ((0 ≤ slot_ep) ∧ (slot_ep ≤ 1073741823))) : (let result := (abi_qsbr_min_epoch_step cur_min slot_ep); ((result ≥ 0) ∧ (result ≤ cur_min))) := by
+  dsimp only [abi_qsbr_min_epoch_step]
+  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
+  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+
+-- Taut Obligation: abi_qsbr_min_epoch_step::ensures_1 [ensures] sha256=1d14bf776a67a7d0
+theorem taut_obl_abi_qsbr_min_epoch_step_ensures_1 (cur_min : Int) (slot_ep : Int) (h_ref_cur_min : ((0 ≤ cur_min) ∧ (cur_min ≤ 1073741823))) (h_ref_slot_ep : ((0 ≤ slot_ep) ∧ (slot_ep ≤ 1073741823))) : (let result := (abi_qsbr_min_epoch_step cur_min slot_ep); ((¬ ((slot_ep > 0) ∧ (slot_ep < cur_min))) ∨ (result = slot_ep))) := by
+  dsimp only [abi_qsbr_min_epoch_step]
+  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
+  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+
+-- Taut Obligation: abi_qsbr_min_epoch_step::ensures_2 [ensures] sha256=ba65e7803cae5321
+theorem taut_obl_abi_qsbr_min_epoch_step_ensures_2 (cur_min : Int) (slot_ep : Int) (h_ref_cur_min : ((0 ≤ cur_min) ∧ (cur_min ≤ 1073741823))) (h_ref_slot_ep : ((0 ≤ slot_ep) ∧ (slot_ep ≤ 1073741823))) : (let result := (abi_qsbr_min_epoch_step cur_min slot_ep); ((¬ ((slot_ep = 0) ∨ (slot_ep ≥ cur_min))) ∨ (result = cur_min))) := by
+  dsimp only [abi_qsbr_min_epoch_step]
+  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
+  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+
+def abi_qsbr_teardown_allowed (lock_held : Int) : Int :=
+  (if (lock_held = 0) then 1 else 0)
+
+-- Taut Obligation: abi_qsbr_teardown_allowed::ensures_0 [ensures] sha256=3e820ea5474d0690
+theorem taut_obl_abi_qsbr_teardown_allowed_ensures_0 (lock_held : Int) (h_ref_lock_held : ((0 ≤ lock_held) ∧ (lock_held ≤ 1))) : (let result := (abi_qsbr_teardown_allowed lock_held); ((result = 0) ∨ (result = 1))) := by
+  dsimp only [abi_qsbr_teardown_allowed]
+  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
+  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+
+-- Taut Obligation: abi_qsbr_teardown_allowed::ensures_1 [ensures] sha256=6228ccf206feb3af
+theorem taut_obl_abi_qsbr_teardown_allowed_ensures_1 (lock_held : Int) (h_ref_lock_held : ((0 ≤ lock_held) ∧ (lock_held ≤ 1))) : (let result := (abi_qsbr_teardown_allowed lock_held); ((¬ (lock_held = 0)) ∨ (result = 1))) := by
+  dsimp only [abi_qsbr_teardown_allowed]
+  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
+  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+
+-- Taut Obligation: abi_qsbr_teardown_allowed::ensures_2 [ensures] sha256=589cf69b47e60de0
+theorem taut_obl_abi_qsbr_teardown_allowed_ensures_2 (lock_held : Int) (h_ref_lock_held : ((0 ≤ lock_held) ∧ (lock_held ≤ 1))) : (let result := (abi_qsbr_teardown_allowed lock_held); ((¬ (lock_held = 1)) ∨ (result = 0))) := by
+  dsimp only [abi_qsbr_teardown_allowed]
+  try simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, and_true, true_and] at *
+  repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
+
+-- Imperative/loop obligation `abi_qsbr_min_active_epoch::ensures_0` verified by Taut L0/L1 Hoare verifier (not exported as unconstrained result theorem)
+
+-- Imperative/loop obligation `abi_qsbr_min_active_epoch::ensures_1` verified by Taut L0/L1 Hoare verifier (not exported as unconstrained result theorem)
 
 def abi_check_buffer_slice (buf_len : Int) (offset : Int) (slice_len : Int) : Int :=
   (if ((offset < 0) ∨ (slice_len < 0)) then 0 else (if (offset > buf_len) then 0 else (if (slice_len ≤ (buf_len - offset)) then 1 else 0)))
@@ -1433,6 +1544,9 @@ def abi_cell_in_bounds (idx : Int) (ncells : Int) : Bool :=
 def abi_qsbr_epoch_reclaimable (min_reader : Int) (retire_ep : Int) : Bool :=
   (decide (min_reader > retire_ep))
 
+def QsbrSlotIdx_try_from (v : Int) : (Option Int) :=
+  (if ((0 ≤ v) ∧ (v < QSBR_SLOTS)) then (Option.some v) else Option.none)
+
 def PyObjPtr_try_from (v : Int) : (Option Int) :=
   (if (v ≥ 0) then (Option.some v) else Option.none)
 
@@ -1472,6 +1586,9 @@ def BigIntLimb_try_from (v : Int) : (Option Int) :=
 def AccelModId_try_from (v : Int) : (Option Int) :=
   (if (v ≥ 0) then (Option.some v) else Option.none)
 
+def ThreadSlotState_name (self : ThreadSlotState) : String :=
+  (match self with | ThreadSlotState.Empty => "Empty" | ThreadSlotState.Claiming => "Claiming" | ThreadSlotState.Active => "Active")
+
 def TagClass_name (self : TagClass) : String :=
   (match self with | TagClass.Float => "Float" | TagClass.Special => "Special" | TagClass.SmallInt => "SmallInt" | TagClass.HeapPtr => "HeapPtr" | TagClass.Reserved => "Reserved")
 
@@ -1480,6 +1597,9 @@ def StdlibMountMode_name (self : StdlibMountMode) : String :=
 
 def ConfVerdict_name (self : ConfVerdict) : String :=
   (match self with | ConfVerdict.Pass => "Pass" | ConfVerdict.Fail => "Fail" | ConfVerdict.XFail => "XFail" | ConfVerdict.NotApplicable => "NotApplicable" | ConfVerdict.XPass => "XPass")
+
+def ThreadSlotState_from_tag (v : Int) : (Option ThreadSlotState) :=
+  (match v with | 0 => (Option.some ThreadSlotState.Empty) | 1 => (Option.some ThreadSlotState.Claiming) | 2 => (Option.some ThreadSlotState.Active) | _ => Option.none)
 
 def TagClass_from_tag (v : Int) : (Option TagClass) :=
   (match v with | 0 => (Option.some TagClass.Float) | 1 => (Option.some TagClass.Special) | 2 => (Option.some TagClass.SmallInt) | 3 => (Option.some TagClass.HeapPtr) | 4 => (Option.some TagClass.Reserved) | _ => Option.none)
