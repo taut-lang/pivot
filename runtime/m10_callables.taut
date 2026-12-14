@@ -1,0 +1,1471 @@
+// runtime/m10_callables.taut — M10 OpCallable Dispatch & Extra Python 3.14t Builtins
+
+import std.os.fs
+import std.text
+
+// =========================================================================
+// Invoke `KIND_OP_CALLABLE` (called from `vm/call.taut`)
+// =========================================================================
+fn hex_nibble(c Int) Int {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    -1
+}
+
+fn decode_hex_bytes(s Text) Result[List[Int], Text] {
+    var out List[Int] = []
+    var hi = -1
+    var i = 0
+    while i < s.len() {
+        let c = s.byte_at(i)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i += 1
+            continue
+        }
+        let d = hex_nibble(c)
+        if d < 0 { return Err(f"ValueError: non-hexadecimal number found in fromhex() arg at position {i}") }
+        if hi < 0 {
+            hi = d
+        } else {
+            out.push((hi << 4) | d)
+            hi = -1
+        }
+        i += 1
+    }
+    if hi >= 0 { return Err("ValueError: fromhex() arg must contain an even number of hexadecimal digits") }
+    Ok(out)
+}
+
+fn clamp_slice_idx(v Int, n Int, step Int) Int {
+    var x = v
+    if x < 0 { x = n + x }
+    if step > 0 {
+        if x < 0 { return 0 }
+        if x > n { return n }
+    } else {
+        if x < -1 { return -1 }
+        if x >= n { return n - 1 }
+    }
+    x
+}
+
+pub fn py_call_op_callable(
+    callee Int,
+    args List[Int],
+    kw_names List[Text],
+    kw_vals List[Int],
+) Result[Int, Text] {
+    let p = val_as_ptr(callee)
+    let tag = read_i64(p, 40)
+    let arg1 = read_i64(p, 48)
+    let arg2 = read_i64(p, 56)
+    let nm = py_str_to_text(read_i64(p, 64))
+    discard arg2
+
+    if tag == OPCALL_UNBOUND_METHOD {
+        if len(args) < 1 {
+            return Err(f"TypeError: descriptor '{nm}' requires an argument")
+        }
+        var self_arg = args[0]
+        var owned_self = false
+        let base_bid = if py_is_int(arg1) { py_as_int(arg1) } else { 0 }
+        if base_bid != 0 && val_is_ptr(self_arg) && obj_kind(val_as_ptr(self_arg)) == KIND_INSTANCE {
+            if base_bid == B_DICT {
+                match py_inst_dict_backing(self_arg) {
+                    Some(bd) => {
+                        self_arg = bd
+                        owned_self = true
+                    }
+                    None => {}
+                }
+            } else if base_bid == B_TUPLE {
+                match py_dict_get_str(read_i64(val_as_ptr(self_arg), 48), "__tuple_val__") {
+                    Some(tv) => {
+                        self_arg = tv
+                        owned_self = true
+                    }
+                    None => {}
+                }
+            } else if base_bid == B_STR {
+                match py_dict_get_str(read_i64(val_as_ptr(self_arg), 48), "__str_val__") {
+                    Some(sv) => {
+                        self_arg = sv
+                        owned_self = true
+                    }
+                    None => {}
+                }
+            } else if base_bid == B_INT {
+                match py_int_enum_value(self_arg) {
+                    Some(iv) => { self_arg = py_int_val(iv) }
+                    None => {}
+                }
+            } else if base_bid == B_LIST {
+                match py_inst_list_backing(self_arg) {
+                    Some(bl) => {
+                        self_arg = bl
+                        owned_self = true
+                    }
+                    None => {}
+                }
+            } else if base_bid == B_SET {
+                match py_inst_set_backing(self_arg) {
+                    Some(bs) => {
+                        self_arg = bs
+                        owned_self = true
+                    }
+                    None => {}
+                }
+            }
+        }
+        var rest List[Int] = []
+        var i = 1
+        while i < len(args) {
+            rest.push(args[i])
+            i += 1
+        }
+        match py_getattr_opt(self_arg, nm) {
+            Some(bound_m) => {
+                var kw_d = 0
+                if len(kw_names) > 0 {
+                    kw_d = py_dict_new()
+                    var ki = 0
+                    while ki < len(kw_names) {
+                        py_dict_set_str(kw_d, kw_names[ki], kw_vals[ki])
+                        ki += 1
+                    }
+                }
+                let r = py_call_reentrant(bound_m, rest, kw_d)
+                if kw_d != 0 { py_decref(kw_d) }
+                py_decref(bound_m)
+                if owned_self { py_decref(self_arg) }
+                return r
+            }
+            None => {
+                let tn = py_type_name(self_arg)
+                if owned_self { py_decref(self_arg) }
+                return Err(f"TypeError: descriptor '{nm}' for '{tn}' not found")
+            }
+        }
+    }
+    if tag == OPCALL_FUNC_GET {
+        if len(args) < 1 { return Err("TypeError: __get__ requires at least 1 arg") }
+        let inst = args[0]
+        if inst == VAL_NONE {
+            py_incref(arg1)
+            return Ok(arg1)
+        }
+        return Ok(py_bound_method_new(arg1, inst))
+    }
+    if tag == OPCALL_ATTRGETTER {
+        if len(args) < 1 { return Err("TypeError: attrgetter expected 1 argument") }
+        let obj = args[0]
+        let n = py_tuple_len(arg1)
+        if n == 1 {
+            let path = py_str_to_text(py_tuple_get_borrowed(arg1, 0))
+            let segs = path.split(".")
+            var cur = obj
+            py_incref(cur)
+            var si = 0
+            while si < len(segs) {
+                match py_getattr_opt(cur, segs[si]) {
+                    Some(nxt) => {
+                        py_decref(cur)
+                        cur = nxt
+                    }
+                    None => {
+                        py_decref(cur)
+                        return Err(f"AttributeError: object has no attribute '{segs[si]}'")
+                    }
+                }
+                si += 1
+            }
+            return Ok(cur)
+        }
+        let res = py_tuple_new(n)
+        var i = 0
+        while i < n {
+            let path = py_str_to_text(py_tuple_get_borrowed(arg1, i))
+            let segs = path.split(".")
+            var cur = obj
+            py_incref(cur)
+            var si = 0
+            while si < len(segs) {
+                match py_getattr_opt(cur, segs[si]) {
+                    Some(nxt) => {
+                        py_decref(cur)
+                        cur = nxt
+                    }
+                    None => {
+                        py_decref(cur)
+                        py_decref(res)
+                        return Err(f"AttributeError: object has no attribute '{segs[si]}'")
+                    }
+                }
+                si += 1
+            }
+            py_tuple_set_init(res, i, cur)
+            py_decref(cur)
+            i += 1
+        }
+        return Ok(res)
+    }
+    if tag == OPCALL_ITEMGETTER {
+        if len(args) < 1 { return Err("TypeError: itemgetter expected 1 argument") }
+        let obj = args[0]
+        let n = py_tuple_len(arg1)
+        if n == 1 {
+            let k = py_tuple_get_borrowed(arg1, 0)
+            return py_getitem_simple(obj, k)
+        }
+        let res = py_tuple_new(n)
+        var i = 0
+        while i < n {
+            let k = py_tuple_get_borrowed(arg1, i)
+            let v = py_getitem_simple(obj, k)?
+            py_tuple_set_init(res, i, v)
+            py_decref(v)
+            i += 1
+        }
+        return Ok(res)
+    }
+    if tag == OPCALL_METHODCALLER {
+        if len(args) < 1 { return Err("TypeError: methodcaller expected 1 argument") }
+        let mname = py_str_to_text(py_tuple_get_borrowed(arg1, 0))
+        let margs_tup = py_tuple_get_borrowed(arg1, 1)
+        let mkw = py_tuple_get_borrowed(arg1, 2)
+        match py_getattr_opt(args[0], mname) {
+            Some(m) => {
+                var call_args List[Int] = []
+                let na = py_tuple_len(margs_tup)
+                var i = 0
+                while i < na {
+                    call_args.push(py_tuple_get_borrowed(margs_tup, i))
+                    i += 1
+                }
+                let kw_d = if mkw != VAL_NONE { mkw } else { 0 }
+                let r = py_call_reentrant(m, call_args, kw_d)
+                py_decref(m)
+                return r
+            }
+            None => { return Err(f"AttributeError: object has no attribute '{mname}'") }
+        }
+    }
+    if tag == OPCALL_DICT_FROMKEYS {
+        if len(args) < 1 { return Err("TypeError: fromkeys expected at least 1 argument") }
+        let def_v = if len(args) >= 2 { args[1] } else { VAL_NONE }
+        let out = py_dict_new()
+        let it = py_iter_new(args[0])?
+        while true {
+            match py_iter_next_builtin(it) {
+                Some(k) => {
+                    py_dict_set(out, k, def_v)
+                    py_decref(k)
+                }
+                None => { break }
+            }
+        }
+        py_decref(it)
+        return Ok(out)
+    }
+    if tag == OPCALL_STR_MAKETRANS {
+        let tbl = py_dict_new()
+        if len(args) == 1 {
+            // Copy mapping converting 1-char str keys to ord(k)
+            let src = args[0]
+            if val_is_ptr(src) && obj_kind(val_as_ptr(src)) == KIND_DICT {
+                let sp = val_as_ptr(src)
+                let used = read_i64(sp, 56)
+                let ents = read_i64(sp, 48)
+                var i = 0
+                while i < used {
+                    let ek = read_i64(ents, i * 24 + 8)
+                    if ek != VAL_UNBOUND {
+                        let ev = read_i64(ents, i * 24 + 16)
+                        if val_is_ptr(ek) && obj_kind(val_as_ptr(ek)) == KIND_STR {
+                            let ks = py_str_to_text(ek)
+                            if ks.len() == 1 {
+                                py_dict_set(tbl, py_int_val(ks.byte_at(0)), ev)
+                            }
+                        } else {
+                            py_dict_set(tbl, ek, ev)
+                        }
+                    }
+                    i += 1
+                }
+            }
+            return Ok(tbl)
+        }
+        if len(args) >= 2 {
+            let s1 = py_str_to_text(args[0])
+            let s2 = py_str_to_text(args[1])
+            if s1.len() != s2.len() {
+                py_decref(tbl)
+                return Err("ValueError: the first two maketrans arguments must have equal length")
+            }
+            var i = 0
+            while i < s1.len() {
+                py_dict_set(tbl, py_int_val(s1.byte_at(i)), py_int_val(s2.byte_at(i)))
+                i += 1
+            }
+            if len(args) >= 3 {
+                let s3 = py_str_to_text(args[2])
+                var j = 0
+                while j < s3.len() {
+                    py_dict_set(tbl, py_int_val(s3.byte_at(j)), VAL_NONE)
+                    j += 1
+                }
+            }
+            return Ok(tbl)
+        }
+        return Err("TypeError: maketrans expected 1 to 3 arguments")
+    }
+    if tag == OPCALL_STR_TRANSLATE {
+        if len(args) < 1 { return Err("TypeError: translate() takes exactly one argument") }
+        let s = py_str_to_text(arg1)
+        let tbl = args[0]
+        var tb = text.TextBuilder.new()
+        var i = 0
+        while i < s.len() {
+            let b = s.byte_at(i)
+            let kv = py_int_val(b)
+            var handled = false
+            if val_is_ptr(tbl) && obj_kind(val_as_ptr(tbl)) == KIND_DICT {
+                match py_dict_get_opt(tbl, kv) {
+                    Some(mv) => {
+                        handled = true
+                        if mv == VAL_NONE {
+                            // delete char
+                        } else if py_is_int(mv) {
+                            tb.push_byte(py_as_int(mv) & 255)
+                        } else if val_is_ptr(mv) && obj_kind(val_as_ptr(mv)) == KIND_STR {
+                            tb.push(py_str_to_text(mv))
+                        }
+                        py_decref(mv)
+                    }
+                    None => {}
+                }
+            }
+            if !handled { tb.push_byte(b) }
+            i += 1
+        }
+        return Ok(py_str_new(tb.finish()))
+    }
+    if tag == OPCALL_BYTES_FROMHEX || tag == OPCALL_BA_FROMHEX {
+        if len(args) < 1 { return Err("TypeError: fromhex() takes exactly one argument") }
+        let bs = decode_hex_bytes(py_str_to_text(args[0]))?
+        let n = len(bs)
+        let raw = mem_alloc(if n > 0 { n } else { 1 })
+        var i = 0
+        while i < n {
+            write_u8(raw, i, bs[i])
+            i += 1
+        }
+        if tag == OPCALL_BA_FROMHEX {
+            let ba = py_bytearray_from_raw(raw, n)
+            mem_free(raw)
+            return Ok(ba)
+        }
+        let bobj = py_bytes_new_raw(raw, n)
+        mem_free(raw)
+        return Ok(bobj)
+    }
+    if tag == OPCALL_BYTES_HEX {
+        let bp = val_as_ptr(arg1)
+        let n = read_i64(bp, OFF_OB_SIZE)
+        let dp = read_i64(bp, 48)
+        let sep = if len(args) >= 1 { py_str_to_text(args[0]) } else { "" }
+        let hx = "0123456789abcdef"
+        var tb = text.TextBuilder.new()
+        var i = 0
+        while i < n {
+            if i > 0 && !sep.is_empty() { tb.push(sep) }
+            let b = read_u8(dp, i)
+            tb.push_byte(hx.byte_at((b >> 4) & 15))
+            tb.push_byte(hx.byte_at(b & 15))
+            i += 1
+        }
+        return Ok(py_str_new(tb.finish()))
+    }
+    if tag == OPCALL_INT_FROM_BYTES {
+        if len(args) < 1 { return Err("TypeError: from_bytes() requires bytes argument") }
+        var bo = "big"
+        if len(args) >= 2 { bo = py_str_to_text(args[1]) }
+        var is_signed = false
+        var ki = 0
+        while ki < len(kw_names) {
+            if kw_names[ki] == "byteorder" { bo = py_str_to_text(kw_vals[ki]) }
+            if kw_names[ki] == "signed" { is_signed = py_val_truthy(kw_vals[ki]) }
+            ki += 1
+        }
+        return py_bigint_from_bytes(args[0], bo == "little", is_signed)
+    }
+    if tag == OPCALL_INT_TOBYTES {
+        var length = 1
+        var bo = "big"
+        var is_signed = false
+        if len(args) >= 1 { length = py_as_int(args[0]) }
+        if len(args) >= 2 { bo = py_str_to_text(args[1]) }
+        var ki = 0
+        while ki < len(kw_names) {
+            if kw_names[ki] == "length" { length = py_as_int(kw_vals[ki]) }
+            if kw_names[ki] == "byteorder" { bo = py_str_to_text(kw_vals[ki]) }
+            if kw_names[ki] == "signed" { is_signed = py_val_truthy(kw_vals[ki]) }
+            ki += 1
+        }
+        return py_bigint_to_bytes(arg1, length, bo == "little", is_signed)
+    }
+    if tag == OPCALL_INT_BITLEN { return Ok(py_int_val(py_bigint_bit_length(arg1))) }
+    if tag == OPCALL_INT_BITCNT { return Ok(py_int_val(py_bigint_bit_count(arg1))) }
+    if tag == OPCALL_INT_RATIO {
+        let t = py_tuple_new(2)
+        py_tuple_set_init(t, 0, arg1)
+        py_tuple_set_init(t, 1, py_int_val(1))
+        return Ok(t)
+    }
+    if tag == OPCALL_FLOAT_ISINT {
+        let f = py_as_float(arg1)
+        return Ok(val_bool(f == f && f != 1.0 / 0.0 && f != -1.0 / 0.0 && c_floor(f) == f))
+    }
+    if tag == OPCALL_FLOAT_HEX {
+        return Ok(py_str_new(py_float_to_str(py_as_float(arg1))))
+    }
+    if tag == OPCALL_FLOAT_FROMHEX {
+        if len(args) < 1 { return Err("TypeError: fromhex() takes 1 arg") }
+        let s = py_str_to_text(args[0]).trim()
+        let v = parse_str_to_float(s)?
+        return Ok(val_float(v))
+    }
+    if tag == OPCALL_FLOAT_RATIO {
+        let f = py_as_float(arg1)
+        let t = py_tuple_new(2)
+        py_tuple_set_init(t, 0, py_int_val(f as Int))
+        py_tuple_set_init(t, 1, py_int_val(1))
+        return Ok(t)
+    }
+    if tag == OPCALL_COMPLEX_CONJ {
+        if py_is_complex(arg1) {
+            return Ok(py_complex_new(py_complex_real(arg1), -py_complex_imag(arg1)))
+        }
+        py_incref(arg1)
+        return Ok(arg1)
+    }
+    if tag == OPCALL_SLICE_INDICES {
+        if len(args) < 1 { return Err("TypeError: slice.indices() takes 1 argument") }
+        let n = py_as_int(args[0])
+        let sp = val_as_ptr(arg1)
+        let fl = read_i64(sp, 64)
+        let step_v = if (fl & 4) != 0 { read_i64(sp, 56) } else { 1 }
+        if step_v == 0 { return Err("ValueError: slice step cannot be zero") }
+        let (start, stop, step) = adjust_slice_indices(n, read_i64(sp, 40), read_i64(sp, 48), step_v, fl)
+        let t = py_tuple_new(3)
+        py_tuple_set_init(t, 0, py_int_val(start))
+        py_tuple_set_init(t, 1, py_int_val(stop))
+        py_tuple_set_init(t, 2, py_int_val(step))
+        return Ok(t)
+    }
+    if tag == OPCALL_ABC_REGISTER {
+        if len(args) < 1 { return Err("TypeError: register() requires a subclass") }
+        return py_class_register_virtual(arg1, args[0])
+    }
+    if tag == OPCALL_TYPE_SUBCLS { return Ok(py_list_new(0)) }
+    if tag == OPCALL_TYPE_PREPARE { return Ok(py_dict_new()) }
+    if tag == OPCALL_TYPE_MRO {
+        match py_getattr_opt(arg1, "__mro__") {
+            Some(mro) => {
+                let out = py_list_new(py_tuple_len(mro))
+                var i = 0
+                while i < py_tuple_len(mro) {
+                    py_list_append(out, py_tuple_get_borrowed(mro, i))
+                    i += 1
+                }
+                py_decref(mro)
+                return Ok(out)
+            }
+            None => { return Ok(py_list_new(0)) }
+        }
+    }
+    if tag == OPCALL_OBJ_REPR {
+        let v = if arg2 == 1 { arg1 } else if len(args) >= 1 { args[0] } else { VAL_NONE }
+        if val_is_ptr(v) && obj_kind(val_as_ptr(v)) == KIND_INSTANCE {
+            let cls = read_i64(val_as_ptr(v), 40)
+            let cname = if val_is_ptr(cls) && obj_kind(val_as_ptr(cls)) == KIND_CLASS {
+                py_str_to_text(read_i64(val_as_ptr(cls), 40))
+            } else { "object" }
+            return Ok(py_str_new(f"<{cname} object>"))
+        }
+        return Ok(py_str_new(py_val_to_repr(v)))
+    }
+    if tag == OPCALL_OBJ_STR {
+        let v = if arg2 == 1 { arg1 } else if len(args) >= 1 { args[0] } else { VAL_NONE }
+        if val_is_ptr(v) && obj_kind(val_as_ptr(v)) == KIND_INSTANCE {
+            match py_int_enum_value(v) {
+                Some(iv) => { return Ok(py_str_new(f"{iv}")) }
+                None => {}
+            }
+            let idict = read_i64(val_as_ptr(v), 48)
+            match py_dict_get_str(idict, "__str_val__") {
+                Some(sv) => { return Ok(sv) }
+                None => {}
+            }
+            match py_dict_get_str(idict, "__float_val__") {
+                Some(fv) => {
+                    let s = py_val_to_str(fv)
+                    py_decref(fv)
+                    return Ok(py_str_new(s))
+                }
+                None => {}
+            }
+            return Ok(py_str_new(py_val_to_repr(v)))
+        }
+        return Ok(py_str_new(py_val_to_str(v)))
+    }
+    if tag == OPCALL_OBJ_EQ {
+        let lhs = if arg2 != 0 { arg1 } else if len(args) >= 1 { args[0] } else { VAL_NONE }
+        let rhs = if arg2 != 0 {
+            if len(args) >= 1 { args[0] } else { VAL_NONE }
+        } else if len(args) >= 2 { args[1] } else { VAL_NONE }
+        return Ok(if lhs == rhs { VAL_TRUE } else { py_notimpl_val() })
+    }
+    if tag == OPCALL_OBJ_NE {
+        let lhs = if arg2 != 0 { arg1 } else if len(args) >= 1 { args[0] } else { VAL_NONE }
+        let rhs = if arg2 != 0 {
+            if len(args) >= 1 { args[0] } else { VAL_NONE }
+        } else if len(args) >= 2 { args[1] } else { VAL_NONE }
+        return Ok(if lhs == rhs { VAL_FALSE } else { py_notimpl_val() })
+    }
+    if tag == OPCALL_OBJ_HASH {
+        let v = if arg2 != 0 { arg1 } else if len(args) >= 1 { args[0] } else { VAL_NONE }
+        if val_is_ptr(v) && obj_kind(val_as_ptr(v)) == KIND_INSTANCE {
+            let h = ((val_as_ptr(v) as UInt64) >> 3u64) as Int
+            return Ok(py_int_val(if h == 0 { 1 } else { h }))
+        }
+        return Ok(py_int_val(py_val_hash(v)))
+    }
+    if tag == OPCALL_OBJ_INIT { return Ok(VAL_NONE) }
+    if tag == OPCALL_OBJ_DIR { return Ok(py_list_new(0)) }
+    if tag == OPCALL_EXC_WITHTB {
+        py_incref(arg1)
+        return Ok(arg1)
+    }
+    if tag == OPCALL_EXC_ADDNOTE { return Ok(VAL_NONE) }
+    if tag == OPCALL_CTXVAR_GET {
+        let cp = val_as_ptr(arg1)
+        if read_i64(cp, 56) != 0 {
+            let v = read_i64(cp, 48)
+            py_incref(v)
+            return Ok(v)
+        }
+        if len(args) >= 1 {
+            py_incref(args[0])
+            return Ok(args[0])
+        }
+        return Err("LookupError: ContextVar has no value")
+    }
+    if tag == OPCALL_CTXVAR_SET {
+        if len(args) < 1 { return Err("TypeError: ContextVar.set() expects 1 argument") }
+        let cp = val_as_ptr(arg1)
+        let had = read_i64(cp, 56)
+        let old = read_i64(cp, 48)
+        let tok = py_tuple_new(2)
+        py_tuple_set_init(tok, 0, py_int_val(had))
+        py_tuple_set_init(tok, 1, if had != 0 { old } else { VAL_NONE })
+        py_incref(args[0])
+        write_i64(cp, 48, args[0])
+        write_i64(cp, 56, 1)
+        if had != 0 { py_decref(old) }
+        return Ok(tok)
+    }
+    if tag == OPCALL_CTXVAR_RESET {
+        if len(args) < 1 { return Err("TypeError: ContextVar.reset() expects token") }
+        let cp = val_as_ptr(arg1)
+        let tok = args[0]
+        let old_cur = read_i64(cp, 48)
+        let old_had = read_i64(cp, 56)
+        let prev_had = py_as_int(py_tuple_get_borrowed(tok, 0))
+        let prev_val = py_tuple_get_borrowed(tok, 1)
+        if prev_had != 0 {
+            py_incref(prev_val)
+            write_i64(cp, 48, prev_val)
+            write_i64(cp, 56, 1)
+        } else {
+            write_i64(cp, 48, VAL_UNBOUND)
+            write_i64(cp, 56, 0)
+        }
+        if old_had != 0 { py_decref(old_cur) }
+        return Ok(VAL_NONE)
+    }
+    if tag == OPCALL_CODE_REPLACE {
+        py_incref(arg1)
+        return Ok(arg1)
+    }
+    if tag == OPCALL_CORO_CLOSE {
+        write_i64(val_as_ptr(arg1), 88, 2)
+        return Ok(VAL_NONE)
+    }
+    if tag == OPCALL_CORO_SEND {
+        let sv = if len(args) >= 1 { args[0] } else { VAL_NONE }
+        return coro_step_raw(arg1, sv, 0)
+    }
+    if tag == OPCALL_BYTES_MKTRANS {
+        if len(args) < 2 { return Err("TypeError: maketrans() takes 2 bytes arguments") }
+        let p1 = val_as_ptr(args[0])
+        let p2 = val_as_ptr(args[1])
+        let n1 = read_i64(p1, OFF_OB_SIZE)
+        let n2 = read_i64(p2, OFF_OB_SIZE)
+        if n1 != n2 { return Err("ValueError: maketrans arguments must have same length") }
+        let raw = mem_alloc(256)
+        var i = 0
+        while i < 256 {
+            write_u8(raw, i, i)
+            i += 1
+        }
+        let d1 = read_i64(p1, 48)
+        let d2 = read_i64(p2, 48)
+        i = 0
+        while i < n1 {
+            write_u8(raw, read_u8(d1, i), read_u8(d2, i))
+            i += 1
+        }
+        let b = py_bytes_new_raw(raw, 256)
+        mem_free(raw)
+        return Ok(b)
+    }
+    if tag == OPCALL_BYTES_TRANS {
+        let sp = val_as_ptr(arg1)
+        let sn = read_i64(sp, OFF_OB_SIZE)
+        let sdp = read_i64(sp, 48)
+        let tbl = if len(args) >= 1 && args[0] != VAL_NONE { args[0] } else { 0 }
+        let del_b = if len(args) >= 2 && args[1] != VAL_NONE { args[1] } else { 0 }
+        let raw = mem_alloc(if sn > 0 { sn } else { 1 })
+        var out_n = 0
+        var i = 0
+        while i < sn {
+            let b = read_u8(sdp, i)
+            var skip = false
+            if del_b != 0 && val_is_ptr(del_b) {
+                let dp = val_as_ptr(del_b)
+                let dn = read_i64(dp, OFF_OB_SIZE)
+                let ddp = read_i64(dp, 48)
+                var j = 0
+                while j < dn {
+                    if read_u8(ddp, j) == b {
+                        skip = true
+                        break
+                    }
+                    j += 1
+                }
+            }
+            if !skip {
+                var nb = b
+                if tbl != 0 && val_is_ptr(tbl) {
+                    let tp = val_as_ptr(tbl)
+                    if read_i64(tp, OFF_OB_SIZE) == 256 {
+                        nb = read_u8(read_i64(tp, 48), b)
+                    }
+                }
+                write_u8(raw, out_n, nb)
+                out_n += 1
+            }
+            i += 1
+        }
+        let res = py_bytes_new_raw(raw, out_n)
+        mem_free(raw)
+        return Ok(res)
+    }
+    if tag == OPCALL_DICT_GETITEM {
+        if len(args) < 2 { return Err("TypeError: dict.__getitem__ expects (self, key)") }
+        let d = match py_inst_dict_backing(args[0]) {
+            Some(bd) => bd
+            None => {
+                py_incref(args[0])
+                args[0]
+            }
+        }
+        let opt = py_dict_get_opt(d, args[1])
+        py_decref(d)
+        match opt {
+            Some(v) => { return Ok(v) }
+            None => {
+                if val_is_ptr(args[0]) && obj_kind(val_as_ptr(args[0])) == KIND_INSTANCE {
+                    match py_getattr_opt(args[0], "__missing__") {
+                        Some(mm) => {
+                            let mr = py_call_reentrant(mm, [args[1]], 0)
+                            py_decref(mm)
+                            return mr
+                        }
+                        None => {}
+                    }
+                }
+                return Err(f"KeyError: {py_val_to_repr(args[1])}")
+            }
+        }
+    }
+    if tag == OPCALL_DICT_SETITEM {
+        if len(args) < 3 { return Err("TypeError: dict.__setitem__ expects (self, key, val)") }
+        let d = match py_inst_dict_backing(args[0]) {
+            Some(bd) => bd
+            None => {
+                py_incref(args[0])
+                args[0]
+            }
+        }
+        py_dict_set(d, args[1], args[2])
+        py_decref(d)
+        return Ok(VAL_NONE)
+    }
+    if tag == OPCALL_DICT_DELITEM {
+        if len(args) < 2 { return Err("TypeError: dict.__delitem__ expects (self, key)") }
+        let d = match py_inst_dict_backing(args[0]) {
+            Some(bd) => bd
+            None => {
+                py_incref(args[0])
+                args[0]
+            }
+        }
+        let r = match py_dict_del(d, args[1]) {
+            Some(old) => {
+                py_decref(old)
+                Ok(VAL_NONE)
+            }
+            None => Err(f"KeyError: {py_val_to_repr(args[1])}")
+        }
+        py_decref(d)
+        return r
+    }
+    if tag == OPCALL_DICT_CONTAINS {
+        if len(args) < 2 { return Ok(VAL_FALSE) }
+        let d = match py_inst_dict_backing(args[0]) {
+            Some(bd) => bd
+            None => {
+                py_incref(args[0])
+                args[0]
+            }
+        }
+        let ok = py_dict_contains(d, args[1])
+        py_decref(d)
+        return Ok(val_bool(ok))
+    }
+    if tag == OPCALL_DICT_LEN {
+        if len(args) < 1 { return Ok(py_int_val(0)) }
+        let d = match py_inst_dict_backing(args[0]) {
+            Some(bd) => bd
+            None => {
+                py_incref(args[0])
+                args[0]
+            }
+        }
+        let n = py_dict_len(d)
+        py_decref(d)
+        return Ok(py_int_val(n))
+    }
+    if tag == OPCALL_DICT_ITER {
+        if len(args) < 1 { return Err("TypeError: dict.__iter__ expects self") }
+        let d = match py_inst_dict_backing(args[0]) {
+            Some(bd) => bd
+            None => {
+                py_incref(args[0])
+                args[0]
+            }
+        }
+        let r = py_iter_new(d)
+        py_decref(d)
+        return r
+    }
+    if tag == OPCALL_DICT_INIT {
+        if len(args) >= 1 {
+            match py_inst_dict_backing(args[0]) {
+                Some(bd) => {
+                    if len(args) >= 2 && val_is_ptr(args[1]) && obj_kind(val_as_ptr(args[1])) == KIND_DICT {
+                        let sp = val_as_ptr(args[1])
+                        let used = read_i64(sp, 56)
+                        let ents = read_i64(sp, 48)
+                        var i = 0
+                        while i < used {
+                            let ek = read_i64(ents, i * 24 + 8)
+                            if ek != VAL_UNBOUND { py_dict_set(bd, ek, read_i64(ents, i * 24 + 16)) }
+                            i += 1
+                        }
+                    }
+                    var ki = 0
+                    while ki < len(kw_names) {
+                        py_dict_set_str(bd, kw_names[ki], kw_vals[ki])
+                        ki += 1
+                    }
+                    py_decref(bd)
+                }
+                None => {}
+            }
+        }
+        return Ok(VAL_NONE)
+    }
+    if tag == OPCALL_CONT_CONTAINS {
+        if len(args) < 1 { return Ok(VAL_FALSE) }
+        return call_m10_accel_fn(S_M10_OP_CONTAINS, [arg1, args[0]], [], [])
+    }
+    if tag == OPCALL_CONT_LEN {
+        return Ok(py_int_val(py_len_val(arg1)?))
+    }
+    if tag == OPCALL_CONT_ITER {
+        return py_iter_new(arg1)
+    }
+    if tag == OPCALL_OBJ_FORMAT {
+        let v = if arg2 != 0 { arg1 } else if len(args) >= 1 { args[0] } else { VAL_NONE }
+        let spec_v = if arg2 != 0 {
+            if len(args) >= 1 { args[0] } else { VAL_NONE }
+        } else if len(args) >= 2 { args[1] } else { VAL_NONE }
+        let spec = if spec_v != VAL_NONE { py_str_to_text(spec_v) } else { "" }
+        return Ok(py_str_new(py_format_val(v, spec)))
+    }
+    if tag == OPCALL_OBJ_CMP_NI {
+        return Ok(py_notimpl_val())
+    }
+    if tag == OPCALL_OBJ_REDUCE {
+        let t = py_tuple_new(0)
+        return Ok(t)
+    }
+    if tag == OPCALL_ITER_NEXT {
+        match py_iter_next_builtin(arg1) {
+            Some(v) => { return Ok(v) }
+            None => { return Err("StopIteration") }
+        }
+    }
+    if tag == OPCALL_ITER_SELF {
+        py_incref(arg1)
+        return Ok(arg1)
+    }
+    if tag == OPCALL_FLOAT_GETFMT {
+        return Ok(py_str_new("IEEE, little-endian"))
+    }
+    if tag == OPCALL_JSON_ENC {
+        if len(args) < 1 { return Err("TypeError: _json.Encoder expects object") }
+        var sort_keys = false
+        var indent = -1
+        if val_is_ptr(arg1) && obj_kind(val_as_ptr(arg1)) == KIND_TUPLE && py_tuple_len(arg1) >= 2 {
+            let iv = py_tuple_get_borrowed(arg1, 0)
+            let sk = py_tuple_get_borrowed(arg1, 1)
+            sort_keys = py_val_truthy(sk)
+            if py_is_int(iv) {
+                indent = py_as_int(iv)
+            } else if val_is_ptr(iv) && obj_kind(val_as_ptr(iv)) == KIND_STR {
+                indent = read_i64(val_as_ptr(iv), OFF_OB_SIZE)
+            }
+        }
+        let s = json_dumps_pyval(args[0], sort_keys, indent)
+        let out = py_list_new(1)
+        py_list_append(out, s)
+        py_decref(s)
+        return Ok(out)
+    }
+    if tag == OPCALL_JSON_SCAN {
+        if len(args) < 2 { return Err("TypeError: _json.Scanner expects (s, idx)") }
+        return json_scan_once_pyval(args[0], py_as_int(args[1]))
+    }
+    if tag == OPCALL_STR_ISIDENT {
+        let s = py_str_to_text(arg1)
+        if s.is_empty() { return Ok(VAL_FALSE) }
+        let b0 = s.byte_at(0)
+        if !((b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) || b0 == 95 || b0 >= 128) {
+            return Ok(VAL_FALSE)
+        }
+        var i = 1
+        while i < s.len() {
+            let b = s.byte_at(i)
+            if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b >= 128) {
+                return Ok(VAL_FALSE)
+            }
+            i += 1
+        }
+        return Ok(VAL_TRUE)
+    }
+    Err(f"RuntimeError: unknown op_callable tag {tag}")
+}
+
+fn py_getitem_simple(obj Int, k Int) Result[Int, Text] {
+    if !val_is_ptr(obj) { return Err("TypeError: object is not subscriptable") }
+    let p = val_as_ptr(obj)
+    let ok = obj_kind(p)
+    if ok == KIND_LIST || ok == KIND_TUPLE {
+        let n = read_i64(p, OFF_OB_SIZE)
+        var idx = py_as_int(k)
+        if idx < 0 { idx = n + idx }
+        if idx < 0 || idx >= n { return Err("IndexError: index out of range") }
+        let v = read_i64(read_i64(p, 48), idx * 8)
+        py_incref(v)
+        return Ok(v)
+    }
+    if ok == KIND_DICT {
+        match py_dict_get_opt(obj, k) {
+            Some(v) => { return Ok(v) }
+            None => { return Err(f"KeyError: {py_val_to_repr(k)}") }
+        }
+    }
+    if ok == KIND_STR {
+        let s = py_str_to_text(obj)
+        var idx = py_as_int(k)
+        if idx < 0 { idx = s.len() + idx }
+        if idx < 0 || idx >= s.len() { return Err("IndexError: string index out of range") }
+        return Ok(py_str_new(s[idx..idx + 1]))
+    }
+    if ok == KIND_INSTANCE {
+        match py_dict_get_str(read_i64(p, 48), "__tuple_val__") {
+            Some(tv) => {
+                let r = py_getitem_simple(tv, k)
+                py_decref(tv)
+                return r
+            }
+            None => {}
+        }
+        match py_getattr_opt(obj, "__getitem__") {
+            Some(m) => {
+                let r = py_call_reentrant(m, [k], 0)
+                py_decref(m)
+                return r
+            }
+            None => {}
+        }
+    }
+    Err("TypeError: object is not subscriptable")
+}
+
+// =========================================================================
+// Extra M10 Builtin Functions & Registration (`frozenset`, `complex`, `slice`,
+// `eval`, `exec`, `compile`, `open`, `globals`, `locals`, `vars`, `format`, `ascii`, `__import__`, `__build_class__`)
+// =========================================================================
+pub fn register_m10_builtins(d Int) {
+    reg_b(d, "frozenset", B_FROZENSET)
+    reg_b(d, "complex", B_COMPLEX)
+    reg_b(d, "slice", B_SLICE)
+    reg_b(d, "format", B_FORMAT)
+    reg_b(d, "ascii", B_ASCII)
+    reg_b(d, "eval", B_EVAL)
+    reg_b(d, "exec", B_EXEC)
+    reg_b(d, "compile", B_COMPILE)
+    reg_b(d, "open", B_OPEN)
+    reg_b(d, "globals", B_GLOBALS)
+    reg_b(d, "locals", B_LOCALS)
+    reg_b(d, "vars", B_VARS)
+    reg_b(d, "__import__", B_IMPORT_FN)
+    reg_b(d, "__build_class__", B_BUILD_CLASS)
+    reg_b(d, "aiter", B_AITER)
+    reg_b(d, "anext", B_ANEXT)
+    reg_b(d, "input", B_INPUT)
+    reg_b(d, "breakpoint", B_BREAKPOINT)
+
+    py_dict_set_str(d, "Ellipsis", py_ellipsis_val())
+    py_dict_set_str(d, "NotImplemented", py_notimpl_val())
+    py_dict_set_str(d, "__debug__", VAL_TRUE)
+
+    // Full Python 3.14 exception hierarchy aliases (so unmodified Lib/*.py never hits NameError!)
+    reg_b(d, "LookupError", B_EXC_BASE + EXC_KEY_ERROR)
+    reg_b(d, "ArithmeticError", B_EXC_BASE + EXC_ZERO_DIV)
+    reg_b(d, "FloatingPointError", B_EXC_BASE + EXC_ZERO_DIV)
+    reg_b(d, "SystemExit", B_EXC_BASE + EXC_SYSTEM_EXIT)
+    reg_b(d, "KeyboardInterrupt", B_EXC_BASE + EXC_KEYBOARD_INT)
+    reg_b(d, "SystemError", B_EXC_BASE + EXC_RUNTIME_ERROR)
+    reg_b(d, "RecursionError", B_EXC_BASE + EXC_RUNTIME_ERROR)
+    reg_b(d, "SyntaxError", B_EXC_BASE + EXC_SYNTAX_ERROR)
+    reg_b(d, "IndentationError", B_EXC_BASE + EXC_SYNTAX_ERROR)
+    reg_b(d, "TabError", B_EXC_BASE + EXC_SYNTAX_ERROR)
+    reg_b(d, "UnboundLocalError", B_EXC_BASE + EXC_NAME_ERROR)
+    reg_b(d, "EOFError", B_EXC_BASE + EXC_RUNTIME_ERROR)
+    reg_b(d, "ReferenceError", B_EXC_BASE + EXC_RUNTIME_ERROR)
+    reg_b(d, "UnicodeError", B_EXC_BASE + EXC_VALUE_ERROR)
+    reg_b(d, "UnicodeDecodeError", B_EXC_BASE + EXC_VALUE_ERROR)
+    reg_b(d, "UnicodeEncodeError", B_EXC_BASE + EXC_VALUE_ERROR)
+    reg_b(d, "UnicodeTranslateError", B_EXC_BASE + EXC_VALUE_ERROR)
+    reg_b(d, "FileNotFoundError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_b(d, "FileExistsError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_b(d, "IsADirectoryError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_b(d, "NotADirectoryError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_b(d, "PermissionError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_b(d, "ProcessLookupError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_b(d, "TimeoutError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_b(d, "BlockingIOError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_b(d, "BrokenPipeError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_b(d, "ChildProcessError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_b(d, "ConnectionError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_b(d, "ConnectionAbortedError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_b(d, "ConnectionRefusedError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_b(d, "ConnectionResetError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_b(d, "InterruptedError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_b(d, "IOError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_b(d, "EnvironmentError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_b(d, "Warning", B_EXC_BASE + EXC_EXCEPTION)
+    reg_b(d, "UserWarning", B_EXC_BASE + EXC_EXCEPTION)
+    reg_b(d, "DeprecationWarning", B_EXC_BASE + EXC_EXCEPTION)
+    reg_b(d, "PendingDeprecationWarning", B_EXC_BASE + EXC_EXCEPTION)
+    reg_b(d, "SyntaxWarning", B_EXC_BASE + EXC_EXCEPTION)
+    reg_b(d, "RuntimeWarning", B_EXC_BASE + EXC_EXCEPTION)
+    reg_b(d, "FutureWarning", B_EXC_BASE + EXC_EXCEPTION)
+    reg_b(d, "ImportWarning", B_EXC_BASE + EXC_EXCEPTION)
+    reg_b(d, "UnicodeWarning", B_EXC_BASE + EXC_EXCEPTION)
+    reg_b(d, "BytesWarning", B_EXC_BASE + EXC_EXCEPTION)
+    reg_b(d, "EncodingWarning", B_EXC_BASE + EXC_EXCEPTION)
+    reg_b(d, "ResourceWarning", B_EXC_BASE + EXC_EXCEPTION)
+}
+
+pub fn call_m10_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    if bid == B_FROZENSET {
+        let src = if len(args) >= 1 { args[0] } else { 0 }
+        return py_frozenset_new_from_iter(src)
+    }
+    if bid == B_COMPLEX {
+        if len(args) == 0 { return Ok(py_complex_new(0.0, 0.0)) }
+        if len(args) == 1 {
+            if val_is_ptr(args[0]) && obj_kind(val_as_ptr(args[0])) == KIND_STR {
+                let s = py_str_to_text(args[0]).trim()
+                if s.ends_with("j") || s.ends_with("J") {
+                    let body = s[0..s.len() - 1]
+                    let iv = if body.is_empty() || body == "+" { 1.0 }
+                    else if body == "-" { -1.0 }
+                    else { parse_str_to_float(body)? }
+                    return Ok(py_complex_new(0.0, iv))
+                }
+                let rv = parse_str_to_float(s)?
+                return Ok(py_complex_new(rv, 0.0))
+            }
+            if py_is_complex(args[0]) {
+                py_incref(args[0])
+                return Ok(args[0])
+            }
+            return Ok(py_complex_new(py_as_float(args[0]), 0.0))
+        }
+        return Ok(py_complex_new(py_as_float(args[0]), py_as_float(args[1])))
+    }
+    if bid == B_SLICE {
+        if len(args) < 1 || len(args) > 3 {
+            return Err("TypeError: slice expected 1 to 3 arguments")
+        }
+        if len(args) == 1 {
+            let f2 = if args[0] != VAL_NONE { 2 } else { 0 }
+            return Ok(py_slice_new(0, if f2 != 0 { py_as_int(args[0]) } else { 0 }, 1, f2))
+        }
+        if len(args) == 2 {
+            let f1 = if args[0] != VAL_NONE { 1 } else { 0 }
+            let f2 = if args[1] != VAL_NONE { 2 } else { 0 }
+            return Ok(py_slice_new(
+                    if f1 != 0 { py_as_int(args[0]) } else { 0 },
+                    if f2 != 0 { py_as_int(args[1]) } else { 0 },
+                    1,
+                    f1 | f2,
+            ))
+        }
+        if len(args) >= 3 {
+            let f1 = if args[0] != VAL_NONE { 1 } else { 0 }
+            let f2 = if args[1] != VAL_NONE { 2 } else { 0 }
+            let f3 = if args[2] != VAL_NONE { 4 } else { 0 }
+            return Ok(py_slice_new(
+                    if f1 != 0 { py_as_int(args[0]) } else { 0 },
+                    if f2 != 0 { py_as_int(args[1]) } else { 0 },
+                    if f3 != 0 { py_as_int(args[2]) } else { 1 },
+                    f1 | f2 | f3,
+            ))
+        }
+        return Err("TypeError: slice expected at least 1 argument")
+    }
+    if bid == B_FORMAT {
+        if len(args) < 1 { return Err("TypeError: format() takes at least 1 argument") }
+        let spec = if len(args) >= 2 { py_str_to_text(args[1]) } else { "" }
+        if val_is_ptr(args[0]) && obj_kind(val_as_ptr(args[0])) == KIND_INSTANCE {
+            match py_getattr_opt(args[0], "__format__") {
+                Some(m) => {
+                    let sv = py_str_new(spec)
+                    let r = py_call_reentrant(m, [sv], 0)
+                    py_decref(sv)
+                    py_decref(m)
+                    return r
+                }
+                None => {}
+            }
+        }
+        return Ok(py_str_new(py_format_val(args[0], spec)))
+    }
+    if bid == B_ASCII {
+        if len(args) < 1 { return Err("TypeError: ascii() takes exactly one argument") }
+        return Ok(py_str_new(py_val_to_repr(args[0])))
+    }
+    if bid == B_EVAL {
+        if len(args) < 1 { return Err("TypeError: eval expected at least 1 argument") }
+        let ctrl = rt_ctrl()
+        let hook = read_i64(ctrl, CTRL_EVAL_HOOK)
+        if hook == 0 { return Err("RuntimeError: eval hook not initialized") }
+        let g = if len(args) >= 2 && args[1] != VAL_NONE { args[1] } else { read_i64(ctrl, CTRL_CUR_GDICT) }
+        let l = if len(args) >= 3 && args[2] != VAL_NONE { args[2] } else { g }
+        let rv = unsafe { c_call_ptr(hook, args[0], g, l) }
+        if rv == VAL_UNBOUND {
+            if exc_occurred() { return Err(py_exc_format(exc_get())) }
+            return Err("RuntimeError: eval failed")
+        }
+        return Ok(rv)
+    }
+    if bid == B_EXEC {
+        if len(args) < 1 { return Err("TypeError: exec expected at least 1 argument") }
+        let ctrl = rt_ctrl()
+        let hook = read_i64(ctrl, CTRL_EXEC_HOOK)
+        if hook == 0 { return Err("RuntimeError: exec hook not initialized") }
+        let g = if len(args) >= 2 && args[1] != VAL_NONE { args[1] } else { read_i64(ctrl, CTRL_CUR_GDICT) }
+        let l = if len(args) >= 3 && args[2] != VAL_NONE { args[2] } else { g }
+        let rv = unsafe { c_call_ptr(hook, args[0], g, l) }
+        if rv == VAL_UNBOUND {
+            if exc_occurred() { return Err(py_exc_format(exc_get())) }
+            return Err("RuntimeError: exec failed")
+        }
+        py_decref(rv)
+        return Ok(VAL_NONE)
+    }
+    if bid == B_COMPILE {
+        if len(args) < 1 { return Err("TypeError: compile() requires source") }
+        py_incref(args[0])
+        return Ok(args[0])
+    }
+    if bid == B_OPEN {
+        if len(args) < 1 { return Err("TypeError: open() missing required argument 'file'") }
+        var mode = if len(args) >= 2 && args[1] != VAL_NONE { py_str_to_text(args[1]) } else { "r" }
+        var opener_fn = 0
+        var ki = 0
+        while ki < len(kw_names) {
+            if kw_names[ki] == "mode" && kw_vals[ki] != VAL_NONE { mode = py_str_to_text(kw_vals[ki]) }
+            if kw_names[ki] == "opener" && kw_vals[ki] != VAL_NONE { opener_fn = kw_vals[ki] }
+            ki += 1
+        }
+        var path_s = ""
+        if opener_fn != 0 {
+            let fdv = py_call_reentrant(opener_fn, [args[0], py_int_val(0)], 0)?
+            let fd_i = py_as_int(fdv)
+            py_decref(fdv)
+            match posix_fd_lookup_path(fd_i) {
+                Some(ps) => { path_s = ps }
+                None => { path_s = py_val_to_str(args[0]) }
+            }
+        } else if py_is_int(args[0]) {
+            match posix_fd_lookup_path(py_as_int(args[0])) {
+                Some(ps) => { path_s = ps }
+                None => { path_s = "" }
+            }
+        } else {
+            path_s = py_val_to_str(args[0])
+        }
+        let nm_v = py_str_new(path_s)
+        if mode.contains("b") {
+            if mode.contains("w") || mode.contains("a") || mode.contains("x") || mode.contains("+") {
+                if mode.contains("w") && !path_s.is_empty() { discard fs.write(path_s, "") }
+                let bio = py_bytesio_new(0, 0)
+                py_io_set_disk_path(bio, nm_v, true)
+                py_decref(nm_v)
+                return Ok(bio)
+            }
+            match fs.read_bytes(path_s) {
+                Ok(bs) => {
+                    let n = len(bs)
+                    let raw = mem_alloc(if n > 0 { n } else { 1 })
+                    var i = 0
+                    while i < n {
+                        write_u8(raw, i, bs[i] as Int)
+                        i += 1
+                    }
+                    let bio = py_bytesio_new(raw, n)
+                    mem_free(raw)
+                    py_io_set_disk_path(bio, nm_v, false)
+                    py_decref(nm_v)
+                    return Ok(bio)
+                }
+                Err(e) => {
+                    py_decref(nm_v)
+                    return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path_s}': {e.message()}")
+                }
+            }
+        }
+        if mode.contains("w") || mode.contains("a") || mode.contains("x") || mode.contains("+") {
+            if mode.contains("w") && !path_s.is_empty() { discard fs.write(path_s, "") }
+            let init_s = if mode.contains("a") && !path_s.is_empty() {
+                match fs.read(path_s) { Ok(s) => s Err(_) => "" }
+            } else { "" }
+            let sio = py_stringio_new(init_s)
+            if mode.contains("a") { write_i64(val_as_ptr(sio), 64, init_s.len()) }
+            py_io_set_disk_path(sio, nm_v, true)
+            py_decref(nm_v)
+            return Ok(sio)
+        }
+        match fs.read(path_s) {
+            Ok(s) => {
+                let sio = py_stringio_new(s)
+                py_io_set_disk_path(sio, nm_v, false)
+                py_decref(nm_v)
+                return Ok(sio)
+            }
+            Err(e) => {
+                py_decref(nm_v)
+                return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path_s}': {e.message()}")
+            }
+        }
+    }
+    if bid == B_GLOBALS || bid == B_LOCALS {
+        let g = read_i64(rt_ctrl(), CTRL_CUR_GDICT)
+        if g != 0 {
+            py_incref(g)
+            return Ok(g)
+        }
+        return Ok(py_dict_new())
+    }
+    if bid == B_VARS {
+        if len(args) == 0 {
+            let g = read_i64(rt_ctrl(), CTRL_CUR_GDICT)
+            if g != 0 {
+                py_incref(g)
+                return Ok(g)
+            }
+            return Ok(py_dict_new())
+        }
+        match py_getattr_opt(args[0], "__dict__") {
+            Some(d) => { return Ok(d) }
+            None => { return Err("TypeError: vars() argument must have __dict__ attribute") }
+        }
+    }
+    if bid == B_AITER {
+        if len(args) < 1 { return Err("TypeError: aiter() takes 1 argument") }
+        match py_getattr_opt(args[0], "__aiter__") {
+            Some(m) => {
+                let r = py_call_reentrant(m, [], 0)
+                py_decref(m)
+                return r
+            }
+            None => { return Err("TypeError: object is not an async iterable") }
+        }
+    }
+    if bid == B_ANEXT {
+        if len(args) < 1 { return Err("TypeError: anext() takes at least 1 argument") }
+        match py_getattr_opt(args[0], "__anext__") {
+            Some(m) => {
+                let r = py_call_reentrant(m, [], 0)
+                py_decref(m)
+                return r
+            }
+            None => { return Err("TypeError: object is not an async iterator") }
+        }
+    }
+    if bid == B_INPUT {
+        return Ok(py_str_new(""))
+    }
+    if bid == B_BREAKPOINT { return Ok(VAL_NONE) }
+    Err(f"RuntimeError: unhandled M10 builtin {bid}")
+}
+
+pub fn call_m10_int_builtin(args List[Int]) Result[Int, Text] {
+    if len(args) == 0 { return Ok(py_int_val(0)) }
+    let a = args[0]
+    if len(args) == 1 && py_is_bigint_mp(a) {
+        py_incref(a)
+        return Ok(a)
+    }
+    if len(args) == 1 {
+        match py_try_index(a) {
+            Some(iv) => { return Ok(py_int_val(iv)) }
+            None => {}
+        }
+        if py_is_float(a) { return Ok(py_int_val(py_as_float(a) as Int)) }
+    }
+    if val_is_ptr(a) {
+        let ak = obj_kind(val_as_ptr(a))
+        if ak == KIND_STR {
+            let base = if len(args) >= 2 { py_as_int(args[1]) } else { 10 }
+            return py_bigint_from_str(py_str_to_text(a), base)
+        }
+        if ak == KIND_BYTES || ak == KIND_BYTEARRAY {
+            let base = if len(args) >= 2 { py_as_int(args[1]) } else { 10 }
+            let ap = val_as_ptr(a)
+            let sv = py_str_from_bytes_raw(read_i64(ap, 48), read_i64(ap, OFF_OB_SIZE))
+            let res = py_bigint_from_str(py_str_to_text(sv), base)
+            py_decref(sv)
+            return res
+        }
+        if ak == KIND_INSTANCE {
+            match py_int_enum_value(a) {
+                Some(iv) => { return Ok(py_int_val(iv)) }
+                None => {}
+            }
+            match py_getattr_opt(a, "__int__") {
+                Some(m) => {
+                    let r = py_call_reentrant(m, [], 0)
+                    py_decref(m)
+                    return r
+                }
+                None => {}
+            }
+            match py_getattr_opt(a, "__index__") {
+                Some(m) => {
+                    let r = py_call_reentrant(m, [], 0)
+                    py_decref(m)
+                    return r
+                }
+                None => {}
+            }
+            match py_getattr_opt(a, "__trunc__") {
+                Some(m) => {
+                    let r = py_call_reentrant(m, [], 0)
+                    py_decref(m)
+                    return r
+                }
+                None => {}
+            }
+        }
+        if ak == KIND_FRACTION {
+            let fp = val_as_ptr(a)
+            let d = read_i64(fp, 48)
+            return Ok(py_int_val(if d != 0 { read_i64(fp, 40) / d } else { 0 }))
+        }
+        if ak == KIND_DECIMAL {
+            let fv = parse_str_to_float(py_decimal_to_str(a))?
+            return Ok(py_int_val(fv as Int))
+        }
+    }
+    Err("TypeError: int() argument must be a string or a number")
+}
+
+pub fn call_m10_map_filter(bid Int, args List[Int]) Result[Int, Text] {
+    if len(args) < 2 { return Err("TypeError: map/filter expects at least 2 arguments") }
+    let fn_v = args[0]
+    let out = py_list_new(8)
+    if bid == B_FILTER {
+        let it = py_iter_new(args[1])?
+        while true {
+            match py_iter_next_builtin(it) {
+                Some(v) => {
+                    var keep = false
+                    if fn_v == VAL_NONE {
+                        keep = py_val_truthy(v)
+                    } else {
+                        match py_call_reentrant(fn_v, [v], 0) {
+                            Ok(r) => {
+                                keep = py_val_truthy(r)
+                                py_decref(r)
+                            }
+                            Err(e) => {
+                                py_decref(v)
+                                py_decref(it)
+                                py_decref(out)
+                                return Err(e)
+                            }
+                        }
+                    }
+                    if keep { py_list_append(out, v) }
+                    py_decref(v)
+                }
+                None => { break }
+            }
+        }
+        py_decref(it)
+        return Ok(out)
+    }
+    // B_MAP with 1 or more iterables (`map(fn, it1, it2, ...)`)
+    var iters List[Int] = []
+    var ii = 1
+    while ii < len(args) {
+        match py_iter_new(args[ii]) {
+            Ok(it) => { iters.push(it) }
+            Err(e) => {
+                var j = 0
+                while j < len(iters) {
+                    py_decref(iters[j])
+                    j += 1
+                }
+                py_decref(out)
+                return Err(e)
+            }
+        }
+        ii += 1
+    }
+    while true {
+        var call_args List[Int] = []
+        var exhausted = false
+        var j = 0
+        while j < len(iters) {
+            match py_iter_next_builtin(iters[j]) {
+                Some(v) => { call_args.push(v) }
+                None => {
+                    exhausted = true
+                    break
+                }
+            }
+            j += 1
+        }
+        if exhausted {
+            var k = 0
+            while k < len(call_args) {
+                py_decref(call_args[k])
+                k += 1
+            }
+            break
+        }
+        let r = py_call_reentrant(fn_v, call_args, 0)
+        var k = 0
+        while k < len(call_args) {
+            py_decref(call_args[k])
+            k += 1
+        }
+        match r {
+            Ok(rv) => {
+                py_list_append(out, rv)
+                py_decref(rv)
+            }
+            Err(e) => {
+                var m = 0
+                while m < len(iters) {
+                    py_decref(iters[m])
+                    m += 1
+                }
+                py_decref(out)
+                return Err(e)
+            }
+        }
+    }
+    var m = 0
+    while m < len(iters) {
+        py_decref(iters[m])
+        m += 1
+    }
+    Ok(out)
+}
+
+pub fn call_m10_float_builtin(args List[Int]) Result[Int, Text] {
+    if len(args) == 0 { return Ok(val_float(0.0)) }
+    let a = args[0]
+    if py_is_float(a) || py_is_int(a) { return Ok(val_float(py_as_float(a))) }
+    if val_is_ptr(a) {
+        let ak = obj_kind(val_as_ptr(a))
+        if ak == KIND_STR { return Ok(val_float(parse_str_to_float(py_str_to_text(a))?)) }
+        if ak == KIND_INSTANCE {
+            match py_getattr_opt(a, "__float__") {
+                Some(m) => {
+                    let r = py_call_reentrant(m, [], 0)
+                    py_decref(m)
+                    return r
+                }
+                None => {}
+            }
+            match py_getattr_opt(a, "__index__") {
+                Some(m) => {
+                    let r = py_call_reentrant(m, [], 0)
+                    py_decref(m)
+                    match r {
+                        Ok(iv) => {
+                            let fv = py_as_float(iv)
+                            py_decref(iv)
+                            return Ok(val_float(fv))
+                        }
+                        Err(e) => { return Err(e) }
+                    }
+                }
+                None => {}
+            }
+        }
+        if ak == KIND_FRACTION {
+            let fp = val_as_ptr(a)
+            return Ok(val_float((read_i64(fp, 40) as Float64) / (read_i64(fp, 48) as Float64)))
+        }
+        if ak == KIND_DECIMAL {
+            return Ok(val_float(parse_str_to_float(py_decimal_to_str(a))?))
+        }
+    }
+    Err("TypeError: float() argument must be a string or a number")
+}

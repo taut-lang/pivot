@@ -435,7 +435,7 @@ def ABI_TAG_LINUX_X86_64 : Int := 3
 def ABI_TAG_LINUX_AARCH64 : Int := 4
 def ABI_TAG_WIN_AMD64 : Int := 5
 def ABI_TAG_WIN_ARM64 : Int := 6
-def ObjPtr := { value : Int // (value ≥ 0) }
+def PyObjPtr := { value : Int // (value ≥ 0) }
 def TypeId := { value : Int // (value ≥ 0) }
 def BytecodePc := { value : Int // (value ≥ 0) }
 def SlotIdx := { value : Int // (value ≥ 0) }
@@ -453,6 +453,9 @@ abbrev NativeCodePtr := Int
 abbrev CodeObjPtr := Int
 def AbiTagId := { value : Int // (value ≥ 0) }
 def ExcTypeId := { value : Int // (value ≥ 0) }
+def ImportLevel := { value : Int // (value ≥ 0) }
+def BigIntLimb := { value : Int // ((value ≥ 0) ∧ (value < 1073741824)) }
+def AccelModId := { value : Int // (value ≥ 0) }
 
 inductive TagClass where
   | Float
@@ -462,6 +465,23 @@ inductive TagClass where
   | Reserved
   deriving Inhabited, DecidableEq
 open TagClass
+
+inductive StdlibMountMode where
+  | Auto
+  | Mounted
+  | Strict
+  | EmbeddedOnly
+  deriving Inhabited, DecidableEq
+open StdlibMountMode
+
+inductive ConfVerdict where
+  | Pass
+  | Fail
+  | XFail
+  | NotApplicable
+  | XPass
+  deriving Inhabited, DecidableEq
+open ConfVerdict
 
 structure PyObjectHdr where
   ob_tid : Int
@@ -484,10 +504,24 @@ def TagClass_tag (self : TagClass) : Int :=
 theorem taut_obl_TagClass_tag_ensures_0 (self : TagClass) : (let result := (TagClass_tag self); ((result ≥ 0) ∧ (result ≤ 4))) := by
   cases self <;> decide
 
-def ObjPtr_is_null (self : Int) : Bool :=
+def StdlibMountMode_tag (self : StdlibMountMode) : Int :=
+  (match self with | StdlibMountMode.Auto => 0 | StdlibMountMode.Mounted => 1 | StdlibMountMode.Strict => 2 | StdlibMountMode.EmbeddedOnly => 3)
+
+-- Taut Obligation: StdlibMountMode_tag::ensures_0 [ensures] sha256=132f4494f380e25b
+theorem taut_obl_StdlibMountMode_tag_ensures_0 (self : StdlibMountMode) : (let result := (StdlibMountMode_tag self); ((result ≥ 0) ∧ (result ≤ 3))) := by
+  cases self <;> decide
+
+def ConfVerdict_tag (self : ConfVerdict) : Int :=
+  (match self with | ConfVerdict.Pass => 0 | ConfVerdict.Fail => 1 | ConfVerdict.XFail => 2 | ConfVerdict.NotApplicable => 3 | ConfVerdict.XPass => 4)
+
+-- Taut Obligation: ConfVerdict_tag::ensures_0 [ensures] sha256=13a0c306a791b7b5
+theorem taut_obl_ConfVerdict_tag_ensures_0 (self : ConfVerdict) : (let result := (ConfVerdict_tag self); ((result ≥ 0) ∧ (result ≤ 4))) := by
+  cases self <;> decide
+
+def PyObjPtr_is_null (self : Int) : Bool :=
   (self == 0)
 
-def ObjPtr_addr (self : Int) : Int :=
+def PyObjPtr_addr (self : Int) : Int :=
   self
 
 def TypeId_id (self : Int) : Int :=
@@ -1354,6 +1388,24 @@ def AbiTagId_is_valid (self : Int) : Bool :=
 def ExcTypeId_id (self : Int) : Int :=
   self
 
+def ImportLevel_absolute  : Int :=
+  0
+
+def ImportLevel_depth (self : Int) : Int :=
+  self
+
+def ImportLevel_is_relative (self : Int) : Bool :=
+  (decide (self > 0))
+
+def BigIntLimb_zero  : Int :=
+  0
+
+def BigIntLimb_value (self : Int) : Int :=
+  self
+
+def AccelModId_id (self : Int) : Int :=
+  self
+
 def abi_local_in_bounds (slot : Int) (nlocals : Int) : Bool :=
   (decide (slot < nlocals))
 
@@ -1375,7 +1427,19 @@ def abi_qsbr_epoch_reclaimable (min_reader : Int) (retire_ep : Int) : Bool :=
 def TagClass_name (self : TagClass) : String :=
   (match self with | TagClass.Float => "Float" | TagClass.Special => "Special" | TagClass.SmallInt => "SmallInt" | TagClass.HeapPtr => "HeapPtr" | TagClass.Reserved => "Reserved")
 
+def StdlibMountMode_name (self : StdlibMountMode) : String :=
+  (match self with | StdlibMountMode.Auto => "Auto" | StdlibMountMode.Mounted => "Mounted" | StdlibMountMode.Strict => "Strict" | StdlibMountMode.EmbeddedOnly => "EmbeddedOnly")
+
+def ConfVerdict_name (self : ConfVerdict) : String :=
+  (match self with | ConfVerdict.Pass => "Pass" | ConfVerdict.Fail => "Fail" | ConfVerdict.XFail => "XFail" | ConfVerdict.NotApplicable => "NotApplicable" | ConfVerdict.XPass => "XPass")
+
 def TagClass_from_tag (v : Int) : (Option TagClass) :=
   (match v with | 0 => (Option.some TagClass.Float) | 1 => (Option.some TagClass.Special) | 2 => (Option.some TagClass.SmallInt) | 3 => (Option.some TagClass.HeapPtr) | 4 => (Option.some TagClass.Reserved) | _ => Option.none)
+
+def StdlibMountMode_from_tag (v : Int) : (Option StdlibMountMode) :=
+  (match v with | 0 => (Option.some StdlibMountMode.Auto) | 1 => (Option.some StdlibMountMode.Mounted) | 2 => (Option.some StdlibMountMode.Strict) | 3 => (Option.some StdlibMountMode.EmbeddedOnly) | _ => Option.none)
+
+def ConfVerdict_from_tag (v : Int) : (Option ConfVerdict) :=
+  (match v with | 0 => (Option.some ConfVerdict.Pass) | 1 => (Option.some ConfVerdict.Fail) | 2 => (Option.some ConfVerdict.XFail) | 3 => (Option.some ConfVerdict.NotApplicable) | 4 => (Option.some ConfVerdict.XPass) | _ => Option.none)
 
 end core

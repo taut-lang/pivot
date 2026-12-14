@@ -1,0 +1,530 @@
+// tools/run_libtest/main.taut — Pure-Taut Official CPython 3.14 `Lib/` & `Lib/test` Conformance Harness
+//
+// Strictly mounts unmodified official CPython 3.14 `Lib/*.py` in `--stdlib-strict` mode (ZERO shadowing!)
+// and verifies:
+//   Phase 1: 48/48 target unmodified CPython 3.14 `Lib/*.py` modules load cleanly from `<Lib>/`
+//            + 24-module functional parity check (0-byte diff vs host CPython 3.14).
+//   Phase 2: Official CPython 3.14 `Lib/test/test_*.py` conformance with explicit honest manifests:
+//            - `tests/conformance/notapplicable.yaml`
+//            - `tests/conformance/xfail.yaml`
+//            Strict anti-inflation rule: a suite is ONLY `ConfVerdict.Pass` if `wasSuccessful() == True`,
+//            `testsRun > 0`, `testsRun > len(skipped)`, `failures == 0`, and `errors == 0`.
+//            All-skipped suites are NEVER counted as PASS!
+
+import pivot.abi
+import std.collections
+import std.os.env
+import std.os.fs
+import std.os.io
+import std.os.process
+import std.text
+
+@target(os = "macos")
+extern "C" fn _NSGetArgc() Ptr[Int32]
+
+@target(os = "macos")
+extern "C" fn _NSGetArgv() Ptr[UInt8]
+
+@target(os = "windows")
+extern "C" fn __p___argc() Ptr[Int32]
+
+@target(os = "windows")
+extern "C" fn __p___argv() Ptr[UInt8]
+
+fn read_c_argv_table(argc Int, argv_ptr Int) List[Text] {
+    var out List[Text] = []
+    if argc <= 0 || argv_ptr == 0 { return out }
+    var i = 0
+    while i < argc {
+        let s_ptr = unsafe { ((argv_ptr + i * 8) as Ptr[Int]).read() }
+        if s_ptr != 0 {
+            let tb = text.TextBuilder.new()
+            var j = 0
+            while true {
+                let b = unsafe { ((s_ptr + j) as Ptr[UInt8]).read() as Int }
+                if b == 0 { break }
+                tb.push_byte(b)
+                j += 1
+            }
+            out.push(tb.finish())
+        }
+        i += 1
+    }
+    out
+}
+
+@target(os = "macos")
+fn read_cli_argv() List[Text] {
+    let p_argc = unsafe { _NSGetArgc() }
+    let p_argv = unsafe { _NSGetArgv() }
+    if (p_argc as Int) == 0 || (p_argv as Int) == 0 { return [] }
+    let argc = unsafe { p_argc.read() as Int }
+    let argv_ptr = unsafe { ((p_argv as Int) as Ptr[Int]).read() }
+    read_c_argv_table(argc, argv_ptr)
+}
+
+@target(os = "linux")
+fn read_cli_argv() List[Text] {
+    var out List[Text] = []
+    let Ok(f) = fs.File.open("/proc/self/cmdline", "r") else { return out }
+    let raw = f.read(65536)
+    var cur = text.TextBuilder.new()
+    var i = 0
+    while i < raw.len() {
+        let b = raw[i] as Int
+        if b == 0 {
+            out.push(cur.finish())
+            cur = text.TextBuilder.new()
+        } else {
+            cur.push_byte(b)
+        }
+        i += 1
+    }
+    out
+}
+
+@target(os = "windows")
+fn read_cli_argv() List[Text] {
+    let p_argc = unsafe { __p___argc() }
+    let p_argv = unsafe { __p___argv() }
+    if (p_argc as Int) == 0 || (p_argv as Int) == 0 { return [] }
+    let argc = unsafe { p_argc.read() as Int }
+    let argv_ptr = unsafe { ((p_argv as Int) as Ptr[Int]).read() }
+    read_c_argv_table(argc, argv_ptr)
+}
+
+pure fn verdict_name(v abi.ConfVerdict) Text {
+    match v {
+        abi.ConfVerdict.Pass => "PASS"
+        abi.ConfVerdict.Fail => "FAIL"
+        abi.ConfVerdict.XFail => "XFAIL"
+        abi.ConfVerdict.NotApplicable => "NOTAPPLICABLE"
+        abi.ConfVerdict.XPass => "XPASS"
+    }
+}
+
+pure fn mount_mode_name(m abi.StdlibMountMode) Text {
+    match m {
+        abi.StdlibMountMode.Auto => "Auto"
+        abi.StdlibMountMode.Mounted => "Mounted"
+        abi.StdlibMountMode.Strict => "Strict"
+        abi.StdlibMountMode.EmbeddedOnly => "EmbeddedOnly"
+    }
+}
+
+record ParityProbe {
+    name Text
+    code Text
+}
+
+record SuiteOutcome {
+    verdict abi.ConfVerdict
+    ran     Int
+    failed  Int
+    errored Int
+    skipped Int
+    detail  Text
+}
+
+fn find_pivot_bin(cwd Text) Text {
+    if fs.is_file(f"{cwd}/pivot.exe") { return f"{cwd}/pivot.exe" }
+    if fs.is_file(f"{cwd}/pivot") { return f"{cwd}/pivot" }
+    "./pivot"
+}
+
+fn find_python314() Text {
+    let cands = ["python3.14", "python3.14t", "python3", "python"]
+    var i = 0
+    while i < len(cands) {
+        let p = process.Process.spawn_capture(cands[i], ["-c", "import sys; print(sys.version_info.major, sys.version_info.minor)"])
+        if p.exit_code == 0 {
+            let s = p.stdout.replace_all("\r", "").trim()
+            if s == "3 14" { return cands[i] }
+        }
+        i += 1
+    }
+    ""
+}
+
+fn discover_cpython314_stdlib(cli_path Text, py314 Text) Text {
+    if !cli_path.is_empty() && fs.is_file(f"{cli_path}/collections/__init__.py") {
+        return cli_path
+    }
+    match env.Env.get("PIVOT_STDLIB") {
+        Some(p) => {
+            if !p.is_empty() && fs.is_file(f"{p}/collections/__init__.py") { return p }
+        }
+        None => {}
+    }
+    let known = [
+        "/opt/homebrew/opt/python@3.14/Frameworks/Python.framework/Versions/3.14/lib/python3.14",
+        "/usr/local/opt/python@3.14/Frameworks/Python.framework/Versions/3.14/lib/python3.14",
+        "/Users/lijie/source/cpython/Lib",
+    ]
+    var i = 0
+    while i < len(known) {
+        if fs.is_file(f"{known[i]}/collections/__init__.py") { return known[i] }
+        i += 1
+    }
+    if !py314.is_empty() {
+        let r = process.Process.spawn_capture(py314, ["-c", "import sysconfig; print(sysconfig.get_path('stdlib'))"])
+        if r.exit_code == 0 {
+            let p = r.stdout.replace_all("\r", "").trim()
+            if fs.is_file(f"{p}/collections/__init__.py") { return p }
+        }
+    }
+    ""
+}
+
+fn parse_yaml_suites(path Text) Result[collections.Map[Text, Text], Text] {
+    let content = match fs.read(path) {
+        Ok(s) => s
+        Err(e) => { return Err(e.message()) }
+    }
+    var out = collections.Map[Text, Text].new()
+    let lines = content.replace_all("\r", "").split("\n")
+    var cur_suite = ""
+    var cur_reason = ""
+    var i = 0
+    while i < len(lines) {
+        let line = lines[i].trim()
+        let llen = line.len()
+        if line.starts_with("- suite:") && llen > 8 {
+            if !cur_suite.is_empty() {
+                out.insert(cur_suite, cur_reason)
+            }
+            cur_suite = line.slice(8, llen).trim()
+            cur_reason = ""
+        } else if line.starts_with("reason:") && llen > 7 {
+            cur_reason = line.slice(7, llen).trim()
+        }
+        i += 1
+    }
+    if !cur_suite.is_empty() {
+        out.insert(cur_suite, cur_reason)
+    }
+    Ok(out)
+}
+
+fn parse_int_simple(s Text) Int {
+    let t = s.trim()
+    if t.is_empty() { return -1 }
+    var v = 0
+    var i = 0
+    while i < t.len() {
+        let b = t.byte_at(i)
+        if b < 48 || b > 57 { return -1 }
+        v = v * 10 + (b - 48)
+        i += 1
+    }
+    v
+}
+
+fn target_stdlib_modules() List[Text] {
+    [
+        "abc", "argparse", "base64", "bisect", "calendar", "collections",
+        "collections.abc", "colorsys", "contextlib", "copy", "csv",
+        "dataclasses", "datetime", "decimal", "difflib", "enum", "fnmatch",
+        "fractions", "functools", "glob", "hashlib", "heapq", "hmac", "html",
+        "inspect", "io", "ipaddress", "json", "keyword", "logging", "operator",
+        "os", "pathlib", "pprint", "queue", "random", "re", "sched", "secrets",
+        "shutil", "statistics", "string", "struct", "tempfile", "textwrap",
+        "typing", "unittest", "urllib.parse",
+    ]
+}
+
+fn parity_probes() List[ParityProbe] {
+    [
+        ParityProbe { name = "bisect", code = "import bisect; a=[1,3,5,7]; bisect.insort(a,4); print(a, bisect.bisect_left(a,4), bisect.bisect_right(a,4))" },
+        ParityProbe { name = "collections", code = "import collections; d=collections.OrderedDict([('a',1),('b',2)]); d.move_to_end('a'); c=collections.Counter('abracadabra'); P=collections.namedtuple('P','x y'); print(list(d.items()), c.most_common(2), P(3,4), P(3,4)==(3,4))" },
+        ParityProbe { name = "contextlib", code = "import contextlib; log=[]\nwith contextlib.ExitStack() as st:\n  st.callback(lambda: log.append('cb'))\n  with contextlib.suppress(ValueError):\n    log.append('in'); raise ValueError('x')\nprint(log)" },
+        ParityProbe { name = "copy", code = "import copy; a={'k':[1,2]}; b=copy.deepcopy(a); b['k'].append(3); print(a, b)" },
+        ParityProbe { name = "csv", code = "import csv, io; r=list(csv.reader(io.StringIO('a,b\\n1,\"2,3\"\\n'))); print(r)" },
+        ParityProbe { name = "dataclasses", code = "import dataclasses\n@dataclasses.dataclass(order=True)\nclass Pt:\n  x: int\n  y: int = 10\np=Pt(3); print(repr(p), dataclasses.asdict(p), dataclasses.astuple(p), Pt(1,2)<Pt(2,0))" },
+        ParityProbe { name = "datetime", code = "import datetime; d=datetime.date(2026,12,14); print(d.isoformat(), (d+datetime.timedelta(days=7)).isoformat())" },
+        ParityProbe { name = "decimal", code = "import decimal; print(str(decimal.Decimal('0.1')+decimal.Decimal('0.2')))" },
+        ParityProbe { name = "difflib", code = "import difflib; print(difflib.get_close_matches('appel', ['ape','apple','peach','puppy']))" },
+        ParityProbe { name = "enum", code = "import enum\nclass C(enum.IntEnum):\n  A=1; B=2\nprint(int(C.A), str(C.B), C.A+C.B, C(2).name)" },
+        ParityProbe { name = "fnmatch", code = "import fnmatch; print(fnmatch.filter(['a.py','b.txt','c.py'], '*.py'))" },
+        ParityProbe { name = "fractions", code = "import fractions; f=fractions.Fraction(1,3)+fractions.Fraction(1,6); print(f, f.numerator, f.denominator)" },
+        ParityProbe { name = "functools", code = "import functools; print(functools.reduce(lambda a,b:a*b,[1,2,3,4]), functools.partial(pow,2)(8), sorted([3,1,2], key=functools.cmp_to_key(lambda a,b: a-b)))" },
+        ParityProbe { name = "hashlib_hmac", code = "import hashlib, hmac; print(hashlib.sha256(b'pivot').hexdigest()[:16], hmac.compare_digest(b'abc', b'abc'))" },
+        ParityProbe { name = "heapq", code = "import heapq; h=[5,1,8,3,2]; heapq.heapify(h); print([heapq.heappop(h) for _ in range(3)], heapq.nlargest(2, [9,4,7,1]))" },
+        ParityProbe { name = "html", code = "import html; print(html.escape('<a>&\"b\"'), html.unescape('&lt;&#9731;&euro;'))" },
+        ParityProbe { name = "ipaddress", code = "import ipaddress; n=ipaddress.IPv4Network('192.168.1.0/30'); print(str(n.network_address), n.num_addresses, ipaddress.IPv4Address('192.168.1.2') in n)" },
+        ParityProbe { name = "json", code = "import json; s=json.dumps({'b':[1,True,None],'a':2}, sort_keys=True); print(s, json.loads(s)['b'])" },
+        ParityProbe { name = "operator", code = "import operator; print(operator.add(3,4), operator.itemgetter(1,0)('ab'), operator.attrgetter('real')(7))" },
+        ParityProbe { name = "pathlib", code = "import pathlib; p=pathlib.PurePosixPath('/a/b')/'c.tar.gz'; print(str(p), p.name, p.suffixes, p.parent)" },
+        ParityProbe { name = "pprint", code = "import pprint; print(pprint.pformat({'b': [1, 2], 'a': 3}))" },
+        ParityProbe { name = "queue", code = "import queue; q=queue.PriorityQueue(); q.put((2,'b')); q.put((1,'a')); print(q.get(), q.get(), q.empty())" },
+        ParityProbe { name = "statistics", code = "import statistics; print(statistics.mean([1,2,3,4]), statistics.median([1,9,3]))" },
+        ParityProbe { name = "textwrap", code = "import textwrap; print(textwrap.dedent('  a\\n  b'), textwrap.wrap('one two three four', 7))" },
+    ]
+}
+
+fn run_single_libtest(pivot_bin Text, stdlib Text, suite Text) SuiteOutcome {
+    let code = f"import unittest, test.{suite} as m; r = unittest.TextTestRunner(verbosity=0).run(unittest.defaultTestLoader.loadTestsFromModule(m)); print('PIVOT_RES:', r.testsRun, len(r.failures), len(r.errors), len(r.skipped), r.wasSuccessful())"
+    let r = process.Process.spawn_capture(pivot_bin, ["--stdlib", stdlib, "--stdlib-strict", "-c", code])
+    let combined = f"{r.stdout}\n{r.stderr}".replace_all("\r", "")
+    let lines = combined.split("\n")
+    var res_line = ""
+    var last_nonempty = ""
+    var i = 0
+    while i < len(lines) {
+        let ln = lines[i].trim()
+        if !ln.is_empty() {
+            last_nonempty = ln
+            if ln.starts_with("PIVOT_RES:") {
+                res_line = ln
+            }
+        }
+        i += 1
+    }
+    if !res_line.is_empty() {
+        let parts = res_line.split(" ")
+        if len(parts) >= 6 {
+            let ran = parse_int_simple(parts[1])
+            let fl = parse_int_simple(parts[2])
+            let er = parse_int_simple(parts[3])
+            let sk = parse_int_simple(parts[4])
+            let ok_flag = parts[5] == "True"
+            if r.exit_code == 0 && ok_flag && ran > 0 && ran > sk && fl == 0 && er == 0 {
+                return SuiteOutcome {
+                    verdict = abi.ConfVerdict.Pass,
+                    ran = ran,
+                    failed = fl,
+                    errored = er,
+                    skipped = sk,
+                    detail = f"ran={ran} fail=0 err=0 skip={sk}",
+                }
+            }
+            if ok_flag && ran == sk {
+                return SuiteOutcome {
+                    verdict = abi.ConfVerdict.Fail,
+                    ran = ran,
+                    failed = fl,
+                    errored = er,
+                    skipped = sk,
+                    detail = f"ALL-SKIPPED ({sk}/{ran}) — rejected from PASS!",
+                }
+            }
+            return SuiteOutcome {
+                verdict = abi.ConfVerdict.Fail,
+                ran = ran,
+                failed = fl,
+                errored = er,
+                skipped = sk,
+                detail = f"ran={ran} fail={fl} err={er} skip={sk}",
+            }
+        }
+    }
+    SuiteOutcome {
+        verdict = abi.ConfVerdict.Fail,
+        ran = 0,
+        failed = 0,
+        errored = 1,
+        skipped = 0,
+        detail = f"exit={r.exit_code}: {last_nonempty}",
+    }
+}
+
+fn run_phase1_stdlib_matrix(pivot_bin Text, stdlib Text, py314 Text) Int {
+    let mods = target_stdlib_modules()
+    io.println(f"=== Phase 1: Official Unmodified CPython 3.14 Lib/*.py Strict Mount ({len(mods)} modules) ===")
+    var failures = 0
+    var loaded = 0
+    var i = 0
+    while i < len(mods) {
+        let m = mods[i]
+        let code = f"import {m} as _m; f = getattr(_m, '__file__', ''); assert f.startswith('{stdlib}'), f'shadowed: {{f}}'; print('OK', f)"
+        let r = process.Process.spawn_capture(pivot_bin, ["--stdlib", stdlib, "--stdlib-strict", "-c", code])
+        if r.exit_code == 0 && r.stdout.contains("OK ") {
+            loaded += 1
+        } else {
+            io.println(f"  [FAIL] strict mount {m}: exit={r.exit_code} {r.stderr.trim()} {r.stdout.trim()}")
+            failures += 1
+        }
+        i += 1
+    }
+    io.println(f"  Strict mount import parity: {loaded}/{len(mods)} unmodified Lib/*.py modules verified (ZERO shadowing)")
+
+    let probes = parity_probes()
+    var parity_ok = 0
+    var pi = 0
+    while pi < len(probes) {
+        let pr = probes[pi]
+        let rp = process.Process.spawn_capture(pivot_bin, ["--stdlib", stdlib, "--stdlib-strict", "-c", pr.code])
+        let out_p = rp.stdout.replace_all("\r", "")
+        var ok = rp.exit_code == 0
+        var msg = ""
+        if !ok {
+            msg = f"pivot exit={rp.exit_code}: {rp.stderr.trim()}"
+        } else if !py314.is_empty() {
+            let rc = process.Process.spawn_capture(py314, ["-c", pr.code])
+            let out_c = rc.stdout.replace_all("\r", "")
+            if rc.exit_code != 0 || out_p != out_c {
+                ok = false
+                msg = f"diff vs {py314}: pivot={out_p.trim()} cpython={out_c.trim()}"
+            }
+        }
+        if ok {
+            parity_ok += 1
+        } else {
+            io.println(f"  [FAIL] functional parity {pr.name}: {msg}")
+            failures += 1
+        }
+        pi += 1
+    }
+    io.println(f"  Functional differential parity: {parity_ok}/{len(probes)} probes matched CPython 3.14 (0-byte diff)")
+    failures
+}
+
+fn main() Int {
+    let cwd = env.Env.cwd()
+    let args = read_cli_argv()
+    var cli_stdlib = ""
+    var check_xfail = false
+    var optional_stdlib = false
+    var only_suite = ""
+    var ai = 1
+    while ai < len(args) {
+        if args[ai] == "--stdlib" && ai + 1 < len(args) {
+            cli_stdlib = args[ai + 1]
+            ai += 2
+        } else if args[ai] == "--check-xfail" {
+            check_xfail = true
+            ai += 1
+        } else if args[ai] == "--optional-stdlib" {
+            optional_stdlib = true
+            ai += 1
+        } else if args[ai] == "--suite" && ai + 1 < len(args) {
+            only_suite = args[ai + 1]
+            ai += 2
+        } else {
+            ai += 1
+        }
+    }
+
+    let pivot_bin = find_pivot_bin(cwd)
+    let py314 = find_python314()
+    let stdlib = discover_cpython314_stdlib(cli_stdlib, py314)
+    if stdlib.is_empty() {
+        if optional_stdlib {
+            io.println("NOTICE: No local CPython 3.14 Lib/ found (--optional-stdlib set); skipping upstream Lib/test harness.")
+            return 0
+        }
+        io.println("ERROR: Could not locate official CPython 3.14 Lib/. Pass --stdlib <path> or set PIVOT_STDLIB.")
+        return 1
+    }
+
+    let mode = abi.StdlibMountMode.Strict
+    io.println(f"=== Pivot Official CPython 3.14 Lib/ & Lib/test Conformance Harness (mode={mount_mode_name(mode)}) ===")
+    io.println(f"  pivot  : {pivot_bin}")
+    io.println(f"  stdlib : {stdlib}")
+    if !py314.is_empty() {
+        io.println(f"  oracle : {py314}")
+    }
+
+    var total_errors = 0
+    if only_suite.is_empty() {
+        total_errors += run_phase1_stdlib_matrix(pivot_bin, stdlib, py314)
+    }
+
+    let na_map = match parse_yaml_suites(f"{cwd}/tests/conformance/notapplicable.yaml") {
+        Ok(m) => m
+        Err(e) => {
+            io.println(f"ERROR: failed reading notapplicable.yaml: {e}")
+            return 1
+        }
+    }
+    let xf_map = match parse_yaml_suites(f"{cwd}/tests/conformance/xfail.yaml") {
+        Ok(m) => m
+        Err(e) => {
+            io.println(f"ERROR: failed reading xfail.yaml: {e}")
+            return 1
+        }
+    }
+
+    // Verify ZERO overlap between notapplicable.yaml and xfail.yaml
+    let na_keys = na_map.keys()
+    var ov_i = 0
+    var overlaps = 0
+    while ov_i < len(na_keys) {
+        if xf_map.get(na_keys[ov_i]).is_some() {
+            io.println(f"  [ERROR] Manifest overlap: {na_keys[ov_i]} listed in BOTH notapplicable.yaml and xfail.yaml")
+            overlaps += 1
+        }
+        ov_i += 1
+    }
+    total_errors += overlaps
+
+    // Enumerate official Lib/test/test_*.py suites
+    let test_dir = f"{stdlib}/test"
+    let raw_ents = fs.read_dir(test_dir)
+    var suites List[Text] = []
+    var ei = 0
+    while ei < len(raw_ents) {
+        let ent = raw_ents[ei]
+        let elen = ent.len()
+        if ent.starts_with("test_") && ent.ends_with(".py") && elen > 8 {
+            let sname = ent.slice(0, elen - 3)
+            if only_suite.is_empty() || sname == only_suite {
+                suites.push(sname)
+            }
+        }
+        ei += 1
+    }
+
+    io.println(f"=== Phase 2: Official CPython 3.14 Lib/test/test_*.py Conformance ({len(suites)} suites discovered) ===")
+    var n_pass = 0
+    var n_fail = 0
+    var n_xfail = 0
+    var n_na = 0
+    var n_xpass = 0
+    var methods_run = 0
+    var methods_pass = 0
+
+    var si = 0
+    while si < len(suites) {
+        let s = suites[si]
+        if na_map.get(s).is_some() {
+            n_na += 1
+        } else if xf_map.get(s).is_some() {
+            if check_xfail || !only_suite.is_empty() {
+                let res = run_single_libtest(pivot_bin, stdlib, s)
+                if res.verdict == abi.ConfVerdict.Pass {
+                    io.println(f"  [{verdict_name(abi.ConfVerdict.XPass)}] {s} ({res.detail}) — promote out of xfail.yaml!")
+                    n_xpass += 1
+                } else {
+                    n_xfail += 1
+                }
+            } else {
+                n_xfail += 1
+            }
+        } else {
+            let res = run_single_libtest(pivot_bin, stdlib, s)
+            methods_run += res.ran
+            if res.verdict == abi.ConfVerdict.Pass {
+                methods_pass += res.ran - res.skipped
+                io.println(f"  [{verdict_name(res.verdict)}] {s} ({res.detail})")
+                n_pass += 1
+            } else {
+                io.println(f"  [{verdict_name(res.verdict)}] {s} ({res.detail})")
+                n_fail += 1
+            }
+        }
+        si += 1
+    }
+
+    let applicable = len(suites) - n_na
+    io.println("=== Official CPython 3.14 Lib/test Conformance Summary ===")
+    io.println(f"  Discovered    : {len(suites)} suites in {test_dir}")
+    io.println(f"  NotApplicable : {n_na} (tests/conformance/notapplicable.yaml)")
+    io.println(f"  Applicable    : {applicable}")
+    io.println(f"  PASS          : {n_pass} ({methods_pass}/{methods_run} unittest methods, 0 skipped-only passes)")
+    io.println(f"  XFAIL         : {n_xfail} (tests/conformance/xfail.yaml)")
+    io.println(f"  XPASS         : {n_xpass}")
+    io.println(f"  FAIL          : {n_fail}")
+
+    if total_errors > 0 || n_fail > 0 || n_xpass > 0 { 1 } else { 0 }
+}

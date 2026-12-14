@@ -17,6 +17,11 @@ record LoopCtx {
     breaks    List[JumpPatchIdx]
 }
 
+record FinallyCtx {
+    body      List[Int]
+    has_try   Bool
+}
+
 record FnCompiler {
     ast         front.AstModule
     name        Text
@@ -33,11 +38,13 @@ record FnCompiler {
     cellvars    List[Text]
     freevars    List[Text]
     outer_vars  collections.Set[Text]
-    argcount    Int
-    vararg_slot Int
-    kwarg_slot  Int
+    argcount     Int
+    kwonly_count Int
+    vararg_slot  Int
+    kwarg_slot   Int
     ic_count    abi.IcSlot
     loops       List[LoopCtx]
+    finals      List[FinallyCtx]
 }
 
 impl FnCompiler {
@@ -59,10 +66,12 @@ impl FnCompiler {
             freevars = [],
             outer_vars = outer,
             argcount = 0,
+            kwonly_count = 0,
             vararg_slot = -1,
             kwarg_slot = -1,
             ic_count = abi.IcSlot.zero(),
             loops = [],
+            finals = [],
         }
     }
 
@@ -207,6 +216,24 @@ impl FnCompiler {
         }
     }
 
+    fn capture_nested(inout self, nested collections.Set[Text]) {
+        var pi = 0
+        while pi < len(self.varnames) {
+            let vn = self.varnames[pi]
+            if nested.contains(vn) { discard self.add_cellvar(vn) }
+            pi += 1
+        }
+        let ovs = self.outer_vars.items()
+        var oi = 0
+        while oi < len(ovs) {
+            let ov = ovs[oi]
+            if nested.contains(ov) && self.find_local(ov) < 0 && !self.globals.contains(ov) {
+                discard self.add_freevar(ov)
+            }
+            oi += 1
+        }
+    }
+
     fn prescan_expr(inout self, ex_id Int) {
         if ex_id < 0 || ex_id >= len(self.ast.exprs) { return }
         let e = self.ast.exprs[ex_id]
@@ -217,15 +244,9 @@ impl FnCompiler {
             }
         }
         if e.kind == front.EX_LAMBDA {
-            // Check if lambda captures any of our locals
             var nested_names = collections.Set[Text].new()
             self.collect_expr_names(e.a, nested_names)
-            var pi = 0
-            while pi < len(self.varnames) {
-                let vn = self.varnames[pi]
-                if nested_names.contains(vn) { discard self.add_cellvar(vn) }
-                pi += 1
-            }
+            self.capture_nested(nested_names)
             return
         }
         if e.a >= 0 { self.prescan_expr(e.a) }
@@ -358,18 +379,18 @@ impl FnCompiler {
                     let first_v = self.varnames[0]
                     discard self.add_cellvar(first_v)
                 }
-                var pi = 0
-                while pi < len(self.varnames) {
-                    let vn = self.varnames[pi]
-                    if nested.contains(vn) { discard self.add_cellvar(vn) }
-                    pi += 1
-                }
+                self.capture_nested(nested)
             }
             return
         }
         if s.kind == front.ST_CLASSDEF || s.kind == front.ST_TYPE_ALIAS {
             if !self.is_module && !self.is_class && !self.globals.contains(s.name) {
                 discard self.add_local(s.name)
+            }
+            if s.kind == front.ST_CLASSDEF && capture_check && !self.is_module && !self.is_class {
+                var nested = collections.Set[Text].new()
+                self.collect_stmts_names(s.body, nested)
+                self.capture_nested(nested)
             }
             return
         }
@@ -387,6 +408,7 @@ impl FnCompiler {
         }
         if s.kind == front.ST_WITH {
             self.prescan_expr(s.a)
+            if s.b >= 0 { self.prescan_target(s.b) }
             if !s.name.is_empty() && !self.is_module && !self.is_class {
                 discard self.add_local(s.name)
             }
@@ -502,13 +524,10 @@ impl FnCompiler {
             return Ok(0)
         }
         if e.kind == front.EX_TUPLE || e.kind == front.EX_LIST {
-            discard self.emit(OP_UNPACK_SEQ, 0, len(e.args))
-            var i = 0
-            while i < len(e.args) {
-                discard self.emit_store_target(e.args[i])?
-                i += 1
-            }
-            return Ok(0)
+            return self.emit_store_starred_target_m10(e)
+        }
+        if e.kind == front.EX_STARRED {
+            return self.emit_store_target(e.a)
         }
         Err("SyntaxError: cannot assign to expression")
     }
@@ -578,14 +597,7 @@ impl FnCompiler {
             return Err("SyntaxError: invalid augmented assignment target")
         }
         if k == front.ST_RETURN {
-            if s.a >= 0 {
-                self.compile_expr(s.a)?
-            } else {
-                let ci = self.add_const(runtime.VAL_NONE)
-                discard self.emit(OP_LOAD_CONST, 0, ci)
-            }
-            discard self.emit(OP_RETURN_VALUE, 0, 0)
-            return Ok(0)
+            return self.compile_return_stmt(s)
         }
         if k == front.ST_IF {
             self.compile_expr(s.a)?
@@ -609,11 +621,12 @@ impl FnCompiler {
             discard self.compile_stmts(s.body)?
             discard self.emit(OP_JUMP, 0, loop_top.index())
             self.patch_jump(j_out, len(self.ins))
+            let pop_w = self.loops.pop()
             if len(s.orelse) > 0 {
                 discard self.compile_stmts(s.orelse)?
             }
             let after_else = abi.BytecodePc.from(len(self.ins))
-            match self.loops.pop() {
+            match pop_w {
                 Some(lctx) => {
                     var bi = 0
                     while bi < len(lctx.breaks) {
@@ -646,11 +659,11 @@ impl FnCompiler {
             discard self.compile_stmts(s.body)?
             discard self.emit(OP_JUMP, 0, loop_top.index())
             self.patch_jump(j_end, len(self.ins))
+            let pop_f = self.loops.pop()
             if len(s.orelse) > 0 {
                 discard self.compile_stmts(s.orelse)?
             }
-            let after_else = len(self.ins)
-            match self.loops.pop() {
+            match pop_f {
                 Some(lctx) => {
                     if len(lctx.breaks) > 0 {
                         let skip_pop = self.emit(OP_JUMP, 0, 0)
@@ -662,8 +675,6 @@ impl FnCompiler {
                             bi += 1
                         }
                         self.patch_jump(skip_pop, len(self.ins))
-                    } else {
-                        discard after_else
                     }
                 }
                 None => {}
@@ -715,7 +726,7 @@ impl FnCompiler {
                 di += 1
             }
             let (cann_names, cann_exes, cann_srcs) = self.collect_class_annotations(s.body)
-            // Compile class body as a code object (initializing `__annotations__ = {}` only when no deferred annotations)
+            // Compile class body as a code object (passing enclosing function vars for `class` inside `def`!)
             var body_cc = FnCompiler.new(self.ast, s.name, false, true, self.make_outer_set())
             if len(cann_names) == 0 {
                 discard body_cc.emit(OP_BUILD_MAP, 0, 0)
@@ -727,8 +738,29 @@ impl FnCompiler {
             discard body_cc.emit(OP_RETURN_VALUE, 0, 0)
             let body_co = body_cc.finalize_code()
 
-            let ci_co = self.add_const(runtime.py_int_val(body_co))
-            discard self.emit(OP_LOAD_CONST, 0, ci_co)
+            if len(body_cc.freevars) > 0 && !self.is_module && !self.is_class {
+                var fi = 0
+                while fi < len(body_cc.freevars) {
+                    let fv = body_cc.freevars[fi]
+                    var cs = self.find_cell(fv)
+                    if cs < 0 {
+                        if self.find_local(fv) >= 0 {
+                            cs = self.add_cellvar(fv)
+                        } else {
+                            cs = self.add_freevar(fv)
+                        }
+                    }
+                    discard self.emit(OP_LOAD_CLOSURE, 0, cs)
+                    fi += 1
+                }
+                discard self.emit(OP_BUILD_TUPLE, 0, len(body_cc.freevars))
+                let ci_co = self.add_const(runtime.py_int_val(body_co))
+                discard self.emit(OP_LOAD_CONST, 0, ci_co)
+                discard self.emit(OP_MAKE_FUNCTION, 0, 2)
+            } else {
+                let ci_co = self.add_const(runtime.py_int_val(body_co))
+                discard self.emit(OP_LOAD_CONST, 0, ci_co)
+            }
             let ci_nm = self.add_const(runtime.py_str_new(s.name))
             discard self.emit(OP_LOAD_CONST, 0, ci_nm)
             var bi = 0
@@ -796,60 +828,7 @@ impl FnCompiler {
             return Ok(0)
         }
         if k == front.ST_TRY {
-            if s.op == 1 {
-                return self.compile_try_star(s)
-            }
-            let setup_pc = self.emit(OP_SETUP_TRY, 0, 0)
-            discard self.compile_stmts(s.body)?
-            discard self.emit(OP_POP_TRY, 0, 0)
-            if len(s.orelse) > 0 {
-                discard self.compile_stmts(s.orelse)?
-            }
-            let j_to_finally = self.emit(OP_JUMP, 0, 0)
-            // Exception handler entry
-            self.patch_jump(setup_pc, len(self.ins))
-            var end_jumps List[Int] = [j_to_finally]
-            var hi = 0
-            while hi < len(s.handlers) {
-                let h = s.handlers[hi]
-                if h.exc_type >= 0 {
-                    self.compile_expr(h.exc_type)?
-                    discard self.emit(OP_MATCH_EXC, 0, 0)
-                    let j_next = self.emit(OP_POP_JUMP_IF_FALSE, 0, 0)
-                    if !h.as_name.is_empty() {
-                        discard self.emit(OP_LOAD_EXC, 0, 0)
-                        self.emit_store_name(h.as_name)
-                    }
-                    discard self.emit(OP_CLEAR_EXC, 0, 0)
-                    discard self.compile_stmts(h.body)?
-                    end_jumps.push(self.emit(OP_JUMP, 0, 0))
-                    self.patch_jump(j_next, len(self.ins))
-                } else {
-                    if !h.as_name.is_empty() {
-                        discard self.emit(OP_LOAD_EXC, 0, 0)
-                        self.emit_store_name(h.as_name)
-                    }
-                    discard self.emit(OP_CLEAR_EXC, 0, 0)
-                    discard self.compile_stmts(h.body)?
-                    end_jumps.push(self.emit(OP_JUMP, 0, 0))
-                }
-                hi += 1
-            }
-            // If no handler matched, run finally (if any) then re-raise
-            if len(s.finalbody) > 0 {
-                discard self.compile_stmts(s.finalbody)?
-            }
-            discard self.emit(OP_RAISE_VARARGS, 0, 0)
-            let fin_pc = len(self.ins)
-            var ei = 0
-            while ei < len(end_jumps) {
-                self.patch_jump(end_jumps[ei], fin_pc)
-                ei += 1
-            }
-            if len(s.finalbody) > 0 {
-                discard self.compile_stmts(s.finalbody)?
-            }
-            return Ok(0)
+            return self.compile_try_stmt(s)
         }
         if k == front.ST_RAISE {
             if s.a >= 0 {
@@ -878,24 +857,7 @@ impl FnCompiler {
         if k == front.ST_DEL {
             var i = 0
             while i < len(s.targets) {
-                let te = self.ast.exprs[s.targets[i]]
-                if te.kind == front.EX_SUBSCR {
-                    self.compile_expr(te.a)?
-                    self.compile_expr(te.b)?
-                    discard self.emit(OP_DELETE_SUBSCR, 0, 0)
-                } else if te.kind == front.EX_ATTR {
-                    self.compile_expr(te.a)?
-                    let ni = self.add_name(te.sval)
-                    discard self.emit(OP_DELETE_ATTR, 0, ni)
-                } else if te.kind == front.EX_NAME {
-                    let ls = self.find_local(te.sval)
-                    if ls >= 0 && !self.is_module {
-                        discard self.emit(OP_DELETE_FAST, 0, ls)
-                    } else {
-                        let ni = self.add_name(te.sval)
-                        discard self.emit(OP_DELETE_GLOBAL, 0, ni)
-                    }
-                }
+                discard self.compile_del_target_m10(s.targets[i])?
                 i += 1
             }
             return Ok(0)
@@ -906,7 +868,9 @@ impl FnCompiler {
             }
             self.compile_expr(s.a)?
             discard self.emit(OP_SETUP_WITH, 0, 0)
-            if !s.name.is_empty() {
+            if s.b >= 0 {
+                discard self.emit_store_target(s.b)?
+            } else if !s.name.is_empty() {
                 self.emit_store_name(s.name)
             } else {
                 discard self.emit(OP_POP_TOP, 0, 0)
@@ -936,20 +900,22 @@ impl FnCompiler {
 
     fn make_outer_set(self) collections.Set[Text] {
         var s = collections.Set[Text].new()
-        var i = 0
-        while i < len(self.varnames) {
-            s.insert(self.varnames[i])
-            i += 1
+        if !self.is_module && !self.is_class {
+            var i = 0
+            while i < len(self.varnames) {
+                s.insert(self.varnames[i])
+                i += 1
+            }
         }
-        i = 0
-        while i < len(self.cellvars) {
-            s.insert(self.cellvars[i])
-            i += 1
+        var ci = 0
+        while ci < len(self.cellvars) {
+            s.insert(self.cellvars[ci])
+            ci += 1
         }
-        i = 0
-        while i < len(self.freevars) {
-            s.insert(self.freevars[i])
-            i += 1
+        var fi = 0
+        while fi < len(self.freevars) {
+            s.insert(self.freevars[fi])
+            fi += 1
         }
         s
     }
@@ -965,26 +931,58 @@ impl FnCompiler {
         var fc = FnCompiler.new(self.ast, name, false, false, self.make_outer_set())
         fc.is_coro = is_coro
         var def_exes List[Int] = []
+        var saw_vararg = false
+        var va_name = ""
+        var kw_name = ""
+        // Pass 1: positional parameters (before `*args`)
         var pi = 0
         while pi < len(params) {
             let p = params[pi]
-            let slot = fc.add_local(p.name)
             if p.is_vararg {
-                fc.vararg_slot = slot
+                saw_vararg = true
+                va_name = p.name
             } else if p.is_kwarg {
-                fc.kwarg_slot = slot
-            } else {
+                kw_name = p.name
+            } else if !saw_vararg {
+                discard fc.add_local(p.name)
                 fc.argcount += 1
-                if p.default_ex >= 0 { def_exes.push(p.default_ex) }
+                if p.default_ex >= 0 {
+                    def_exes.push(p.default_ex)
+                } else if len(def_exes) > 0 {
+                    def_exes.push(-2)
+                }
             }
             pi += 1
         }
+        // Pass 2: keyword-only parameters (after `*args`)
+        saw_vararg = false
+        pi = 0
+        while pi < len(params) {
+            let p = params[pi]
+            if p.is_vararg {
+                saw_vararg = true
+            } else if !p.is_kwarg && saw_vararg {
+                discard fc.add_local(p.name)
+                fc.argcount += 1
+                fc.kwonly_count += 1
+                if p.default_ex >= 0 {
+                    def_exes.push(p.default_ex)
+                } else if len(def_exes) > 0 {
+                    def_exes.push(-2)
+                }
+            }
+            pi += 1
+        }
+        // Pass 3: `*args` and `**kwargs` slots placed after all positional + kwonly params
+        if !va_name.is_empty() { fc.vararg_slot = fc.add_local(va_name) }
+        if !kw_name.is_empty() { fc.kwarg_slot = fc.add_local(kw_name) }
         if lambda_ex >= 0 {
             fc.prescan_expr(lambda_ex)
             fc.compile_expr(lambda_ex)?
             discard fc.emit(OP_RETURN_VALUE, 0, 0)
         } else {
             fc.prescan_stmts(body, false)
+            fc.prescan_captures_unified_m10(body)
             fc.prescan_stmts(body, true)
             discard fc.compile_stmts(body)?
             let c_none = fc.add_const(runtime.VAL_NONE)
@@ -1009,7 +1007,12 @@ impl FnCompiler {
             flags = flags | 1
             var di = 0
             while di < len(def_exes) {
-                self.compile_expr(def_exes[di])?
+                if def_exes[di] == -2 {
+                    let ci_u = self.add_const(runtime.VAL_UNBOUND)
+                    discard self.emit(OP_LOAD_CONST, 0, ci_u)
+                } else {
+                    self.compile_expr(def_exes[di])?
+                }
                 di += 1
             }
             discard self.emit(OP_BUILD_TUPLE, 0, len(def_exes))
@@ -1073,9 +1076,13 @@ impl FnCompiler {
             return Ok(0)
         }
         if k == front.EX_INT {
+            if e.op == 1 { return self.compile_m10_literal_expr(e) }
             let ci = self.add_const(runtime.py_int_val(e.ival))
             discard self.emit(OP_LOAD_CONST, 0, ci)
             return Ok(0)
+        }
+        if k == front.EX_COMPLEX || k == front.EX_ELLIPSIS {
+            return self.compile_m10_literal_expr(e)
         }
         if k == front.EX_FLOAT {
             let ci = self.add_const(runtime.val_float(e.fval))
@@ -1227,35 +1234,7 @@ impl FnCompiler {
             }
             self.compile_expr(e.a)?
             if e.b >= 0 || e.c >= 0 {
-                // Star/kwstar call (`OP_CALL_EX`): build pos tuple + kw dict
-                var i = 0
-                while i < len(e.args) {
-                    self.compile_expr(e.args[i])?
-                    i += 1
-                }
-                discard self.emit(OP_BUILD_LIST, 0, len(e.args))
-                if e.b >= 0 {
-                    self.compile_expr(e.b)?
-                } else {
-                    discard self.emit(OP_BUILD_TUPLE, 0, 0)
-                }
-                var ki = 0
-                while ki < len(e.kw_names) {
-                    let ks = runtime.py_str_new(e.kw_names[ki])
-                    runtime.obj_set_immortal(runtime.val_as_ptr(ks))
-                    let ci = self.add_const(ks)
-                    discard self.emit(OP_LOAD_CONST, 0, ci)
-                    self.compile_expr(e.kw_vals[ki])?
-                    ki += 1
-                }
-                discard self.emit(OP_BUILD_MAP, 0, len(e.kw_names))
-                if e.c >= 0 {
-                    self.compile_expr(e.c)?
-                } else {
-                    discard self.emit(OP_BUILD_MAP, 0, 0)
-                }
-                discard self.emit(OP_CALL_EX, 0, 0)
-                return Ok(0)
+                return self.compile_call_ex_m10(e)
             }
             var i = 0
             while i < len(e.args) {
@@ -1311,6 +1290,9 @@ impl FnCompiler {
             return Ok(0)
         }
         if k == front.EX_LIST || k == front.EX_TUPLE || k == front.EX_SET {
+            if self.has_starred_arg(e.args) {
+                return self.compile_starred_seq_m10(e)
+            }
             var i = 0
             while i < len(e.args) {
                 self.compile_expr(e.args[i])?
@@ -1321,6 +1303,9 @@ impl FnCompiler {
             return Ok(0)
         }
         if k == front.EX_DICT {
+            if self.has_dict_unpack(e.args) {
+                return self.compile_dict_unpack_m10(e)
+            }
             var i = 0
             while i < len(e.args) {
                 self.compile_expr(e.args[i])?
@@ -1416,13 +1401,15 @@ impl FnCompiler {
         if self.is_coro { flags = flags | CODE_FLAG_COROUTINE }
         if self.vararg_slot >= 0 { flags = flags | CODE_FLAG_VARARG }
         if self.kwarg_slot >= 0 { flags = flags | CODE_FLAG_KWARG }
-        // Encode local->cell mapping in cell_meta: low 32 = bitmask of local slots needing cells,
-        // high 32 = len(cellvars)
+        flags = flags | ((self.kwonly_count & 65535) << 16)
+        // Encode parameter local->cell mapping in cell_meta: low 32 = bitmask of param slots needing cells,
+        // high 32 = len(cellvars). Only params (`ls < argcount` or vararg/kwarg) need copying from `lbuf`!
         var cmask = 0
         var ci = 0
         while ci < len(self.cellvars) {
             let ls = self.find_local(self.cellvars[ci])
-            if ls >= 0 && ls < 30 {
+            let is_param = ls >= 0 && (ls < self.argcount || ls == self.vararg_slot || ls == self.kwarg_slot)
+            if is_param && ls < 30 {
                 cmask = cmask | (1 << ls)
             }
             ci += 1
@@ -1443,18 +1430,4 @@ impl FnCompiler {
             self.ic_count.index(),
         )
     }
-}
-
-pub fn compile_module(ast front.AstModule, name Text) Result[Int, Text] {
-    var mc = FnCompiler.new(ast, name, true, false, collections.Set[Text].new())
-    discard mc.compile_stmts(ast.body)?
-    let ci = mc.add_const(runtime.VAL_NONE)
-    discard mc.emit(OP_LOAD_CONST, 0, ci)
-    discard mc.emit(OP_RETURN_VALUE, 0, 0)
-    Ok(mc.finalize_code())
-}
-
-pub fn compile_source(src Text, name Text) Result[Int, Text] {
-    let ast = front.parse_python(src)?
-    compile_module(ast, name)
 }

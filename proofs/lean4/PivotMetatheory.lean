@@ -1049,7 +1049,74 @@ theorem annotationFormat_bounds (fmt : Int)
   exact hok
 
 -- =========================================================================
--- 18. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
+-- 18. M10 CPython Lib/test Anti-Inflation Conformance & Enum Tag Injectivity
+-- =========================================================================
+
+inductive VerdictTag where
+  | Pass
+  | Fail
+  | XFail
+  | NotApplicable
+  | XPass
+  deriving DecidableEq
+
+def verdictTagId (v : VerdictTag) : Nat :=
+  match v with
+  | VerdictTag.Pass          => 0
+  | VerdictTag.Fail          => 1
+  | VerdictTag.XFail         => 2
+  | VerdictTag.NotApplicable => 3
+  | VerdictTag.XPass         => 4
+
+inductive MountModeTag where
+  | Auto
+  | Mounted
+  | Strict
+  | EmbeddedOnly
+  deriving DecidableEq
+
+def mountModeTagId (m : MountModeTag) : Nat :=
+  match m with
+  | MountModeTag.Auto         => 0
+  | MountModeTag.Mounted      => 1
+  | MountModeTag.Strict       => 2
+  | MountModeTag.EmbeddedOnly => 3
+
+def classifyLibtestSuite (exitOk okFlag : Bool) (ran failed errored skipped : Int) : VerdictTag :=
+  if exitOk && okFlag && decide (0 < ran) && decide (skipped < ran)
+      && decide (failed = 0) && decide (errored = 0) then
+    VerdictTag.Pass
+  else
+    VerdictTag.Fail
+
+theorem confVerdict_allSkipped_not_pass (exitOk okFlag : Bool) (ran failed errored skipped : Int)
+    (hskip : ran ≤ skipped) :
+    classifyLibtestSuite exitOk okFlag ran failed errored skipped ≠ VerdictTag.Pass := by
+  unfold classifyLibtestSuite
+  have hlt : decide (skipped < ran) = false := decide_eq_false (by omega)
+  simp [hlt]
+
+theorem confVerdict_pass_requires_executed_nonzero (exitOk okFlag : Bool)
+    (ran failed errored skipped : Int)
+    (hp : classifyLibtestSuite exitOk okFlag ran failed errored skipped = VerdictTag.Pass) :
+    0 < ran ∧ skipped < ran ∧ failed = 0 ∧ errored = 0 := by
+  unfold classifyLibtestSuite at hp
+  split at hp
+  · rename_i hc
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hc
+    omega
+  · cases hp
+
+theorem confVerdict_tag_injective (a b : VerdictTag)
+    (h : verdictTagId a = verdictTagId b) : a = b := by
+  cases a <;> cases b <;> simp [verdictTagId] at h <;> rfl
+
+theorem stdlibMountMode_tag_injective (a b : MountModeTag)
+    (h : mountModeTagId a = mountModeTagId b) : a = b := by
+  cases a <;> cases b <;> simp [mountModeTagId] at h <;> rfl
+
+-- =========================================================================
+-- 19. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
 
 #print axioms tag_class_bounded
@@ -1150,5 +1217,9 @@ theorem annotationFormat_bounds (fmt : Int)
 #print axioms tstrTemplate_concat_preserves
 #print axioms excGroupSplit_bounds
 #print axioms annotationFormat_bounds
+#print axioms confVerdict_allSkipped_not_pass
+#print axioms confVerdict_pass_requires_executed_nonzero
+#print axioms confVerdict_tag_injective
+#print axioms stdlibMountMode_tag_injective
 
 end PivotMetatheory
