@@ -2,7 +2,7 @@
 
 **Pivot** is a free-threaded (`Py_GIL_DISABLED=1`, zero-GIL), **Python 3.13t/3.14t+ only** (zero legacy `<3.13` support), CPython 3.13t/3.14t C-API source-compatible Python implementation written **100% in Pure Taut** (`0 .c/.cpp/.py` source files outside `tests/`), accelerated by the **Kova Wave 16 Tier-2 Native `v128` SIMD/FMA JIT + Mid-Loop OSR**, seamlessly interoperable with **zero-boilerplate `.taut` modules**, **DLPack v1.0**, **`taut-python`**, and **Carve**-compiled C extensions, and formally verified across **Tier-1 (Z3 / `--strict-overflow`)**, **Tier-2 (`taut modelcheck`)**, and **Tier-3 (Direct-Production Lean 4 export + Marmot-style source pins)**.
 
-> **Current status: `0.3.0` (M9)** — **52/52 `Lib/test`-aligned Python 3.14t conformance suites** ([docs/CONFORMANCE.md](docs/CONFORMANCE.md)) including headline **Python 3.14t PEP 750 Template Strings (`t"..."`, `string.templatelib`)**, **PEP 649/749 Deferred Annotations (`__annotate__`, `annotationlib`)**, **PEP 654 `ExceptionGroup` + `except*`**, **`asyncio.TaskGroup`**, and **42+ Pure-Taut stdlib modules** (`urllib.parse`, `typing` PEP 585/604, `inspect`, `logging`, `tempfile`, `shutil`, Pure-Taut RFC 1950/1951 `zlib` with dynamic Huffman BTYPE=2); **55/55 E2E + C-ext + `.taut` + DLPack + JIT deopt tests**, **22/22 unit tests (`live=0` zero leaks)**, **202 Direct-Production Lean 4 proofs (`0 sorry`)**, **60/60 Marmot-style source pins**, and **Kova Wave 16 `v128` SIMD/FMA + Hoisted BCE + Granlund-Montgomery `SMULH` + Unboxed OOP/List Tier-2 JIT** delivering **`241.3×` on 0-annotation `matmul_256`**, **`195.8×` on zero-copy `.taut`**, **`85.1×` on 0-annotation `class Particle` OOP**, **`74.0×` on `spectral_norm`**, **`72.0×` on `nbody`**, and **`37.2×` on 4-thread zero-GIL compute (`3.98×` scaling)** — beating CPython 3.14.8 across **all 17 benchmarks** with **100% bit-exact parity**!
+> **Current status: `0.3.0` (M9)** — **52/52 `Lib/test`-aligned Python 3.14t conformance suites** ([docs/CONFORMANCE.md](docs/CONFORMANCE.md)) including headline **Python 3.14t PEP 750 Template Strings (`t"..."`, `string.templatelib`)**, **PEP 649/749 Deferred Annotations (`__annotate__`, `annotationlib`)**, **PEP 654 `ExceptionGroup` + `except*`**, **`asyncio.TaskGroup`**, and **42+ Pure-Taut stdlib modules** (`urllib.parse`, `typing` PEP 585/604, `inspect`, `logging`, `tempfile`, `shutil`, Pure-Taut RFC 1950/1951 `zlib` with dynamic Huffman BTYPE=2); **55/55 E2E + C-ext + `.taut` + DLPack + JIT deopt tests**, **23/23 unit tests (`live=0` zero leaks)**, **46 zero-cost `@distinct` nominal types** across `abi`/`front`/`compiler`/`jit`/`runtime`/`capi`, **202 Direct-Production Lean 4 proofs (`0 sorry`, Lake IDE ready)**, **60/60 Marmot-style source pins**, and **Kova Wave 16 `v128` SIMD/FMA + Hoisted BCE + Granlund-Montgomery `SMULH` + Unboxed OOP/List Tier-2 JIT** delivering **`241.3×` on 0-annotation `matmul_256`**, **`195.8×` on zero-copy `.taut`**, **`85.1×` on 0-annotation `class Particle` OOP**, **`74.0×` on `spectral_norm`**, **`72.0×` on `nbody`**, and **`37.2×` on 4-thread zero-GIL compute (`3.98×` scaling)** — beating CPython 3.14.8 across **all 17 benchmarks** with **100% bit-exact parity**!
 
 ---
 
@@ -43,7 +43,7 @@
   └──────────────────────────────────────────────────────────────────────┘
 ```
 
-### Package Layout (60 Pure-Taut files, 41,138 LOC, every `.taut` file `<= 1,500` LOC)
+### Package Layout (65 Pure-Taut files, 41,600+ LOC, every `.taut` file `<= 1,500` LOC)
 
 | Directory | Responsibility |
 | :--- | :--- |
@@ -56,7 +56,7 @@
 | `capi/` + `include/Python.h` | CPython 3.13t/3.14t (`Py_GIL_DISABLED=1`) + `taut-python` bidirectional C-API (`60` table slots + `@ffi.export`), PEP 489/703 multi-phase init (`PyModuleDef_Init`, `Py_mod_exec`, `Py_mod_gil = Py_MOD_GIL_NOT_USED`, `PyUnstable_Module_SetGIL`), `PyCapsule_New`/`GetPointer`/`SetName`, defensive `_pivot_api == NULL` non-Pivot guard, PEP 3118 buffer protocol, `METH_KEYWORDS`, `PyType_Ready`, and `PivotInit_<mod>`/`.taut` + `PyInit_<mod>` C-extension loader. |
 | `cmd/pivot/` | Standalone native CLI (`pivot [file.py] [-c CODE] [--no-jit] [--jit-stats] [--version]`). |
 | `proofs/` + `verify/` | Tier-2 `@verify.model_check` concurrency/JIT protocols (`8/8`), Tier-3 `proofs/lean4/PivotMetatheory.lean` (`98` audited theorems + `104` auto-exported `TautSpec.lean` certificates = **`202` proofs, `0 sorry`**), and Marmot-style `verify/pins.txt` (**`60/60` pins**). |
-| `tests/` + `tools/` | Pure-Taut unit tests (`tests/unit_test.taut`, `22/22`), unmodified CPython 3.14t C-extensions (`spam_ext.c`, `vecmath_ext.c`, `buf_zerocopy_ext.c`, `pep703_mod_ext.c`), `.taut` extensions (`tests/taut_ext/fast_buf.taut`, zero-boilerplate `tests/taut_auto/auto_vec.taut`), and Pure-Taut runners (`check_pins`, `verify_lean4`, `run_tests`, `run_py_conformance`, `bench`). |
+| `tests/` + `tools/` | Pure-Taut unit tests (`tests/unit_test.taut`, `23/23`), unmodified CPython 3.14t C-extensions (`spam_ext.c`, `vecmath_ext.c`, `buf_zerocopy_ext.c`, `pep703_mod_ext.c`), `.taut` extensions (`tests/taut_ext/fast_buf.taut`, zero-boilerplate `tests/taut_auto/auto_vec.taut`), and Pure-Taut runners (`check_pins`, `verify_lean4`, `run_tests`, `run_py_conformance`, `bench`). |
 
 ---
 
@@ -117,7 +117,7 @@ Measured on **macOS ARM64 (Apple Silicon)** using our reproducible Pure-Taut 5-r
 taut build cmd/pivot/main.taut --backend kova --opt O2 -o pivot
 ./pivot --version
 
-# Run full verification, 60 pins, 22 unit tests, 55 E2E + C-ext + .taut tests, 52 conformance suites, and 17 benchmarks
+# Run full verification, 60 pins, 23 unit tests, 55 E2E + C-ext + .taut tests, 52 conformance suites, and 17 benchmarks
 taut check abi/core.taut --strict-overflow
 taut modelcheck proofs/nogil_protocols.taut
 taut run tools/verify_lean4/main.taut --backend kova
