@@ -32,10 +32,11 @@ pub const M_AL_AEXIT        Int = 831
 //   -2   : Queue.put() pending wait (+48 = tuple(queue_val, item_val))
 //   -3   : Lock.acquire() pending wait (+48 = lock_val)
 //   -4   : Gather awaitable (+48 = list of child awaitables)
-const AW_QUEUE_GET  Int = -1
-const AW_QUEUE_PUT  Int = -2
-const AW_LOCK_ACQ   Int = -3
-const AW_GATHER_ALL Int = -4
+const AW_QUEUE_GET      Int = -1
+const AW_QUEUE_PUT      Int = -2
+const AW_LOCK_ACQ       Int = -3
+const AW_GATHER_ALL     Int = -4
+const AW_TASKGROUP_EXIT Int = -5
 
 // Active Event Loop struct (raw C-heap, 48B):
 //   +0  : q_buf (Int* ring buffer of ready root tasks/coros)
@@ -113,12 +114,14 @@ fn evloop_pop(lp Int) Int {
 }
 
 pub fn py_async_task_new(coro_val Int) Int {
-    let obj = obj_alloc(KIND_ASYNC_TASK, 72)
+    let obj = obj_alloc(KIND_ASYNC_TASK, 88)
     py_incref(coro_val)
     write_i64(obj, 40, coro_val)
     write_i64(obj, 48, 0)
     write_i64(obj, 56, VAL_NONE)
     write_i64(obj, 64, 0)
+    write_i64(obj, 72, 0)
+    write_i64(obj, 80, 0)
     let tv = val_ptr(obj)
     // Link coroutine's parent -> this task and schedule immediately if event loop is active!
     if val_is_ptr(coro_val) && obj_kind(val_as_ptr(coro_val)) == KIND_COROUTINE {
@@ -224,39 +227,78 @@ fn complete_coro_notify(
     }
 }
 
-fn propagate_coro_error(lp Int, coro_v Int, err_msg Text, root_coro Int) Result[Int, Text] {
+fn wake_waiter_coro_exc(lp Int, waiter Int, ev Int) {
+    if waiter == 0 || !val_is_ptr(waiter) { return }
+    let wp = val_as_ptr(waiter)
+    if obj_kind(wp) == KIND_COROUTINE {
+        let old_p = read_i64(wp, 136)
+        let old_r = read_i64(wp, 96)
+        py_incref(ev)
+        write_i64(wp, 96, ev)
+        if old_r != 0 { py_decref(old_r) }
+        write_i64(wp, 136, VAL_UNBOUND)
+        if old_p != 0 && old_p != VAL_UNBOUND { py_decref(old_p) }
+        evloop_push(lp, waiter)
+    }
+}
+
+fn propagate_coro_error_obj(lp Int, coro_v Int, ev_obj Int, err_msg Text, root_coro Int) Result[Int, Text] {
     let cp = val_as_ptr(coro_v)
     let parent = read_i64(cp, 128)
     write_i64(cp, 128, 0)
     if coro_v == root_coro || parent == 0 || !val_is_ptr(parent) {
+        if ev_obj != 0 { py_decref(ev_obj) }
         return Err(err_msg)
     }
     let pk = obj_kind(val_as_ptr(parent))
+    if pk == KIND_ASYNC_TASK {
+        let tp = val_as_ptr(parent)
+        if read_i64(tp, 80) != 0 {
+            // Task belongs to an `asyncio.TaskGroup`: capture exact exception object & mark failed (`done = 2`)!
+            let ev = if ev_obj != 0 { ev_obj } else { py_exc_new(EXC_EXCEPTION, err_msg) }
+            write_i64(tp, 72, ev)
+            write_i64(tp, 48, 2)
+            let wl = read_i64(tp, 64)
+            if wl != 0 && val_is_ptr(wl) {
+                let n = py_list_len(wl)
+                var i = 0
+                while i < n {
+                    wake_waiter_coro_exc(lp, py_list_get_fast(wl, i), ev)
+                    i += 1
+                }
+                write_i64(tp, 64, 0)
+                py_decref(wl)
+            }
+            return Ok(0)
+        }
+        if ev_obj != 0 { py_decref(ev_obj) }
+        return Err(err_msg)
+    }
     if pk == KIND_COROUTINE {
-        // Re-set typed exception for parent coroutine's `try`/`except` handler (e.g. `async for`!)
-        let eid = if err_msg.starts_with("StopAsyncIteration") { EXC_STOP_ASYNC_ITER }
-        else if err_msg.starts_with("StopIteration") { EXC_STOP_ITER }
-        else if err_msg.starts_with("ValueError") { EXC_VALUE_ERROR }
-        else if err_msg.starts_with("TypeError") { EXC_TYPE_ERROR }
-        else if err_msg.starts_with("KeyError") { EXC_KEY_ERROR }
-        else if err_msg.starts_with("IndexError") { EXC_INDEX_ERROR }
-        else if err_msg.starts_with("ZeroDivisionError") { EXC_ZERO_DIV }
-        else if err_msg.starts_with("RuntimeError") { EXC_RUNTIME_ERROR }
-        else { EXC_EXCEPTION }
-        let ev = py_exc_new(eid, err_msg)
-        let pp = val_as_ptr(parent)
-        let old_p = read_i64(pp, 136)
-        // Store exception object in `pending_send` with high-bit marker? No — store directly as `KIND_EXCEPTION`?
-        // Better: pass via negative tag? Even cleaner: store `ev` in `pp + 96` (result_val while suspended!) and set `pending_send = VAL_UNBOUND`!
-        let old_r = read_i64(pp, 96)
-        write_i64(pp, 96, ev)
-        if old_r != 0 { py_decref(old_r) }
-        write_i64(pp, 136, VAL_UNBOUND)
-        if old_p != 0 && old_p != VAL_UNBOUND { py_decref(old_p) }
-        evloop_push(lp, parent)
+        let ev = if ev_obj != 0 {
+            ev_obj
+        } else {
+            let eid = if err_msg.starts_with("StopAsyncIteration") { EXC_STOP_ASYNC_ITER }
+            else if err_msg.starts_with("StopIteration") { EXC_STOP_ITER }
+            else if err_msg.starts_with("ValueError") { EXC_VALUE_ERROR }
+            else if err_msg.starts_with("TypeError") { EXC_TYPE_ERROR }
+            else if err_msg.starts_with("KeyError") { EXC_KEY_ERROR }
+            else if err_msg.starts_with("IndexError") { EXC_INDEX_ERROR }
+            else if err_msg.starts_with("ZeroDivisionError") { EXC_ZERO_DIV }
+            else if err_msg.starts_with("RuntimeError") { EXC_RUNTIME_ERROR }
+            else { EXC_EXCEPTION }
+            py_exc_new(eid, err_msg)
+        }
+        wake_waiter_coro_exc(lp, parent, ev)
+        py_decref(ev)
         return Ok(0)
     }
+    if ev_obj != 0 { py_decref(ev_obj) }
     Err(err_msg)
+}
+
+fn propagate_coro_error(lp Int, coro_v Int, err_msg Text, root_coro Int) Result[Int, Text] {
+    propagate_coro_error_obj(lp, coro_v, 0, err_msg, root_coro)
 }
 
 fn step_one_coro(
@@ -293,9 +335,11 @@ fn step_one_coro(
     let yielded = unsafe { c_call_ptr(hook, coro_v, if mode == 2 { VAL_NONE } else { send_v }, mode, ctrl) }
     if mode != 2 && send_v != 0 { py_decref(send_v) }
     if exc_occurred_c(ctrl) {
-        let msg = py_exc_format(exc_get_c(ctrl))
+        let ev_obj = exc_get_c(ctrl)
+        py_incref(ev_obj)
+        let msg = py_exc_format(ev_obj)
         exc_clear_c(ctrl)
-        return propagate_coro_error(lp, coro_v, msg, root_coro)
+        return propagate_coro_error_obj(lp, coro_v, ev_obj, msg, root_coro)
     }
     let next_st = read_i64(cp, 88)
     if cur_st >= 0 && cur_st <= 2 && next_st >= 0 && next_st <= 2 {
@@ -379,6 +423,74 @@ fn step_one_coro(
                     wake_waiter_coro(lp, coro_v, VAL_TRUE)
                 } else {
                     py_deque_append(read_i64(lkp, 48), coro_v)
+                }
+                py_decref(yielded)
+                return Ok(0)
+            }
+            if tag == AW_TASKGROUP_EXIT {
+                let tgv = py_tuple_get_borrowed(pay, 0)
+                let body_ev = py_tuple_get_borrowed(pay, 1)
+                let tgp = val_as_ptr(tgv)
+                let tasks = read_i64(tgp, 40)
+                let nt = py_list_len(tasks)
+                var dummy_done = false
+                var dummy_res = VAL_NONE
+                var next_check = 0
+                while true {
+                    while next_check < nt && read_i64(val_as_ptr(py_list_get_fast(tasks, next_check)), 48) != 0 {
+                        next_check += 1
+                    }
+                    if next_check >= nt { break }
+                    let cur_item = evloop_pop(lp)
+                    if cur_item == 0 { break }
+                    let sr = step_one_coro(ctrl, lp, cur_item, 0, dummy_done, dummy_res)
+                    py_decref(cur_item)
+                    match sr {
+                        Ok(_) => {}
+                        Err(e) => {
+                            let ev_f = py_exc_new(EXC_EXCEPTION, e)
+                            py_list_append(read_i64(tgp, 48), ev_f)
+                            py_decref(ev_f)
+                        }
+                    }
+                }
+                var errs List[Int] = []
+                if body_ev != 0 && body_ev != VAL_NONE {
+                    py_incref(body_ev)
+                    errs.push(body_ev)
+                }
+                var ti = 0
+                while ti < nt {
+                    let tp = val_as_ptr(py_list_get_fast(tasks, ti))
+                    let tev = read_i64(tp, 72)
+                    if tev != 0 {
+                        py_incref(tev)
+                        errs.push(tev)
+                    }
+                    ti += 1
+                }
+                let extra_el = read_i64(tgp, 48)
+                var ei = 0
+                while ei < py_list_len(extra_el) {
+                    let xev = py_list_get_fast(extra_el, ei)
+                    py_incref(xev)
+                    errs.push(xev)
+                    ei += 1
+                }
+                if len(errs) > 0 {
+                    let etup = py_tuple_new(len(errs))
+                    ei = 0
+                    while ei < len(errs) {
+                        py_tuple_set_init(etup, ei, errs[ei])
+                        py_decref(errs[ei])
+                        ei += 1
+                    }
+                    let eg = py_exc_group_new(EXC_EXCEPTION_GROUP, "unhandled errors in a TaskGroup", etup)
+                    py_decref(etup)
+                    wake_waiter_coro_exc(lp, coro_v, eg)
+                    py_decref(eg)
+                } else {
+                    wake_waiter_coro(lp, coro_v, VAL_FALSE)
                 }
                 py_decref(yielded)
                 return Ok(0)

@@ -1,7 +1,7 @@
 /* include/Python.h — Pivot CPython 3.13t/3.14t Free-Threaded (`Py_GIL_DISABLED = 1`) C-API Header
  *
  * Source-compatible with standard CPython 3.13t/3.14t C extensions (PEP 703 no-GIL + PEP 3118 buffer protocol).
- * Compiles cleanly with Anvil (Pure-Taut C/C++ compiler) and host C compilers (clang/gcc/msvc)
+ * Compiles cleanly with Carve (Pure-Taut C/C++ compiler) and host C compilers (clang/gcc/msvc)
  * across macOS ARM64, Linux x86_64, Linux AArch64, and Windows x86_64.
  *
  * Includes defensive `_pivot_api == NULL` runtime guards so a Pivot-compiled extension

@@ -1,0 +1,260 @@
+// compiler/compile_m9.taut — M9 Python 3.14t Bytecode Compilation:
+//   - PEP 750 Template Strings (`t"..."` -> `OP_BUILD_TEMPLATE`)
+//   - PEP 649/749 Deferred Annotations (`__annotate__(format)` -> `OP_SET_ANNOTATE`)
+//   - PEP 654 Exception Groups (`try / except*` -> `OP_SPLIT_EXC_GROUP`)
+
+import std.collections
+import pivot.front
+import pivot.runtime
+
+impl FnCompiler {
+    // Compile PEP 750 `EX_TSTR`: pushes `n+1` strings, then `n` quads `(val, expr_src, conv_or_None, fmt_spec)`.
+    fn compile_tstr_expr(inout self, e front.Expr) Result[Int, Text] {
+        let n = len(e.args)
+        let n_strs = n + 1
+        var i = 0
+        while i < n_strs {
+            let s = if i < len(e.kw_names) { e.kw_names[i] } else { "" }
+            let sv = runtime.py_str_new(s)
+            runtime.obj_set_immortal(runtime.val_as_ptr(sv))
+            let ci = self.add_const(sv)
+            discard self.emit(OP_LOAD_CONST, 0, ci)
+            i += 1
+        }
+        i = 0
+        while i < n {
+            self.compile_expr(e.args[i])?
+            let expr_s = if n_strs + i < len(e.kw_names) { e.kw_names[n_strs + i] } else { "" }
+            let esv = runtime.py_str_new(expr_s)
+            runtime.obj_set_immortal(runtime.val_as_ptr(esv))
+            discard self.emit(OP_LOAD_CONST, 0, self.add_const(esv))
+
+            let cc = if i < len(e.ops) { e.ops[i] } else { 0 }
+            let conv_v = if cc == 1 {
+                let v = runtime.py_str_new("r")
+                runtime.obj_set_immortal(runtime.val_as_ptr(v))
+                v
+            } else if cc == 2 {
+                let v = runtime.py_str_new("s")
+                runtime.obj_set_immortal(runtime.val_as_ptr(v))
+                v
+            } else if cc == 3 {
+                let v = runtime.py_str_new("a")
+                runtime.obj_set_immortal(runtime.val_as_ptr(v))
+                v
+            } else {
+                runtime.VAL_NONE
+            }
+            discard self.emit(OP_LOAD_CONST, 0, self.add_const(conv_v))
+
+            let fspec = if n_strs + n + i < len(e.kw_names) { e.kw_names[n_strs + n + i] } else { "" }
+            let fsv = runtime.py_str_new(fspec)
+            runtime.obj_set_immortal(runtime.val_as_ptr(fsv))
+            discard self.emit(OP_LOAD_CONST, 0, self.add_const(fsv))
+            i += 1
+        }
+        discard self.emit(OP_BUILD_TEMPLATE, 0, n)
+        Ok(0)
+    }
+
+    // Compile PEP 649/749 lazy `__annotate__(format)` function for a function or class!
+    // Supports `Format.VALUE (1)`, `Format.VALUE_WITH_FAKE_GLOBALS (2)`, `Format.FORWARDREF (3)`, `Format.STRING (4)`.
+    fn compile_annotate_fn(
+        inout self,
+        ann_names List[Text],
+        ann_exes List[Int],
+        ann_srcs List[Text]
+    ) Result[Int, Text] {
+        var fc = FnCompiler.new(self.ast, "__annotate__", false, false, self.make_outer_set())
+        let fmt_slot = fc.add_local("format")
+        fc.argcount = 1
+        let n = len(ann_names)
+
+        // Branch 1: `format == 4` (Format.STRING) -> return `{name: src_str, ...}` without evaluating any names!
+        discard fc.emit(OP_LOAD_FAST, 0, fmt_slot)
+        discard fc.emit(OP_LOAD_CONST, 0, fc.add_const(runtime.py_int_val(4)))
+        discard fc.emit(OP_CMP, 0, front.CMP_EQ)
+        let j_not_str = fc.emit(OP_POP_JUMP_IF_FALSE, 0, 0)
+        var i = 0
+        while i < n {
+            let kn = runtime.py_str_new(ann_names[i])
+            runtime.obj_set_immortal(runtime.val_as_ptr(kn))
+            discard fc.emit(OP_LOAD_CONST, 0, fc.add_const(kn))
+            let sv = runtime.py_str_new(ann_srcs[i])
+            runtime.obj_set_immortal(runtime.val_as_ptr(sv))
+            discard fc.emit(OP_LOAD_CONST, 0, fc.add_const(sv))
+            i += 1
+        }
+        discard fc.emit(OP_BUILD_MAP, 0, n)
+        discard fc.emit(OP_RETURN_VALUE, 0, 0)
+
+        // Branch 2: `format == 3` (Format.FORWARDREF) -> evaluate each expr, fallback to `__pivot_fwdref__(src)` on NameError!
+        fc.patch_jump(j_not_str, len(fc.ins))
+        discard fc.emit(OP_LOAD_FAST, 0, fmt_slot)
+        discard fc.emit(OP_LOAD_CONST, 0, fc.add_const(runtime.py_int_val(3)))
+        discard fc.emit(OP_CMP, 0, front.CMP_EQ)
+        let j_not_fwd = fc.emit(OP_POP_JUMP_IF_FALSE, 0, 0)
+        i = 0
+        while i < n {
+            let kn = runtime.py_str_new(ann_names[i])
+            runtime.obj_set_immortal(runtime.val_as_ptr(kn))
+            discard fc.emit(OP_LOAD_CONST, 0, fc.add_const(kn))
+
+            let try_pc = fc.emit(OP_SETUP_TRY, 0, 0)
+            fc.compile_expr(ann_exes[i])?
+            discard fc.emit(OP_POP_TRY, 0, 0)
+            let j_ok = fc.emit(OP_JUMP, 0, 0)
+
+            fc.patch_jump(try_pc, len(fc.ins))
+            let ne_ni = fc.add_name("NameError")
+            discard fc.emit(OP_LOAD_GLOBAL, 0, ne_ni)
+            discard fc.emit(OP_MATCH_EXC, 0, 0)
+            let j_reraise = fc.emit(OP_POP_JUMP_IF_FALSE, 0, 0)
+            discard fc.emit(OP_CLEAR_EXC, 0, 0)
+            let fw_ni = fc.add_name("__pivot_fwdref__")
+            discard fc.emit(OP_LOAD_GLOBAL, 0, fw_ni)
+            let sv = runtime.py_str_new(ann_srcs[i])
+            runtime.obj_set_immortal(runtime.val_as_ptr(sv))
+            discard fc.emit(OP_LOAD_CONST, 0, fc.add_const(sv))
+            discard fc.emit(OP_CALL, 0, 1)
+            let j_done_one = fc.emit(OP_JUMP, 0, 0)
+
+            fc.patch_jump(j_reraise, len(fc.ins))
+            discard fc.emit(OP_RAISE_VARARGS, 0, 0)
+
+            let next_pc = len(fc.ins)
+            fc.patch_jump(j_ok, next_pc)
+            fc.patch_jump(j_done_one, next_pc)
+            i += 1
+        }
+        discard fc.emit(OP_BUILD_MAP, 0, n)
+        discard fc.emit(OP_RETURN_VALUE, 0, 0)
+
+        // Branch 3: `format == 1` or `format == 2` (Format.VALUE) -> evaluate every annotation expression!
+        fc.patch_jump(j_not_fwd, len(fc.ins))
+        discard fc.emit(OP_LOAD_FAST, 0, fmt_slot)
+        discard fc.emit(OP_LOAD_CONST, 0, fc.add_const(runtime.py_int_val(1)))
+        discard fc.emit(OP_CMP, 0, front.CMP_EQ)
+        let j_is_val = fc.emit(OP_POP_JUMP_IF_TRUE, 0, 0)
+        discard fc.emit(OP_LOAD_FAST, 0, fmt_slot)
+        discard fc.emit(OP_LOAD_CONST, 0, fc.add_const(runtime.py_int_val(2)))
+        discard fc.emit(OP_CMP, 0, front.CMP_EQ)
+        let j_bad_fmt = fc.emit(OP_POP_JUMP_IF_FALSE, 0, 0)
+
+        fc.patch_jump(j_is_val, len(fc.ins))
+        i = 0
+        while i < n {
+            let kn = runtime.py_str_new(ann_names[i])
+            runtime.obj_set_immortal(runtime.val_as_ptr(kn))
+            discard fc.emit(OP_LOAD_CONST, 0, fc.add_const(kn))
+            fc.compile_expr(ann_exes[i])?
+            i += 1
+        }
+        discard fc.emit(OP_BUILD_MAP, 0, n)
+        discard fc.emit(OP_RETURN_VALUE, 0, 0)
+
+        // Branch 4: invalid format -> raise NotImplementedError
+        fc.patch_jump(j_bad_fmt, len(fc.ins))
+        let ni_err = fc.add_name("NotImplementedError")
+        discard fc.emit(OP_LOAD_GLOBAL, 0, ni_err)
+        discard fc.emit(OP_CALL, 0, 0)
+        discard fc.emit(OP_RAISE_VARARGS, 0, 1)
+
+        let ann_co = fc.finalize_code()
+        var flags = 0
+        if len(fc.freevars) > 0 {
+            flags = flags | 2
+            var fi = 0
+            while fi < len(fc.freevars) {
+                let fv = fc.freevars[fi]
+                var cs = self.find_cell(fv)
+                if cs < 0 {
+                    if self.find_local(fv) >= 0 {
+                        cs = self.add_cellvar(fv)
+                    } else {
+                        cs = self.add_freevar(fv)
+                    }
+                }
+                discard self.emit(OP_LOAD_CLOSURE, 0, cs)
+                fi += 1
+            }
+            discard self.emit(OP_BUILD_TUPLE, 0, len(fc.freevars))
+        }
+        let ci = self.add_const(runtime.py_int_val(ann_co))
+        discard self.emit(OP_LOAD_CONST, 0, ci)
+        discard self.emit(OP_MAKE_FUNCTION, 0, flags)
+        Ok(0)
+    }
+
+    // Collect top-level class field annotations (`ST_ANNASSIGN`) inside a `class` body for PEP 649 `__annotate__`!
+    fn collect_class_annotations(self, body List[Int]) (List[Text], List[Int], List[Text]) {
+        var names List[Text] = []
+        var exes List[Int] = []
+        var srcs List[Text] = []
+        var i = 0
+        while i < len(body) {
+            let st = self.ast.stmts[body[i]]
+            if st.kind == front.ST_ANNASSIGN && st.a >= 0 && self.ast.exprs[st.a].kind == front.EX_NAME {
+                names.push(self.ast.exprs[st.a].sval)
+                exes.push(st.b)
+                srcs.push(front.expr_to_source(self.ast, st.b))
+            }
+            i += 1
+        }
+        (names, exes, srcs)
+    }
+
+    // Compile PEP 654 `try: ... except* T1 as e1: ... except* T2 as e2: ... [else: ...] [finally: ...]`!
+    fn compile_try_star(inout self, s front.Stmt) Result[Int, Text] {
+        let setup_pc = self.emit(OP_SETUP_TRY, 0, 0)
+        discard self.compile_stmts(s.body)?
+        discard self.emit(OP_POP_TRY, 0, 0)
+        if len(s.orelse) > 0 {
+            discard self.compile_stmts(s.orelse)?
+        }
+        let j_normal_done = self.emit(OP_JUMP, 0, 0)
+
+        // Exception landing pad: load active exception onto operand stack (`[rest]`) and clear active exc!
+        self.patch_jump(setup_pc, len(self.ins))
+        discard self.emit(OP_LOAD_EXC, 0, 0)
+        discard self.emit(OP_CLEAR_EXC, 0, 0)
+
+        var hi = 0
+        while hi < len(s.handlers) {
+            let h = s.handlers[hi]
+            self.compile_expr(h.exc_type)?
+            // Pops `(rest, exc_type)` -> pushes `(new_rest_or_None, matched_group_or_None)`
+            discard self.emit(OP_SPLIT_EXC_GROUP, 0, 0)
+            discard self.emit(OP_DUP_TOP, 0, 0)
+            let j_skip = self.emit(OP_POP_JUMP_IF_FALSE, 0, 0)
+            if !h.as_name.is_empty() {
+                self.emit_store_name(h.as_name)
+            } else {
+                discard self.emit(OP_POP_TOP, 0, 0)
+            }
+            discard self.compile_stmts(h.body)?
+            let j_after_h = self.emit(OP_JUMP, 0, 0)
+            self.patch_jump(j_skip, len(self.ins))
+            discard self.emit(OP_POP_TOP, 0, 0)
+            self.patch_jump(j_after_h, len(self.ins))
+            hi += 1
+        }
+
+        // Stack has `[final_rest]`: if not None, run finally (if any) and re-raise `final_rest`!
+        discard self.emit(OP_DUP_TOP, 0, 0)
+        let j_all_handled = self.emit(OP_POP_JUMP_IF_FALSE, 0, 0)
+        if len(s.finalbody) > 0 {
+            discard self.compile_stmts(s.finalbody)?
+        }
+        discard self.emit(OP_RAISE_VARARGS, 0, 1)
+
+        self.patch_jump(j_all_handled, len(self.ins))
+        discard self.emit(OP_POP_TOP, 0, 0)
+
+        self.patch_jump(j_normal_done, len(self.ins))
+        if len(s.finalbody) > 0 {
+            discard self.compile_stmts(s.finalbody)?
+        }
+        Ok(0)
+    }
+}
