@@ -1,0 +1,1100 @@
+// vm/vm_m10.taut — M10 VM Extensions:
+//   - `OP_UNPACK_EX`, `OP_LIST_EXTEND`, `OP_SET_UPDATE`, `OP_DICT_UPDATE`, `OP_LIST_TO_TUPLE`
+//   - Arbitrary-precision BigInt, `complex`, `frozenset`, PEP 584 `dict | dict`, right-repeat, reflected dunders
+//   - Relative imports (`from . import x`, `from ..pkg import y`) & `__all__` / submodule `IMPORT_FROM`
+//   - Re-entrant `exec()` / `eval()` hooks (`CTRL_EXEC_HOOK` / `CTRL_EVAL_HOOK`)
+
+import std.text
+import pivot.compiler
+import pivot.runtime
+
+// =========================================================================
+// Custom Mapping Namespace Globals (for PEP 3115 `metaclass.__prepare__`, e.g. `EnumDict`)
+// =========================================================================
+pub fn vm_list_set_slice(lst Int, sl_v Int, val_iter Int) Result[Int, Text] {
+    let lp = runtime.val_as_ptr(lst)
+    let n = runtime.read_i64(lp, runtime.OFF_OB_SIZE)
+    let sp = runtime.val_as_ptr(sl_v)
+    let (lo, hi_raw, step) = runtime.adjust_slice_indices(
+        n,
+        runtime.read_i64(sp, 40),
+        runtime.read_i64(sp, 48),
+        runtime.read_i64(sp, 56),
+        runtime.read_i64(sp, 64),
+    )
+    let hi = if hi_raw < lo { lo } else { hi_raw }
+    var rep List[Int] = []
+    let it = runtime.py_iter_new(val_iter)?
+    while true {
+        match vm_iter_next(it) {
+            Ok(Some(v)) => { rep.push(v) }
+            Ok(None) => { break }
+            Err(e) => {
+                var ci = 0
+                while ci < len(rep) {
+                    runtime.py_decref(rep[ci])
+                    ci += 1
+                }
+                runtime.py_decref(it)
+                return Err(e)
+            }
+        }
+    }
+    runtime.py_decref(it)
+    if step != 1 {
+        // Extended slice assignment (same length)
+        var k = 0
+        var idx = lo
+        while (step > 0 && idx < hi_raw) || (step < 0 && idx > hi_raw) {
+            if k < len(rep) {
+                discard runtime.py_list_set(lst, idx, rep[k])?
+            }
+            k += 1
+            idx += step
+        }
+        var ci = 0
+        while ci < len(rep) {
+            runtime.py_decref(rep[ci])
+            ci += 1
+        }
+        return Ok(runtime.VAL_NONE)
+    }
+    // Contiguous slice replacement: build new items list [0..lo] + rep + [hi..n]
+    var rebuilt List[Int] = []
+    var i = 0
+    while i < lo && i < n {
+        let v = runtime.py_list_get_fast(lst, i)
+        runtime.py_incref(v)
+        rebuilt.push(v)
+        i += 1
+    }
+    i = 0
+    while i < len(rep) {
+        rebuilt.push(rep[i])
+        i += 1
+    }
+    i = hi
+    while i < n {
+        let v = runtime.py_list_get_fast(lst, i)
+        runtime.py_incref(v)
+        rebuilt.push(v)
+        i += 1
+    }
+    runtime.py_list_clear(lst)
+    i = 0
+    while i < len(rebuilt) {
+        runtime.py_list_append(lst, rebuilt[i])
+        runtime.py_decref(rebuilt[i])
+        i += 1
+    }
+    Ok(runtime.VAL_NONE)
+}
+
+pub fn vm_global_load_custom(gdict Int, nval Int) Option[Int] {
+    match vm_load_subscr(gdict, nval) {
+        Ok(v) => Some(v)
+        Err(_) => {
+            runtime.exc_clear()
+            None
+        }
+    }
+}
+
+pub fn vm_global_store_custom(gdict Int, nval Int, val Int) Result[Int, Text] {
+    vm_store_subscr(val, gdict, nval)
+}
+
+pub fn vm_global_del_custom(gdict Int, nval Int) {
+    match runtime.py_getattr_opt(gdict, "__delitem__") {
+        Some(m) => {
+            discard vm_call_value(m, [nval], [], [])
+            runtime.py_decref(m)
+        }
+        None => {
+            match runtime.py_inst_dict_backing(gdict) {
+                Some(bd) => {
+                    match runtime.py_dict_del(bd, nval) {
+                        Some(old) => { runtime.py_decref(old) }
+                        None => {}
+                    }
+                    runtime.py_decref(bd)
+                }
+                None => {}
+            }
+        }
+    }
+}
+
+// =========================================================================
+// M10 Bytecode Opcode Helpers
+// =========================================================================
+fn vm_iter_next(it Int) Result[Option[Int], Text] {
+    if runtime.val_is_ptr(it) {
+        let k = runtime.obj_kind(runtime.val_as_ptr(it))
+        if k == runtime.KIND_GENERATOR { return vm_gen_next(it) }
+        if k == runtime.KIND_INSTANCE {
+            match runtime.py_getattr_opt(it, "__next__") {
+                Some(m) => {
+                    let r = vm_call_value(m, [], [], [])
+                    runtime.py_decref(m)
+                    match r {
+                        Ok(v) => { return Ok(Some(v)) }
+                        Err(e) => {
+                            if e.starts_with("StopIteration") {
+                                runtime.exc_clear()
+                                return Ok(None)
+                            }
+                            return Err(e)
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(runtime.py_iter_next_builtin(it))
+}
+
+pub fn vm_exec_unpack_ex(stk Int, sp Int, before_n Int, after_n Int) (Int, Bool) {
+    let seq = runtime.read_i64(stk, (sp - 1) * 8)
+    let it_res = runtime.py_iter_new(seq)
+    runtime.py_decref(seq)
+    match it_res {
+        Err(e) => {
+            vm_set_err(e)
+            return (sp - 1, true)
+        }
+        Ok(it) => {
+            var items List[Int] = []
+            while true {
+                match vm_iter_next(it) {
+                    Ok(Some(v)) => { items.push(v) }
+                    Ok(None) => { break }
+                    Err(e) => {
+                        var ci = 0
+                        while ci < len(items) {
+                            runtime.py_decref(items[ci])
+                            ci += 1
+                        }
+                        runtime.py_decref(it)
+                        vm_set_err(e)
+                        return (sp - 1, true)
+                    }
+                }
+            }
+            runtime.py_decref(it)
+            let total = len(items)
+            if total < before_n + after_n {
+                var ci = 0
+                while ci < total {
+                    runtime.py_decref(items[ci])
+                    ci += 1
+                }
+                vm_set_err(f"ValueError: not enough values to unpack (expected at least {before_n + after_n}, got {total})")
+                return (sp - 1, true)
+            }
+            let mid_end = total - after_n
+            let mid = runtime.py_list_new(if mid_end > before_n { mid_end - before_n } else { 0 })
+            var mi = before_n
+            while mi < mid_end {
+                runtime.py_list_append(mid, items[mi])
+                runtime.py_decref(items[mi])
+                mi += 1
+            }
+            var nsp = sp - 1
+            // Push `after` items in reverse, then `mid`, then `before` items in reverse
+            var ai = total - 1
+            while ai >= mid_end {
+                runtime.write_i64(stk, nsp * 8, items[ai])
+                nsp += 1
+                ai -= 1
+            }
+            runtime.write_i64(stk, nsp * 8, mid)
+            nsp += 1
+            var bi = before_n - 1
+            while bi >= 0 {
+                runtime.write_i64(stk, nsp * 8, items[bi])
+                nsp += 1
+                bi -= 1
+            }
+            return (nsp, false)
+        }
+    }
+}
+
+pub fn vm_exec_list_extend(stk Int, sp Int) (Int, Bool) {
+    let it_src = runtime.read_i64(stk, (sp - 1) * 8)
+    let lst = runtime.read_i64(stk, (sp - 2) * 8)
+    let it_res = runtime.py_iter_new(it_src)
+    runtime.py_decref(it_src)
+    match it_res {
+        Err(e) => {
+            vm_set_err(e)
+            return (sp - 1, true)
+        }
+        Ok(it) => {
+            while true {
+                match vm_iter_next(it) {
+                    Ok(Some(v)) => {
+                        runtime.py_list_append(lst, v)
+                        runtime.py_decref(v)
+                    }
+                    Ok(None) => { break }
+                    Err(e) => {
+                        runtime.py_decref(it)
+                        vm_set_err(e)
+                        return (sp - 1, true)
+                    }
+                }
+            }
+            runtime.py_decref(it)
+            return (sp - 1, false)
+        }
+    }
+}
+
+pub fn vm_exec_set_update(stk Int, sp Int) (Int, Bool) {
+    let it_src = runtime.read_i64(stk, (sp - 1) * 8)
+    let st = runtime.read_i64(stk, (sp - 2) * 8)
+    let it_res = runtime.py_iter_new(it_src)
+    runtime.py_decref(it_src)
+    match it_res {
+        Err(e) => {
+            vm_set_err(e)
+            return (sp - 1, true)
+        }
+        Ok(it) => {
+            while true {
+                match vm_iter_next(it) {
+                    Ok(Some(v)) => {
+                        runtime.py_dict_set(st, v, runtime.VAL_NONE)
+                        runtime.py_decref(v)
+                    }
+                    Ok(None) => { break }
+                    Err(e) => {
+                        runtime.py_decref(it)
+                        vm_set_err(e)
+                        return (sp - 1, true)
+                    }
+                }
+            }
+            runtime.py_decref(it)
+            return (sp - 1, false)
+        }
+    }
+}
+
+pub fn vm_exec_dict_update(stk Int, sp Int) (Int, Bool) {
+    let mapping = runtime.read_i64(stk, (sp - 1) * 8)
+    let dst = runtime.read_i64(stk, (sp - 2) * 8)
+    var ok = true
+    var err_msg = ""
+    if runtime.val_is_ptr(mapping) {
+        let mp = runtime.val_as_ptr(mapping)
+        let mk = runtime.obj_kind(mp)
+        let src_d = if mk == runtime.KIND_DICT { mapping }
+        else if mk == runtime.KIND_ORDERED_DICT || mk == runtime.KIND_COUNTER { runtime.read_i64(mp, 40) }
+        else if mk == runtime.KIND_DEFAULTDICT { runtime.read_i64(mp, 48) }
+        else { 0 }
+        if src_d != 0 {
+            let sdp = runtime.val_as_ptr(src_d)
+            let used = runtime.read_i64(sdp, 56)
+            let ents = runtime.read_i64(sdp, 48)
+            var i = 0
+            while i < used {
+                let ek = runtime.read_i64(ents, i * 24 + 8)
+                if ek != runtime.VAL_UNBOUND {
+                    runtime.py_dict_set(dst, ek, runtime.read_i64(ents, i * 24 + 16))
+                }
+                i += 1
+            }
+        } else {
+            match runtime.py_getattr_opt(mapping, "keys") {
+                Some(km) => {
+                    match vm_call_value(km, [], [], []) {
+                        Ok(ks) => {
+                            match runtime.py_iter_new(ks) {
+                                Ok(it) => {
+                                    while true {
+                                        match vm_iter_next(it) {
+                                            Ok(Some(k)) => {
+                                                match vm_load_subscr(mapping, k) {
+                                                    Ok(v) => {
+                                                        runtime.py_dict_set(dst, k, v)
+                                                        runtime.py_decref(v)
+                                                    }
+                                                    Err(e) => {
+                                                        ok = false
+                                                        err_msg = e
+                                                        runtime.py_decref(k)
+                                                        break
+                                                    }
+                                                }
+                                                runtime.py_decref(k)
+                                            }
+                                            Ok(None) => { break }
+                                            Err(e) => {
+                                                ok = false
+                                                err_msg = e
+                                                break
+                                            }
+                                        }
+                                    }
+                                    runtime.py_decref(it)
+                                }
+                                Err(e) => {
+                                    ok = false
+                                    err_msg = e
+                                }
+                            }
+                            runtime.py_decref(ks)
+                        }
+                        Err(e) => {
+                            ok = false
+                            err_msg = e
+                        }
+                    }
+                    runtime.py_decref(km)
+                }
+                None => {
+                    ok = false
+                    err_msg = f"TypeError: '{runtime.py_type_name(mapping)}' object is not a mapping"
+                }
+            }
+        }
+    } else {
+        ok = false
+        err_msg = f"TypeError: '{runtime.py_type_name(mapping)}' object is not a mapping"
+    }
+    runtime.py_decref(mapping)
+    if !ok {
+        vm_set_err(err_msg)
+        return (sp - 1, true)
+    }
+    (sp - 1, false)
+}
+
+pub fn vm_exec_list_to_tuple(stk Int, sp Int) {
+    let lst = runtime.read_i64(stk, (sp - 1) * 8)
+    let n = runtime.py_list_len(lst)
+    let tup = runtime.py_tuple_new(n)
+    var i = 0
+    while i < n {
+        runtime.py_tuple_set_init(tup, i, runtime.py_list_get_fast(lst, i))
+        i += 1
+    }
+    runtime.py_decref(lst)
+    runtime.write_i64(stk, (sp - 1) * 8, tup)
+}
+
+// =========================================================================
+// M10 Binary & Unary Ops: BigInt, Complex, PEP 584 dict |, frozenset, right-repeat, reflected dunders
+// =========================================================================
+pub fn vm_binop_int_m10(op Int, a Int, b Int) Result[Int, Text] {
+    let is_mp = runtime.py_is_bigint_mp(a) || runtime.py_is_bigint_mp(b)
+    if op == compiler.OP_BIN_ADD || op == compiler.OP_ADD_INT { return Ok(runtime.py_int_add_safe(a, b)) }
+    if op == compiler.OP_BIN_SUB || op == compiler.OP_SUB_INT { return Ok(runtime.py_int_sub_safe(a, b)) }
+    if op == compiler.OP_BIN_MUL || op == compiler.OP_MUL_INT { return Ok(runtime.py_int_mul_safe(a, b)) }
+    if op == compiler.OP_BIN_DIV {
+        let fb = runtime.py_as_float(b)
+        if fb == 0.0 { return Err("ZeroDivisionError: division by zero") }
+        return Ok(runtime.val_float(runtime.py_as_float(a) / fb))
+    }
+    if op == compiler.OP_BIN_FLOORDIV {
+        if is_mp {
+            let (q, r) = runtime.py_bigint_divmod(a, b)?
+            runtime.py_decref(r)
+            return Ok(q)
+        }
+        let ib = runtime.py_as_int(b)
+        if ib == 0 { return Err("ZeroDivisionError: integer division or modulo by zero") }
+        return Ok(runtime.py_int_val(runtime.py_floor_div_int(runtime.py_as_int(a), ib)))
+    }
+    if op == compiler.OP_BIN_MOD {
+        if is_mp {
+            let (q, r) = runtime.py_bigint_divmod(a, b)?
+            runtime.py_decref(q)
+            return Ok(r)
+        }
+        let ib = runtime.py_as_int(b)
+        if ib == 0 { return Err("ZeroDivisionError: integer modulo by zero") }
+        return Ok(runtime.py_int_val(runtime.py_mod_int(runtime.py_as_int(a), ib)))
+    }
+    if op == compiler.OP_BIN_POW {
+        if runtime.py_bigint_cmp(b, runtime.py_int_val(0)) >= 0 {
+            return runtime.py_bigint_pow(a, b, 0)
+        }
+        return Ok(runtime.val_float(runtime.c_pow(runtime.py_as_float(a), runtime.py_as_float(b))))
+    }
+    if op == compiler.OP_BIN_AND {
+        if is_mp { return Ok(runtime.py_bigint_bitop(0, a, b)) }
+        return Ok(runtime.py_int_val(runtime.py_as_int(a) & runtime.py_as_int(b)))
+    }
+    if op == compiler.OP_BIN_OR {
+        if is_mp { return Ok(runtime.py_bigint_bitop(1, a, b)) }
+        return Ok(runtime.py_int_val(runtime.py_as_int(a) | runtime.py_as_int(b)))
+    }
+    if op == compiler.OP_BIN_XOR {
+        if is_mp { return Ok(runtime.py_bigint_bitop(2, a, b)) }
+        return Ok(runtime.py_int_val(runtime.py_as_int(a) ^ runtime.py_as_int(b)))
+    }
+    if op == compiler.OP_BIN_LSHIFT {
+        let sh = runtime.py_as_int(b)
+        if sh < 0 { return Err("ValueError: negative shift count") }
+        if is_mp || sh >= 32 { return runtime.py_bigint_lshift(a, b) }
+        let ia = runtime.py_as_int(a)
+        let aa = if ia < 0 { -ia } else { ia }
+        if aa > (1 << (61 - sh)) { return runtime.py_bigint_lshift(a, b) }
+        return Ok(runtime.py_int_val(ia << sh))
+    }
+    if op == compiler.OP_BIN_RSHIFT {
+        let sh = runtime.py_as_int(b)
+        if sh < 0 { return Err("ValueError: negative shift count") }
+        if is_mp || sh >= 63 { return runtime.py_bigint_rshift(a, b) }
+        return Ok(runtime.py_int_val(runtime.py_as_int(a) >> sh))
+    }
+    Err("TypeError: unsupported integer operator")
+}
+
+pub fn vm_binop_complex_m10(op Int, a Int, b Int) Result[Int, Text] {
+    let ar = runtime.py_complex_real(a)
+    let ai = runtime.py_complex_imag(a)
+    let br = runtime.py_complex_real(b)
+    let bi = runtime.py_complex_imag(b)
+    if op == compiler.OP_BIN_ADD || op == compiler.OP_ADD_INT || op == compiler.OP_ADD_FLOAT {
+        return Ok(runtime.py_complex_new(ar + br, ai + bi))
+    }
+    if op == compiler.OP_BIN_SUB || op == compiler.OP_SUB_INT || op == compiler.OP_SUB_FLOAT {
+        return Ok(runtime.py_complex_new(ar - br, ai - bi))
+    }
+    if op == compiler.OP_BIN_MUL || op == compiler.OP_MUL_INT || op == compiler.OP_MUL_FLOAT {
+        return Ok(runtime.py_complex_new(ar * br - ai * bi, ar * bi + ai * br))
+    }
+    if op == compiler.OP_BIN_DIV {
+        let denom = br * br + bi * bi
+        if denom == 0.0 { return Err("ZeroDivisionError: complex division by zero") }
+        return Ok(runtime.py_complex_new((ar * br + ai * bi) / denom, (ai * br - ar * bi) / denom))
+    }
+    Err("TypeError: unsupported operand type(s) for complex")
+}
+
+pub fn vm_binop_extra_m10(op Int, a Int, b Int) Option[Result[Int, Text]] {
+    // 0. `bytearray + bytes` / `bytes + bytearray` / `bytearray + bytearray` & `bytearray * int`
+    if (op == compiler.OP_BIN_ADD || op == compiler.OP_ADD_INT) && runtime.val_is_ptr(a) && runtime.val_is_ptr(b) {
+        let pa = runtime.val_as_ptr(a)
+        let pb = runtime.val_as_ptr(b)
+        let ka = runtime.obj_kind(pa)
+        let kb = runtime.obj_kind(pb)
+        if (ka == runtime.KIND_BYTEARRAY || ka == runtime.KIND_BYTES)
+            && (kb == runtime.KIND_BYTEARRAY || kb == runtime.KIND_BYTES) {
+            let la = runtime.read_i64(pa, runtime.OFF_OB_SIZE)
+            let lb = runtime.read_i64(pb, runtime.OFF_OB_SIZE)
+            let dpa = runtime.read_i64(pa, 48)
+            let dpb = runtime.read_i64(pb, 48)
+            if ka == runtime.KIND_BYTEARRAY {
+                let out = runtime.py_bytearray_new(la + lb)
+                var i = 0
+                while i < la {
+                    runtime.py_bytearray_append(out, runtime.read_u8(dpa, i))
+                    i += 1
+                }
+                i = 0
+                while i < lb {
+                    runtime.py_bytearray_append(out, runtime.read_u8(dpb, i))
+                    i += 1
+                }
+                return Some(Ok(out))
+            }
+            let buf = runtime.mem_alloc(if la + lb > 0 { la + lb } else { 1 })
+            if la > 0 { runtime.mem_copy(buf, dpa, la) }
+            if lb > 0 { runtime.mem_copy(buf + la, dpb, lb) }
+            let out = runtime.py_bytes_new_raw(buf, la + lb)
+            runtime.mem_free(buf)
+            return Some(Ok(out))
+        }
+    }
+    if (op == compiler.OP_BIN_MUL || op == compiler.OP_MUL_INT) && runtime.val_is_ptr(a)
+        && runtime.obj_kind(runtime.val_as_ptr(a)) == runtime.KIND_BYTEARRAY && runtime.py_is_int(b) {
+        let pa = runtime.val_as_ptr(a)
+        let la = runtime.read_i64(pa, runtime.OFF_OB_SIZE)
+        let dpa = runtime.read_i64(pa, 48)
+        let cnt = runtime.py_as_int(b)
+        let out = runtime.py_bytearray_new(if cnt > 0 { la * cnt } else { 0 })
+        var r = 0
+        while r < cnt {
+            var i = 0
+            while i < la {
+                runtime.py_bytearray_append(out, runtime.read_u8(dpa, i))
+                i += 1
+            }
+            r += 1
+        }
+        return Some(Ok(out))
+    }
+    // 1. `int * seq` right-hand repeat (`3 * "ab"`, `3 * [0]`, `3 * (1,)`, `3 * b"x"`, `3 * bytearray(b"x")`)
+    if (op == compiler.OP_BIN_MUL || op == compiler.OP_MUL_INT) && runtime.py_is_int(a) && runtime.val_is_ptr(b) {
+        let kb = runtime.obj_kind(runtime.val_as_ptr(b))
+        if kb == runtime.KIND_STR || kb == runtime.KIND_LIST || kb == runtime.KIND_TUPLE
+            || kb == runtime.KIND_BYTES || kb == runtime.KIND_BYTEARRAY {
+            return Some(vm_binop(op, b, a))
+        }
+    }
+    // 2. `tuple * int`
+    if (op == compiler.OP_BIN_MUL || op == compiler.OP_MUL_INT) && runtime.val_is_ptr(a)
+        && runtime.obj_kind(runtime.val_as_ptr(a)) == runtime.KIND_TUPLE && runtime.py_is_int(b) {
+        let la = runtime.py_tuple_len(a)
+        let cnt = runtime.py_as_int(b)
+        if cnt <= 0 || la == 0 { return Some(Ok(runtime.py_tuple_new(0))) }
+        let out = runtime.py_tuple_new(la * cnt)
+        var r = 0
+        while r < cnt {
+            var i = 0
+            while i < la {
+                runtime.py_tuple_set_init(out, r * la + i, runtime.py_tuple_get_borrowed(a, i))
+                i += 1
+            }
+            r += 1
+        }
+        return Some(Ok(out))
+    }
+    // 3. PEP 584 `dict | dict`
+    if op == compiler.OP_BIN_OR && runtime.val_is_ptr(a) && runtime.val_is_ptr(b)
+        && runtime.obj_kind(runtime.val_as_ptr(a)) == runtime.KIND_DICT
+        && runtime.obj_kind(runtime.val_as_ptr(b)) == runtime.KIND_DICT {
+        let out = runtime.py_dict_new()
+        let pa = runtime.val_as_ptr(a)
+        let ua = runtime.read_i64(pa, 56)
+        let ea = runtime.read_i64(pa, 48)
+        var i = 0
+        while i < ua {
+            let ek = runtime.read_i64(ea, i * 24 + 8)
+            if ek != runtime.VAL_UNBOUND { runtime.py_dict_set(out, ek, runtime.read_i64(ea, i * 24 + 16)) }
+            i += 1
+        }
+        let pb = runtime.val_as_ptr(b)
+        let ub = runtime.read_i64(pb, 56)
+        let eb = runtime.read_i64(pb, 48)
+        i = 0
+        while i < ub {
+            let ek = runtime.read_i64(eb, i * 24 + 8)
+            if ek != runtime.VAL_UNBOUND { runtime.py_dict_set(out, ek, runtime.read_i64(eb, i * 24 + 16)) }
+            i += 1
+        }
+        return Some(Ok(out))
+    }
+    // 4. `frozenset` / `set` set algebra
+    if runtime.val_is_ptr(a) && runtime.val_is_ptr(b) {
+        let ka = runtime.obj_kind(runtime.val_as_ptr(a))
+        let kb = runtime.obj_kind(runtime.val_as_ptr(b))
+        if (ka == runtime.KIND_FROZENSET || kb == runtime.KIND_FROZENSET)
+            && (ka == runtime.KIND_SET || ka == runtime.KIND_FROZENSET)
+            && (kb == runtime.KIND_SET || kb == runtime.KIND_FROZENSET)
+            && (op == compiler.OP_BIN_OR || op == compiler.OP_BIN_AND || op == compiler.OP_BIN_SUB
+            || op == compiler.OP_BIN_XOR) {
+            let res = runtime.py_set_new()
+            let ka_list = runtime.py_dict_keys_list(a)
+            let kb_list = runtime.py_dict_keys_list(b)
+            var i = 0
+            while i < runtime.py_list_len(ka_list) {
+                let k = runtime.py_list_get_fast(ka_list, i)
+                let in_b = runtime.py_dict_contains(b, k)
+                if op == compiler.OP_BIN_OR || (op == compiler.OP_BIN_AND && in_b)
+                    || ((op == compiler.OP_BIN_SUB || op == compiler.OP_BIN_XOR) && !in_b) {
+                    runtime.py_dict_set(res, k, runtime.VAL_NONE)
+                }
+                i += 1
+            }
+            if op == compiler.OP_BIN_OR || op == compiler.OP_BIN_XOR {
+                var j = 0
+                while j < runtime.py_list_len(kb_list) {
+                    let k = runtime.py_list_get_fast(kb_list, j)
+                    if op == compiler.OP_BIN_OR || !runtime.py_dict_contains(a, k) {
+                        runtime.py_dict_set(res, k, runtime.VAL_NONE)
+                    }
+                    j += 1
+                }
+            }
+            runtime.py_decref(ka_list)
+            runtime.py_decref(kb_list)
+            if ka == runtime.KIND_FROZENSET {
+                let rp = runtime.val_as_ptr(res)
+                let meta = runtime.read_i64(rp, runtime.OFF_OB_META)
+                runtime.write_i64(rp, runtime.OFF_OB_META, (meta & (~65535)) | runtime.KIND_FROZENSET)
+            }
+            return Some(Ok(res))
+        }
+    }
+    // 5. Reflected dunder fallback on right operand (`__radd__`, `__rmul__`, ...)
+    if runtime.val_is_ptr(b) && runtime.obj_kind(runtime.val_as_ptr(b)) == runtime.KIND_INSTANCE {
+        let rdunder = match op {
+            compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT => "__radd__"
+            compiler.OP_BIN_SUB | compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT => "__rsub__"
+            compiler.OP_BIN_MUL | compiler.OP_MUL_INT | compiler.OP_MUL_FLOAT => "__rmul__"
+            compiler.OP_BIN_DIV => "__rtruediv__"
+            compiler.OP_BIN_FLOORDIV => "__rfloordiv__"
+            compiler.OP_BIN_MOD => "__rmod__"
+            compiler.OP_BIN_POW => "__rpow__"
+            compiler.OP_BIN_AND => "__rand__"
+            compiler.OP_BIN_OR => "__ror__"
+            compiler.OP_BIN_XOR => "__rxor__"
+            compiler.OP_BIN_LSHIFT => "__rlshift__"
+            compiler.OP_BIN_RSHIFT => "__rrshift__"
+            _ => ""
+        }
+        if !rdunder.is_empty() {
+            match runtime.py_getattr_opt(b, rdunder) {
+                Some(m) => {
+                    let r = vm_call_value(m, [a], [], [])
+                    runtime.py_decref(m)
+                    return Some(r)
+                }
+                None => {}
+            }
+        }
+    }
+    None
+}
+
+// =========================================================================
+// Relative Import Resolution + `__all__` & Submodule `IMPORT_FROM`
+// =========================================================================
+pub fn vm_import_module_rel(mod_name Text, want_leaf Bool, gdict Int) Result[Int, Text] {
+    var dots = 0
+    while dots < mod_name.len() && mod_name.byte_at(dots) == 46 {
+        dots += 1
+    }
+    if dots == 0 {
+        return vm_import_module(mod_name, want_leaf)
+    }
+    let tail = if dots < mod_name.len() { mod_name[dots..mod_name.len()] } else { "" }
+    // Determine current package from `gdict["__package__"]` (fallback to `__name__`)
+    var cur_pkg = ""
+    if gdict != 0 && runtime.val_is_ptr(gdict) {
+        match runtime.py_dict_get_str(gdict, "__package__") {
+            Some(pv) => {
+                if pv != runtime.VAL_NONE { cur_pkg = runtime.py_str_to_text(pv) }
+                runtime.py_decref(pv)
+            }
+            None => {}
+        }
+        if cur_pkg.is_empty() {
+            match runtime.py_dict_get_str(gdict, "__name__") {
+                Some(nv) => {
+                    let mn = runtime.py_str_to_text(nv)
+                    runtime.py_decref(nv)
+                    match runtime.py_dict_get_str(gdict, "__path__") {
+                        Some(pl) => {
+                            runtime.py_decref(pl)
+                            cur_pkg = mn
+                        }
+                        None => {
+                            let parts = mn.split(".")
+                            if len(parts) > 1 {
+                                var p_acc = parts[0]
+                                var pi = 1
+                                while pi < len(parts) - 1 {
+                                    p_acc = f"{p_acc}.{parts[pi]}"
+                                    pi += 1
+                                }
+                                cur_pkg = p_acc
+                            }
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    if cur_pkg.is_empty() {
+        return Err("ImportError: attempted relative import with no known parent package")
+    }
+    var segs = cur_pkg.split(".")
+    let pop_cnt = dots - 1
+    if pop_cnt > len(segs) {
+        return Err("ImportError: attempted relative import beyond top-level package")
+    }
+    let keep = len(segs) - pop_cnt
+    var base = ""
+    var i = 0
+    while i < keep {
+        if i > 0 { base = f"{base}." }
+        base = f"{base}{segs[i]}"
+        i += 1
+    }
+    let resolved = if tail.is_empty() { base }
+    else if base.is_empty() { tail }
+    else { f"{base}.{tail}" }
+    vm_import_module(resolved, want_leaf)
+}
+
+pub fn vm_import_from_m10(mod_v Int, sym Text, gdict Int) Result[Int, Text] {
+    if sym == "*" {
+        // Respect `__all__` when defined on module!
+        match runtime.py_getattr_opt(mod_v, "__all__") {
+            Some(all_v) => {
+                match runtime.py_iter_new(all_v) {
+                    Ok(it) => {
+                        while true {
+                            match vm_iter_next(it) {
+                                Ok(Some(nv)) => {
+                                    let k = runtime.py_str_to_text(nv)
+                                    runtime.py_decref(nv)
+                                    match runtime.py_getattr_opt(mod_v, k) {
+                                        Some(v) => {
+                                            runtime.py_dict_set_str(gdict, k, v)
+                                            runtime.py_decref(v)
+                                        }
+                                        None => {}
+                                    }
+                                }
+                                Ok(None) => { break }
+                                Err(_) => { break }
+                            }
+                        }
+                        runtime.py_decref(it)
+                    }
+                    Err(_) => {}
+                }
+                runtime.py_decref(all_v)
+                return Ok(runtime.VAL_NONE)
+            }
+            None => {}
+        }
+        if runtime.val_is_ptr(mod_v) && runtime.obj_kind(runtime.val_as_ptr(mod_v)) == runtime.KIND_MODULE {
+            let md = runtime.py_module_dict(mod_v)
+            let dp = runtime.val_as_ptr(md)
+            let used = runtime.read_i64(dp, 56)
+            let ents = runtime.read_i64(dp, 48)
+            var i = 0
+            while i < used {
+                let ek = runtime.read_i64(ents, i * 24 + 8)
+                if ek != runtime.VAL_UNBOUND {
+                    let ks = runtime.py_str_to_text(ek)
+                    if !ks.starts_with("_") {
+                        runtime.py_dict_set(gdict, ek, runtime.read_i64(ents, i * 24 + 16))
+                    }
+                }
+                i += 1
+            }
+        }
+        return Ok(runtime.VAL_NONE)
+    }
+    match runtime.py_getattr_opt(mod_v, sym) {
+        Some(v) => { return Ok(v) }
+        None => {}
+    }
+    // Submodule import fallback for `from pkg import submod`!
+    if runtime.val_is_ptr(mod_v) && runtime.obj_kind(runtime.val_as_ptr(mod_v)) == runtime.KIND_MODULE {
+        let mname = runtime.py_str_to_text(runtime.read_i64(runtime.val_as_ptr(mod_v), 40))
+        if !mname.is_empty() {
+            match vm_import_module(f"{mname}.{sym}", true) {
+                Ok(sub) => {
+                    runtime.py_dict_set_str(runtime.py_module_dict(mod_v), sym, sub)
+                    return Ok(sub)
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    Err(f"ImportError: cannot import name '{sym}'")
+}
+
+// =========================================================================
+// Re-entrant `exec()` and `eval()` Hooks (for `Lib/dataclasses.py`, `namedtuple`, `typing`)
+// =========================================================================
+pub fn vm_exec_from_rt(src_v Int, gdict_in Int, ldict_in Int) Int {
+    let src = runtime.py_str_to_text(src_v)
+    let gdict = if gdict_in != 0 && runtime.val_is_ptr(gdict_in) { gdict_in } else { runtime.py_dict_new() }
+    match compiler.compile_source(src, "<string>") {
+        Err(e) => {
+            vm_set_err(e)
+            return runtime.VAL_UNBOUND
+        }
+        Ok(co) => {
+            let exec_d = if ldict_in != 0 && ldict_in != gdict && runtime.val_is_ptr(ldict_in) {
+                // Merge globals into a working copy or execute in ldict when distinct
+                let merged = runtime.py_dict_new()
+                let gp = runtime.val_as_ptr(gdict)
+                let gu = runtime.read_i64(gp, 56)
+                let ge = runtime.read_i64(gp, 48)
+                var i = 0
+                while i < gu {
+                    let ek = runtime.read_i64(ge, i * 24 + 8)
+                    if ek != runtime.VAL_UNBOUND { runtime.py_dict_set(merged, ek, runtime.read_i64(ge, i * 24 + 16)) }
+                    i += 1
+                }
+                let lp = runtime.val_as_ptr(ldict_in)
+                let lu = runtime.read_i64(lp, 56)
+                let le = runtime.read_i64(lp, 48)
+                i = 0
+                while i < lu {
+                    let ek = runtime.read_i64(le, i * 24 + 8)
+                    if ek != runtime.VAL_UNBOUND { runtime.py_dict_set(merged, ek, runtime.read_i64(le, i * 24 + 16)) }
+                    i += 1
+                }
+                merged
+            } else { gdict }
+            let r = vm_exec_code(co, exec_d, 0, 0, 0, 0, 0)
+            if exec_d != gdict {
+                // Copy newly defined entries back into ldict_in
+                let mp = runtime.val_as_ptr(exec_d)
+                let mu = runtime.read_i64(mp, 56)
+                let me = runtime.read_i64(mp, 48)
+                var i = 0
+                while i < mu {
+                    let ek = runtime.read_i64(me, i * 24 + 8)
+                    if ek != runtime.VAL_UNBOUND {
+                        runtime.py_dict_set(ldict_in, ek, runtime.read_i64(me, i * 24 + 16))
+                    }
+                    i += 1
+                }
+                runtime.py_decref(exec_d)
+            }
+            if gdict_in == 0 { runtime.py_decref(gdict) }
+            match r {
+                Ok(rv) => rv
+                Err(e) => {
+                    if !runtime.exc_occurred() { vm_set_err(e) }
+                    runtime.VAL_UNBOUND
+                }
+            }
+        }
+    }
+}
+
+pub fn vm_eval_from_rt(src_v Int, gdict_in Int, ldict_in Int) Int {
+    let src = runtime.py_str_to_text(src_v).trim()
+    let wrapped = f"__pivot_eval_res__ = ({src})\n"
+    let gdict = if gdict_in != 0 && runtime.val_is_ptr(gdict_in) { gdict_in } else { runtime.py_dict_new() }
+    let work = runtime.py_dict_new()
+    let gp = runtime.val_as_ptr(gdict)
+    let gu = runtime.read_i64(gp, 56)
+    let ge = runtime.read_i64(gp, 48)
+    var i = 0
+    while i < gu {
+        let ek = runtime.read_i64(ge, i * 24 + 8)
+        if ek != runtime.VAL_UNBOUND { runtime.py_dict_set(work, ek, runtime.read_i64(ge, i * 24 + 16)) }
+        i += 1
+    }
+    if ldict_in != 0 && ldict_in != gdict && runtime.val_is_ptr(ldict_in) {
+        let lp = runtime.val_as_ptr(ldict_in)
+        let lu = runtime.read_i64(lp, 56)
+        let le = runtime.read_i64(lp, 48)
+        i = 0
+        while i < lu {
+            let ek = runtime.read_i64(le, i * 24 + 8)
+            if ek != runtime.VAL_UNBOUND { runtime.py_dict_set(work, ek, runtime.read_i64(le, i * 24 + 16)) }
+            i += 1
+        }
+    }
+    var out = runtime.VAL_UNBOUND
+    match compiler.compile_source(wrapped, "<eval>") {
+        Err(e) => { vm_set_err(e) }
+        Ok(co) => {
+            match vm_exec_code(co, work, 0, 0, 0, 0, 0) {
+                Ok(rv) => {
+                    runtime.py_decref(rv)
+                    match runtime.py_dict_get_str(work, "__pivot_eval_res__") {
+                        Some(v) => { out = v }
+                        None => { out = runtime.VAL_NONE }
+                    }
+                }
+                Err(e) => {
+                    if !runtime.exc_occurred() { vm_set_err(e) }
+                }
+            }
+        }
+    }
+    runtime.py_decref(work)
+    if gdict_in == 0 { runtime.py_decref(gdict) }
+    out
+}
+
+// =========================================================================
+// Full Python `%` String Formatting (`%(key)s`, `%r`, `%02d`, `%.3f`, `%%`)
+// =========================================================================
+pub fn str_percent_fmt_full(fmt Text, arg Int) Text {
+    var vals List[Int] = []
+    var tup_src = 0
+    if runtime.val_is_ptr(arg) {
+        let ak = runtime.obj_kind(runtime.val_as_ptr(arg))
+        if ak == runtime.KIND_TUPLE {
+            tup_src = arg
+            runtime.py_incref(tup_src)
+        } else if ak == runtime.KIND_INSTANCE {
+            match runtime.py_dict_get_str(runtime.read_i64(runtime.val_as_ptr(arg), 48), "__tuple_val__") {
+                Some(tv) => { tup_src = tv }
+                None => {}
+            }
+        }
+    }
+    if tup_src != 0 {
+        let tn = runtime.py_tuple_len(tup_src)
+        var ti = 0
+        while ti < tn {
+            vals.push(runtime.py_tuple_get_borrowed(tup_src, ti))
+            ti += 1
+        }
+    } else {
+        vals.push(arg)
+    }
+    var tb = text.TextBuilder.new()
+    let n = fmt.len()
+    var i = 0
+    var ai = 0
+    while i < n {
+        if fmt.byte_at(i) != 37 || i + 1 >= n {
+            tb.push_byte(fmt.byte_at(i))
+            i += 1
+            continue
+        }
+        i += 1
+        if fmt.byte_at(i) == 37 {
+            tb.push_byte(37)
+            i += 1
+            continue
+        }
+        // Optional mapping key `(name)`
+        var has_key = false
+        var key_name = ""
+        if fmt.byte_at(i) == 40 {
+            let ks = i + 1
+            var ke = ks
+            while ke < n && fmt.byte_at(ke) != 41 { ke += 1 }
+            key_name = fmt[ks..ke]
+            has_key = true
+            i = if ke < n { ke + 1 } else { n }
+        }
+        // Flags: `#`, `0`, `-`, ` `, `+`
+        var flags_s = text.TextBuilder.new()
+        while i < n {
+            let c = fmt.byte_at(i)
+            if c == 35 || c == 48 || c == 45 || c == 32 || c == 43 {
+                flags_s.push_byte(c)
+                i += 1
+            } else { break }
+        }
+        // Width (digits or `*`)
+        var width_s = text.TextBuilder.new()
+        if i < n && fmt.byte_at(i) == 42 {
+            if ai < len(vals) {
+                width_s.push(f"{runtime.py_as_int(vals[ai])}")
+                ai += 1
+            }
+            i += 1
+        } else {
+            while i < n && fmt.byte_at(i) >= 48 && fmt.byte_at(i) <= 57 {
+                width_s.push_byte(fmt.byte_at(i))
+                i += 1
+            }
+        }
+        // Precision (`.digits` or `.*`)
+        var prec_s = text.TextBuilder.new()
+        if i < n && fmt.byte_at(i) == 46 {
+            prec_s.push_byte(46)
+            i += 1
+            if i < n && fmt.byte_at(i) == 42 {
+                if ai < len(vals) {
+                    prec_s.push(f"{runtime.py_as_int(vals[ai])}")
+                    ai += 1
+                }
+                i += 1
+            } else {
+                while i < n && fmt.byte_at(i) >= 48 && fmt.byte_at(i) <= 57 {
+                    prec_s.push_byte(fmt.byte_at(i))
+                    i += 1
+                }
+            }
+        }
+        // Length modifiers `h`, `l`, `L` (ignored by Python)
+        if i < n && (fmt.byte_at(i) == 104 || fmt.byte_at(i) == 108 || fmt.byte_at(i) == 76) {
+            i += 1
+        }
+        if i >= n { break }
+        let conv = fmt.byte_at(i)
+        i += 1
+
+        var cur_v = runtime.VAL_NONE
+        var owned = false
+        if has_key {
+            let kv = runtime.py_str_new(key_name)
+            match vm_load_subscr(arg, kv) {
+                Ok(v) => {
+                    cur_v = v
+                    owned = true
+                }
+                Err(_) => { runtime.exc_clear() }
+            }
+            runtime.py_decref(kv)
+        } else if ai < len(vals) {
+            cur_v = vals[ai]
+            ai += 1
+        }
+        let fl = flags_s.finish()
+        let wd = width_s.finish()
+        let pr = prec_s.finish()
+        if conv == 114 || conv == 97 { // %r / %a
+            tb.push(runtime.py_val_to_repr(cur_v))
+        } else if conv == 115 { // %s
+            let raw = runtime.py_val_to_str(cur_v)
+            if fl.is_empty() && wd.is_empty() && pr.is_empty() {
+                tb.push(raw)
+            } else {
+                let sv = runtime.py_str_new(raw)
+                tb.push(runtime.py_format_val(sv, f"{wd}{pr}s"))
+                runtime.py_decref(sv)
+            }
+        } else if conv == 99 { // %c
+            if runtime.py_is_int(cur_v) {
+                tb.push_byte(runtime.py_as_int(cur_v) & 255)
+            } else {
+                tb.push(runtime.py_val_to_str(cur_v))
+            }
+        } else {
+            let spec_c = if conv == 105 || conv == 117 { "d" } else { fmt[i - 1..i] }
+            let spec = f"{fl}{wd}{pr}{spec_c}"
+            tb.push(runtime.py_format_val(cur_v, spec))
+        }
+        if owned { runtime.py_decref(cur_v) }
+    }
+    if tup_src != 0 { runtime.py_decref(tup_src) }
+    tb.finish()
+}
+
+fn sys_path_dirs() List[Text] {
+    var dirs List[Text] = []
+    let ctrl = runtime.rt_ctrl()
+    let path_l = runtime.read_i64(ctrl, runtime.CTRL_SYS_PATH)
+    if path_l != 0 && runtime.val_is_ptr(path_l) {
+        let np = runtime.py_list_len(path_l)
+        var i = 0
+        while i < np {
+            match runtime.py_list_get(path_l, i) {
+                Ok(v) => {
+                    dirs.push(runtime.py_str_to_text(v))
+                    runtime.py_decref(v)
+                }
+                Err(_) => {}
+            }
+            i += 1
+        }
+    }
+    dirs
+}
+
+fn vm_resolve_dotted_fallback(parent_mod Int, seg Text, cur_name Text, mods Int) Option[Int] {
+    if runtime.stdlib_is_strict_mode() || !runtime.stdlib_mounted_dir().is_empty() { return None }
+    if runtime.val_is_ptr(parent_mod) && runtime.obj_kind(runtime.val_as_ptr(parent_mod)) == runtime.KIND_MODULE {
+        match runtime.py_dict_get_str(runtime.py_module_dict(parent_mod), seg) {
+            Some(sub) => {
+                if runtime.val_is_ptr(sub) && runtime.obj_kind(runtime.val_as_ptr(sub)) == runtime.KIND_MODULE {
+                    runtime.py_dict_set_str(mods, cur_name, sub)
+                    return Some(sub)
+                }
+                runtime.py_decref(sub)
+            }
+            None => {}
+        }
+    }
+    runtime.load_embedded_stdlib_fallback(cur_name, mods)
+}

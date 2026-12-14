@@ -2,6 +2,7 @@
 //   asyncio, contextlib, dataclasses, enum, io, random, concurrent.futures,
 //   threading.{Event, Barrier, RLock}, extended math, and json formatting helpers.
 
+import std.os.fs
 import std.sync
 import std.text
 import std.time as stime
@@ -243,6 +244,38 @@ fn rng_unit_float() Float64 {
     (u as Float64) / 9007199254740992.0
 }
 
+pub fn py_rnd_getrandbits(k Int) Result[Int, Text] {
+    if k < 0 { return Err("ValueError: number of bits must be non-negative") }
+    if k == 0 { return Ok(py_int_val(0)) }
+    if k <= 63 {
+        let v = (rng_next_u64() >> ((64 - k) as UInt64)) as Int
+        return Ok(py_int_val(v))
+    }
+    let nbytes = (k + 7) / 8
+    let raw = mem_alloc(nbytes)
+    var i = 0
+    while i < nbytes {
+        let w = rng_next_u64()
+        var j = 0
+        while j < 8 && i < nbytes {
+            write_u8(raw, i, ((w >> ((j * 8) as UInt64)) & 255u64) as Int)
+            i += 1
+            j += 1
+        }
+    }
+    let bs = py_bytes_new_raw(raw, nbytes)
+    mem_free(raw)
+    let iv = py_bigint_from_bytes(bs, true, false)?
+    py_decref(bs)
+    let extra = nbytes * 8 - k
+    if extra > 0 {
+        let shifted = py_bigint_rshift(iv, py_int_val(extra))?
+        py_decref(iv)
+        return Ok(shifted)
+    }
+    Ok(iv)
+}
+
 // =========================================================================
 // Coroutine / Generator Helper (`coro_step_raw`, used by `@contextmanager`)
 // =========================================================================
@@ -265,7 +298,7 @@ fn coro_step_raw(obj_val Int, send_val Int, mode Int) Result[Int, Text] {
 // =========================================================================
 // StringIO / BytesIO
 // =========================================================================
-// KIND_STRINGIO (72B): +40 buf, +48 len, +56 cap, +64 pos
+// KIND_STRINGIO (88B): +40 buf, +48 len, +56 cap, +64 pos, +72 name_str, +80 writable_disk
 fn py_stringio_new(init Text) Int {
     let n = init.len()
     let cap = if n > 64 { n * 2 } else { 64 }
@@ -275,25 +308,62 @@ fn py_stringio_new(init Text) Int {
         write_u8(buf, i, init.byte_at(i))
         i += 1
     }
-    let obj = obj_alloc(KIND_STRINGIO, 72)
+    let obj = obj_alloc(KIND_STRINGIO, 88)
     write_i64(obj, 40, buf)
     write_i64(obj, 48, n)
     write_i64(obj, 56, cap)
     write_i64(obj, 64, 0)
+    write_i64(obj, 72, 0)
+    write_i64(obj, 80, 0)
     val_ptr(obj)
 }
 
-// KIND_BYTESIO (72B): +40 ob_size (len), +48 buf, +56 cap, +64 pos
+// KIND_BYTESIO (88B): +40 ob_size (len), +48 buf, +56 cap, +64 pos, +72 name_str, +80 writable_disk
 fn py_bytesio_new(src_ptr Int, n Int) Int {
     let cap = if n > 64 { n * 2 } else { 64 }
     let buf = mem_alloc(cap)
     if n > 0 && src_ptr != 0 { mem_copy(buf, src_ptr, n) }
-    let obj = obj_alloc(KIND_BYTESIO, 72)
+    let obj = obj_alloc(KIND_BYTESIO, 88)
     write_i64(obj, OFF_OB_SIZE, n)
     write_i64(obj, 48, buf)
     write_i64(obj, 56, cap)
     write_i64(obj, 64, 0)
+    write_i64(obj, 72, 0)
+    write_i64(obj, 80, 0)
     val_ptr(obj)
+}
+
+pub fn py_io_set_disk_path(io_v Int, path_v Int, writable Bool) {
+    if !val_is_ptr(io_v) { return }
+    let p = val_as_ptr(io_v)
+    let old = read_i64(p, 72)
+    if path_v != 0 { py_incref(path_v) }
+    write_i64(p, 72, path_v)
+    if old != 0 { py_decref(old) }
+    if writable { write_i64(p, 80, 1) }
+}
+
+fn py_io_flush_disk(p Int, is_bytes Bool) {
+    if read_i64(p, 80) == 0 { return }
+    let nm = read_i64(p, 72)
+    if nm == 0 || !val_is_ptr(nm) || obj_kind(val_as_ptr(nm)) != KIND_STR { return }
+    let path_s = py_str_to_text(nm)
+    if path_s.is_empty() { return }
+    if is_bytes {
+        let n = read_i64(p, OFF_OB_SIZE)
+        let buf = read_i64(p, 48)
+        var bs = Bytes.new(0)
+        var i = 0
+        while i < n {
+            bs.push(read_u8(buf, i) as UInt8)
+            i += 1
+        }
+        discard fs.write_bytes(path_s, bs)
+    } else {
+        let sv = py_str_from_bytes_raw(read_i64(p, 40), read_i64(p, 48))
+        discard fs.write(path_s, py_str_to_text(sv))
+        py_decref(sv)
+    }
 }
 
 fn io_buf_write(p Int, buf_off Int, len_off Int, cap_off Int, pos_off Int, src_ptr Int, n Int) Int {
@@ -720,6 +790,23 @@ pub fn lookup_m2_attr(obj_val Int, attr Text) Option[Int] {
     let p = val_as_ptr(obj_val)
     let k = obj_kind(p)
     if k == KIND_STRINGIO {
+        if attr == "name" {
+            let nm = read_i64(p, 72)
+            if nm != 0 {
+                py_incref(nm)
+                return Some(nm)
+            }
+            return Some(VAL_NONE)
+        }
+        if attr == "closed" { return Some(VAL_FALSE) }
+        if attr == "encoding" { return Some(py_str_new("utf-8")) }
+        if attr == "errors" { return Some(py_str_new("strict")) }
+        if attr == "mode" { return Some(py_str_new(if read_i64(p, 80) != 0 { "w" } else { "r" })) }
+        if attr == "readable" || attr == "writable" || attr == "seekable" {
+            return Some(py_builtin_new(S_M10_THR_TRUE, attr, 0))
+        }
+        if attr == "isatty" { return Some(py_builtin_new(S_M10_STREAM_ISATTY, attr, 0)) }
+        if attr == "fileno" { return Some(py_builtin_new(S_M10_STREAM_FILENO, attr, 0)) }
         let mid = match attr {
             "write" => M_SIO_WRITE
             "read" => M_SIO_READ
@@ -729,6 +816,7 @@ pub fn lookup_m2_attr(obj_val Int, attr Text) Option[Int] {
             "tell" => M_SIO_TELL
             "truncate" => M_SIO_TRUNCATE
             "close" => M_SIO_CLOSE
+            "flush" => M_SIO_CLOSE
             "__enter__" => M_SIO_ENTER
             "__exit__" => M_SIO_EXIT
             _ => -1
@@ -737,6 +825,21 @@ pub fn lookup_m2_attr(obj_val Int, attr Text) Option[Int] {
         return None
     }
     if k == KIND_BYTESIO {
+        if attr == "name" {
+            let nm = read_i64(p, 72)
+            if nm != 0 {
+                py_incref(nm)
+                return Some(nm)
+            }
+            return Some(VAL_NONE)
+        }
+        if attr == "closed" { return Some(VAL_FALSE) }
+        if attr == "mode" { return Some(py_str_new(if read_i64(p, 80) != 0 { "wb" } else { "rb" })) }
+        if attr == "readable" || attr == "writable" || attr == "seekable" {
+            return Some(py_builtin_new(S_M10_THR_TRUE, attr, 0))
+        }
+        if attr == "isatty" { return Some(py_builtin_new(S_M10_STREAM_ISATTY, attr, 0)) }
+        if attr == "fileno" { return Some(py_builtin_new(S_M10_STREAM_FILENO, attr, 0)) }
         let mid = match attr {
             "write" => M_BIO_WRITE
             "read" => M_BIO_READ
@@ -745,6 +848,7 @@ pub fn lookup_m2_attr(obj_val Int, attr Text) Option[Int] {
             "seek" => M_BIO_SEEK
             "tell" => M_BIO_TELL
             "close" => M_BIO_CLOSE
+            "flush" => M_BIO_CLOSE
             "__enter__" => M_SIO_ENTER
             "__exit__" => M_SIO_EXIT
             _ => -1
@@ -805,6 +909,35 @@ pub fn lookup_m2_attr(obj_val Int, attr Text) Option[Int] {
     None
 }
 
+fn py_future_trampoline(fut_ptr Int) Int {
+    thread_register_qsbr()
+    let fn_v = read_i64(fut_ptr, 64)
+    let tup = read_i64(fut_ptr, 72)
+    let kwd = read_i64(fut_ptr, 80)
+    let hook = read_i64(fut_ptr, 88)
+    if hook != 0 {
+        let rv = unsafe { c_call_ptr(hook, fn_v, tup, kwd) }
+        if exc_occurred() {
+            let ev = exc_get()
+            py_incref(ev)
+            write_i64(fut_ptr, 48, ev)
+            exc_clear()
+            atomic_store64(fut_ptr, 56, 2)
+        } else {
+            write_i64(fut_ptr, 48, rv)
+            atomic_store64(fut_ptr, 56, 1)
+        }
+    } else {
+        atomic_store64(fut_ptr, 56, 1)
+    }
+    py_decref(fn_v)
+    py_decref(tup)
+    if kwd != 0 { py_decref(kwd) }
+    thread_exit_qsbr()
+    py_decref_ptr(fut_ptr)
+    0
+}
+
 fn spawn_future_for_call(fn_v Int, pos List[Int], kw_names List[Text], kw_vals List[Int]) Int {
     let tup = py_tuple_new(len(pos))
     var i = 0
@@ -822,40 +955,20 @@ fn spawn_future_for_call(fn_v Int, pos List[Int], kw_names List[Text], kw_vals L
         d
     } else { 0 }
 
-    let fut_ptr = obj_alloc(KIND_FUTURE, 64)
+    let fut_ptr = obj_alloc(KIND_FUTURE, 96)
     write_i64(fut_ptr, 40, 0)
     write_i64(fut_ptr, 48, VAL_NONE)
     write_i64(fut_ptr, 56, 0)
+    write_i64(fut_ptr, 64, fn_v)
+    write_i64(fut_ptr, 72, tup)
+    write_i64(fut_ptr, 80, kwd)
+    let hook = read_i64(rt_ctrl(), CTRL_VM_CALL_HOOK)
+    write_i64(fut_ptr, 88, hook)
     py_incref_ptr(fut_ptr) // worker thread ref
     py_incref(fn_v)
 
-    let hook = read_i64(rt_ctrl(), CTRL_VM_CALL_HOOK)
-    let th = sync.thread_start(|| {
-            thread_register_qsbr()
-            if hook != 0 {
-                let rv = unsafe { c_call_ptr(hook, fn_v, tup, kwd) }
-                if exc_occurred() {
-                    let ev = exc_get()
-                    py_incref(ev)
-                    write_i64(fut_ptr, 48, ev)
-                    exc_clear()
-                    atomic_store64(fut_ptr, 56, 2)
-                } else {
-                    write_i64(fut_ptr, 48, rv)
-                    atomic_store64(fut_ptr, 56, 1)
-                }
-            } else {
-                atomic_store64(fut_ptr, 56, 1)
-            }
-            py_decref(fn_v)
-            py_decref(tup)
-            if kwd != 0 { py_decref(kwd) }
-            thread_exit_qsbr()
-            py_decref_ptr(fut_ptr)
-            0
-    })
-    // Store OS thread handle in `+40` wrapped as plain int (we join directly via sync.Thread!)
-    write_i64(fut_ptr, 40, py_int_val(th.handle))
+    let th_h = os_thread_spawn(c_fn_ptr(py_future_trampoline) as Int, fut_ptr)
+    write_i64(fut_ptr, 40, py_int_val(th_h))
     val_ptr(fut_ptr)
 }
 
@@ -875,7 +988,9 @@ pub fn call_m2_method(
             let sp = val_as_ptr(sv)
             let n = read_i64(sp, OFF_OB_SIZE)
             let dp = read_i64(sp, 48)
-            return Ok(py_int_val(io_buf_write(p, 40, 48, 56, 64, dp, n)))
+            let wr = io_buf_write(p, 40, 48, 56, 64, dp, n)
+            py_io_flush_disk(p, false)
+            return Ok(py_int_val(wr))
         }
         if mid == M_SIO_READ {
             let cur_len = read_i64(p, 48)
@@ -917,12 +1032,18 @@ pub fn call_m2_method(
             if sz >= 0 && sz < cur { write_i64(p, 48, sz) }
             return Ok(py_int_val(read_i64(p, 48)))
         }
-        if mid == M_SIO_CLOSE { return Ok(VAL_NONE) }
+        if mid == M_SIO_CLOSE {
+            py_io_flush_disk(p, false)
+            return Ok(VAL_NONE)
+        }
         if mid == M_SIO_ENTER {
             py_incref(self_val)
             return Ok(self_val)
         }
-        if mid == M_SIO_EXIT { return Ok(VAL_FALSE) }
+        if mid == M_SIO_EXIT {
+            py_io_flush_disk(p, obj_kind(p) == KIND_BYTESIO)
+            return Ok(VAL_FALSE)
+        }
     }
 
     // --- BytesIO ---
@@ -932,7 +1053,9 @@ pub fn call_m2_method(
             if len(args) < 1 { return Err("TypeError: write() expects 1 argument") }
             let (ok, dp, blen, _, _) = py_get_buffer_info(args[0])
             if ok {
-                return Ok(py_int_val(io_buf_write(p, 48, OFF_OB_SIZE, 56, 64, dp, blen)))
+                let wr = io_buf_write(p, 48, OFF_OB_SIZE, 56, 64, dp, blen)
+                py_io_flush_disk(p, true)
+                return Ok(py_int_val(wr))
             }
             return Err("TypeError: a bytes-like object is required")
         }
@@ -959,7 +1082,10 @@ pub fn call_m2_method(
             return Ok(py_int_val(clamped))
         }
         if mid == M_BIO_TELL { return Ok(py_int_val(read_i64(p, 64))) }
-        if mid == M_BIO_CLOSE { return Ok(VAL_NONE) }
+        if mid == M_BIO_CLOSE {
+            py_io_flush_disk(p, true)
+            return Ok(VAL_NONE)
+        }
     }
 
     // --- Event / Barrier ---
@@ -1024,8 +1150,7 @@ pub fn call_m2_method(
             let h = py_as_int(hv)
             if h != 0 {
                 write_i64(p, 40, 0)
-                let th = sync.Thread { handle = h }
-                discard th.join()
+                os_thread_join(h)
             }
         }
         while atomic_load64(p, 56) == 0 { sync.sleep_ms(0) }
@@ -1086,8 +1211,7 @@ pub fn call_m2_method(
                 let h = py_as_int(hv)
                 if h != 0 {
                     write_i64(fp, 40, 0)
-                    let th = sync.Thread { handle = h }
-                    discard th.join()
+                    os_thread_join(h)
                 }
             }
             py_decref(fut)

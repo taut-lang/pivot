@@ -24,6 +24,10 @@ pub const EXC_STOP_ASYNC_ITER  Int = 18
 pub const EXC_GEN_EXIT         Int = 19
 pub const EXC_EXCEPTION_GROUP  Int = 20
 pub const EXC_BASE_EXC_GROUP   Int = 21
+pub const EXC_SYSTEM_EXIT      Int = 22
+pub const EXC_KEYBOARD_INT     Int = 23
+pub const EXC_BASE_EXCEPTION   Int = 24
+pub const EXC_SYNTAX_ERROR     Int = 25
 
 pub pure fn exc_type_name(id Int) Text {
     match id {
@@ -48,41 +52,68 @@ pub pure fn exc_type_name(id Int) Text {
         EXC_GEN_EXIT => "GeneratorExit"
         EXC_EXCEPTION_GROUP => "ExceptionGroup"
         EXC_BASE_EXC_GROUP => "BaseExceptionGroup"
+        EXC_SYSTEM_EXIT => "SystemExit"
+        EXC_KEYBOARD_INT => "KeyboardInterrupt"
+        EXC_BASE_EXCEPTION => "BaseException"
+        EXC_SYNTAX_ERROR => "SyntaxError"
         _ => "Exception"
     }
 }
 
-// Exception layout (80B): +40 exc_id, +48 type_name_str, +56 msg_str, +64 exc_cls_val (0 for built-in), +72 extra_val (e.g. StopIteration.value)
+// Exception layout (104B): +40 exc_id, +48 type_name_str, +56 msg_str, +64 exc_cls_val, +72 extra_val, +80 cause, +88 context, +96 suppress_context
 pub fn py_exc_new(exc_id Int, msg Text) Int {
-    let obj = obj_alloc(KIND_EXCEPTION, 80)
+    let obj = obj_alloc(KIND_EXCEPTION, 104)
     write_i64(obj, 40, exc_id)
     write_i64(obj, 48, py_str_new(exc_type_name(exc_id)))
     write_i64(obj, 56, py_str_new(msg))
     write_i64(obj, 64, 0)
     write_i64(obj, 72, VAL_NONE)
+    write_i64(obj, 80, VAL_NONE)
+    write_i64(obj, 88, VAL_NONE)
+    write_i64(obj, 96, 0)
     val_ptr(obj)
 }
 
 pub fn py_exc_new_with_val(exc_id Int, msg Text, extra_val Int) Int {
-    let obj = obj_alloc(KIND_EXCEPTION, 80)
+    let obj = obj_alloc(KIND_EXCEPTION, 104)
     py_incref(extra_val)
     write_i64(obj, 40, exc_id)
     write_i64(obj, 48, py_str_new(exc_type_name(exc_id)))
     write_i64(obj, 56, py_str_new(msg))
     write_i64(obj, 64, 0)
     write_i64(obj, 72, extra_val)
+    write_i64(obj, 80, VAL_NONE)
+    write_i64(obj, 88, VAL_NONE)
+    write_i64(obj, 96, 0)
     val_ptr(obj)
 }
 
 pub fn py_exc_new_with_cls(exc_id Int, cls_val Int, tname Text, msg Text) Int {
-    let obj = obj_alloc(KIND_EXCEPTION, 80)
+    let obj = obj_alloc(KIND_EXCEPTION, 104)
     py_incref(cls_val)
     write_i64(obj, 40, exc_id)
     write_i64(obj, 48, py_str_new(tname))
     write_i64(obj, 56, py_str_new(msg))
     write_i64(obj, 64, cls_val)
     write_i64(obj, 72, VAL_NONE)
+    write_i64(obj, 80, VAL_NONE)
+    write_i64(obj, 88, VAL_NONE)
+    write_i64(obj, 96, 0)
     val_ptr(obj)
+}
+
+pub fn py_exc_set_chain(ev Int, cause Int, context Int, suppress Bool) {
+    if !val_is_ptr(ev) || obj_kind(val_as_ptr(ev)) != KIND_EXCEPTION { return }
+    let p = val_as_ptr(ev)
+    let oc = read_i64(p, 80)
+    let ox = read_i64(p, 88)
+    py_incref(cause)
+    py_incref(context)
+    write_i64(p, 80, cause)
+    write_i64(p, 88, context)
+    write_i64(p, 96, if suppress { 1 } else { 0 })
+    if oc != 0 { py_decref(oc) }
+    if ox != 0 { py_decref(ox) }
 }
 
 pub fn py_exc_raise(exc_id Int, msg Text) Int {
@@ -114,8 +145,9 @@ pub fn py_exc_format(ev Int) Text {
 //   +104: type_params_tup (PEP 695 `__type_params__`, 0 if empty)
 //   +112: annotate_fn_val (PEP 649 `__annotate__(format)`, 0 if none)
 //   +120: ann_cache_dict  (cached `__annotations__` dict for Format.VALUE, 0 if uncached)
+//   +128: func_dict       (lazy `__dict__` for arbitrary function attributes, 0 until accessed)
 pub fn py_func_new(code_ptr Int, globals_dict Int, defaults Int, closure Int, name Text) Int {
-    let obj = obj_alloc(KIND_FUNC, 128)
+    let obj = obj_alloc(KIND_FUNC, 136)
     py_incref(globals_dict)
     py_incref(defaults)
     py_incref(closure)
@@ -130,6 +162,7 @@ pub fn py_func_new(code_ptr Int, globals_dict Int, defaults Int, closure Int, na
     write_i64(obj, 104, 0)
     write_i64(obj, 112, 0)
     write_i64(obj, 120, 0)
+    write_i64(obj, 128, 0)
     val_ptr(obj)
 }
 
@@ -331,10 +364,24 @@ pub fn compute_c3_mro(cls_val Int, bases_tup Int) Result[Int, Text] {
     Ok(tup)
 }
 
-pub fn py_class_new_checked(name Text, bases_tup Int, dict_val Int) Result[Int, Text] {
+pub fn py_class_new_checked(name Text, bases_tup Int, dict_val_in Int) Result[Int, Text] {
+    var dict_val = dict_val_in
+    var own_dict = false
+    if val_is_ptr(dict_val_in) && obj_kind(val_as_ptr(dict_val_in)) != KIND_DICT {
+        match py_inst_dict_backing(dict_val_in) {
+            Some(bd) => {
+                dict_val = bd
+                own_dict = true
+            }
+            None => {
+                dict_val = py_dict_new()
+                own_dict = true
+            }
+        }
+    }
     let obj = obj_alloc(KIND_CLASS, 96)
     py_incref(bases_tup)
-    py_incref(dict_val)
+    if !own_dict { py_incref(dict_val) }
     let ver = atomic_add64(rt_ctrl(), CTRL_CLASS_VER, 1) + 1
     write_i64(obj, 40, py_str_new(name))
     write_i64(obj, 48, bases_tup)
@@ -412,10 +459,18 @@ pub fn py_class_lookup_after(cls_val Int, start_cls Int, attr_name Text) Option[
     while i < n {
         let c = py_tuple_get_borrowed(mro_tup, i)
         if found_start {
-            if val_is_ptr(c) && obj_kind(val_as_ptr(c)) == KIND_CLASS {
-                match py_dict_get_str(read_i64(val_as_ptr(c), 56), attr_name) {
-                    Some(v) => { return Some(v) }
-                    None => {}
+            if val_is_ptr(c) {
+                let ck = obj_kind(val_as_ptr(c))
+                if ck == KIND_CLASS {
+                    match py_dict_get_str(read_i64(val_as_ptr(c), 56), attr_name) {
+                        Some(v) => { return Some(v) }
+                        None => {}
+                    }
+                } else if ck == KIND_BUILTIN {
+                    match py_getattr_opt(c, attr_name) {
+                        Some(v) => { return Some(v) }
+                        None => {}
+                    }
                 }
             }
         } else if c == start_cls {
@@ -423,11 +478,158 @@ pub fn py_class_lookup_after(cls_val Int, start_cls Int, attr_name Text) Option[
         }
         i += 1
     }
+    // Implicit `object` root base class fallback
+    let bdict = init_builtins_dict()
+    match py_dict_get_str(bdict, "object") {
+        Some(obj_cls) => {
+            let res = py_getattr_opt(obj_cls, attr_name)
+            py_decref(obj_cls)
+            return res
+        }
+        None => {}
+    }
     None
 }
 
+pub fn py_meta_instancecheck(obj Int, ty Int) Option[Bool] {
+    if !val_is_ptr(ty) || obj_kind(val_as_ptr(ty)) != KIND_CLASS { return None }
+    let meta = read_i64(val_as_ptr(ty), 80)
+    if meta != 0 && val_is_ptr(meta) && obj_kind(val_as_ptr(meta)) == KIND_CLASS {
+        match py_class_lookup(meta, "__instancecheck__") {
+            Some(m) => {
+                if val_is_ptr(m) && obj_kind(val_as_ptr(m)) == KIND_FUNC {
+                    let r = py_call_reentrant(m, [ty, obj], 0)
+                    py_decref(m)
+                    match r {
+                        Ok(rv) => {
+                            let ok = py_val_truthy(rv)
+                            py_decref(rv)
+                            return Some(ok)
+                        }
+                        Err(_) => { exc_clear() }
+                    }
+                } else {
+                    py_decref(m)
+                }
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+pub fn py_isinstance_check(obj Int, ty Int) Bool {
+    if !val_is_ptr(ty) { return false }
+    if obj_kind(val_as_ptr(ty)) == KIND_TUPLE {
+        let n = py_tuple_len(ty)
+        var i = 0
+        while i < n {
+            if py_isinstance_check(obj, py_tuple_get_borrowed(ty, i)) { return true }
+            i += 1
+        }
+        return false
+    }
+    match py_meta_instancecheck(obj, ty) {
+        Some(ok) => { return ok }
+        None => {}
+    }
+    py_isinstance_check_raw(obj, ty)
+}
+
 pub fn py_issubclass(sub_cls Int, target_cls Int) Bool {
+    if val_is_ptr(target_cls) && obj_kind(val_as_ptr(target_cls)) == KIND_TUPLE {
+        let tn = py_tuple_len(target_cls)
+        var ti = 0
+        while ti < tn {
+            if py_issubclass(sub_cls, py_tuple_get_borrowed(target_cls, ti)) { return true }
+            ti += 1
+        }
+        return false
+    }
+    if val_is_ptr(target_cls) && obj_kind(val_as_ptr(target_cls)) == KIND_CLASS {
+        let meta = read_i64(val_as_ptr(target_cls), 80)
+        if meta != 0 && val_is_ptr(meta) && obj_kind(val_as_ptr(meta)) == KIND_CLASS {
+            match py_class_lookup(meta, "__subclasscheck__") {
+                Some(m) => {
+                    if val_is_ptr(m) && obj_kind(val_as_ptr(m)) == KIND_FUNC {
+                        let r = py_call_reentrant(m, [target_cls, sub_cls], 0)
+                        py_decref(m)
+                        match r {
+                            Ok(rv) => {
+                                let ok = py_val_truthy(rv)
+                                py_decref(rv)
+                                return ok
+                            }
+                            Err(_) => { exc_clear() }
+                        }
+                    } else {
+                        py_decref(m)
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    py_issubclass_raw(sub_cls, target_cls)
+}
+
+pub fn py_issubclass_raw(sub_cls Int, target_cls Int) Bool {
     if sub_cls == target_cls { return true }
+    if val_is_ptr(target_cls) && obj_kind(val_as_ptr(target_cls)) == KIND_TUPLE {
+        let tn = py_tuple_len(target_cls)
+        var ti = 0
+        while ti < tn {
+            if py_issubclass_raw(sub_cls, py_tuple_get_borrowed(target_cls, ti)) { return true }
+            ti += 1
+        }
+        return false
+    }
+    if val_is_ptr(target_cls) && obj_kind(val_as_ptr(target_cls)) == KIND_BUILTIN
+        && read_i64(val_as_ptr(target_cls), 40) == B_OBJECT {
+        return true
+    }
+    if val_is_ptr(sub_cls) && obj_kind(val_as_ptr(sub_cls)) == KIND_BUILTIN
+        && val_is_ptr(target_cls) && obj_kind(val_as_ptr(target_cls)) == KIND_BUILTIN {
+        let sid = read_i64(val_as_ptr(sub_cls), 40)
+        let tid = read_i64(val_as_ptr(target_cls), 40)
+        if sid == tid { return true }
+        if sid == B_BOOL && tid == B_INT { return true }
+        if tid == B_EXC_BASE + EXC_BASE_EXCEPTION && sid >= B_EXC_BASE && sid < 100 { return true }
+        if tid == B_EXC_BASE + EXC_BASE_EXC_GROUP && sid == B_EXC_BASE + EXC_EXCEPTION_GROUP { return true }
+        if tid == B_EXC_BASE + EXC_EXCEPTION && sid >= B_EXC_BASE && sid < 100
+            && sid != B_EXC_BASE + EXC_SYSTEM_EXIT && sid != B_EXC_BASE + EXC_KEYBOARD_INT
+            && sid != B_EXC_BASE + EXC_GEN_EXIT && sid != B_EXC_BASE + EXC_BASE_EXC_GROUP
+            && sid != B_EXC_BASE + EXC_BASE_EXCEPTION {
+            return true
+        }
+    }
+    if py_is_virtual_subclass(sub_cls, target_cls) { return true }
+    if val_is_ptr(target_cls) && obj_kind(val_as_ptr(target_cls)) == KIND_CLASS {
+        match py_class_lookup(target_cls, "__subclasshook__") {
+            Some(hm) => {
+                var r_opt Result[Int, Text] = Err("")
+                if val_is_ptr(hm) && obj_kind(val_as_ptr(hm)) == KIND_CLASSMETHOD {
+                    let fn_v = read_i64(val_as_ptr(hm), 40)
+                    r_opt = py_call_reentrant(fn_v, [target_cls, sub_cls], 0)
+                } else {
+                    r_opt = py_call_reentrant(hm, [sub_cls], 0)
+                }
+                py_decref(hm)
+                match r_opt {
+                    Ok(rv) => {
+                        if rv != py_notimpl_val() {
+                            let ok = py_val_truthy(rv)
+                            py_decref(rv)
+                            return ok
+                        }
+                        py_decref(rv)
+                    }
+                    Err(_) => { exc_clear() }
+                }
+            }
+            None => {}
+        }
+    }
     if !val_is_ptr(sub_cls) { return false }
     let cp = val_as_ptr(sub_cls)
     if obj_kind(cp) != KIND_CLASS { return false }
@@ -443,7 +645,13 @@ pub fn py_issubclass(sub_cls Int, target_cls Int) Bool {
                 && obj_kind(val_as_ptr(target_cls)) == KIND_BUILTIN {
                 let cid = read_i64(val_as_ptr(c), 40)
                 let tid = read_i64(val_as_ptr(target_cls), 40)
-                if cid == tid || (tid == B_EXC_BASE + EXC_EXCEPTION && cid >= B_EXC_BASE) { return true }
+                if cid == tid
+                    || (tid == B_EXC_BASE + EXC_BASE_EXCEPTION && cid >= B_EXC_BASE && cid < 100)
+                    || (tid == B_EXC_BASE + EXC_BASE_EXC_GROUP && cid == B_EXC_BASE + EXC_EXCEPTION_GROUP)
+                    || (tid == B_EXC_BASE + EXC_EXCEPTION && cid >= B_EXC_BASE && cid < 100
+                    && cid != B_EXC_BASE + EXC_SYSTEM_EXIT && cid != B_EXC_BASE + EXC_KEYBOARD_INT
+                    && cid != B_EXC_BASE + EXC_GEN_EXIT && cid != B_EXC_BASE + EXC_BASE_EXC_GROUP
+                    && cid != B_EXC_BASE + EXC_BASE_EXCEPTION) { return true }
             }
             i += 1
         }
@@ -519,6 +727,7 @@ pub fn py_module_new(name Text) Int {
     let mdict = py_dict_new()
     let nval = py_str_new(name)
     py_dict_set_str(mdict, "__name__", nval)
+    py_dict_set_str(mdict, "__doc__", VAL_NONE)
     write_i64(obj, 40, nval)
     write_i64(obj, 48, mdict)
     write_i64(obj, 56, 0)
@@ -534,6 +743,9 @@ pub fn py_module_dict(mod_val Int) Int {
 // Layout (64B): +40 c_fn_ptr, +48 ml_flags, +56 self_cobj_ptr
 pub fn py_cmethod_new(fn_ptr Int, flags Int, self_ptr Int) Int {
     let obj = obj_alloc(KIND_CMETHOD, 64)
+    if self_ptr != 0 && obj_kind(self_ptr) != KIND_MODULE {
+        py_incref_ptr(self_ptr)
+    }
     write_i64(obj, 40, fn_ptr)
     write_i64(obj, 48, flags)
     write_i64(obj, 56, self_ptr)
@@ -555,7 +767,7 @@ pub fn py_generator_new(func_val Int, nlocals Int, init_locals_ptr Int) Int {
         write_i64(lbuf, i * 8, v)
         i += 1
     }
-    let sbuf = mem_alloc(128 * 8)
+    let sbuf = mem_alloc(512 * 8)
     write_i64(obj, 40, func_val)
     write_i64(obj, 48, 0)
     write_i64(obj, 56, lbuf)
@@ -594,7 +806,7 @@ pub fn py_coro_new(fn_val Int, nlocals Int, lbuf_init Int) Int {
             i += 1
         }
     }
-    let stk = mem_alloc(48 * 8)
+    let stk = mem_alloc(256 * 8)
     write_i64(obj, 40, fn_val)
     write_i64(obj, 48, 0)
     write_i64(obj, 56, lbuf)
@@ -649,19 +861,21 @@ pub fn py_class_slot_allowed(cls_val Int, attr Text) Bool {
     let mro = read_i64(cp, 72)
     if mro == 0 || !val_is_ptr(mro) { return true }
     let n = py_tuple_len(mro)
-    var any_slots = false
+    var has_any_cls = false
+    var matched_attr = false
     var i = 0
     while i < n {
         let c = py_tuple_get_borrowed(mro, i)
         if val_is_ptr(c) && obj_kind(val_as_ptr(c)) == KIND_CLASS {
+            has_any_cls = true
             match py_dict_get_str(read_i64(val_as_ptr(c), 56), "__slots__") {
                 Some(sv) => {
-                    any_slots = true
                     if val_is_ptr(sv) {
                         let sp = val_as_ptr(sv)
                         let sk = obj_kind(sp)
                         if sk == KIND_STR {
-                            if py_str_to_text(sv) == attr {
+                            let st = py_str_to_text(sv)
+                            if st == "__dict__" || st == attr {
                                 py_decref(sv)
                                 return true
                             }
@@ -671,10 +885,12 @@ pub fn py_class_slot_allowed(cls_val Int, attr Text) Bool {
                             var j = 0
                             while j < sn {
                                 let it = read_i64(items, j * 8)
-                                if val_is_ptr(it) && obj_kind(val_as_ptr(it)) == KIND_STR
-                                    && py_str_to_text(it) == attr {
-                                    py_decref(sv)
-                                    return true
+                                if val_is_ptr(it) && obj_kind(val_as_ptr(it)) == KIND_STR {
+                                    let st = py_str_to_text(it)
+                                    if st == "__dict__" || st == attr {
+                                        py_decref(sv)
+                                        return true
+                                    }
                                 }
                                 j += 1
                             }
@@ -682,12 +898,16 @@ pub fn py_class_slot_allowed(cls_val Int, attr Text) Bool {
                     }
                     py_decref(sv)
                 }
-                None => {}
+                None => {
+                    // Python semantics: any class in MRO without `__slots__` gives instances a `__dict__`!
+                    return true
+                }
             }
         }
         i += 1
     }
-    !any_slots
+    if !has_any_cls { return true }
+    matched_attr
 }
 
 // Threading: Real OS Thread (`KIND_THREAD`) & OS Lock / RLock (`KIND_LOCK`) — ZERO GIL!
@@ -749,9 +969,9 @@ pub fn py_lock_obj_release(lv Int) {
     atomic_store32(p, 40, 0)
 }
 
-// Thread layout (88B): +40 target_val, +48 args_val, +56 kwargs_val, +64 os_handle, +72 state, +80 name_str
+// Thread layout (96B): +40 target_val, +48 args_val, +56 kwargs_val, +64 os_handle, +72 state, +80 name_str, +88 vm_hook
 pub fn py_thread_obj_new(target Int, args_tup Int, kwargs_dict Int, name Text) Int {
-    let obj = obj_alloc(KIND_THREAD, 88)
+    let obj = obj_alloc(KIND_THREAD, 96)
     py_incref(target)
     py_incref(args_tup)
     py_incref(kwargs_dict)
@@ -761,7 +981,25 @@ pub fn py_thread_obj_new(target Int, args_tup Int, kwargs_dict Int, name Text) I
     write_i64(obj, 64, 0)
     write_i64(obj, 72, 0)
     write_i64(obj, 80, py_str_new(name))
+    write_i64(obj, 88, 0)
     val_ptr(obj)
+}
+
+fn py_thread_trampoline(tp Int) Int {
+    thread_register_qsbr_only()
+    let hook = read_i64(tp, 88)
+    let target = read_i64(tp, 40)
+    let args_v = read_i64(tp, 48)
+    let kwargs_v = read_i64(tp, 56)
+    if hook != 0 {
+        let rv = unsafe { c_call_ptr(hook, target, args_v, kwargs_v) }
+        py_decref(rv)
+    }
+    exc_clear()
+    atomic_store64(tp, 72, 2)
+    thread_exit_qsbr()
+    py_decref_ptr(tp)
+    0
 }
 
 pub fn py_thread_start(tv Int) Result[Int, Text] {
@@ -771,26 +1009,13 @@ pub fn py_thread_start(tv Int) Result[Int, Text] {
     }
     write_i64(tp, 72, 1)
     py_incref_ptr(tp)
-    let target = read_i64(tp, 40)
-    let args_v = read_i64(tp, 48)
-    let kwargs_v = read_i64(tp, 56)
     let parent_ctrl = rt_ctrl()
     let hook = read_i64(parent_ctrl, CTRL_VM_CALL_HOOK)
-    // Mark multi-threaded BEFORE spawning OS thread so single-thread fast paths disable atomically!
+    write_i64(tp, 88, hook)
+    // Mark multi-threaded BEFORE spawning OS thread (`os_thread_spawn` also records parent QSBR epoch)!
     discard atomic_add64(parent_ctrl, CTRL_ACTIVE_THREADS, 1)
-    let th = sync.thread_start(|| {
-            thread_register_qsbr_only()
-            if hook != 0 {
-                let rv = unsafe { c_call_ptr(hook, target, args_v, kwargs_v) }
-                py_decref(rv)
-            }
-            exc_clear()
-            atomic_store64(tp, 72, 2)
-            thread_exit_qsbr()
-            py_decref_ptr(tp)
-            0
-    })
-    write_i64(tp, 64, th.handle)
+    let th_h = os_thread_spawn(c_fn_ptr(py_thread_trampoline) as Int, tp)
+    write_i64(tp, 64, th_h)
     Ok(VAL_NONE)
 }
 
@@ -799,7 +1024,6 @@ pub fn py_thread_join(tv Int) {
     let h = read_i64(tp, 64)
     if h != 0 {
         write_i64(tp, 64, 0)
-        let th = sync.Thread { handle = h }
-        discard th.join()
+        os_thread_join(h)
     }
 }
