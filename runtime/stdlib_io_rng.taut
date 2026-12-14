@@ -251,6 +251,7 @@ pub fn py_rnd_getrandbits(k Int) Result[Int, Text] {
         let v = (rng_next_u64() >> ((64 - k) as UInt64)) as Int
         return Ok(py_int_val(v))
     }
+    if k > 1073741824 { return Err("OverflowError: number of bits too large") }
     let nbytes = (k + 7) / 8
     let raw = mem_alloc(nbytes)
     var i = 0
@@ -300,7 +301,7 @@ fn coro_step_raw(obj_val Int, send_val Int, mode Int) Result[Int, Text] {
 // =========================================================================
 // KIND_STRINGIO (88B): +40 buf, +48 len, +56 cap, +64 pos, +72 name_str, +80 writable_disk
 fn py_stringio_new(init Text) Int {
-    let n = init.len()
+    let n = clamp_nonneg_len(init.len())
     let cap = if n > 64 { n * 2 } else { 64 }
     let buf = mem_alloc(cap)
     var i = 0
@@ -319,7 +320,8 @@ fn py_stringio_new(init Text) Int {
 }
 
 // KIND_BYTESIO (88B): +40 ob_size (len), +48 buf, +56 cap, +64 pos, +72 name_str, +80 writable_disk
-fn py_bytesio_new(src_ptr Int, n Int) Int {
+fn py_bytesio_new(src_ptr Int, n_in Int) Int {
+    let n = clamp_nonneg_len(n_in)
     let cap = if n > 64 { n * 2 } else { 64 }
     let buf = mem_alloc(cap)
     if n > 0 && src_ptr != 0 { mem_copy(buf, src_ptr, n) }
@@ -366,21 +368,28 @@ fn py_io_flush_disk(p Int, is_bytes Bool) {
     }
 }
 
-fn io_buf_write(p Int, buf_off Int, len_off Int, cap_off Int, pos_off Int, src_ptr Int, n Int) Int {
-    let pos = read_i64(p, pos_off)
-    let cur_len = read_i64(p, len_off)
+fn io_buf_write(p Int, buf_off Int, len_off Int, cap_off Int, pos_off Int, src_ptr Int, n_in Int) Int {
+    let n = clamp_nonneg_len(n_in)
+    let pos = read_len(p, pos_off)
+    let cur_len = read_len(p, len_off)
     let end_pos = pos + n
-    var cap = read_i64(p, cap_off)
+    var cap = read_len(p, cap_off)
     var buf = read_i64(p, buf_off)
     if end_pos > cap {
         var nc = if cap < 64 { 64 } else { cap * 2 }
-        while nc < end_pos { nc = nc * 2 }
+        while nc < end_pos {
+            if nc <= 0 || nc >= 134217728 {
+                nc = end_pos
+                break
+            }
+            nc = nc * 2
+        }
         buf = mem_realloc(buf, nc)
-        if nc > cap { mem_zero(buf + cap, nc - cap) }
+        if nc > cap && nc <= 268435456 { mem_zero(addr_add(buf, cap), nc - cap) }
         write_i64(p, buf_off, buf)
         write_i64(p, cap_off, nc)
     }
-    if n > 0 && src_ptr != 0 { mem_copy(buf + pos, src_ptr, n) }
+    if n > 0 && src_ptr != 0 { mem_copy(addr_add(buf, pos), src_ptr, n) }
     write_i64(p, pos_off, end_pos)
     if end_pos > cur_len { write_i64(p, len_off, end_pos) }
     n
@@ -534,10 +543,14 @@ pub fn call_m2_stdlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals L
         let a = py_as_int(args[0])
         let b = py_as_int(args[1])
         if a > b { return Err("ValueError: empty range for randint()") }
-        let span = (b - a + 1) as UInt64
+        let diff = wrapping { (b as UInt64) - (a as UInt64) }
+        if diff == 0xFFFFFFFFFFFFFFFFu64 {
+            return Ok(py_int_val(rng_next_u64() as Int))
+        }
+        let span = wrapping { diff + 1u64 }
         if span == 0u64 { return Ok(py_int_val(a)) }
-        let r = (rng_next_u64() % span) as Int
-        return Ok(py_int_val(a + r))
+        let r = rng_next_u64() % span
+        return Ok(py_int_val(wrapping { (a as UInt64) + r } as Int))
     }
     if sid == S_RND_RANDRANGE {
         if len(args) < 1 { return Err("TypeError: randrange() expects 1..3 arguments") }
@@ -545,11 +558,26 @@ pub fn call_m2_stdlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals L
         let stop = if len(args) == 1 { py_as_int(args[0]) } else { py_as_int(args[1]) }
         let step = if len(args) >= 3 { py_as_int(args[2]) } else { 1 }
         if step == 0 { return Err("ValueError: zero step for randrange()") }
-        let width = stop - start
-        let n = if step > 0 { (width + step - 1) / step } else { (width + step + 1) / step }
-        if n <= 0 { return Err("ValueError: empty range for randrange()") }
-        let idx = (rng_next_u64() % (n as UInt64)) as Int
-        return Ok(py_int_val(start + idx * step))
+        if step > 0 {
+            if stop <= start { return Err("ValueError: empty range for randrange()") }
+            let uwidth = wrapping { (stop as UInt64) - (start as UInt64) }
+            let ustep = step as UInt64
+            if uwidth == 0u64 || ustep == 0u64 { return Err("ValueError: empty range for randrange()") }
+            let n_u = wrapping { ((uwidth - 1u64) / ustep) + 1u64 }
+            if n_u == 0u64 { return Err("ValueError: empty range for randrange()") }
+            let idx_u = rng_next_u64() % n_u
+            let delta = wrapping { idx_u * ustep }
+            return Ok(py_int_val(wrapping { (start as UInt64) + delta } as Int))
+        }
+        if stop >= start { return Err("ValueError: empty range for randrange()") }
+        let uwidth = wrapping { (start as UInt64) - (stop as UInt64) }
+        let ustep = wrapping { 0u64 - (step as UInt64) }
+        if uwidth == 0u64 || ustep == 0u64 { return Err("ValueError: empty range for randrange()") }
+        let n_u = wrapping { ((uwidth - 1u64) / ustep) + 1u64 }
+        if n_u == 0u64 { return Err("ValueError: empty range for randrange()") }
+        let idx_u = rng_next_u64() % n_u
+        let delta = wrapping { idx_u * ustep }
+        return Ok(py_int_val(wrapping { (start as UInt64) - delta } as Int))
     }
     if sid == S_RND_UNIFORM {
         if len(args) < 2 { return Err("TypeError: uniform() expects 2 arguments") }
@@ -572,6 +600,8 @@ pub fn call_m2_stdlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals L
         }
         if k == KIND_STR {
             let s = py_str_to_text(args[0])
+            let slen = clamp_nonneg_len(s.len())
+            if idx < 0 || idx >= slen { return Err("IndexError: Cannot choose from an empty sequence") }
             return Ok(py_str_new(s[idx..idx + 1]))
         }
         return Err("TypeError: choice() expects a sequence")
@@ -582,11 +612,13 @@ pub fn call_m2_stdlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals L
         }
         let lst = args[0]
         let p = val_as_ptr(lst)
-        let n = read_i64(p, OFF_OB_SIZE)
+        let n = read_len(p, OFF_OB_SIZE)
         let items = read_i64(p, 48)
         var i = n - 1
         while i > 0 {
+            if i >= n || i >= 134217728 { break }
             let j = (rng_next_u64() % ((i + 1) as UInt64)) as Int
+            if j < 0 || j > i || j > 134217727 { break }
             let a = read_i64(items, i * 8)
             let b = read_i64(items, j * 8)
             write_i64(items, i * 8, b)
@@ -607,7 +639,7 @@ pub fn call_m2_stdlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals L
             }
         }
         py_decref(it)
-        let n = len(pool)
+        let n = clamp_nonneg_len(len(pool))
         if k_req < 0 || k_req > n {
             var di = 0
             while di < n {
@@ -619,7 +651,12 @@ pub fn call_m2_stdlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals L
         let out = py_list_new(k_req)
         var i = 0
         while i < k_req {
-            let j = i + ((rng_next_u64() % ((n - i) as UInt64)) as Int)
+            if i < 0 || i >= 134217728 { break }
+            let rem = n - i
+            if rem <= 0 { break }
+            let off = (rng_next_u64() % (rem as UInt64)) as Int
+            if off < 0 || off >= rem || off >= 134217728 { break }
+            let j = i + off
             let tmp = pool[i]
             pool[i] = pool[j]
             pool[j] = tmp
@@ -702,13 +739,20 @@ pub fn call_m2_stdlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals L
         if n < 0 || k < 0 { return Err("ValueError: comb() requires non-negative integers") }
         if k > n { return Ok(py_int_val(0)) }
         if k > n - k { k = n - k }
-        var r = 1
+        var r = py_int_val(1)
         var i = 1
         while i <= k {
-            r = (r * (n - k + i)) / i
+            let num_v = py_int_val(n - k + i)
+            let prod = py_bigint_mul(r, num_v)
+            py_decref(r); py_decref(num_v)
+            let div_v = py_int_val(i)
+            let (q, rem) = py_bigint_divmod(prod, div_v)?
+            py_decref(prod); py_decref(div_v); py_decref(rem)
+            r = q
+            if i == k { break }
             i += 1
         }
-        return Ok(py_int_val(r))
+        return Ok(r)
     }
     if sid == S_MATH_PERM {
         if len(args) < 1 { return Err("TypeError: perm() expects 1 or 2 arguments") }
@@ -716,13 +760,16 @@ pub fn call_m2_stdlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals L
         let k = if len(args) >= 2 && args[1] != VAL_NONE { py_as_int(args[1]) } else { n }
         if n < 0 || k < 0 { return Err("ValueError: perm() requires non-negative integers") }
         if k > n { return Ok(py_int_val(0)) }
-        var r = 1
+        var r = py_int_val(1)
         var i = 0
         while i < k {
-            r = r * (n - i)
+            let f = py_int_val(n - i)
+            let nr = py_bigint_mul(r, f)
+            py_decref(r); py_decref(f)
+            r = nr
             i += 1
         }
-        return Ok(py_int_val(r))
+        return Ok(r)
     }
     if sid == S_MATH_PROD {
         if len(args) < 1 { return Err("TypeError: prod() expects an iterable") }
@@ -730,6 +777,7 @@ pub fn call_m2_stdlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals L
         var ki = 0
         while ki < len(kw_names) {
             if kw_names[ki] == "start" {
+                py_decref(acc)
                 acc = kw_vals[ki]
                 py_incref(acc)
             }
@@ -738,19 +786,21 @@ pub fn call_m2_stdlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals L
         let it = py_iter_new(args[0])?
         var is_flt = py_is_float(acc)
         var fi = if is_flt { py_as_float(acc) } else { 0.0 }
-        var ii = if is_flt { 0 } else { py_as_int(acc) }
+        var ii = if is_flt { py_int_val(0) } else { py_incref(acc); acc }
         py_decref(acc)
         while true {
             match py_iter_next_builtin(it) {
                 Some(v) => {
                     if is_flt || py_is_float(v) {
                         if !is_flt {
-                            fi = ii as Float64
+                            fi = py_as_float(ii)
                             is_flt = true
                         }
                         fi = fi * py_as_float(v)
                     } else {
-                        ii = ii * py_as_int(v)
+                        let np = py_bigint_mul(ii, v)
+                        py_decref(ii)
+                        ii = np
                     }
                     py_decref(v)
                 }
@@ -758,27 +808,40 @@ pub fn call_m2_stdlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals L
             }
         }
         py_decref(it)
-        return Ok(if is_flt { val_float(fi) } else { py_int_val(ii) })
+        if is_flt {
+            py_decref(ii)
+            return Ok(val_float(fi))
+        }
+        return Ok(ii)
     }
     if sid == S_MATH_LCM {
-        var res = 1
+        var res = py_int_val(1)
         var i = 0
         while i < len(args) {
-            var x = py_as_int(args[i])
-            if x < 0 { x = -x }
-            if x == 0 { return Ok(py_int_val(0)) }
-            var a = res
-            var b = x
-            while b != 0 {
-                let t = a % b
-                a = b
-                b = t
+            let x = py_bigint_abs(args[i])
+            if !py_bigint_truthy(x) {
+                py_decref(x); py_decref(res)
+                return Ok(py_int_val(0))
             }
-            if a == 0 { return Ok(py_int_val(0)) }
-            res = (res / a) * x
+            var a = res; py_incref(a)
+            var b = x; py_incref(b)
+            while py_bigint_truthy(b) {
+                let (qt, rem) = py_bigint_divmod(a, b)?
+                py_decref(qt); py_decref(a)
+                a = b; b = rem
+            }
+            py_decref(b)
+            if !py_bigint_truthy(a) {
+                py_decref(a); py_decref(x); py_decref(res)
+                return Ok(py_int_val(0))
+            }
+            let (q, rem2) = py_bigint_divmod(res, a)?
+            py_decref(rem2); py_decref(a); py_decref(res)
+            res = py_bigint_mul(q, x)
+            py_decref(q); py_decref(x)
             i += 1
         }
-        return Ok(py_int_val(res))
+        return Ok(res)
     }
     Err(f"RuntimeError: unknown M2 stdlib fn {sid}")
 }
@@ -993,18 +1056,18 @@ pub fn call_m2_method(
             return Ok(py_int_val(wr))
         }
         if mid == M_SIO_READ {
-            let cur_len = read_i64(p, 48)
-            let pos = read_i64(p, 64)
+            let cur_len = read_len(p, 48)
+            let pos = read_len(p, 64)
             let req = if len(args) >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
             let avail = if cur_len > pos { cur_len - pos } else { 0 }
             let take = if req < 0 || req > avail { avail } else { req }
-            let out = py_str_from_bytes_raw(read_i64(p, 40) + pos, take)
+            let out = py_str_from_bytes_raw(addr_add(read_i64(p, 40), pos), take)
             write_i64(p, 64, pos + take)
             return Ok(out)
         }
         if mid == M_SIO_READLINE {
-            let cur_len = read_i64(p, 48)
-            let pos = read_i64(p, 64)
+            let cur_len = read_len(p, 48)
+            let pos = read_len(p, 64)
             let buf = read_i64(p, 40)
             var end = pos
             while end < cur_len {
@@ -1012,7 +1075,7 @@ pub fn call_m2_method(
                 end += 1
                 if b == 10 { break }
             }
-            let out = py_str_from_bytes_raw(buf + pos, end - pos)
+            let out = py_str_from_bytes_raw(addr_add(buf, pos), if end > pos && end >= 0 { end - pos } else { 0 })
             write_i64(p, 64, end)
             return Ok(out)
         }
@@ -1060,12 +1123,12 @@ pub fn call_m2_method(
             return Err("TypeError: a bytes-like object is required")
         }
         if mid == M_BIO_READ {
-            let cur_len = read_i64(p, OFF_OB_SIZE)
-            let pos = read_i64(p, 64)
+            let cur_len = read_len(p, OFF_OB_SIZE)
+            let pos = read_len(p, 64)
             let req = if len(args) >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
             let avail = if cur_len > pos { cur_len - pos } else { 0 }
             let take = if req < 0 || req > avail { avail } else { req }
-            let out = py_bytes_new_raw(read_i64(p, 48) + pos, take)
+            let out = py_bytes_new_raw(addr_add(read_i64(p, 48), pos), take)
             write_i64(p, 64, pos + take)
             return Ok(out)
         }
@@ -1101,11 +1164,15 @@ pub fn call_m2_method(
     if mid == M_EVT_WAIT {
         let p = val_as_ptr(self_val)
         let has_to = len(args) >= 1 && args[0] != VAL_NONE
-        let deadline = if has_to {
-            stime.monotonic_ns() + ((py_as_float(args[0]) * 1000000000.0) as Int)
+        let start_ns = if has_to { stime.monotonic_ns() } else { 0 }
+        let wait_ns = if has_to {
+            let secs = py_as_float(args[0])
+            if !(secs > 0.0) { 0 }
+            else if secs >= 3153600000.0 { 3153600000000000000 }
+            else { (secs * 1000000000.0) as Int }
         } else { 0 }
         while atomic_load64(p, 40) == 0 {
-            if has_to && stime.monotonic_ns() >= deadline { return Ok(VAL_FALSE) }
+            if has_to && wrapping { stime.monotonic_ns() - start_ns } >= wait_ns { return Ok(VAL_FALSE) }
             sync.sleep_ms(1)
         }
         return Ok(VAL_TRUE)
@@ -1115,11 +1182,11 @@ pub fn call_m2_method(
         while !atomic_cas32(p, 64, 0, 1) { sync.sleep_ms(0) }
         let gen = read_i64(p, 56)
         let parties = read_i64(p, 40)
-        let idx = read_i64(p, 48)
+        let idx = read_len(p, 48)
         let next_cnt = idx + 1
         if next_cnt >= parties {
             write_i64(p, 48, 0)
-            atomic_store64(p, 56, gen + 1)
+            atomic_store64(p, 56, wrapping { gen + 1 })
             atomic_store32(p, 64, 0)
             return Ok(py_int_val(idx))
         }
@@ -1134,7 +1201,7 @@ pub fn call_m2_method(
         let p = val_as_ptr(self_val)
         while !atomic_cas32(p, 64, 0, 1) { sync.sleep_ms(0) }
         write_i64(p, 48, 0)
-        atomic_store64(p, 56, read_i64(p, 56) + 1)
+        atomic_store64(p, 56, wrapping { read_i64(p, 56) + 1 })
         atomic_store32(p, 64, 0)
         return Ok(VAL_NONE)
     }
