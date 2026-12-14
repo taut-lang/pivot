@@ -1,14 +1,14 @@
 # Pivot Python 3.14t Conformance Matrix (`docs/CONFORMANCE.md`)
 
 **Baseline**: Python **3.13t / 3.14t+ Free-Threaded (`Py_GIL_DISABLED = 1`) ONLY** — zero legacy `< 3.13` Python compatibility baggage.
-**Verification Standard**: Every suite in `tools/run_py_conformance/main.taut` (**42 `Lib/test`-aligned suites**) and `tools/run_tests/main.taut` (**51 E2E + C-extension + `.taut` + DLPack tests**) is verified **bit-for-bit** across:
-1. `./pivot` (Automatic Kova Tier-2 Native JIT + Mid-Loop OSR enabled)
+**Verification Standard**: Every suite in `tools/run_py_conformance/main.taut` (**52 `Lib/test`-aligned suites**) and `tools/run_tests/main.taut` (**55 E2E + C-extension + `.taut` + DLPack + JIT negative-control tests**) is verified **bit-for-bit** across:
+1. `./pivot` (Automatic Kova Wave 16 Tier-2 Native `v128` SIMD/FMA JIT + Mid-Loop OSR enabled)
 2. `./pivot --no-jit` (Adaptive-specializing bytecode interpreter)
-3. Host `python3` (CPython 3.14 differential oracle)
+3. Host `python3` (CPython 3.14 differential oracle; for Python 3.14-only PEPs 750/649 on older CI runners, verified against locked CPython 3.14.8 golden stdout)
 
 ---
 
-## 1. `Lib/test`-Aligned Differential Conformance Suites (`42/42 PASS`)
+## 1. `Lib/test`-Aligned Differential Conformance Suites (`52/52 PASS`)
 
 Run via:
 ```bash
@@ -60,10 +60,20 @@ taut build tools/run_py_conformance/main.taut --backend kova --opt O2 -o build/r
 | 40 | `test_datetime_calendar_and_timedelta` | `test_datetime` | `datetime.date`, `time`, `datetime`, `timedelta` (leap-year Hinnant civil calendar, `isoformat`, `strftime`, `weekday`, `total_seconds`) | **PASS** |
 | 41 | `test_fractions_and_decimal` | `test_fractions`, `test_decimal` | `fractions.Fraction` (exact reduced rational arithmetic) + `decimal.Decimal` (exact base-10 arithmetic, division preferred exponent, `quantize` round-half-even) | **PASS** |
 | 42 | `test_unittest_testcase` | `test_unittest` | `unittest.TestCase` (`setUp`/`tearDown`, `assertEqual`, `assertNotEqual`, `assertTrue`/`False`, `assertIn`, `assertAlmostEqual`, `assertRaises`) | **PASS** |
+| 43 | `test_pep750_tstrings` | `test_tstring` *(Python 3.14)* | PEP 750 `t"..."`/`rt"..."` literals, `string.templatelib.{Template, Interpolation, convert}`, `.strings`/`.interpolations`/`.values`, concatenation (`+` & adjacent), iteration | **PASS** |
+| 44 | `test_pep649_annotationlib` | `test_annotations`, `test_annotationlib` *(Python 3.14)* | PEP 649/749 lazy `__annotate__`, `annotationlib.{Format, ForwardRef, get_annotations, call_annotate_function}`, `VALUE`/`FORWARDREF`/`STRING`, late-bound types, class annotations, PEP 604 `Union` unification | **PASS** |
+| 45 | `test_pep654_exception_group_except_star` | `test_exception_group`, `test_except_star` | PEP 654 `ExceptionGroup`/`BaseExceptionGroup`, `.split()`, `.subgroup()`, `.derive()`, multi-handler `except*`, partial remainder re-raise, solo exception wrapping | **PASS** |
+| 46 | `test_asyncio_taskgroup` | `test_asyncio/test_taskgroups` | `asyncio.TaskGroup` (`async with`, `create_task`, awaited results, child exception aggregation into `ExceptionGroup` caught by `except*`) | **PASS** |
+| 47 | `test_urllib_parse` | `test_urlparse` | `urlparse`, `urlunparse`, `urljoin`, `quote`/`unquote`, `quote_plus`/`unquote_plus`, `urlencode`, `parse_qs`, `parse_qsl`, `ParseResult.{username,password,hostname,port,geturl}` | **PASS** |
+| 48 | `test_typing_runtime` | `test_typing` | PEP 585 (`list[int]`, `dict[str, int]`), PEP 604 (`int \| str`), `Optional`, `Union`, `Callable`, `Annotated`, `Literal`, `NewType`, `cast`, `TypeVar`, `Generic[T]`, `get_origin`, `get_args` | **PASS** |
+| 49 | `test_inspect` | `test_inspect` | `signature`, `Parameter.empty`, defaults, PEP 649 annotations, `return_annotation`, `isfunction`/`ismethod`/`isclass`/`ismodule`/`isbuiltin`/`isgeneratorfunction`/`iscoroutinefunction`, `getdoc`, `getmro`, `getmembers` | **PASS** |
+| 50 | `test_logging` | `test_logging` | `getLogger`, `setLevel`, `StreamHandler(StringIO)`, `Formatter`, `debug`/`info`/`warning`/`error`/`critical`, `isEnabledFor`, `getLevelName`, `basicConfig`, `removeHandler` | **PASS** |
+| 51 | `test_tempfile_shutil` | `test_tempfile`, `test_shutil` | `TemporaryDirectory` context manager cleanup, `NamedTemporaryFile(delete=True/False)`, `gettempdir`, `mkdtemp`, `copyfile`, `copy`, `copy2`, `move`, `rmtree`, `which` | **PASS** |
+| 52 | `test_zlib` | `test_zlib` | Pure-Taut IEEE 802.3 `crc32`, RFC 1950 `adler32`, LZ77+Fixed Huffman `compress` & Stored fallback, complete RFC 1951 `decompress` (BTYPE=0 stored, BTYPE=1 fixed, AND BTYPE=2 dynamic Huffman — cross-compatible with CPython `zlib.compress`) | **PASS** |
 
 ---
 
-## 2. CPython 3.14t C-API, DLPack v1.0, Auto-Wrapper `import .taut` & Zero-Annotation JIT
+## 2. CPython 3.14t C-API, DLPack v1.0, Auto-Wrapper `import .taut` & Zero-Annotation SIMD/OSR JIT
 
 | Integration Surface | Details | Verified Tests |
 | :--- | :--- | :--- |
@@ -71,14 +81,14 @@ taut build tools/run_py_conformance/main.taut --backend kova --opt O2 -o build/r
 | **PEP 489 / PEP 703 Multi-Phase C-API & `PyCapsule`** | `PyModuleDef_Init`, `PyModuleDef_Slot` (`Py_mod_exec`, `Py_mod_gil = Py_MOD_GIL_NOT_USED`), `PyUnstable_Module_SetGIL`, `PyCapsule_New`/`GetPointer`/`SetName` (`60` cross-platform table slots in `include/Python.h`) | `50_m3_pep703_multiphase_cext_e2e` (`tests/cext/pep703_mod_ext.c`) |
 | **DLPack v1.0 Zero-Copy Tensor Interop** | `__dlpack__()` / `__dlpack_device__()` / `pivot.from_dlpack()` (`1D` contiguous `DLManagedTensor` capsule with single-use `"dltensor"` → `"used_dltensor"` guard) — **3-way zero-copy pointer identity Python ↔ Taut ↔ C**! | `48_m3_dlpack_zerocopy_capsule`, `50_m3_pep703_multiphase_cext_e2e` |
 | **Zero-Boilerplate Auto-Wrapper `import <mod>.taut`** | Plain `.taut` files with `pub fn` (`Int`, `Float64`, `Bool`, `Text`, `Buffer`) require **zero** `@ffi.export` / `PivotInit_` glue; Pivot auto-generates the bridge + zero-copy PEP 3118 `Buffer` view into isolated `__pivotcache__/<mod>.<hash16>.src/` | `42_taut_import_zerocopy_e2e`, `49_m3_auto_taut_import_e2e` (`tests/taut_auto/auto_vec.taut`) |
-| **0-Annotation Ordinary-Class & Mid-Loop OSR Kova Tier-2 JIT** | Ordinary `class` instances (`shape_id` guarded unboxed slot reads/writes with clean dynamic-attr deopt) + mid-loop OSR promotion at backedge 64 (incl. `<module>` top-level loops and hot `dict`/`list` loops via `K_OP_CALL_INDIRECT`) | `46_m3_oop_0annot_jit_and_deopt`, `47_m3_osr_single_call_module_loop` |
+| **Kova Wave 16 0-Annotation `v128` SIMD/FMA, Hoisted BCE, SMULH, OOP & OSR JIT** | Loop-versioned 4×`v128` FMA SIMD SAXPY + hoisted BCE + alias guards, Granlund-Montgomery `SMULH` exact Python `%`/`//`, entry-proven unboxed `list[float]`/`list[Instance]` OOP loops, and mid-loop OSR promotion with fused single-probe dict increment — all with explicit negative-control deopt verification | `46_m3_oop_0annot_jit_and_deopt`, `47_m3_osr_single_call_module_loop`, `52_m9_jit_simd_bce_deopt_negative_controls` |
 
 ---
 
-## 3. Honest M3 Boundaries (Tracked for M4)
+## 3. Honest M9 Boundaries (Tracked for Next Milestones)
 
 To stay 100% transparent about current scope vs full CPython 3.14t `Lib/test`:
-- **Arbitrary-precision `int` (> 64-bit)**: currently 48-bit unboxed SmallInt + 64-bit boxed `Int64` (arbitrary-precision BigInt planned for M4).
-- **Cyclic garbage collection**: biased refcounting + QSBR reclaims acyclic graphs deterministically (`live=0`); a stop-the-world cycle collector on top of QSBR for reference cycles is planned for M4.
-- **Async OS I/O**: `asyncio` provides a complete stackless cooperative event loop (`run`, `gather`, `sleep`, `create_task`, `Queue`, `Lock`, `Event`, `Semaphore`, `wait_for`, `async for`, `async with`), while non-blocking OS socket/selector I/O (`asyncio.start_server`, `open_connection`) is planned for M4.
-- **Additional stdlib & Windows JIT**: broader stdlib (`urllib`, `http`, `sqlite3`, `ctypes`, `multiprocessing`), `tp_as_number`/`tp_as_mapping` C-API slots, and Windows `libkova.dll` Tier-2 JIT are planned for M4.
+- **Arbitrary-precision `int` (> 64-bit)**: currently 48-bit unboxed SmallInt + 64-bit boxed `Int64`.
+- **Cyclic garbage collection**: biased refcounting + QSBR reclaims acyclic graphs deterministically (`live=0`); a stop-the-world cycle collector on top of QSBR for reference cycles is planned next.
+- **Async OS I/O**: `asyncio` provides a complete stackless cooperative event loop (`run`, `gather`, `TaskGroup`, `sleep`, `create_task`, `Queue`, `Lock`, `Event`, `Semaphore`, `wait_for`, `async for`, `async with`), while non-blocking OS socket/selector I/O (`asyncio.start_server`, `open_connection`) is planned next.
+- **Additional stdlib & Windows JIT**: `http`, `socket`, `sqlite3`, `ctypes`, `multiprocessing`, `tp_as_number`/`tp_as_mapping` C-API slots, and Windows `libkova.dll` Tier-2 JIT are tracked for future milestones.

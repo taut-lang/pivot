@@ -2,7 +2,7 @@
  *
  * Compiles UNMODIFIED against:
  *   1. Pivot (`-Iinclude`) via host `cc` (clang/gcc/msvc)
- *   2. Pivot (`-Iinclude`) via Anvil (Pure-Taut C/C++ compiler)
+ *   2. Pivot (`-Iinclude`) via Carve (Pure-Taut C/C++ compiler)
  *   3. CPython 3.14 (`python3-config --includes`) for exact differential parity!
  *
  * Exercises:

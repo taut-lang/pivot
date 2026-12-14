@@ -940,7 +940,116 @@ theorem coroStepValid_no_resurrect_from_suspended :
   rfl
 
 -- =========================================================================
--- 17. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
+-- 17. M9 JIT Loop BCE, 8-Wide SIMD Conservation, Floor-Mod & Py 3.14t Proofs
+-- =========================================================================
+
+def jitLoopBoundsHoist (base start stop bufLen : Int) : Bool :=
+  decide (start ≥ stop) || (decide (0 ≤ base + start) && decide (base + stop ≤ bufLen))
+
+theorem jitLoopBoundsHoist_elem_safe (base start stop bufLen j : Int)
+    (hok : jitLoopBoundsHoist base start stop bufLen = true)
+    (hlo : start ≤ j) (hhi : j < stop) :
+    0 ≤ base + j ∧ base + j < bufLen := by
+  unfold jitLoopBoundsHoist at hok
+  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hok
+  rcases hok with hemp | ⟨h0, h1⟩
+  · omega
+  · omega
+
+theorem jitLoopBoundsHoist_empty_always_safe (base start stop bufLen : Int)
+    (hemp : start ≥ stop) :
+    jitLoopBoundsHoist base start stop bufLen = true := by
+  unfold jitLoopBoundsHoist
+  have h : decide (start ≥ stop) = true := decide_eq_true hemp
+  simp [h]
+
+theorem jitLoopBoundsHoist_rejects_neg_start (base start stop bufLen : Int)
+    (hne : start < stop) (hneg : base + start < 0) :
+    jitLoopBoundsHoist base start stop bufLen = false := by
+  unfold jitLoopBoundsHoist
+  have h1 : decide (start ≥ stop) = false := decide_eq_false (by omega)
+  have h2 : decide (0 ≤ base + start) = false := decide_eq_false (by omega)
+  simp [h1, h2]
+
+theorem jitLoopBoundsHoist_rejects_overflow_stop (base start stop bufLen : Int)
+    (hne : start < stop) (hov : base + stop > bufLen) :
+    jitLoopBoundsHoist base start stop bufLen = false := by
+  unfold jitLoopBoundsHoist
+  have h1 : decide (start ≥ stop) = false := decide_eq_false (by omega)
+  have h2 : decide (base + stop ≤ bufLen) = false := decide_eq_false (by omega)
+  simp [h1, h2]
+
+def simdMainCount (n width : Nat) : Nat :=
+  n - n % width
+
+theorem simd8_main_partition (n : Nat) :
+    simdMainCount n 8 ≤ n ∧ simdMainCount n 8 % 8 = 0 ∧ n - simdMainCount n 8 < 8 := by
+  unfold simdMainCount
+  omega
+
+theorem simd2_main_partition (n : Nat) :
+    simdMainCount n 2 ≤ n ∧ simdMainCount n 2 % 2 = 0 ∧ n - simdMainCount n 2 < 2 := by
+  unfold simdMainCount
+  omega
+
+theorem simd8_vector_lanes_in_bounds (n k : Nat)
+    (hk : k < simdMainCount n 8) (halign : k % 8 = 0) :
+    k + 8 ≤ n := by
+  unfold simdMainCount at hk
+  omega
+
+def pyModPosFixup (rem d : Int) : Int :=
+  if rem < 0 then rem + d else rem
+
+theorem pyModPosFixup_range (rem d : Int) (hd : 0 < d) (hlo : -d < rem) (hhi : rem < d) :
+    0 ≤ pyModPosFixup rem d ∧ pyModPosFixup rem d < d := by
+  unfold pyModPosFixup
+  split <;> omega
+
+theorem pyModPosFixup_congruent (rem d : Int) :
+    (pyModPosFixup rem d - rem) % d = 0 := by
+  unfold pyModPosFixup
+  split
+  · have h : rem + d - rem = d := by omega
+    rw [h]
+    exact Int.emod_self
+  · have h : rem - rem = 0 := by omega
+    rw [h]
+    exact Int.zero_emod d
+
+def tstrTemplateValid (nStrings nInterps : Nat) : Bool :=
+  decide (nStrings = nInterps + 1)
+
+theorem tstrTemplate_concat_preserves (s1 i1 s2 i2 : Nat)
+    (h1 : tstrTemplateValid s1 i1 = true)
+    (h2 : tstrTemplateValid s2 i2 = true) :
+    tstrTemplateValid (s1 + s2 - 1) (i1 + i2) = true := by
+  unfold tstrTemplateValid at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+def excGroupSplitConserved (matched unmatched total : Nat) : Bool :=
+  decide (matched + unmatched = total)
+
+theorem excGroupSplit_bounds (matched unmatched total : Nat)
+    (hok : excGroupSplitConserved matched unmatched total = true) :
+    matched ≤ total ∧ unmatched ≤ total ∧ matched + unmatched = total := by
+  unfold excGroupSplitConserved at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+def annotationFormatValid (fmt : Int) : Bool :=
+  decide (1 ≤ fmt) && decide (fmt ≤ 4)
+
+theorem annotationFormat_bounds (fmt : Int)
+    (hok : annotationFormatValid fmt = true) :
+    1 ≤ fmt ∧ fmt ≤ 4 := by
+  unfold annotationFormatValid at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  exact hok
+
+-- =========================================================================
+-- 18. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
 
 #print axioms tag_class_bounded
@@ -1029,5 +1138,17 @@ theorem coroStepValid_no_resurrect_from_suspended :
 #print axioms coroStepValid_monotone
 #print axioms coroStepValid_done_absorbing
 #print axioms coroStepValid_no_resurrect_from_suspended
+#print axioms jitLoopBoundsHoist_elem_safe
+#print axioms jitLoopBoundsHoist_empty_always_safe
+#print axioms jitLoopBoundsHoist_rejects_neg_start
+#print axioms jitLoopBoundsHoist_rejects_overflow_stop
+#print axioms simd8_main_partition
+#print axioms simd2_main_partition
+#print axioms simd8_vector_lanes_in_bounds
+#print axioms pyModPosFixup_range
+#print axioms pyModPosFixup_congruent
+#print axioms tstrTemplate_concat_preserves
+#print axioms excGroupSplit_bounds
+#print axioms annotationFormat_bounds
 
 end PivotMetatheory

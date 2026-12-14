@@ -381,6 +381,7 @@ fn compile_osr_loop(
     let fn_dict_get_addr = c_fn_ptr(runtime.py_dict_get_borrowed_st) as Int
     let fn_dict_set_i64_addr = c_fn_ptr(runtime.py_dict_set_small_int_st) as Int
     let fn_dict_has_addr = c_fn_ptr(runtime.py_dict_contains_st) as Int
+    let fn_dict_inc_addr = c_fn_ptr(runtime.py_dict_inc_i64_st) as Int
     let fn_list_app_i64_addr = c_fn_ptr(runtime.py_list_append_i64_st) as Int
 
     var stk List[JitVal] = []
@@ -471,6 +472,57 @@ fn compile_osr_loop(
         } else if op == compiler.OP_LOAD_FAST || op == compiler.OP_LOAD_GLOBAL {
             let is_g = op == compiler.OP_LOAD_GLOBAL
             let vidx = find_osr_var(v_is_g, v_idx, if is_g { 1 } else { 0 }, arg)
+            // M9 Single-Probe Fused Dict Counter Idiom: `d[k] = d.get(k, c0) + c1`!
+            if len(stk) == 0 && vidx >= 0 && v_jty[vidx] == JTY_DICT && pc + 8 < end_pc {
+                let r1 = runtime.read_i64(ins_ptr, (pc + 1) * 8)
+                let r2 = runtime.read_i64(ins_ptr, (pc + 2) * 8)
+                let r3 = runtime.read_i64(ins_ptr, (pc + 3) * 8)
+                let r4 = runtime.read_i64(ins_ptr, (pc + 4) * 8)
+                let r5 = runtime.read_i64(ins_ptr, (pc + 5) * 8)
+                let r6 = runtime.read_i64(ins_ptr, (pc + 6) * 8)
+                let r7 = runtime.read_i64(ins_ptr, (pc + 7) * 8)
+                let r8 = runtime.read_i64(ins_ptr, (pc + 8) * 8)
+                let op1 = compiler.decode_op(r1)
+                let op2 = compiler.decode_op(r2)
+                let op3 = compiler.decode_op(r3)
+                let op4 = compiler.decode_op(r4)
+                let op5 = compiler.decode_op(r5)
+                let op8 = compiler.decode_op(r8)
+                if (op1 == compiler.OP_LOAD_FAST || op1 == compiler.OP_LOAD_GLOBAL)
+                    && op2 == compiler.OP_LOAD_CONST
+                    && op3 == compiler.OP_CALL_METHOD && compiler.decode_aux(r3) == 2
+                    && op4 == compiler.OP_LOAD_CONST
+                    && (op5 == compiler.OP_BIN_ADD || op5 == compiler.OP_ADD_INT)
+                    && r6 == raw && r7 == r1 && op8 == compiler.OP_STORE_SUBSCR {
+                    let m_idx = compiler.decode_arg(r3)
+                    let c0_idx = compiler.decode_arg(r2)
+                    let c1_idx = compiler.decode_arg(r4)
+                    if m_idx >= 0 && m_idx < names_len
+                        && runtime.py_str_to_text(runtime.read_i64(names_ptr, m_idx * 8)) == "get"
+                        && c0_idx >= 0 && c0_idx < consts_len && c1_idx >= 0 && c1_idx < consts_len {
+                        let cv0 = runtime.read_i64(consts_ptr, c0_idx * 8)
+                        let cv1 = runtime.read_i64(consts_ptr, c1_idx * 8)
+                        let kv_idx = find_osr_var(
+                            v_is_g, v_idx, if op1 == compiler.OP_LOAD_GLOBAL { 1 } else { 0 }, compiler.decode_arg(r1),
+                        )
+                        if kv_idx >= 0 && (v_jty[kv_idx] == JTY_PYVAL || v_jty[kv_idx] == JTY_INT)
+                            && runtime.py_is_int(cv0) && runtime.py_is_int(cv1) {
+                            let d_val = fb.load_ty(v_slots[vidx], K_TY_I64, 8)
+                            let k_raw = fb.load_ty(v_slots[kv_idx], K_TY_I64, 8)
+                            let k_val = if v_jty[kv_idx] == JTY_INT { emit_box_small_int(fb, k_raw) } else { k_raw }
+                            let def_v = fb.const_i64(runtime.py_as_int(cv0))
+                            let del_v = fb.const_i64(runtime.py_as_int(cv1))
+                            let fp = fb.emit_int_to_ptr(fb.const_i64(fn_dict_inc_addr))
+                            let rc = fb.emit_call_ind(fp, K_TY_I64, [d_val, k_val, def_v, del_v])
+                            let z = fb.const_i64(0)
+                            let ok_inc = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, rc, z, MK_A0_A1_VID)
+                            emit_deopt_bail(fb, env_vid, ok_inc)
+                            pc += 9
+                            continue
+                        }
+                    }
+                }
+            }
             if vidx >= 0 {
                 let jt = v_jty[vidx]
                 if jt == JTY_FLOAT {
@@ -550,27 +602,8 @@ fn compile_osr_loop(
             if len(stk) < 2 { return Err("stack underflow") }
             let b = pop_jv(stk); let a = pop_jv(stk)
             if a.jty != JTY_INT || b.jty != JTY_INT { return Err("non-int mod/floordiv in OSR") }
-            let z = fb.const_i64(0)
-            if !(b.special == 20 && b.aux_a != 0) {
-                let nz = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, b.vid, z, MK_A0_A1_VID)
-                emit_deopt_bail(fb, env_vid, nz)
-            }
-            let q = fb.emit(K_OP_SDIV, K_FLAG_NONE, K_TY_I64, 0, a.vid, b.vid, MK_A0_A1_VID)
-            let r = fb.emit(K_OP_SREM, K_FLAG_NONE, K_TY_I64, 0, a.vid, b.vid, MK_A0_A1_VID)
-            let r_nz = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, r, z, MK_A0_A1_VID)
-            let xb = fb.emit(K_OP_XOR, K_FLAG_NONE, K_TY_I64, 0, r, b.vid, MK_A0_A1_VID)
-            let ds = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, xb, z, MK_A0_A1_VID)
-            let adj = fb.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, r_nz, ds, MK_A0_A1_VID)
-            if op == compiler.OP_BIN_FLOORDIV {
-                let one = fb.const_i64(1)
-                let qm1 = fb.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, q, one, MK_A0_A1_VID)
-                let ps = fb.push_pool([adj, qm1, q])
-                stk.push(mk_jv(fb.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps, 3, MK_POOL_A0_A1), JTY_INT))
-            } else {
-                let rpb = fb.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, r, b.vid, MK_A0_A1_VID)
-                let ps = fb.push_pool([adj, rpb, r])
-                stk.push(mk_jv(fb.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps, 3, MK_POOL_A0_A1), JTY_INT))
-            }
+            let res_v = emit_divmod_i64(fb, a, b, op == compiler.OP_BIN_MOD, env_vid)
+            stk.push(mk_jv(res_v, JTY_INT))
         } else if op == compiler.OP_BIN_AND || op == compiler.OP_BIN_OR || op == compiler.OP_BIN_XOR
             || op == compiler.OP_BIN_LSHIFT || op == compiler.OP_BIN_RSHIFT {
             let b = pop_jv(stk); let a = pop_jv(stk)

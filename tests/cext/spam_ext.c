@@ -5,7 +5,7 @@
  * `PyObject_GetBuffer` / `PyBuffer_Release`.
  *
  * Compiles identically against:
- *   1. Pivot `include/Python.h` via Anvil (`anvil -c -O2 -Iinclude ...`)
+ *   1. Pivot `include/Python.h` via Carve (`carve -c -O2 -Iinclude ...`)
  *   2. Pivot `include/Python.h` via host C compiler (`cc -shared -O2 -Iinclude ...`)
  *   3. CPython 3.14 headers (`cc -shared -O2 $(python3-config --includes) ...`)
  */

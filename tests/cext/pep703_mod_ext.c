@@ -1,6 +1,6 @@
 /* tests/cext/pep703_mod_ext.c — Authentic CPython 3.13t/3.14t PEP 703 Multi-Phase Init & DLPack C Extension
  *
- * Compiles UNMODIFIED against BOTH Pivot `include/Python.h` (with Anvil or cc) AND host CPython 3.14t headers!
+ * Compiles UNMODIFIED against BOTH Pivot `include/Python.h` (with Carve or cc) AND host CPython 3.14t headers!
  * Exercises:
  *   - PEP 489 multi-phase init (`PyModuleDef_Init`, `Py_mod_exec`)
  *   - PEP 703 free-threaded declaration (`Py_mod_gil = Py_MOD_GIL_NOT_USED`)
