@@ -784,7 +784,7 @@ def bufElemInBounds (idx : Int) (elemSize byteLen : Nat) : Bool :=
   decide (0 ≤ idx) && decide (idx * (elemSize : Int) + (elemSize : Int) ≤ (byteLen : Int))
 
 theorem bufElemInBounds_sound (idx : Int) (elemSize byteLen : Nat)
-    (hsz : elemSize > 0)
+    (_hsz : elemSize > 0)
     (hok : bufElemInBounds idx elemSize byteLen = true) :
     0 ≤ idx ∧ idx * (elemSize : Int) + (elemSize : Int) ≤ (byteLen : Int) := by
   unfold bufElemInBounds at hok
@@ -1001,7 +1001,7 @@ theorem simd8_vector_lanes_in_bounds (n k : Nat)
 def pyModPosFixup (rem d : Int) : Int :=
   if rem < 0 then rem + d else rem
 
-theorem pyModPosFixup_range (rem d : Int) (hd : 0 < d) (hlo : -d < rem) (hhi : rem < d) :
+theorem pyModPosFixup_range (rem d : Int) (_hd : 0 < d) (hlo : -d < rem) (hhi : rem < d) :
     0 ≤ pyModPosFixup rem d ∧ pyModPosFixup rem d < d := by
   unfold pyModPosFixup
   split <;> omega
