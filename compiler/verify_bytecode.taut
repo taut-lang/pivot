@@ -1,0 +1,247 @@
+// compiler/verify_bytecode.taut — Structural Bytecode Verifier (M11 Verifier-First Mandate)
+//
+// Statically validates every compiled `CodeObj` BEFORE execution:
+//   1. Non-empty instruction stream terminating in a control-flow transfer (`RETURN`/`RAISE`/`JUMP`).
+//   2. All jump, branch, `FOR_ITER`, `SETUP_TRY`, and `YIELD_FROM_STEP` targets lie in `[0, ins_len)`.
+//   3. All constant, local, name, cell, and inline-cache indices lie strictly within table bounds.
+//   4. Forward CFG dataflow verifies `try_depth` and `with_depth` balance across ALL control-flow
+//      merges, loop backedges (`continue`), loop exits (`break`), and `OP_RETURN_VALUE` (preventing
+//      P1-19 class bugs where `break`/`continue` bypasses `finally` or `with` cleanup!).
+
+import pivot.abi
+import pivot.runtime
+
+fn is_jump_target_op(op Int) Bool {
+    op == OP_JUMP
+        || op == OP_POP_JUMP_IF_FALSE
+        || op == OP_POP_JUMP_IF_TRUE
+        || op == OP_JUMP_IF_FALSE_POP
+        || op == OP_JUMP_IF_TRUE_POP
+        || op == OP_FOR_ITER
+        || op == OP_FOR_ITER_RANGE
+        || op == OP_FOR_ITER_LIST
+        || op == OP_SETUP_TRY
+        || op == OP_YIELD_FROM_STEP
+}
+
+fn is_uncond_term_op(op Int) Bool {
+    op == OP_RETURN_VALUE || op == OP_RAISE_VARARGS || op == OP_JUMP
+}
+
+fn is_name_op(op Int) Bool {
+    op == OP_LOAD_GLOBAL
+        || op == OP_STORE_GLOBAL
+        || op == OP_DELETE_GLOBAL
+        || op == OP_LOAD_ATTR
+        || op == OP_LOAD_ATTR_CACHED
+        || op == OP_STORE_ATTR
+        || op == OP_DELETE_ATTR
+        || op == OP_CALL_METHOD
+        || op == OP_IMPORT_NAME
+        || op == OP_IMPORT_FROM
+}
+
+fn is_fast_op(op Int) Bool {
+    op == OP_LOAD_FAST || op == OP_STORE_FAST || op == OP_DELETE_FAST
+}
+
+fn is_deref_op(op Int) Bool {
+    op == OP_LOAD_DEREF || op == OP_STORE_DEREF || op == OP_LOAD_CLOSURE
+}
+
+/// Structurally verifies a compiled `CodeObj` (bounds, CFG targets, and handler unwinding balance).
+/// Returns `Ok(ins_len)` when every structural invariant holds, or `Err(reason)` fail-closed.
+pub fn verify_code_obj(co Int) Result[Int, Text] {
+    if co == 0 {
+        return Err("BytecodeVerifyError: null CodeObj")
+    }
+    let ins_ptr = runtime.read_i64(co, CODE_OFF_INS_PTR)
+    let ins_len = runtime.read_i64(co, CODE_OFF_INS_LEN)
+    let consts_len = runtime.read_i64(co, CODE_OFF_CONSTS_LEN)
+    let names_len = runtime.read_i64(co, CODE_OFF_NAMES_LEN)
+    let nlocals = runtime.read_i64(co, CODE_OFF_NLOCALS)
+    let ncells = runtime.read_i64(co, CODE_OFF_NCELLS)
+    let ic_len = runtime.read_i64(co, CODE_OFF_IC_LEN)
+    let cname = runtime.py_str_to_text(runtime.read_i64(co, CODE_OFF_NAME))
+
+    if ins_len <= 0 || ins_ptr == 0 {
+        return Err(f"BytecodeVerifyError({cname}): empty instruction stream")
+    }
+
+    // Pass 1: Instruction-level table bounds & jump target validation
+    var pc = 0
+    while pc < ins_len {
+        let raw = runtime.read_i64(ins_ptr, pc * 8)
+        let op = decode_op(raw)
+        let aux = decode_aux(raw)
+        let arg = decode_arg(raw)
+
+        if is_jump_target_op(op) {
+            if !is_valid_jump_target(arg, ins_len) {
+                return Err(f"BytecodeVerifyError({cname}@{pc}): jump target {arg} outside [0, {ins_len})")
+            }
+        }
+        if op == OP_LOAD_CONST || op == OP_FORMAT_VALUE {
+            if arg < 0 || arg >= consts_len {
+                return Err(f"BytecodeVerifyError({cname}@{pc}): const idx {arg} outside [0, {consts_len})")
+            }
+        }
+        if is_fast_op(op) {
+            if arg < 0 || arg >= nlocals {
+                return Err(f"BytecodeVerifyError({cname}@{pc}): local idx {arg} outside [0, {nlocals})")
+            }
+        }
+        if is_name_op(op) {
+            if arg < 0 || arg >= names_len {
+                return Err(f"BytecodeVerifyError({cname}@{pc}): name idx {arg} outside [0, {names_len})")
+            }
+        }
+        if is_deref_op(op) {
+            if arg < 0 || arg >= ncells {
+                return Err(f"BytecodeVerifyError({cname}@{pc}): cell idx {arg} outside [0, {ncells})")
+            }
+        }
+        if op == OP_LOAD_ATTR_CACHED && (aux < 0 || aux >= ic_len) {
+            return Err(f"BytecodeVerifyError({cname}@{pc}): ic slot {aux} outside [0, {ic_len})")
+        }
+        pc += 1
+    }
+
+    // Verify last instruction cannot fall off the end of bytecode
+    let last_op = decode_op(runtime.read_i64(ins_ptr, (ins_len - 1) * 8))
+    if !is_uncond_term_op(last_op) {
+        return Err(f"BytecodeVerifyError({cname}): bytecode does not end with terminator (last op={last_op})")
+    }
+
+    // Pass 2: Forward CFG worklist verifying `try_depth` and `with_depth` balance across
+    // all normal edges, exception edges, loop backedges (`continue`), and exits (`break`/`return`).
+    var seen_try = List.filled(ins_len, -1)
+    var seen_with = List.filled(ins_len, -1)
+    var work_pc List[Int] = [0]
+    var work_try List[Int] = [0]
+    var work_with List[Int] = [0]
+    var wi = 0
+
+    while wi < len(work_pc) {
+        let cur_pc = work_pc[wi]
+        let cur_try = work_try[wi]
+        let cur_with = work_with[wi]
+        wi += 1
+
+        if cur_pc < 0 || cur_pc >= ins_len {
+            return Err(f"BytecodeVerifyError({cname}): CFG fallthrough past end ({cur_pc})")
+        }
+        if cur_try < 0 {
+            return Err(f"BytecodeVerifyError({cname}@{cur_pc}): negative try handler depth")
+        }
+        if cur_with < 0 {
+            return Err(f"BytecodeVerifyError({cname}@{cur_pc}): negative with handler depth")
+        }
+
+        if seen_try[cur_pc] >= 0 {
+            if seen_try[cur_pc] != cur_try {
+                return Err(
+                    f"BytecodeVerifyError({cname}@{cur_pc}): mismatched try_depth ({seen_try[cur_pc]} vs {cur_try}) — control transfer bypassed try/finally cleanup"
+                )
+            }
+            if seen_with[cur_pc] != cur_with {
+                return Err(
+                    f"BytecodeVerifyError({cname}@{cur_pc}): mismatched with_depth ({seen_with[cur_pc]} vs {cur_with}) — control transfer bypassed context manager exit"
+                )
+            }
+            continue
+        }
+        seen_try[cur_pc] = cur_try
+        seen_with[cur_pc] = cur_with
+
+        let raw = runtime.read_i64(ins_ptr, cur_pc * 8)
+        let op = decode_op(raw)
+        let arg = decode_arg(raw)
+
+        if op == OP_RETURN_VALUE {
+            if cur_try != 0 {
+                return Err(f"BytecodeVerifyError({cname}@{cur_pc}): OP_RETURN_VALUE with active try_depth={cur_try}")
+            }
+            if cur_with != 0 {
+                return Err(f"BytecodeVerifyError({cname}@{cur_pc}): OP_RETURN_VALUE with active with_depth={cur_with}")
+            }
+            continue
+        }
+        if op == OP_RAISE_VARARGS {
+            continue
+        }
+        if op == OP_JUMP {
+            work_pc.push(arg)
+            work_try.push(cur_try)
+            work_with.push(cur_with)
+            continue
+        }
+        if op == OP_SETUP_TRY {
+            // Normal fallthrough enters try body (`try_depth + 1`); handler entry pops the handler (`cur_try`).
+            if cur_pc + 1 >= ins_len {
+                return Err(f"BytecodeVerifyError({cname}@{cur_pc}): SETUP_TRY at end of bytecode")
+            }
+            work_pc.push(cur_pc + 1)
+            work_try.push(cur_try + 1)
+            work_with.push(cur_with)
+            work_pc.push(arg)
+            work_try.push(cur_try)
+            work_with.push(cur_with)
+            continue
+        }
+        if op == OP_POP_TRY {
+            if cur_try <= 0 {
+                return Err(f"BytecodeVerifyError({cname}@{cur_pc}): POP_TRY underflow")
+            }
+            work_pc.push(cur_pc + 1)
+            work_try.push(cur_try - 1)
+            work_with.push(cur_with)
+            continue
+        }
+        if op == OP_SETUP_WITH {
+            work_pc.push(cur_pc + 1)
+            work_try.push(cur_try)
+            work_with.push(cur_with + 1)
+            continue
+        }
+        if op == OP_END_WITH {
+            if cur_with <= 0 {
+                return Err(f"BytecodeVerifyError({cname}@{cur_pc}): END_WITH underflow")
+            }
+            work_pc.push(cur_pc + 1)
+            work_try.push(cur_try)
+            work_with.push(cur_with - 1)
+            continue
+        }
+        if op == OP_POP_JUMP_IF_FALSE
+            || op == OP_POP_JUMP_IF_TRUE
+            || op == OP_JUMP_IF_FALSE_POP
+            || op == OP_JUMP_IF_TRUE_POP
+            || op == OP_FOR_ITER
+            || op == OP_FOR_ITER_RANGE
+            || op == OP_FOR_ITER_LIST
+            || op == OP_YIELD_FROM_STEP {
+            work_pc.push(cur_pc + 1)
+            work_try.push(cur_try)
+            work_with.push(cur_with)
+            work_pc.push(arg)
+            work_try.push(cur_try)
+            work_with.push(cur_with)
+            continue
+        }
+        // Normal fallthrough
+        work_pc.push(cur_pc + 1)
+        work_try.push(cur_try)
+        work_with.push(cur_with)
+    }
+
+    Ok(ins_len)
+}
+
+/// Checks whether a `CodeObj` passes structural verification (boolean convenience helper).
+pub fn verify_code_obj_ok(co Int) Bool {
+    match verify_code_obj(co) {
+        Ok(_) => true
+        Err(_) => false
+    }
+}

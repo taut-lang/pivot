@@ -21,15 +21,25 @@ pub const JTY_ARR_I64    Int = 7
 pub const JTY_BYTEARRAY  Int = 8
 pub const JTY_STRUCT     Int = 9
 pub const JTY_STRUCT_ARR Int = 10
+pub const JTY_NONE       Int = 16
+pub const JTY_BOOL       Int = 17
+
+pub pure fn is_jty_container(jt Int) Bool {
+    jt >= JTY_LIST_F64 && jt <= JTY_LIST_INST
+}
 
 // Compiled JIT metadata stored in C-heap (allocated once per compiled CodeObj, read-only thereafter):
 //   +0   : entry_addr (Int — W^X RX function entry)
-//   +8   : call_mode  (Int — 1 = direct scalar c_call_ptr(entry, a0..aN), 2 = env buffer c_call_ptr(entry, env_ptr))
+//   +8   : call_mode  (Int — 1 = direct scalar c_call_ptr(entry, deopt_ptr, a0..aN), 2 = env buffer c_call_ptr(entry, env_ptr))
 //   +16  : argcount   (Int)
-//   +24  : ret_jty    (Int — JTY_INT or JTY_FLOAT)
+//   +24  : ret_jty    (Int — JTY_INT / JTY_FLOAT / JTY_NONE / JTY_BOOL)
 //   +32  : param_jtys[0..15]  (16 * 8 = 128 bytes)
 //   +160 : param_metas[0..15] (16 * 8 = 128 bytes — struct_type_val for JTY_STRUCT / JTY_STRUCT_ARR)
-const JMETA_SIZE Int = 288
+//   +288 : guarded_gdict      (Int — gdict pointer whose bindings were specialized, or 0)
+//   +296 : expected_gdict_ver (Int — py_dict_ver(gdict) snapshot for P1-04)
+//   +304 : expected_bdict_ver (Int — py_dict_ver(builtins) snapshot for P1-04)
+//   +312 : co_ptr             (Int — CodeObj pointer for slow-path global revalidation)
+const JMETA_SIZE Int = 320
 
 pub record JitVal {
     vid     Int
@@ -105,7 +115,8 @@ pub pure fn pop_jv(inout stk List[JitVal]) JitVal {
 }
 
 fn classify_arg_val(v Int) (Int, Int) {
-    if runtime.py_is_int(v) && !runtime.val_is_bool(v) { return (JTY_INT, 0) }
+    // P1-02: reject arbitrary-precision KIND_INT_MP so BigInts never truncate to i64!
+    if runtime.py_is_int(v) && !runtime.val_is_bool(v) && !runtime.py_is_bigint_mp(v) { return (JTY_INT, 0) }
     if runtime.val_is_float(v) { return (JTY_FLOAT, 0) }
     if runtime.val_is_ptr(v) {
         let p = runtime.val_as_ptr(v)
@@ -193,7 +204,7 @@ pub fn try_call_jit(co Int, gdict Int, args List[Int], has_kwargs Bool) (Bool, I
     // Fast path: already compiled!
     let existing = runtime.atomic_load64(co, compiler.CODE_OFF_JIT_ENTRY)
     if existing != 0 {
-        return invoke_compiled_jit(existing, args)
+        return invoke_compiled_jit(existing, gdict, args)
     }
 
     // Hotness trigger: compile on call 1 for `@pivot.kernel`/loops/recursion, call 4 otherwise
@@ -208,7 +219,7 @@ pub fn try_call_jit(co Int, gdict Int, args List[Int], has_kwargs Bool) (Bool, I
     }
     let again = runtime.atomic_load64(co, compiler.CODE_OFF_JIT_ENTRY)
     if again != 0 {
-        return invoke_compiled_jit(again, args)
+        return invoke_compiled_jit(again, gdict, args)
     }
 
     var p_jtys List[Int] = []
@@ -229,7 +240,7 @@ pub fn try_call_jit(co Int, gdict Int, args List[Int], has_kwargs Bool) (Bool, I
         Ok(jmeta) => {
             runtime.atomic_store64(co, compiler.CODE_OFF_JIT_ENTRY, jmeta)
             discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_COMPILED, 1)
-            return invoke_compiled_jit(jmeta, args)
+            return invoke_compiled_jit(jmeta, gdict, args)
         }
         Err(_) => {
             runtime.write_i64(co, compiler.CODE_OFF_FLAGS, flags | compiler.CODE_FLAG_NO_JIT)
@@ -238,12 +249,44 @@ pub fn try_call_jit(co Int, gdict Int, args List[Int], has_kwargs Bool) (Bool, I
     }
 }
 
-fn invoke_compiled_jit(jmeta Int, args List[Int]) (Bool, Int) {
+fn box_jit_return(ret_jty Int, res_raw Int) Int {
+    if ret_jty == JTY_FLOAT {
+        return runtime.val_float(Float.from_bits(res_raw))
+    }
+    if ret_jty == JTY_NONE {
+        return runtime.VAL_NONE
+    }
+    if ret_jty == JTY_BOOL {
+        return runtime.val_bool(res_raw != 0)
+    }
+    runtime.py_int_val(res_raw)
+}
+
+fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) (Bool, Int) {
     let entry = runtime.read_i64(jmeta, 0)
     let mode = runtime.read_i64(jmeta, 8)
     let argc = runtime.read_i64(jmeta, 16)
     let ret_jty = runtime.read_i64(jmeta, 24)
     if len(args) != argc { return (false, 0) }
+
+    // P1-04: Validate global & builtin binding versions BEFORE entering native code!
+    let exp_gdict = runtime.read_i64(jmeta, 288)
+    if exp_gdict != 0 {
+        let cur_gver = if gdict == exp_gdict && runtime.val_is_ptr(gdict) { runtime.py_dict_ver(gdict) } else { -1 }
+        let bdict = runtime.init_builtins_dict()
+        let cur_bver = runtime.py_dict_ver(bdict)
+        if gdict != exp_gdict || cur_gver != runtime.read_i64(jmeta, 296)
+            || cur_bver != runtime.read_i64(jmeta, 304) {
+            let co_ptr = runtime.read_i64(jmeta, 312)
+            if gdict == exp_gdict && revalidate_jit_globals(co_ptr, gdict) {
+                runtime.write_i64(jmeta, 296, cur_gver)
+                runtime.write_i64(jmeta, 304, cur_bver)
+            } else {
+                discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.CTRL_JIT_DEOPTS, 1)
+                return (false, 0)
+            }
+        }
+    }
 
     // Validate runtime argument type guards BEFORE entering native code!
     let single_th = runtime.atomic_load64(runtime.rt_ctrl(), runtime.CTRL_ACTIVE_THREADS) <= 1
@@ -254,9 +297,9 @@ fn invoke_compiled_jit(jmeta Int, args List[Int]) (Bool, Int) {
         let v = args[i]
         var ok = true
         if exp_t == JTY_INT {
-            ok = runtime.py_is_int(v) && !runtime.val_is_bool(v)
+            ok = runtime.py_is_int(v) && !runtime.val_is_bool(v) && !runtime.py_is_bigint_mp(v)
         } else if exp_t == JTY_FLOAT {
-            ok = runtime.val_is_float(v) || runtime.py_is_int(v)
+            ok = runtime.val_is_float(v) || (runtime.py_is_int(v) && !runtime.py_is_bigint_mp(v))
         } else if exp_t == JTY_LIST_F64 {
             // M9 Entry-Proven Unboxed `list[float]`: verify single-threaded + all elements are raw IEEE-754 floats!
             if single_th && runtime.val_is_ptr(v) && runtime.obj_kind(runtime.val_as_ptr(v)) == runtime.KIND_LIST {
@@ -315,6 +358,8 @@ fn invoke_compiled_jit(jmeta Int, args List[Int]) (Bool, Int) {
     discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.CTRL_JIT_CALLS, 1)
 
     if mode == 1 {
+        let deopt_buf = runtime.mem_alloc(8)
+        runtime.write_i64(deopt_buf, 0, 0)
         var raw_args List[Int] = []
         i = 0
         while i < argc {
@@ -324,22 +369,23 @@ fn invoke_compiled_jit(jmeta Int, args List[Int]) (Bool, Int) {
             i += 1
         }
         let res_raw = if argc == 0 {
-            unsafe { c_call_ptr(entry) }
+            unsafe { c_call_ptr(entry, deopt_buf) }
         } else if argc == 1 {
-            unsafe { c_call_ptr(entry, raw_args[0]) }
+            unsafe { c_call_ptr(entry, deopt_buf, raw_args[0]) }
         } else if argc == 2 {
-            unsafe { c_call_ptr(entry, raw_args[0], raw_args[1]) }
+            unsafe { c_call_ptr(entry, deopt_buf, raw_args[0], raw_args[1]) }
         } else if argc == 3 {
-            unsafe { c_call_ptr(entry, raw_args[0], raw_args[1], raw_args[2]) }
+            unsafe { c_call_ptr(entry, deopt_buf, raw_args[0], raw_args[1], raw_args[2]) }
         } else {
-            unsafe { c_call_ptr(entry, raw_args[0], raw_args[1], raw_args[2], raw_args[3]) }
+            unsafe { c_call_ptr(entry, deopt_buf, raw_args[0], raw_args[1], raw_args[2], raw_args[3]) }
         }
-        let py_res = if ret_jty == JTY_FLOAT {
-            runtime.val_float(Float.from_bits(res_raw))
-        } else {
-            runtime.py_int_val(res_raw)
+        let deopted = runtime.read_i64(deopt_buf, 0) != 0
+        runtime.mem_free(deopt_buf)
+        if deopted {
+            discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.CTRL_JIT_DEOPTS, 1)
+            return (false, 0)
         }
-        return (true, py_res)
+        return (true, box_jit_return(ret_jty, res_raw))
     }
 
     // Mode 2: env_ptr buffer call (supports up to 14 args including lists/arrays/buffers/structs + deopt flag!)
@@ -379,12 +425,7 @@ fn invoke_compiled_jit(jmeta Int, args List[Int]) (Bool, Int) {
         discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.CTRL_JIT_DEOPTS, 1)
         return (false, 0)
     }
-    let py_res = if ret_jty == JTY_FLOAT {
-        runtime.val_float(Float.from_bits(res_raw))
-    } else {
-        runtime.py_int_val(res_raw)
-    }
-    (true, py_res)
+    (true, box_jit_return(ret_jty, res_raw))
 }
 
 fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[Int]) Result[Int, Text] {
@@ -392,17 +433,20 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
     var has_container = false
     var pi = 0
     while pi < argc {
-        if p_jtys[pi] >= JTY_LIST_F64 { has_container = true }
+        if is_jty_container(p_jtys[pi]) { has_container = true }
         pi += 1
     }
     let needs_deopt = code_needs_env_mode(co)
     let use_direct = !has_container && !needs_deopt && argc <= 4
     let call_mode = if use_direct { 1 } else { 2 }
+    let gdict_ver = if gdict != 0 && runtime.val_is_ptr(gdict) { runtime.py_dict_ver(gdict) } else { 0 }
 
     var helpers List[JitHelperSpec] = []
     let (root_fb, ret_jty) = lower_code_to_kbc_fn(
         co, gdict, "pivot_jit_fn", 0, use_direct, p_jtys, p_metas, helpers,
     )?
+    let root_env = root_fb.param_vid(0)
+    discard verify_kbc_jit_soundness(root_fb, root_env, false, [])?
     var fbs List[KbcBuilder] = [root_fb]
 
     // Compile every discovered intra-module sibling helper into the SAME `.kbc` module
@@ -415,6 +459,7 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
         let (h_fb, _) = lower_code_to_kbc_fn(
             hs.co.addr(), gdict, f"pivot_jit_h{hs.fn_idx.index()}", hs.fn_idx.index(), true, hs.arg_jtys, h_metas, helpers,
         )?
+        discard verify_kbc_jit_soundness(h_fb, h_fb.param_vid(0), false, [])?
         fbs.push(h_fb)
         hi += 1
     }
@@ -434,5 +479,10 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
         runtime.write_i64(jmeta, 160 + pi * 8, p_metas[pi])
         pi += 1
     }
+    let has_globals = runtime.read_i64(co, compiler.CODE_OFF_NAMES_LEN) > 0 && gdict != 0 && runtime.val_is_ptr(gdict)
+    runtime.write_i64(jmeta, 288, if has_globals { gdict } else { 0 })
+    runtime.write_i64(jmeta, 296, if has_globals { gdict_ver } else { 0 })
+    runtime.write_i64(jmeta, 304, if has_globals { runtime.py_dict_ver(runtime.init_builtins_dict()) } else { 0 })
+    runtime.write_i64(jmeta, 312, co)
     Ok(jmeta)
 }

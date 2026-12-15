@@ -334,10 +334,12 @@ fn test_wave12_distinct_comptime_repr_rodata_wrapping() {
     assert runtime.OFF_OB_TYPE == 24
     assert runtime.OFF_OB_META == 32
     assert runtime.OFF_OB_SIZE == 40
-    assert runtime.CTRL_BLOCK_SIZE == 336
+    assert runtime.CTRL_BLOCK_SIZE == 368
     assert runtime.CTRL_OSR_TABLE == 288
-    assert compiler.CODE_HDR_SIZE == 160
+    assert compiler.CODE_HDR_SIZE == 176
     assert compiler.CODE_OFF_CELL_META == 152
+    assert compiler.CODE_OFF_CELL_MAP_PTR == 160
+    assert compiler.CODE_OFF_POSONLY == 168
 
     // 2. `@distinct` strong handle types (`PyObjPtr`, `TypeId`, `BytecodePc`, `SlotIdx`)
     let ptr = runtime.obj_alloc_typed(runtime.ObjKind.Str, runtime.PY_VAR_HDR_SIZE + 16)
@@ -577,4 +579,170 @@ fn test_def127_qsbr_slots_linear_teardown_and_spawn_gate() {
     }
     runtime.qsbr_quiescent_state()
     runtime.thread_exit_qsbr()
+}
+
+@test
+fn test_m11_bytecode_verifier_and_fault_injection() {
+    vm.vm_init()
+    let src = "def f(n):\n    total = 0\n    for i in range(n):\n        try:\n            if i == 3:\n                break\n            total += i\n        finally:\n            total += 1\n    return total\n"
+    let Ok(co) = compiler.compile_source(src, "<m11_bc_test>") else {
+        assert false
+        return
+    }
+    assert compiler.verify_code_obj_ok(co)
+
+    // Fault 1: out-of-bounds OP_JUMP target must fail closed!
+    let ins_bad_jmp = runtime.mem_alloc(16)
+    runtime.write_i64(ins_bad_jmp, 0, compiler.encode_instr(compiler.OP_JUMP, 0, 99))
+    runtime.write_i64(ins_bad_jmp, 8, compiler.encode_instr(compiler.OP_RETURN_VALUE, 0, 0))
+    let co_bad_jmp = runtime.mem_alloc(compiler.CODE_HDR_SIZE)
+    runtime.write_i64(co_bad_jmp, compiler.CODE_OFF_INS_PTR, ins_bad_jmp)
+    runtime.write_i64(co_bad_jmp, compiler.CODE_OFF_INS_LEN, 2)
+    assert !compiler.verify_code_obj_ok(co_bad_jmp)
+    runtime.mem_free(co_bad_jmp)
+    runtime.mem_free(ins_bad_jmp)
+
+    // Fault 2: OP_SETUP_TRY without matching POP_TRY before OP_RETURN_VALUE must fail closed!
+    let ins_bad_try = runtime.mem_alloc(24)
+    runtime.write_i64(ins_bad_try, 0, compiler.encode_instr(compiler.OP_SETUP_TRY, 0, 2))
+    runtime.write_i64(ins_bad_try, 8, compiler.encode_instr(compiler.OP_RETURN_VALUE, 0, 0))
+    runtime.write_i64(ins_bad_try, 16, compiler.encode_instr(compiler.OP_RETURN_VALUE, 0, 0))
+    let co_bad_try = runtime.mem_alloc(compiler.CODE_HDR_SIZE)
+    runtime.write_i64(co_bad_try, compiler.CODE_OFF_INS_PTR, ins_bad_try)
+    runtime.write_i64(co_bad_try, compiler.CODE_OFF_INS_LEN, 3)
+    assert !compiler.verify_code_obj_ok(co_bad_try)
+    runtime.mem_free(co_bad_try)
+    runtime.mem_free(ins_bad_try)
+
+    // Fault 3: OP_SETUP_WITH without matching POP_WITH before OP_RETURN_VALUE must fail closed!
+    let ins_bad_with = runtime.mem_alloc(16)
+    runtime.write_i64(ins_bad_with, 0, compiler.encode_instr(compiler.OP_SETUP_WITH, 0, 0))
+    runtime.write_i64(ins_bad_with, 8, compiler.encode_instr(compiler.OP_RETURN_VALUE, 0, 0))
+    let co_bad_with = runtime.mem_alloc(compiler.CODE_HDR_SIZE)
+    runtime.write_i64(co_bad_with, compiler.CODE_OFF_INS_PTR, ins_bad_with)
+    runtime.write_i64(co_bad_with, compiler.CODE_OFF_INS_LEN, 2)
+    assert !compiler.verify_code_obj_ok(co_bad_with)
+    runtime.mem_free(co_bad_with)
+    runtime.mem_free(ins_bad_with)
+}
+
+@test
+fn test_m11_jit_ir_verifier_and_fault_injection() {
+    // 1. Valid KBC function (guard BEFORE external store -> passes!)
+    var fb_ok = jit.KbcBuilder.new("m11_valid", [jit.K_TY_PTR, jit.K_TY_PTR, jit.K_TY_I64], [jit.K_TY_I64])
+    let env_ok = fb_ok.param_vid(0)
+    let ext_ok = fb_ok.param_vid(1)
+    let v_ok = fb_ok.param_vid(2)
+    let z0 = fb_ok.const_i64(0)
+    let c_pos = fb_ok.emit(jit.K_OP_ICMP, jit.K_FLAG_NONE, jit.K_TY_I1, jit.K_ICMP_SGE, v_ok, z0, jit.MK_A0_A1_VID)
+    let ok_bb = fb_ok.new_block()
+    let bail_bb = fb_ok.new_block()
+    fb_ok.emit_br(c_pos, ok_bb, bail_bb)
+    fb_ok.switch_to(bail_bb)
+    let one = fb_ok.const_i64(1)
+    fb_ok.store_ty(env_ok, one, 8)
+    fb_ok.emit_ret1(z0)
+    fb_ok.switch_to(ok_bb)
+    fb_ok.store_ty(ext_ok, v_ok, 8)
+    fb_ok.emit_ret1(v_ok)
+    match jit.verify_kbc_jit_soundness(fb_ok, env_ok, false, []) {
+        Ok(_) => {}
+        Err(_) => { assert false }
+    }
+
+    // 2. Fault P0-05: external store BEFORE deopt bail MUST be rejected fail-closed!
+    var fb_p005 = jit.KbcBuilder.new("m11_fault_p005", [jit.K_TY_PTR, jit.K_TY_PTR, jit.K_TY_I64], [jit.K_TY_I64])
+    let env_5 = fb_p005.param_vid(0)
+    let ext_5 = fb_p005.param_vid(1)
+    let v_5 = fb_p005.param_vid(2)
+    fb_p005.store_ty(ext_5, v_5, 8)
+    let one_5 = fb_p005.const_i64(1)
+    fb_p005.store_ty(env_5, one_5, 8)
+    fb_p005.emit_ret1(v_5)
+    match jit.verify_kbc_jit_soundness(fb_p005, env_5, false, []) {
+        Ok(_) => { assert false }
+        Err(_) => {}
+    }
+
+    // 3. Fault P1-03: unguarded K_OP_FDIV with non-constant divisor MUST be rejected fail-closed!
+    var fb_p103 = jit.KbcBuilder.new("m11_fault_p103", [jit.K_TY_PTR, jit.K_TY_F64, jit.K_TY_F64], [jit.K_TY_I64])
+    let env_3 = fb_p103.param_vid(0)
+    let fa_3 = fb_p103.param_vid(1)
+    let fb_3 = fb_p103.param_vid(2)
+    let q_3 = fb_p103.emit(jit.K_OP_FDIV, jit.K_FLAG_NONE, jit.K_TY_F64, 0, fa_3, fb_3, jit.MK_A0_A1_VID)
+    let bits_3 = fb_p103.emit(jit.K_OP_BITCAST, jit.K_FLAG_NONE, jit.K_TY_I64, 0, q_3, 0, jit.MK_A0_VID)
+    fb_p103.emit_ret1(bits_3)
+    match jit.verify_kbc_jit_soundness(fb_p103, env_3, false, []) {
+        Ok(_) => { assert false }
+        Err(_) => {}
+    }
+
+    // 4. Fault P0-07: unguarded SmallInt48 tagged store MUST be rejected fail-closed!
+    var fb_p007 = jit.KbcBuilder.new("m11_fault_p007", [jit.K_TY_PTR, jit.K_TY_PTR, jit.K_TY_I64], [jit.K_TY_I64])
+    let env_7 = fb_p007.param_vid(0)
+    let ext_7 = fb_p007.param_vid(1)
+    let iv_7 = fb_p007.param_vid(2)
+    let m48 = fb_p007.const_i64(281474976710655)
+    let lo_7 = fb_p007.emit(jit.K_OP_AND, jit.K_FLAG_NONE, jit.K_TY_I64, 0, iv_7, m48, jit.MK_A0_A1_VID)
+    let tag_7 = fb_p007.const_i64((runtime.TAG_INT_U64) as Int)
+    let boxed_7 = fb_p007.emit(jit.K_OP_OR, jit.K_FLAG_NONE, jit.K_TY_I64, 0, tag_7, lo_7, jit.MK_A0_A1_VID)
+    fb_p007.store_ty(ext_7, boxed_7, 8)
+    fb_p007.emit_ret1(iv_7)
+    match jit.verify_kbc_jit_soundness(fb_p007, env_7, false, []) {
+        Ok(_) => { assert false }
+        Err(_) => {}
+    }
+}
+
+@test
+fn test_m11_qsbr_over256_threads_brc_reclaim_and_func_destroy() {
+    vm.vm_init()
+    // 1. P0-04: Register 300 simultaneous synthetic threads (> 256) with ZERO slot collisions!
+    var slots List[Int] = []
+    var i = 0
+    while i < 300 {
+        let s = runtime.tid_slot_test_register(900001 + i)
+        assert s != 0
+        slots.push(s)
+        i += 1
+    }
+    var a_i = 0
+    while a_i < 300 {
+        var b_i = a_i + 1
+        while b_i < 300 {
+            assert slots[a_i] != slots[b_i]
+            b_i += 1
+        }
+        a_i += 1
+    }
+    i = 0
+    while i < 300 {
+        runtime.tid_slot_test_unregister(900001 + i)
+        i += 1
+    }
+
+    // 2. P1-26: Function allocation + destruction releases ALL owned fields (zero live_objects delta!)
+    let ctrl = runtime.rt_ctrl()
+    let live_before = runtime.atomic_load64(ctrl, runtime.CTRL_TOTAL_ALLOCS)
+    - runtime.atomic_load64(ctrl, runtime.CTRL_TOTAL_FREES)
+    var fi = 0
+    while fi < 64 {
+        let g = runtime.py_dict_new()
+        let defs = runtime.py_tuple_new(1)
+        let dv = runtime.py_str_new("default_arg")
+        runtime.py_tuple_set_init(defs, 0, dv)
+        let clos = runtime.py_tuple_new(0)
+        let f = runtime.py_func_new(0, g, defs, clos, f"fn_{fi}")
+        let ann = runtime.py_dict_new()
+        runtime.py_dict_set_str(ann, "x", runtime.val_small_int(1))
+        runtime.write_i64(runtime.val_as_ptr(f), 88, ann)
+        runtime.py_decref(f)
+        runtime.py_decref(clos)
+        runtime.py_decref(defs)
+        runtime.py_decref(g)
+        fi += 1
+    }
+    let live_after = runtime.atomic_load64(ctrl, runtime.CTRL_TOTAL_ALLOCS)
+    - runtime.atomic_load64(ctrl, runtime.CTRL_TOTAL_FREES)
+    assert live_after == live_before
 }

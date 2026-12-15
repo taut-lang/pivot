@@ -103,6 +103,42 @@ pub fn vm_coro_step_from_rt(obj_val Int, send_val Int, mode Int, ctrl_opt Int) I
     }
 }
 
+// Materialize Python `locals()` snapshot from current thread's top execution frame (P1-28)
+fn vm_locals_from_rt() Int {
+    let f = runtime.vm_frame_top()
+    if f == 0 {
+        let g = runtime.vm_current_gdict()
+        if g != 0 {
+            runtime.py_incref(g)
+            return g
+        }
+        return runtime.py_dict_new()
+    }
+    let co = runtime.read_i64(f, 8)
+    let lbuf = runtime.read_i64(f, 16)
+    let nlocals = runtime.read_i64(f, 24)
+    let gdict = runtime.read_i64(f, 32)
+    if co == 0 || nlocals <= 0 || lbuf == 0 {
+        if gdict != 0 {
+            runtime.py_incref(gdict)
+            return gdict
+        }
+        return runtime.py_dict_new()
+    }
+    let d = runtime.py_dict_new()
+    let vars_ptr = runtime.read_i64(co, compiler.CODE_OFF_VARS_PTR)
+    var i = 0
+    while i < nlocals {
+        let v = runtime.read_i64(lbuf, i * 8)
+        if v != runtime.VAL_UNBOUND && v != 0 {
+            let nm = runtime.read_i64(vars_ptr, i * 8)
+            runtime.py_dict_set(d, nm, v)
+        }
+        i += 1
+    }
+    d
+}
+
 pub fn vm_init() {
     let ctrl = runtime.rt_ctrl()
     if runtime.read_i64(ctrl, runtime.CTRL_MODULES_DICT) == 0 {
@@ -124,6 +160,14 @@ pub fn vm_init() {
     if runtime.read_i64(ctrl, runtime.CTRL_EVAL_HOOK) == 0 {
         let vfp = c_fn_ptr(vm_eval_from_rt)
         runtime.write_i64(ctrl, runtime.CTRL_EVAL_HOOK, vfp as Int)
+    }
+    if runtime.read_i64(ctrl, runtime.CTRL_LOCALS_HOOK) == 0 {
+        let lfp = c_fn_ptr(vm_locals_from_rt)
+        runtime.write_i64(ctrl, runtime.CTRL_LOCALS_HOOK, lfp as Int)
+    }
+    if runtime.read_i64(ctrl, runtime.CTRL_COMPILE_HOOK) == 0 {
+        let ccfp = c_fn_ptr(vm_compile_from_rt)
+        runtime.write_i64(ctrl, runtime.CTRL_COMPILE_HOOK, ccfp as Int)
     }
 }
 
@@ -167,6 +211,7 @@ pub fn vm_call_pos_raw(callee Int, args_ptr Int, nargs Int, ctrl Int, bdict Int)
                 && (flags
                 & (compiler.CODE_FLAG_GENERATOR | compiler.CODE_FLAG_COROUTINE | compiler.CODE_FLAG_VARARG
                     | compiler.CODE_FLAG_KWARG)) == 0
+                && ((flags >> 16) & 65535) == 0
                 && nargs == argcount {
                 let gdict = runtime.read_i64(p, 48)
                 let closure = runtime.read_i64(p, 64)
@@ -248,8 +293,7 @@ pub fn vm_call_value(callee Int, pos List[Int], kw_names List[Text], kw_vals Lis
         }
         if bid == runtime.M_GEN_CLOSE {
             let (_, rv) = vm_gen_step_full(self_v, runtime.VAL_NONE, 2)?
-            runtime.py_decref(rv)
-            return Ok(runtime.VAL_NONE)
+            return Ok(rv)
         }
         if bid == runtime.B_TYPE_PROXY {
             let tn = runtime.py_str_to_text(runtime.read_i64(p, 48))
@@ -902,6 +946,7 @@ fn vm_call_pyfunc(fn_val Int, pos List[Int], kw_names List[Text], kw_vals List[I
     }
 
     let kwonly = (flags >> 16) & 65535
+    let posonly = runtime.read_i64(co, compiler.CODE_OFF_POSONLY)
     let pos_count = argcount - kwonly
     let n_pos = len(pos)
     let direct_n = if n_pos < pos_count { n_pos } else { pos_count }
@@ -930,8 +975,9 @@ fn vm_call_pyfunc(fn_val Int, pos List[Int], kw_names List[Text], kw_vals List[I
     while ki < len(kw_names) {
         let kn = kw_names[ki]
         let kv = kw_vals[ki]
+        // P1-14: skip positional-only slots `[0..posonly)` when matching keyword arguments!
         var matched = -1
-        var pi = 0
+        var pi = posonly
         while pi < argcount {
             if runtime.py_str_to_text(runtime.read_i64(vars_ptr, pi * 8)) == kn {
                 matched = pi
@@ -941,13 +987,30 @@ fn vm_call_pyfunc(fn_val Int, pos List[Int], kw_names List[Text], kw_vals List[I
         }
         if matched >= 0 {
             let old = runtime.read_i64(lbuf, matched * 8)
+            // P1-15: reject duplicate positional + keyword or repeated keyword binding!
+            if old != runtime.VAL_UNBOUND {
+                free_locals_buf(lbuf, nlocals)
+                return Err(f"TypeError: got multiple values for argument '{kn}'")
+            }
             runtime.py_incref(kv)
             runtime.write_i64(lbuf, matched * 8, kv)
-            if old != runtime.VAL_UNBOUND { runtime.py_decref(old) }
         } else if kwarg_slot >= 0 {
             runtime.py_dict_set_str(kw_dict, kn, kv)
         } else {
+            // Check whether caller attempted to pass a positional-only param by keyword
+            var is_po = false
+            var poi = 0
+            while poi < posonly {
+                if runtime.py_str_to_text(runtime.read_i64(vars_ptr, poi * 8)) == kn {
+                    is_po = true
+                    break
+                }
+                poi += 1
+            }
             free_locals_buf(lbuf, nlocals)
+            if is_po {
+                return Err(f"TypeError: got some positional-only arguments passed as keyword arguments: '{kn}'")
+            }
             return Err(f"TypeError: unexpected keyword argument '{kn}'")
         }
         ki += 1
@@ -967,6 +1030,17 @@ fn vm_call_pyfunc(fn_val Int, pos List[Int], kw_names List[Text], kw_vals List[I
             }
             di += 1
         }
+    }
+    // P1-15: verify every required positional and keyword-only parameter is bound!
+    var req_i = 0
+    while req_i < argcount {
+        if runtime.read_i64(lbuf, req_i * 8) == runtime.VAL_UNBOUND {
+            let pname = runtime.py_str_to_text(runtime.read_i64(vars_ptr, req_i * 8))
+            free_locals_buf(lbuf, nlocals)
+            let pkind = if req_i >= pos_count { "keyword-only" } else { "positional" }
+            return Err(f"TypeError: missing 1 required {pkind} argument: '{pname}'")
+        }
+        req_i += 1
     }
 
     if (flags & compiler.CODE_FLAG_GENERATOR) != 0 {

@@ -116,6 +116,33 @@ pub fn py_exc_set_chain(ev Int, cause Int, context Int, suppress Bool) {
     if ox != 0 { py_decref(ox) }
 }
 
+pub fn py_exc_matches_id(ev Int, exc_id Int) Bool {
+    if !val_is_ptr(ev) { return false }
+    let p = val_as_ptr(ev)
+    if obj_kind(p) != KIND_EXCEPTION { return false }
+    let eid = read_i64(p, 40)
+    if eid == exc_id { return true }
+    let cls_v = read_i64(p, 64)
+    if cls_v != 0 && val_is_ptr(cls_v) && obj_kind(val_as_ptr(cls_v)) == KIND_CLASS {
+        let want_nm = exc_type_name(exc_id)
+        let mro = read_i64(val_as_ptr(cls_v), 72)
+        if mro != 0 && val_is_ptr(mro) {
+            let n = py_tuple_len(mro)
+            var i = 0
+            while i < n {
+                let c = py_tuple_get_borrowed(mro, i)
+                if val_is_ptr(c) && obj_kind(val_as_ptr(c)) == KIND_CLASS {
+                    if py_str_to_text(read_i64(val_as_ptr(c), 40)) == want_nm {
+                        return true
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    false
+}
+
 pub fn py_exc_raise(exc_id Int, msg Text) Int {
     let ev = py_exc_new(exc_id, msg)
     exc_set(ev)
@@ -166,10 +193,13 @@ pub fn py_func_new(code_ptr Int, globals_dict Int, defaults Int, closure Int, na
     val_ptr(obj)
 }
 
-// Re-entrant VM callable invocation helper for runtime descriptors, stdlib (`reduce`, `lru_cache`, `defaultdict`), and dunders
-pub fn py_call_reentrant(fn_v Int, pos List[Int], kw_dict Int) Result[Int, Text] {
+// Re-entrant VM callable invocation preserving the exact Python exception object on error (P1-16/P1-17/P1-29).
+// Returns `Ok(val)` on success, or `Err(exc_val)` (owned ref to `KIND_EXCEPTION`; thread exc slot cleared).
+pub fn py_call_reentrant_exc(fn_v Int, pos List[Int], kw_dict Int) Result[Int, Int] {
     let hook = read_i64(rt_ctrl(), CTRL_VM_CALL_HOOK)
-    if hook == 0 { return Err("RuntimeError: VM call hook not initialized") }
+    if hook == 0 {
+        return Err(py_exc_new(EXC_RUNTIME_ERROR, "VM call hook not initialized"))
+    }
     let tup = py_tuple_new(len(pos))
     var i = 0
     while i < len(pos) {
@@ -180,11 +210,24 @@ pub fn py_call_reentrant(fn_v Int, pos List[Int], kw_dict Int) Result[Int, Text]
     let rv = unsafe { c_call_ptr(hook, fn_v, tup, kw_dict) }
     py_decref(tup)
     if exc_occurred() {
-        let msg = py_exc_format(exc_get())
+        let ev = exc_get()
+        py_incref(ev)
         exc_clear()
-        return Err(msg)
+        return Err(ev)
     }
     Ok(rv)
+}
+
+// Re-entrant VM callable invocation helper for runtime descriptors, stdlib (`reduce`, `lru_cache`, `defaultdict`), and dunders
+pub fn py_call_reentrant(fn_v Int, pos List[Int], kw_dict Int) Result[Int, Text] {
+    match py_call_reentrant_exc(fn_v, pos, kw_dict) {
+        Ok(rv) => Ok(rv)
+        Err(ev) => {
+            let msg = py_exc_format(ev)
+            py_decref(ev)
+            Err(msg)
+        }
+    }
 }
 
 // Builtin function / method (`KIND_BUILTIN`)
@@ -753,11 +796,12 @@ pub fn py_cmethod_new(fn_ptr Int, flags Int, self_ptr Int) Int {
     val_ptr(obj)
 }
 
-// Generators (`KIND_GENERATOR`, 160B — supports `.send()`, `.throw()`, `.close()`, try/finally, closures, StopIteration.value)
+// Generators (`KIND_GENERATOR`, 184B — supports `.send()`, `.throw()`, `.close()`, try/finally, with-ctx, closures, StopIteration.value)
 // Layout: +40 func_val, +48 pc, +56 locals_ptr, +64 locals_cap, +72 stack_ptr, +80 sp, +88 state (0=new,1=suspended,2=done),
-//         +96 result_val, +104 try_buf, +112 try_sp, +120 try_cap, +128 reserved, +136 reserved, +144 cells_buf, +152 cells_len
+//         +96 result_val, +104 try_buf, +112 try_sp, +120 try_cap, +128 delegate_it, +136 reserved, +144 cells_buf, +152 cells_len,
+//         +160 with_buf, +168 with_sp, +176 with_cap
 pub fn py_generator_new(func_val Int, nlocals Int, init_locals_ptr Int) Int {
-    let obj = obj_alloc(KIND_GENERATOR, 160)
+    let obj = obj_alloc(KIND_GENERATOR, 184)
     py_incref(func_val)
     let nl = clamp_nonneg_len(nlocals)
     let lcap = if nl < 8 { 8 } else { nl }
@@ -781,16 +825,22 @@ pub fn py_generator_new(func_val Int, nlocals Int, init_locals_ptr Int) Int {
     write_i64(obj, 104, 0)
     write_i64(obj, 112, 0)
     write_i64(obj, 120, 0)
+    write_i64(obj, 128, 0)
+    write_i64(obj, 136, 0)
     write_i64(obj, 144, 0)
     write_i64(obj, 152, 0)
+    write_i64(obj, 160, 0)
+    write_i64(obj, 168, 0)
+    write_i64(obj, 176, 0)
     val_ptr(obj)
 }
 
-// Coroutine object (`KIND_COROUTINE`, 160B — stackless resumable state machine for `async def` / `await`)
+// Coroutine object (`KIND_COROUTINE`, 184B — stackless resumable state machine for `async def` / `await`)
 // Layout: +40 fn_val, +48 pc, +56 lbuf, +64 nlocals, +72 stk, +80 sp, +88 state (0=new,1=suspended,2=done), +96 result_val,
-//         +104 try_buf, +112 try_sp, +120 try_cap, +128 awaiter_parent (intrusive!), +136 pending_send, +144 cells_buf, +152 cells_len
+//         +104 try_buf, +112 try_sp, +120 try_cap, +128 awaiter_parent (intrusive!), +136 pending_send, +144 cells_buf, +152 cells_len,
+//         +160 with_buf, +168 with_sp, +176 with_cap
 pub fn py_coro_new(fn_val Int, nlocals Int, lbuf_init Int) Int {
-    let obj = obj_alloc(KIND_COROUTINE, 160)
+    let obj = obj_alloc(KIND_COROUTINE, 184)
     py_incref(fn_val)
     let nl = clamp_nonneg_len(nlocals)
     let cap = if nl < 8 { 8 } else { nl }
@@ -818,10 +868,16 @@ pub fn py_coro_new(fn_val Int, nlocals Int, lbuf_init Int) Int {
     write_i64(obj, 80, 0)
     write_i64(obj, 88, 0)
     write_i64(obj, 96, 0)
+    write_i64(obj, 104, 0)
+    write_i64(obj, 112, 0)
+    write_i64(obj, 120, 0)
     write_i64(obj, 128, 0)
     write_i64(obj, 136, VAL_NONE)
     write_i64(obj, 144, 0)
     write_i64(obj, 152, 0)
+    write_i64(obj, 160, 0)
+    write_i64(obj, 168, 0)
+    write_i64(obj, 176, 0)
     val_ptr(obj)
 }
 
@@ -1019,6 +1075,12 @@ pub fn py_thread_start(tv Int) Result[Int, Text] {
     // Mark multi-threaded BEFORE spawning OS thread (`os_thread_spawn` also records parent QSBR epoch)!
     discard atomic_add64(parent_ctrl, CTRL_ACTIVE_THREADS, 1)
     let th_h = os_thread_spawn(c_fn_ptr(py_thread_trampoline) as Int, tp)
+    if th_h == 0 {
+        discard atomic_add64(parent_ctrl, CTRL_ACTIVE_THREADS, -1)
+        write_i64(tp, 72, 0)
+        py_decref_ptr(tp)
+        return Err("RuntimeError: can't start new thread")
+    }
     write_i64(tp, 64, th_h)
     Ok(VAL_NONE)
 }
@@ -1030,4 +1092,6 @@ pub fn py_thread_join(tv Int) {
         write_i64(tp, 64, 0)
         os_thread_join(h)
     }
+    // Reconcile any cross-thread biased-RC objects queued by joining worker (P0-03)!
+    brc_drain_current_thread()
 }

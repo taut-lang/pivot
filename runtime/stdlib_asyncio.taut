@@ -7,6 +7,7 @@
 //     `async for`, `async with`, nested `await`, and exception propagation across awaits!
 
 import std.sync
+import std.time as stime
 import pivot.abi
 
 pub const S_ASYNC_QUEUE     Int = 614
@@ -38,15 +39,18 @@ const AW_LOCK_ACQ       Int = -3
 const AW_GATHER_ALL     Int = -4
 const AW_TASKGROUP_EXIT Int = -5
 
-// Active Event Loop struct (raw C-heap, 48B):
+// Active Event Loop struct (raw C-heap, 72B):
 //   +0  : q_buf (Int* ring buffer of ready root tasks/coros)
 //   +8  : q_cap (power of 2)
 //   +16 : q_head
 //   +24 : q_tail
 //   +32 : q_size
 //   +40 : hook_fn (cached CTRL_CORO_STEP_HOOK)
+//   +48 : t_buf (24B timer slots: +0 wake_ns, +8 waiter coro/task, +16 payload)
+//   +56 : t_len
+//   +64 : t_cap
 fn evloop_new(ctrl Int) Int {
-    let lp = mem_alloc(48)
+    let lp = mem_alloc(72)
     let cap = 256
     write_i64(lp, 0, mem_alloc(cap * 8))
     write_i64(lp, 8, cap)
@@ -54,6 +58,9 @@ fn evloop_new(ctrl Int) Int {
     write_i64(lp, 24, 0)
     write_i64(lp, 32, 0)
     write_i64(lp, 40, read_i64(ctrl, CTRL_CORO_STEP_HOOK))
+    write_i64(lp, 48, 0)
+    write_i64(lp, 56, 0)
+    write_i64(lp, 64, 0)
     lp
 }
 
@@ -73,7 +80,102 @@ fn evloop_free(lp Int) {
         }
     }
     mem_free(qb)
+    let tb = read_i64(lp, 48)
+    let tlen = read_len(lp, 56)
+    if tb != 0 {
+        var ti = 0
+        while ti < tlen && ti < 4194304 {
+            py_decref(read_i64(tb, ti * 24 + 8))
+            py_decref(read_i64(tb, ti * 24 + 16))
+            ti += 1
+        }
+        mem_free(tb)
+    }
     mem_free(lp)
+}
+
+fn evloop_add_timer(lp Int, delay_ns Int, waiter Int, payload Int) {
+    let tlen = read_len(lp, 56)
+    var tcap = read_len(lp, 64)
+    if tlen >= 4194304 { return }
+    if tlen >= tcap {
+        let ncap = if tcap <= 0 { 16 } else if tcap < 4194304 { tcap * 2 } else { return }
+        let old_b = read_i64(lp, 48)
+        let nb = mem_alloc(ncap * 24)
+        if old_b != 0 && tlen > 0 {
+            mem_copy(nb, old_b, tlen * 24)
+            mem_free(old_b)
+        }
+        write_i64(lp, 48, nb)
+        write_i64(lp, 64, ncap)
+        tcap = ncap
+    }
+    let tb = read_i64(lp, 48)
+    let wake_ns = wrapping { stime.monotonic_ns() + delay_ns }
+    py_incref(waiter)
+    py_incref(payload)
+    write_i64(tb, tlen * 24, wake_ns)
+    write_i64(tb, tlen * 24 + 8, waiter)
+    write_i64(tb, tlen * 24 + 16, payload)
+    write_i64(lp, 56, tlen + 1)
+}
+
+fn evloop_fire_expired_timers(lp Int) Bool {
+    let tb = read_i64(lp, 48)
+    var tlen = read_len(lp, 56)
+    if tb == 0 || tlen <= 0 || tlen > 4194304 { return false }
+    let now = stime.monotonic_ns()
+    var fired = false
+    var i = 0
+    while i >= 0 && i < tlen && tlen > 0 && tlen <= 4194304 {
+        let wake_ns = read_i64(tb, i * 24)
+        if wrapping { now - wake_ns } >= 0 {
+            let waiter = read_i64(tb, i * 24 + 8)
+            let pay = read_i64(tb, i * 24 + 16)
+            let last = tlen - 1
+            if i < last {
+                write_i64(tb, i * 24, read_i64(tb, last * 24))
+                write_i64(tb, i * 24 + 8, read_i64(tb, last * 24 + 8))
+                write_i64(tb, i * 24 + 16, read_i64(tb, last * 24 + 16))
+            }
+            tlen = last
+            write_i64(lp, 56, tlen)
+            if val_is_ptr(waiter) && obj_kind(val_as_ptr(waiter)) == KIND_ASYNC_TASK {
+                finish_task_and_wake(lp, waiter, pay)
+            } else {
+                wake_waiter_coro(lp, waiter, pay)
+            }
+            py_decref(waiter)
+            py_decref(pay)
+            fired = true
+        } else {
+            i += 1
+        }
+    }
+    fired
+}
+
+fn evloop_drain_timers(lp Int, allow_sleep Bool) {
+    discard evloop_fire_expired_timers(lp)
+    if !allow_sleep || read_len(lp, 32) > 0 { return }
+    let tb = read_i64(lp, 48)
+    let tlen = read_len(lp, 56)
+    if tb == 0 || tlen <= 0 { return }
+    var min_wake = read_i64(tb, 0)
+    var i = 1
+    while i < tlen && i < 4194304 {
+        let w = read_i64(tb, i * 24)
+        if wrapping { w - min_wake } < 0 { min_wake = w }
+        i += 1
+    }
+    let now = stime.monotonic_ns()
+    let rem_ns = wrapping { min_wake - now }
+    if rem_ns > 0 {
+        let clamped = if rem_ns > 3600000000000 { 3600000000000 } else { rem_ns }
+        let ms = (clamped + 999999) / 1000000
+        if ms > 0 { sync.sleep_ms(ms) }
+    }
+    discard evloop_fire_expired_timers(lp)
 }
 
 fn evloop_push(lp Int, item Int) {
@@ -108,8 +210,13 @@ fn evloop_push(lp Int, item Int) {
 }
 
 fn evloop_pop(lp Int) Int {
-    let sz = read_len(lp, 32)
-    if sz <= 0 { return 0 }
+    evloop_drain_timers(lp, false)
+    var sz = read_len(lp, 32)
+    if sz <= 0 {
+        evloop_drain_timers(lp, true)
+        sz = read_len(lp, 32)
+        if sz <= 0 { return 0 }
+    }
     let qb = read_i64(lp, 0)
     let cap = read_len(lp, 8)
     if cap <= 0 { return 0 }
@@ -366,10 +473,11 @@ fn step_one_coro(
             let pay = read_i64(yp, 48)
             if tag >= 0 {
                 if tag > 0 {
-                    let ms = tag / 1000000
-                    if ms > 0 { sync.sleep_ms(ms) }
+                    // Schedule non-blocking concurrent timer on the event loop (P2-09)!
+                    evloop_add_timer(lp, tag, coro_v, pay)
+                } else {
+                    wake_waiter_coro(lp, coro_v, pay)
                 }
-                wake_waiter_coro(lp, coro_v, pay)
                 py_decref(yielded)
                 return Ok(0)
             }
@@ -534,10 +642,10 @@ fn step_one_coro(
             py_decref(yielded)
             return Ok(0)
         }
-        // Custom awaitable with `__await__`
+        // Custom awaitable with `__await__` (P1-24)
         match py_getattr_opt(yielded, "__await__") {
             Some(aw_fn) => {
-                let r = py_call_reentrant(aw_fn, [], 0)
+                let r = py_call_reentrant_exc(aw_fn, [], 0)
                 py_decref(aw_fn)
                 py_decref(yielded)
                 match r {
@@ -546,21 +654,94 @@ fn step_one_coro(
                             write_i64(val_as_ptr(aw_v), 128, coro_v)
                             evloop_push(lp, aw_v)
                             py_decref(aw_v)
-                        } else {
-                            wake_waiter_coro(lp, coro_v, aw_v)
-                            py_decref(aw_v)
+                            return Ok(0)
                         }
+                        // Drive returned iterator (generator or custom iterator) until `StopIteration(value)`!
+                        let has_send = match py_getattr_opt(aw_v, "send") {
+                            Some(sf) => {
+                                py_decref(sf)
+                                true
+                            }
+                            None => false
+                        }
+                        let has_next = if has_send {
+                            true
+                        } else {
+                            match py_getattr_opt(aw_v, "__next__") {
+                                Some(nf) => {
+                                    py_decref(nf)
+                                    true
+                                }
+                                None => false
+                            }
+                        }
+                        if !has_next {
+                            let te = py_exc_new(EXC_TYPE_ERROR, "__await__() returned non-iterator")
+                            py_decref(aw_v)
+                            wake_waiter_coro_exc(lp, coro_v, te)
+                            py_decref(te)
+                            return Ok(0)
+                        }
+                        var step_n = 0
+                        while step_n < 1000000 {
+                            let step_r = if has_send {
+                                match py_getattr_opt(aw_v, "send") {
+                                    Some(sf) => {
+                                        let sr = py_call_reentrant_exc(sf, [VAL_NONE], 0)
+                                        py_decref(sf)
+                                        sr
+                                    }
+                                    None => Err(py_exc_new(EXC_STOP_ITER, ""))
+                                }
+                            } else {
+                                match py_getattr_opt(aw_v, "__next__") {
+                                    Some(nf) => {
+                                        let sr = py_call_reentrant_exc(nf, [], 0)
+                                        py_decref(nf)
+                                        sr
+                                    }
+                                    None => Err(py_exc_new(EXC_STOP_ITER, ""))
+                                }
+                            }
+                            match step_r {
+                                Ok(yv) => {
+                                    py_decref(yv)
+                                    step_n += 1
+                                }
+                                Err(ev) => {
+                                    if py_exc_matches_id(ev, EXC_STOP_ITER) {
+                                        let sv = read_i64(val_as_ptr(ev), 72)
+                                        let res_v = if sv != 0 { sv } else { VAL_NONE }
+                                        wake_waiter_coro(lp, coro_v, res_v)
+                                        py_decref(ev)
+                                    } else {
+                                        wake_waiter_coro_exc(lp, coro_v, ev)
+                                        py_decref(ev)
+                                    }
+                                    py_decref(aw_v)
+                                    return Ok(0)
+                                }
+                            }
+                        }
+                        py_decref(aw_v)
+                        wake_waiter_coro(lp, coro_v, VAL_NONE)
                         return Ok(0)
                     }
-                    Err(e) => { return propagate_coro_error(lp, coro_v, e, root_coro) }
+                    Err(ev) => {
+                        wake_waiter_coro_exc(lp, coro_v, ev)
+                        py_decref(ev)
+                        return Ok(0)
+                    }
                 }
             }
             None => {}
         }
     }
-    // Plain value yielded (e.g. immediate result from `asyncio.gather`)
-    wake_waiter_coro(lp, coro_v, yielded)
+    // Non-awaitable value -> deliver `TypeError` into the awaiting coroutine (P1-24)!
+    let te = py_exc_new(EXC_TYPE_ERROR, f"object {py_type_name(yielded)} can't be used in 'await' expression")
     py_decref(yielded)
+    wake_waiter_coro_exc(lp, coro_v, te)
+    py_decref(te)
     Ok(0)
 }
 
@@ -595,13 +776,18 @@ pub fn async_stackless_run(coro_val Int) Result[Int, Text] {
 // O(1)-scheduled stackless `asyncio.gather(*aws)`: scales cleanly to 10,000+ concurrent coroutines!
 pub fn async_stackless_gather(aws List[Int]) Result[Int, Text] {
     let n = len(aws)
-    if n == 0 { return Ok(py_list_new(0)) }
+    if n == 0 {
+        let empty_l = py_list_new(0)
+        let aw0 = make_special_await(0, empty_l)
+        py_decref(empty_l)
+        return Ok(aw0)
+    }
     let ctrl = rt_ctrl()
     let prev_lp = read_i64(ctrl, CTRL_EVENT_LOOP)
     let lp = if prev_lp != 0 { prev_lp } else { evloop_new(ctrl) }
     if prev_lp == 0 { write_i64(ctrl, CTRL_EVENT_LOOP, lp) }
 
-    // Wrap every coroutine in a lightweight AsyncTask and enqueue onto the single FIFO ready queue!
+    // Wrap every awaitable in a lightweight AsyncTask and schedule concurrently (including timers — P2-09)!
     var tasks List[Int] = []
     var i = 0
     while i < n {
@@ -612,13 +798,36 @@ pub fn async_stackless_gather(aws List[Int]) Result[Int, Text] {
         } else if val_is_ptr(av) && obj_kind(val_as_ptr(av)) == KIND_COROUTINE {
             let tv = py_async_task_new(av)
             tasks.push(tv)
+        } else if val_is_ptr(av) && obj_kind(val_as_ptr(av)) == KIND_SLEEP_AWAIT {
+            let sp = val_as_ptr(av)
+            let tag = read_i64(sp, 40)
+            let pay = read_i64(sp, 48)
+            let tv_obj = obj_alloc(KIND_ASYNC_TASK, 88)
+            write_i64(tv_obj, 40, VAL_NONE)
+            write_i64(tv_obj, 64, 0)
+            write_i64(tv_obj, 72, 0)
+            write_i64(tv_obj, 80, 0)
+            let tv = val_ptr(tv_obj)
+            if tag > 0 {
+                write_i64(tv_obj, 48, 0)
+                write_i64(tv_obj, 56, VAL_NONE)
+                evloop_add_timer(lp, tag, tv, pay)
+            } else {
+                py_incref(pay)
+                write_i64(tv_obj, 48, 1)
+                write_i64(tv_obj, 56, pay)
+            }
+            tasks.push(tv)
         } else {
             // Non-coro immediate value
-            let tv = obj_alloc(KIND_ASYNC_TASK, 72)
+            let tv = obj_alloc(KIND_ASYNC_TASK, 88)
             py_incref(av)
             write_i64(tv, 40, VAL_NONE)
             write_i64(tv, 48, 1)
             write_i64(tv, 56, av)
+            write_i64(tv, 64, 0)
+            write_i64(tv, 72, 0)
+            write_i64(tv, 80, 0)
             tasks.push(val_ptr(tv))
         }
         i += 1
@@ -634,7 +843,13 @@ pub fn async_stackless_gather(aws List[Int]) Result[Int, Text] {
         }
         if next_check >= n { break }
         let cur = evloop_pop(lp)
-        if cur == 0 { break }
+        if cur == 0 {
+            if read_len(lp, 56) > 0 {
+                evloop_drain_timers(lp, true)
+                continue
+            }
+            break
+        }
         let sr = step_one_coro(ctrl, lp, cur, 0, dummy_done, dummy_res)
         py_decref(cur)
         match sr {
@@ -666,7 +881,9 @@ pub fn async_stackless_gather(aws List[Int]) Result[Int, Text] {
         write_i64(ctrl, CTRL_EVENT_LOOP, 0)
         evloop_free(lp)
     }
-    Ok(out)
+    let aw = make_special_await(0, out)
+    py_decref(out)
+    Ok(aw)
 }
 
 pub fn call_m3_async_method(mid Int, self_val Int, args List[Int]) Result[Int, Text] {

@@ -1,0 +1,321 @@
+// jit/verify_ir.taut — Structural Tier-2 & OSR Kova SSA IR Soundness Verifier (M11 Verifier-First Mandate)
+//
+// Fail-closed gate executed BEFORE `encode_kbc_*` & `kova_compile_and_publish`:
+//   1. CFG Integrity: every reachable block ends with a valid terminator (`JMP`/`BR`/`RET`/`UNREACH`),
+//      all branch targets lie in `[0, nblocks)`.
+//   2. Deopt-After-Mutation Soundness (blocks P0-05 structurally!):
+//      Tracks pointer provenance (`PTR_STACK` vs `PTR_ENV` vs `PTR_EXTERNAL`).
+//      Computes forward CFG reachability of observable external heap/container mutations
+//      (`K_OP_STORE` to `PTR_EXTERNAL`, `K_INTRIN_V128_STORE`, mutating `K_OP_CALL_INDIRECT`).
+//      FAILS CLOSED if ANY deopt bail (storing non-zero deopt flag to `env_vid + 0`) is reachable
+//      AFTER an observable external mutation (unless in OSR mode at a clean checkpoint where the
+//      deopt bail writes `cur` + modified state back to `env_vid` before returning).
+//   3. Division-by-Zero Guard Discipline (blocks P1-03 structurally!):
+//      Every `K_OP_FDIV` with a non-constant (or zero constant) divisor MUST have a preceding
+//      `K_OP_FCMP` comparing the divisor against `0.0`.
+//   4. SmallInt48 Store Truncation Guard Discipline (blocks P0-07 structurally!):
+//      Every external store of a newly tagged SmallInt (`K_OP_OR` with `TAG_INT_U64`) MUST have
+//      a range check (`K_ICMP_SGE`/`K_ICMP_SLE`/`K_ICMP_ULT`) guarding the signed 48-bit payload.
+
+import pivot.runtime
+
+const PTR_EXTERNAL Int = 0
+const PTR_STACK    Int = 1
+const PTR_ENV      Int = 2
+
+fn is_term_kop(op Int) Bool {
+    op == K_OP_JMP || op == K_OP_BR || op == K_OP_RET || op == K_OP_UNREACH
+}
+
+fn is_mutating_ext_call(inst KbcInst, pure_fn_vids List[Bool]) Bool {
+    if (inst.op as Int) != K_OP_CALL_INDIRECT { return false }
+    let fp = inst.a0 as Int
+    if fp >= 0 && fp < len(pure_fn_vids) && pure_fn_vids[fp] {
+        return false
+    }
+    true
+}
+
+/// Verifies structural soundness of a lowered Kova `.kbc` function IR BEFORE native codegen.
+/// `env_vid` is `-1` for direct scalar mode, or `>= 0` for env-buffer mode.
+/// `pure_call_addrs` lists known read-only runtime helper addresses (e.g. `dict_has`, `dict_get`).
+pub fn verify_kbc_jit_soundness(
+    fb KbcBuilder,
+    env_vid Int,
+    is_osr Bool,
+    pure_call_addrs List[Int],
+) Result[Int, Text] {
+    let nb = len(fb.blk_insts)
+    if nb <= 0 {
+        return Err("JitVerifyError: empty KBC function (0 basic blocks)")
+    }
+    let max_vid = fb.next_vid.id()
+    let vsz = if max_vid > 0 { max_vid + 1 } else { 1 }
+
+    // Pass 0: BFS reachability from bb0 + branch target bounds validation
+    var reachable = List.filled(nb, false)
+    var bfs List[Int] = [0]
+    reachable[0] = true
+    var qh = 0
+    while qh < len(bfs) {
+        let b = bfs[qh]
+        qh += 1
+        let insts = fb.blk_insts[b]
+        let ni = len(insts)
+        if ni > 0 {
+            let term = insts[ni - 1]
+            let lop = term.op as Int
+            if !is_term_kop(lop) {
+                return Err(f"JitVerifyError({fb.name}): reachable block {b} missing terminator (last op={lop})")
+            }
+            if lop == K_OP_JMP {
+                let tgt = term.extra as Int
+                if tgt < 0 || tgt >= nb {
+                    return Err(f"JitVerifyError({fb.name}): JMP target {tgt} out of [0, {nb})")
+                }
+                if !reachable[tgt] {
+                    reachable[tgt] = true
+                    bfs.push(tgt)
+                }
+            } else if lop == K_OP_BR {
+                let di = term.a1 as Int
+                if di < 0 || di >= len(fb.br_descs) {
+                    return Err(f"JitVerifyError({fb.name}): BR desc {di} out of bounds")
+                }
+                let br = fb.br_descs[di]
+                let tb = br.tbb as Int
+                let fbb = br.fbb as Int
+                if tb < 0 || tb >= nb || fbb < 0 || fbb >= nb {
+                    return Err(f"JitVerifyError({fb.name}): BR targets ({tb}, {fbb}) out of [0, {nb})")
+                }
+                if !reachable[tb] {
+                    reachable[tb] = true
+                    bfs.push(tb)
+                }
+                if !reachable[fbb] {
+                    reachable[fbb] = true
+                    bfs.push(fbb)
+                }
+            }
+        }
+    }
+
+    // Pass 1: Track vreg provenance (stack slot vs env ptr vs external heap ptr, constants,
+    // pure runtime function pointers, tagged SmallInt values, and range/zero checks).
+    var ptr_kind = List.filled(vsz, PTR_EXTERNAL)
+    var is_zero_iconst = List.filled(vsz, false)
+    var is_zero_fconst = List.filled(vsz, false)
+    var is_nonzero_fconst = List.filled(vsz, false)
+    var is_tag_int_const = List.filled(vsz, false)
+    var is_pure_fnptr = List.filled(vsz, false)
+    var tagged_small_int_src = List.filled(vsz, -1)
+    var mask48_src = List.filled(vsz, -1)
+    var range_checked_ivid = List.filled(vsz, false)
+    var fzero_checked_vid = List.filled(vsz, false)
+
+    if env_vid >= 0 && env_vid < vsz {
+        ptr_kind[env_vid] = PTR_ENV
+    }
+
+    let tag_int_i64 = (runtime.TAG_INT_U64) as Int
+    var bb = 0
+    while bb < nb {
+        if !reachable[bb] {
+            bb += 1
+            continue
+        }
+        let insts = fb.blk_insts[bb]
+        var ii = 0
+        while ii < len(insts) {
+            let ins = insts[ii]
+            let vid = ins.vid as Int
+            let op = ins.op as Int
+            let a0 = ins.a0 as Int
+            let a1 = ins.a1 as Int
+
+            if vid >= 0 && vid < vsz {
+                if op == K_OP_STACK_SLOT {
+                    ptr_kind[vid] = PTR_STACK
+                } else if op == K_OP_PTR_ADD {
+                    if a0 >= 0 && a0 < vsz {
+                        ptr_kind[vid] = ptr_kind[a0]
+                    }
+                } else if op == K_OP_CONST_INT {
+                    let ci = a0
+                    if ci >= 0 && ci < len(fb.consts) {
+                        let cv = fb.consts[ci] as Int
+                        if cv == 0 { is_zero_iconst[vid] = true }
+                        if cv == tag_int_i64 { is_tag_int_const[vid] = true }
+                        var pi = 0
+                        while pi < len(pure_call_addrs) {
+                            if pure_call_addrs[pi] == cv {
+                                is_pure_fnptr[vid] = true
+                                break
+                            }
+                            pi += 1
+                        }
+                    }
+                } else if op == K_OP_CONST_FLT {
+                    let ci = a0
+                    if ci >= 0 && ci < len(fb.consts) {
+                        let bits = fb.consts[ci] as Int
+                        let fv = Float.from_bits(bits)
+                        if fv == 0.0 {
+                            is_zero_fconst[vid] = true
+                        } else {
+                            is_nonzero_fconst[vid] = true
+                        }
+                    }
+                } else if op == K_OP_BITCAST {
+                    if a0 >= 0 && a0 < vsz && is_pure_fnptr[a0] {
+                        is_pure_fnptr[vid] = true
+                    }
+                } else if op == K_OP_AND {
+                    if a0 >= 0 && a0 < vsz { mask48_src[vid] = a0 }
+                } else if op == K_OP_OR {
+                    if a0 >= 0 && a0 < vsz && is_tag_int_const[a0] && a1 >= 0 && a1 < vsz {
+                        tagged_small_int_src[vid] = if mask48_src[a1] >= 0 { mask48_src[a1] } else { a1 }
+                    } else if a1 >= 0 && a1 < vsz && is_tag_int_const[a1] && a0 >= 0 && a0 < vsz {
+                        tagged_small_int_src[vid] = if mask48_src[a0] >= 0 { mask48_src[a0] } else { a0 }
+                    }
+                } else if op == K_OP_FCMP {
+                    if a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
+                        if is_zero_fconst[a1] { fzero_checked_vid[a0] = true }
+                        if is_zero_fconst[a0] { fzero_checked_vid[a1] = true }
+                    }
+                } else if op == K_OP_ICMP {
+                    let pred = ins.extra as Int
+                    if pred == K_ICMP_SGE || pred == K_ICMP_SLE || pred == K_ICMP_SLT
+                        || pred == K_ICMP_SGT || pred == K_ICMP_ULT || pred == K_ICMP_EQ {
+                        if a0 >= 0 && a0 < vsz { range_checked_ivid[a0] = true }
+                        if a1 >= 0 && a1 < vsz { range_checked_ivid[a1] = true }
+                    }
+                }
+            }
+            ii += 1
+        }
+        bb += 1
+    }
+
+    // Pass 2: Per-block checks for FDIV zero-guard, SmallInt48 store guard, deopt bails, and mutations
+    var blk_deopt = List.filled(nb, false)
+    var blk_mutates = List.filled(nb, false)
+
+    bb = 0
+    while bb < nb {
+        if !reachable[bb] {
+            bb += 1
+            continue
+        }
+        let insts = fb.blk_insts[bb]
+        var local_mut = false
+        var ii = 0
+        while ii < len(insts) {
+            let ins = insts[ii]
+            let op = ins.op as Int
+            let a0 = ins.a0 as Int
+            let a1 = ins.a1 as Int
+
+            if op == K_OP_FDIV {
+                let div_safe = a1 >= 0 && a1 < vsz && (is_nonzero_fconst[a1] || fzero_checked_vid[a1])
+                if !div_safe {
+                    return Err(f"JitVerifyError({fb.name}@bb{bb}): unguarded K_OP_FDIV without zero-divisor check (P1-03)")
+                }
+            }
+
+            if op == K_OP_STORE {
+                let pk = if a0 >= 0 && a0 < vsz { ptr_kind[a0] } else { PTR_EXTERNAL }
+                if env_vid >= 0 && a0 == env_vid {
+                    let is_zero = a1 >= 0 && a1 < vsz && is_zero_iconst[a1]
+                    if !is_zero {
+                        if local_mut {
+                            return Err(
+                                f"JitVerifyError({fb.name}@bb{bb}): deopt bail in same block AFTER observable external mutation (P0-05)"
+                            )
+                        }
+                        blk_deopt[bb] = true
+                    }
+                } else if pk == PTR_EXTERNAL {
+                    if a1 >= 0 && a1 < vsz && tagged_small_int_src[a1] >= 0 {
+                        let src_v = tagged_small_int_src[a1]
+                        if src_v >= 0 && src_v < vsz && !range_checked_ivid[src_v] {
+                            return Err(
+                                f"JitVerifyError({fb.name}@bb{bb}): unguarded SmallInt48 truncation store (P0-07)"
+                            )
+                        }
+                    }
+                    local_mut = true
+                    blk_mutates[bb] = true
+                }
+            } else if op == K_OP_INTRIN && (ins.extra as Int) == K_INTRIN_V128_STORE {
+                local_mut = true
+                blk_mutates[bb] = true
+            } else if is_mutating_ext_call(ins, is_pure_fnptr) {
+                local_mut = true
+                blk_mutates[bb] = true
+            }
+            ii += 1
+        }
+        bb += 1
+    }
+
+    // Pass 3: Forward CFG dataflow for `mut_on_entry[bb]` (P0-05 soundness blocker!)
+    var mut_on_entry = List.filled(nb, false)
+    var changed = true
+    var iters = 0
+    while changed && iters < nb * 4 + 8 {
+        changed = false
+        iters += 1
+        bb = 0
+        while bb < nb {
+            if !reachable[bb] {
+                bb += 1
+                continue
+            }
+            let insts = fb.blk_insts[bb]
+            let ni = len(insts)
+            if ni == 0 {
+                bb += 1
+                continue
+            }
+            let out_mut = mut_on_entry[bb] || blk_mutates[bb]
+            if out_mut && !blk_deopt[bb] {
+                let last = insts[ni - 1]
+                let lop = last.op as Int
+                if lop == K_OP_JMP {
+                    let tgt = last.extra as Int
+                    if tgt >= 0 && tgt < nb && !mut_on_entry[tgt] {
+                        mut_on_entry[tgt] = true
+                        changed = true
+                    }
+                } else if lop == K_OP_BR {
+                    let br = fb.br_descs[last.a1 as Int]
+                    let tb = br.tbb as Int
+                    let fbb = br.fbb as Int
+                    if tb >= 0 && tb < nb && !mut_on_entry[tb] {
+                        mut_on_entry[tb] = true
+                        changed = true
+                    }
+                    if fbb >= 0 && fbb < nb && !mut_on_entry[fbb] {
+                        mut_on_entry[fbb] = true
+                        changed = true
+                    }
+                }
+            }
+            bb += 1
+        }
+    }
+
+    bb = 0
+    while bb < nb {
+        if reachable[bb] && blk_deopt[bb] && mut_on_entry[bb] {
+            let mode_s = if is_osr { "OSR" } else { "Tier-2" }
+            return Err(
+                f"JitVerifyError({fb.name}@bb{bb}): {mode_s} deopt bail reachable after committed observable mutation (P0-05)"
+            )
+        }
+        bb += 1
+    }
+
+    Ok(nb)
+}

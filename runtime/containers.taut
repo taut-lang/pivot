@@ -141,20 +141,41 @@ pub fn py_list_insert(lst Int, idx Int, val Int) {
     py_unlock(p)
 }
 
+pub fn py_list_iter_step_locked(lst Int, ip Int) Option[Int] {
+    let tp = val_as_ptr(lst)
+    py_lock(tp)
+    let idx = read_len(ip, 48)
+    let n = read_len(tp, OFF_OB_SIZE)
+    if idx >= n {
+        py_unlock(tp)
+        return None
+    }
+    write_i64(ip, 48, idx + 1)
+    let ev = read_i64(read_i64(tp, 48), idx * 8)
+    py_incref(ev)
+    py_unlock(tp)
+    Some(ev)
+}
+
 pub fn py_list_clear(lst Int) {
     let p = val_as_ptr(lst)
     py_lock(p)
     let n = read_len(p, OFF_OB_SIZE)
     let items = read_i64(p, 48)
+    var detached List[Int] = []
     write_i64(p, OFF_OB_SIZE, 0)
     var i = 0
     while i < n {
-        let it = read_i64(items, i * 8)
+        detached.push(read_i64(items, i * 8))
         write_i64(items, i * 8, 0)
-        py_decref(it)
         i += 1
     }
     py_unlock(p)
+    i = 0
+    while i < len(detached) {
+        py_decref(detached[i])
+        i += 1
+    }
 }
 
 pub fn py_list_reverse(lst Int) {
@@ -387,6 +408,15 @@ pub fn py_dict_len(v Int) Int
     read_len(val_as_ptr(v), OFF_OB_SIZE)
 }
 
+pub fn py_dict_ver(d Int) Int {
+    if !val_is_ptr(d) { return 0 }
+    ((atomic_load64(val_as_ptr(d), OFF_OB_META) as UInt64) >> 32u64) as Int
+}
+
+fn dict_bump_ver(p Int) {
+    discard atomic_add64(p, OFF_OB_META, 4294967296)
+}
+
 fn dict_rehash_locked(p Int, new_bcap_in Int) {
     let new_bcap = if new_bcap_in < 8 { 8 } else if new_bcap_in > 67108864 { 67108864 } else { new_bcap_in }
     let old_used = read_len(p, 56)
@@ -425,48 +455,87 @@ fn dict_rehash_locked(p Int, new_bcap_in Int) {
     write_i64(p, 64, new_ecap)
     write_i64(p, 72, new_bkts)
     write_i64(p, 80, new_bcap)
+    dict_bump_ver(p)
 }
 
-fn dict_find_slot_locked(p Int, key Int, h Int) (Int, Int) {
-    let bkts = read_i64(p, 72)
-    let bcap_raw = read_len(p, 80)
-    let bcap = if bcap_raw < 1 { 1 } else { bcap_raw }
-    let ents = read_i64(p, 48)
-    let mask = bcap - 1
-    var slot = clamp_nonneg_len(h & mask)
-    var first_tomb = -1
-    var probes = 0
-    while probes < bcap && slot >= 0 && slot < bcap {
-        let eidx = read_i64(bkts, slot * 8)
-        if eidx == -1 {
-            return (if first_tomb >= 0 { first_tomb } else { slot }, -1)
-        }
-        if eidx == -2 {
-            if first_tomb < 0 { first_tomb = slot }
-        } else if eidx >= 0 && eidx < 134217728 {
-            let eh = read_i64(ents, eidx * 24)
-            if eh == h {
-                let ek = read_i64(ents, eidx * 24 + 8)
-                if ek == key {
-                    return (slot, eidx)
-                }
-                if val_is_ptr(ek) && val_is_ptr(key) {
-                    let p1 = val_as_ptr(ek)
-                    let p2 = val_as_ptr(key)
-                    if obj_kind(p1) == KIND_STR && obj_kind(p2) == KIND_STR {
-                        if py_str_eq_ptr(p1, p2) { return (slot, eidx) }
-                    } else if py_val_eq(ek, key) {
+fn dict_key_is_callback_free(v Int) Bool {
+    if !val_is_ptr(v) { return true }
+    let k = obj_kind(val_as_ptr(v))
+    k == KIND_STR || k == KIND_BYTES || k == KIND_INT_MP || k == KIND_COMPLEX
+}
+
+// Re-entrancy-safe dictionary probe (P0-02): releases `py_lock(p)` BEFORE calling arbitrary
+// Python `__eq__`, retains candidate key across unlock, validates dict version/pointers/entry
+// upon reacquire, and restarts probing cleanly if mutation occurred!
+fn dict_find_slot_impl(p Int, key Int, h Int, is_locked Bool) (Int, Int) {
+    var retries = 0
+    while retries < 64 {
+        let ver = ((atomic_load64(p, OFF_OB_META) as UInt64) >> 32u64) as Int
+        let bkts = read_i64(p, 72)
+        let bcap_raw = read_len(p, 80)
+        let bcap = if bcap_raw < 1 { 1 } else { bcap_raw }
+        let ents = read_i64(p, 48)
+        let mask = bcap - 1
+        var slot = clamp_nonneg_len(h & mask)
+        var first_tomb = -1
+        var probes = 0
+        var restart = false
+        while probes < bcap && slot >= 0 && slot < bcap {
+            let eidx = read_i64(bkts, slot * 8)
+            if eidx == -1 {
+                return (if first_tomb >= 0 { first_tomb } else { slot }, -1)
+            }
+            if eidx == -2 {
+                if first_tomb < 0 { first_tomb = slot }
+            } else if eidx >= 0 && eidx < 134217728 {
+                let eh = read_i64(ents, eidx * 24)
+                if eh == h {
+                    let ek = read_i64(ents, eidx * 24 + 8)
+                    if ek == key {
                         return (slot, eidx)
                     }
-                } else if py_val_eq(ek, key) {
-                    return (slot, eidx)
+                    if dict_key_is_callback_free(ek) && dict_key_is_callback_free(key) {
+                        if val_is_ptr(ek) && val_is_ptr(key)
+                            && obj_kind(val_as_ptr(ek)) == KIND_STR && obj_kind(val_as_ptr(key)) == KIND_STR {
+                            if py_str_eq_ptr(val_as_ptr(ek), val_as_ptr(key)) { return (slot, eidx) }
+                        } else if py_val_eq(ek, key) {
+                            return (slot, eidx)
+                        }
+                    } else {
+                        py_incref(ek)
+                        if is_locked { py_unlock(p) }
+                        let eq = py_val_eq(ek, key)
+                        py_decref(ek)
+                        if is_locked { py_lock(p) }
+                        if exc_occurred() {
+                            return (0, -1)
+                        }
+                        let cur_ver = ((atomic_load64(p, OFF_OB_META) as UInt64) >> 32u64) as Int
+                        let same_layout = cur_ver == ver && read_i64(p, 72) == bkts && read_i64(p, 48) == ents
+                        if eq {
+                            if same_layout && read_i64(bkts, slot * 8) == eidx
+                                && read_i64(ents, eidx * 24 + 8) == ek {
+                                return (slot, eidx)
+                            }
+                            restart = true
+                            break
+                        }
+                        if !same_layout {
+                            restart = true
+                            break
+                        }
+                    }
                 }
             }
+            slot = clamp_nonneg_len(wrapping { slot + 1 } & mask)
+            probes += 1
         }
-        slot = clamp_nonneg_len(wrapping { slot + 1 } & mask)
-        probes += 1
+        if !restart {
+            return (if first_tomb >= 0 { first_tomb } else { 0 }, -1)
+        }
+        retries += 1
     }
-    (if first_tomb >= 0 { first_tomb } else { 0 }, -1)
+    (0, -1)
 }
 
 pub fn py_dict_set(d Int, key Int, val Int) {
@@ -483,12 +552,21 @@ pub fn py_dict_set(d Int, key Int, val Int) {
         let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
         dict_rehash_locked(p, next_bcap)
     }
-    let (slot_r, eidx) = dict_find_slot_locked(p, key, h)
+    var (slot_r, eidx) = dict_find_slot_impl(p, key, h, true)
+    if eidx < 0 && read_len(p, 56) >= read_len(p, 64) {
+        let live = read_len(p, OFF_OB_SIZE)
+        let bcap = read_len(p, 80)
+        dict_rehash_locked(p, if live * 2 >= bcap { bcap * 2 } else { bcap })
+        let (sr2, ei2) = dict_find_slot_impl(p, key, h, true)
+        slot_r = sr2
+        eidx = ei2
+    }
     let slot = clamp_nonneg_len(slot_r)
     let ents = read_i64(p, 48)
     if eidx >= 0 && eidx < 134217728 {
         let old_v = read_i64(ents, eidx * 24 + 16)
         write_i64(ents, eidx * 24 + 16, val)
+        dict_bump_ver(p)
         py_unlock(p)
         py_decref(key)
         py_decref(old_v)
@@ -504,6 +582,7 @@ pub fn py_dict_set(d Int, key Int, val Int) {
     let cur_sz = read_len(p, OFF_OB_SIZE)
     write_i64(p, OFF_OB_SIZE, cur_sz + 1)
     write_i64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
+    dict_bump_ver(p)
     py_unlock(p)
 }
 
@@ -512,7 +591,7 @@ pub fn py_dict_get_raw(d Int, key Int) Int {
     let p = val_as_ptr(d)
     let h = py_val_hash(key)
     py_lock(p)
-    let (_, eidx) = dict_find_slot_locked(p, key, h)
+    let (_, eidx) = dict_find_slot_impl(p, key, h, true)
     if eidx < 0 || eidx >= 134217728 {
         py_unlock(p)
         return VAL_UNBOUND
@@ -525,8 +604,7 @@ pub fn py_dict_get_raw(d Int, key Int) Int {
 }
 
 pure fn dict_hash_small_int(n Int) Int {
-    let hu = wrapping { ((n as UInt64) * 11400714819323198485u64) & 0x7FFFFFFFFFFFFFFFu64 }
-    if hu == 0u64 { 1 } else { hu as Int }
+    py_hash_i64(n)
 }
 
 pure fn dict_mix_shape_hash(old_sh Int, h Int) Int {
@@ -554,12 +632,21 @@ pub fn py_dict_set_st(d Int, key Int, val Int) {
         let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
         dict_rehash_locked(p, next_bcap)
     }
-    let (slot_r, eidx) = dict_find_slot_locked(p, key, h)
+    var (slot_r, eidx) = dict_find_slot_impl(p, key, h, false)
+    if eidx < 0 && read_len(p, 56) >= read_len(p, 64) {
+        let live = read_len(p, OFF_OB_SIZE)
+        let bcap = read_len(p, 80)
+        dict_rehash_locked(p, if live * 2 >= bcap { bcap * 2 } else { bcap })
+        let (sr2, ei2) = dict_find_slot_impl(p, key, h, false)
+        slot_r = sr2
+        eidx = ei2
+    }
     let slot = clamp_nonneg_len(slot_r)
     let ents = read_i64(p, 48)
     if eidx >= 0 && eidx < 134217728 {
         let old_v = read_i64(ents, eidx * 24 + 16)
         write_i64(ents, eidx * 24 + 16, val)
+        dict_bump_ver(p)
         py_decref(key)
         py_decref(old_v)
         return
@@ -574,6 +661,7 @@ pub fn py_dict_set_st(d Int, key Int, val Int) {
     let cur_sz = read_len(p, OFF_OB_SIZE)
     write_i64(p, OFF_OB_SIZE, cur_sz + 1)
     write_i64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
+    dict_bump_ver(p)
 }
 
 pub fn py_dict_get_st(d Int, key Int) Int {
@@ -585,7 +673,7 @@ pub fn py_dict_get_st(d Int, key Int) Int {
     } else {
         py_val_hash(key)
     }
-    let (_, eidx) = dict_find_slot_locked(p, key, h)
+    let (_, eidx) = dict_find_slot_impl(p, key, h, false)
     if eidx < 0 || eidx >= 134217728 { return VAL_UNBOUND }
     let ents = read_i64(p, 48)
     let v = read_i64(ents, eidx * 24 + 16)
@@ -603,7 +691,7 @@ pub fn py_dict_get_borrowed_st(d Int, key Int, def_val Int) Int {
     } else {
         py_val_hash(key)
     }
-    let (_, eidx) = dict_find_slot_locked(p, key, h)
+    let (_, eidx) = dict_find_slot_impl(p, key, h, false)
     if eidx < 0 || eidx >= 134217728 { return def_val }
     read_i64(read_i64(p, 48), eidx * 24 + 16)
 }
@@ -626,12 +714,13 @@ pub fn py_dict_set_small_int_st(d Int, key Int, i64_val Int) Int {
         let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
         dict_rehash_locked(p, next_bcap)
     }
-    let (slot_r, eidx) = dict_find_slot_locked(p, key, h)
+    let (slot_r, eidx) = dict_find_slot_impl(p, key, h, false)
     let slot = clamp_nonneg_len(slot_r)
     let ents = read_i64(p, 48)
     if eidx >= 0 && eidx < 134217728 {
         let old_v = read_i64(ents, eidx * 24 + 16)
         write_i64(ents, eidx * 24 + 16, val)
+        dict_bump_ver(p)
         if val_is_ptr(old_v) { py_decref(old_v) }
         return 0
     }
@@ -646,6 +735,7 @@ pub fn py_dict_set_small_int_st(d Int, key Int, i64_val Int) Int {
     let cur_sz = read_len(p, OFF_OB_SIZE)
     write_i64(p, OFF_OB_SIZE, cur_sz + 1)
     write_i64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
+    dict_bump_ver(p)
     0
 }
 
@@ -658,7 +748,7 @@ pub fn py_dict_contains_st(d Int, key Int) Int {
     } else {
         py_val_hash(key)
     }
-    let (_, eidx) = dict_find_slot_locked(p, key, h)
+    let (_, eidx) = dict_find_slot_impl(p, key, h, false)
     if eidx >= 0 { 1 } else { 0 }
 }
 
@@ -682,7 +772,7 @@ pub fn py_dict_inc_i64_st(d Int, key Int, def_i Int, delta Int) Int {
         let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
         dict_rehash_locked(p, next_bcap)
     }
-    let (slot_r, eidx) = dict_find_slot_locked(p, key, h)
+    let (slot_r, eidx) = dict_find_slot_impl(p, key, h, false)
     let slot = clamp_nonneg_len(slot_r)
     let ents = read_i64(p, 48)
     if eidx >= 0 && eidx < 134217728 {
@@ -691,6 +781,7 @@ pub fn py_dict_inc_i64_st(d Int, key Int, def_i Int, delta Int) Int {
         let nv = val_as_small_int(old_v) + delta
         if !fits_small_int(nv) { return 1 }
         write_i64(ents, eidx * 24 + 16, val_small_int(nv))
+        dict_bump_ver(p)
         return 0
     }
     let nv = def_i + delta
@@ -706,6 +797,7 @@ pub fn py_dict_inc_i64_st(d Int, key Int, def_i Int, delta Int) Int {
     let cur_sz = read_len(p, OFF_OB_SIZE)
     write_i64(p, OFF_OB_SIZE, cur_sz + 1)
     write_i64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
+    dict_bump_ver(p)
     0
 }
 
@@ -770,12 +862,13 @@ pub fn py_dict_set_move_st_tid(d Int, key Int, val Int, tid Int) {
         let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
         dict_rehash_locked(p, next_bcap)
     }
-    let (slot_r, eidx) = dict_find_slot_locked(p, key, h)
+    let (slot_r, eidx) = dict_find_slot_impl(p, key, h, false)
     let slot = clamp_nonneg_len(slot_r)
     let ents = read_i64(p, 48)
     if eidx >= 0 && eidx < 134217728 {
         let old_v = read_i64(ents, eidx * 24 + 16)
         write_i64(ents, eidx * 24 + 16, val)
+        dict_bump_ver(p)
         py_decref_tid(key, tid)
         py_decref_tid(old_v, tid)
         return
@@ -790,6 +883,7 @@ pub fn py_dict_set_move_st_tid(d Int, key Int, val Int, tid Int) {
     let cur_sz = read_len(p, OFF_OB_SIZE)
     write_i64(p, OFF_OB_SIZE, cur_sz + 1)
     write_i64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
+    dict_bump_ver(p)
 }
 
 pub fn py_dict_get_opt(d Int, key Int) Option[Int] {
@@ -801,7 +895,7 @@ pub fn py_dict_contains(d Int, key Int) Bool {
     let p = val_as_ptr(d)
     let h = py_val_hash(key)
     py_lock(p)
-    let (_, eidx) = dict_find_slot_locked(p, key, h)
+    let (_, eidx) = dict_find_slot_impl(p, key, h, true)
     py_unlock(p)
     eidx >= 0
 }
@@ -810,7 +904,7 @@ pub fn py_dict_del(d Int, key Int) Option[Int] {
     let p = val_as_ptr(d)
     let h = py_val_hash(key)
     py_lock(p)
-    let (slot_r, eidx) = dict_find_slot_locked(p, key, h)
+    let (slot_r, eidx) = dict_find_slot_impl(p, key, h, true)
     let slot = clamp_nonneg_len(slot_r)
     if eidx < 0 || eidx >= 134217728 {
         py_unlock(p)
@@ -827,6 +921,7 @@ pub fn py_dict_del(d Int, key Int) Option[Int] {
     write_i64(p, OFF_OB_SIZE, if cur_sz > 0 { cur_sz - 1 } else { 0 })
     let del_sh = wrapping { ((read_i64(p, 88) as UInt64) ^ 0x9e3779b97f4a7c15u64) * 1099511628211u64 }
     write_i64(p, 88, del_sh as Int)
+    dict_bump_ver(p)
     py_unlock(p)
     py_decref(old_k)
     Some(old_v)
@@ -945,7 +1040,8 @@ pub fn py_dict_clear(d Int) {
     }
     write_i64(p, OFF_OB_SIZE, 0)
     write_i64(p, 56, 0)
-    write_i64(p, 88, 14695981039346656037u64 as Int)
+    write_i64(p, 88, dict_mix_shape_hash(read_i64(p, 88), 0x1234567))
+    dict_bump_ver(p)
     py_unlock(p)
 }
 
@@ -1022,281 +1118,4 @@ pub pure fn adjust_slice_indices(n_in Int, start Int, stop Int, step Int, flags 
         }
     }
     (lo, hi, st)
-}
-
-pub fn py_iter_new(target Int) Result[Int, Text] {
-    if !val_is_ptr(target) {
-        return Err("TypeError: object is not iterable")
-    }
-    let p = val_as_ptr(target)
-    let k = obj_kind(p)
-    if k == KIND_ITER || k == KIND_GENERATOR {
-        py_incref(target)
-        return Ok(target)
-    }
-    if k == KIND_RANGE {
-        let obj = obj_alloc(KIND_ITER, 64)
-        py_incref(target)
-        write_i64(obj, 40, target)
-        write_i64(obj, 48, read_i64(p, 40)) // cur = start
-        write_i64(obj, 56, read_i64(p, 56)) // step
-        return Ok(val_ptr(obj))
-    }
-    if k == KIND_DICT || k == KIND_SET || k == KIND_FROZENSET {
-        let keys = py_dict_keys_list(target)
-        let obj = obj_alloc(KIND_ITER, 64)
-        write_i64(obj, 40, keys)
-        write_i64(obj, 48, 0)
-        write_i64(obj, 56, 0)
-        return Ok(val_ptr(obj))
-    }
-    if k == KIND_COUNTER || k == KIND_ORDERED_DICT {
-        let keys = py_dict_keys_list(read_i64(p, 40))
-        let obj = obj_alloc(KIND_ITER, 64)
-        write_i64(obj, 40, keys)
-        write_i64(obj, 48, 0)
-        write_i64(obj, 56, 0)
-        return Ok(val_ptr(obj))
-    }
-    if k == KIND_DEFAULTDICT {
-        let keys = py_dict_keys_list(read_i64(p, 48))
-        let obj = obj_alloc(KIND_ITER, 64)
-        write_i64(obj, 40, keys)
-        write_i64(obj, 48, 0)
-        write_i64(obj, 56, 0)
-        return Ok(val_ptr(obj))
-    }
-    if k == KIND_DEQUE {
-        let lst = py_deque_to_list(target)
-        let obj = obj_alloc(KIND_ITER, 64)
-        write_i64(obj, 40, lst)
-        write_i64(obj, 48, 0)
-        write_i64(obj, 56, 0)
-        return Ok(val_ptr(obj))
-    }
-    if k == KIND_TEMPLATE {
-        let lst = py_template_iter_list(target)
-        let obj = obj_alloc(KIND_ITER, 64)
-        write_i64(obj, 40, lst)
-        write_i64(obj, 48, 0)
-        write_i64(obj, 56, 0)
-        return Ok(val_ptr(obj))
-    }
-    if k == KIND_CLASS {
-        let meta = read_i64(p, 80)
-        if meta != 0 && val_is_ptr(meta) && obj_kind(val_as_ptr(meta)) == KIND_CLASS {
-            match py_class_lookup(meta, "__iter__") {
-                Some(m) => {
-                    let it_res = py_call_reentrant(m, [target], 0)
-                    py_decref(m)
-                    match it_res {
-                        Ok(rv) => {
-                            if val_is_ptr(rv) {
-                                let rk = obj_kind(val_as_ptr(rv))
-                                if rk == KIND_LIST || rk == KIND_TUPLE || rk == KIND_STR || rk == KIND_BYTES
-                                    || rk == KIND_BYTEARRAY || rk == KIND_DICT || rk == KIND_SET
-                                    || rk == KIND_FROZENSET || rk == KIND_RANGE {
-                                    let w = py_iter_new(rv)
-                                    py_decref(rv)
-                                    return w
-                                }
-                            }
-                            return Ok(rv)
-                        }
-                        Err(e) => { return Err(e) }
-                    }
-                }
-                None => {}
-            }
-        }
-    }
-    if k == KIND_INSTANCE {
-        match py_getattr_opt(target, "__iter__") {
-            Some(m) => {
-                let it_res = py_call_reentrant(m, [], 0)
-                py_decref(m)
-                match it_res {
-                    Ok(rv) => {
-                        if val_is_ptr(rv) {
-                            let rk = obj_kind(val_as_ptr(rv))
-                            if rk == KIND_LIST || rk == KIND_TUPLE || rk == KIND_STR || rk == KIND_BYTES
-                                || rk == KIND_BYTEARRAY || rk == KIND_DICT || rk == KIND_SET
-                                || rk == KIND_FROZENSET || rk == KIND_RANGE {
-                                let w = py_iter_new(rv)
-                                py_decref(rv)
-                                return w
-                            }
-                        }
-                        return Ok(rv)
-                    }
-                    Err(e) => { return Err(e) }
-                }
-            }
-            None => {}
-        }
-        match py_inst_dict_backing(target) {
-            Some(bd) => {
-                let keys = py_dict_keys_list(bd)
-                py_decref(bd)
-                let obj = obj_alloc(KIND_ITER, 64)
-                write_i64(obj, 40, keys)
-                write_i64(obj, 48, 0)
-                write_i64(obj, 56, 0)
-                return Ok(val_ptr(obj))
-            }
-            None => {}
-        }
-        match py_inst_list_backing(target) {
-            Some(bl) => {
-                let it = py_iter_new(bl)
-                py_decref(bl)
-                return it
-            }
-            None => {}
-        }
-        match py_inst_set_backing(target) {
-            Some(bs) => {
-                let it = py_iter_new(bs)
-                py_decref(bs)
-                return it
-            }
-            None => {}
-        }
-        match py_dict_get_str(read_i64(p, 48), "__tuple_val__") {
-            Some(tv) => {
-                let it = py_iter_new(tv)
-                py_decref(tv)
-                return it
-            }
-            None => {}
-        }
-        // Standard Python sequence iterator protocol: fallback to `__getitem__(0, 1, ...)` until IndexError!
-        match py_getattr_opt(target, "__getitem__") {
-            Some(gm) => {
-                py_decref(gm)
-                let obj = obj_alloc(KIND_ITER, 64)
-                py_incref(target)
-                write_i64(obj, 40, target)
-                write_i64(obj, 48, 0)
-                write_i64(obj, 56, 1)
-                return Ok(val_ptr(obj))
-            }
-            None => {}
-        }
-    }
-    if k == KIND_CLASS {
-        match py_dict_get_str(read_i64(p, 56), "_member_list_") {
-            Some(ml) => {
-                let obj = obj_alloc(KIND_ITER, 64)
-                write_i64(obj, 40, ml)
-                write_i64(obj, 48, 0)
-                write_i64(obj, 56, 0)
-                return Ok(val_ptr(obj))
-            }
-            None => {}
-        }
-    }
-    if k == KIND_LIST || k == KIND_TUPLE || k == KIND_STR || k == KIND_BYTES || k == KIND_BYTEARRAY || k == KIND_ARRAY
-        || k == KIND_MEMVIEW || k == KIND_STRUCT_ARRAY {
-        let obj = obj_alloc(KIND_ITER, 64)
-        py_incref(target)
-        write_i64(obj, 40, target)
-        write_i64(obj, 48, 0)
-        write_i64(obj, 56, 0)
-        return Ok(val_ptr(obj))
-    }
-    Err("TypeError: object is not iterable")
-}
-
-// Advance non-generator iterator; returns `Some(val)` or `None` on StopIteration
-pub fn py_iter_next_builtin(it Int) Option[Int] {
-    if !val_is_ptr(it) { return None }
-    let ip = val_as_ptr(it)
-    let ik = obj_kind(ip)
-    if ik == KIND_GENERATOR {
-        match coro_step_raw(it, VAL_NONE, 1) {
-            Ok(v) => {
-                if v == VAL_UNBOUND { return None }
-                return Some(v)
-            }
-            Err(_) => { return None }
-        }
-    }
-    if ik == KIND_INSTANCE {
-        match py_getattr_opt(it, "__next__") {
-            Some(m) => {
-                let res = py_call_reentrant(m, [], 0)
-                py_decref(m)
-                match res {
-                    Ok(v) => { return Some(v) }
-                    Err(_) => { return None }
-                }
-            }
-            None => { return None }
-        }
-    }
-    if ik != KIND_ITER { return None }
-    let tgt = read_i64(ip, 40)
-    let tp = val_as_ptr(tgt)
-    let tk = obj_kind(tp)
-    if tk == KIND_INSTANCE {
-        let idx = read_len(ip, 48)
-        write_i64(ip, 48, idx + 1)
-        match py_getattr_opt(tgt, "__getitem__") {
-            Some(gm) => {
-                let r = py_call_reentrant(gm, [py_int_val(idx)], 0)
-                py_decref(gm)
-                match r {
-                    Ok(v) => { return Some(v) }
-                    Err(_) => {
-                        exc_clear()
-                        return None
-                    }
-                }
-            }
-            None => { return None }
-        }
-    }
-    if tk == KIND_RANGE {
-        let cur = read_i64(ip, 48)
-        let stop = read_i64(tp, 48)
-        let step = read_i64(ip, 56)
-        if (step > 0 && cur >= stop) || (step < 0 && cur <= stop) || step == 0 {
-            return None
-        }
-        write_i64(ip, 48, wrapping { cur + step })
-        return Some(py_int_val(cur))
-    }
-    let idx = read_len(ip, 48)
-    let n = read_len(tp, OFF_OB_SIZE)
-    if idx >= n { return None }
-    write_i64(ip, 48, idx + 1)
-    if tk == KIND_LIST || tk == KIND_TUPLE {
-        let v = read_i64(read_i64(tp, 48), idx * 8)
-        py_incref(v)
-        return Some(v)
-    }
-    if tk == KIND_STR {
-        let dp = read_i64(tp, 48)
-        let b = read_u8(dp, idx)
-        var step = 1
-        if b >= 0xF0 && idx + 4 <= n { step = 4 }
-        else if b >= 0xE0 && idx + 3 <= n { step = 3 }
-        else if b >= 0xC0 && idx + 2 <= n { step = 2 }
-        write_i64(ip, 48, idx + step)
-        return Some(py_str_from_bytes_raw(addr_add(dp, idx), step))
-    }
-    if tk == KIND_BYTES || tk == KIND_BYTEARRAY || tk == KIND_MEMVIEW {
-        return Some(py_int_val(read_u8(read_i64(tp, 48), idx)))
-    }
-    if tk == KIND_ARRAY {
-        return Some(py_array_get(tgt, idx))
-    }
-    if tk == KIND_STRUCT_ARRAY {
-        match py_struct_array_get(tgt, idx) {
-            Ok(v) => { return Some(v) }
-            Err(_) => { return None }
-        }
-    }
-    None
 }

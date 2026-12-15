@@ -932,3 +932,266 @@ impl StateMachine for QsbrDrainTeardownState {
         }
     }
 }
+
+// =========================================================================
+// 6. M11 P0-03 Biased-RC Cross-Thread Ownership Transfer Queued-Merge Protocol
+//    Proves that when a non-owner decrements an object's shared refcount (setting
+//    the queued flag and enqueueing it for owner reconciliation) and the owner later
+//    drains its queue or exits and merges, the object is NEVER leaked and NEVER UAF'd.
+// =========================================================================
+pub enum BrcQueueEvent {
+    BrcOtherDecAndQueue
+    BrcOwnerDec
+    BrcOwnerDrainQueue
+    BrcOwnerExitMerge
+    FaultDropWithoutQueue
+}
+
+pub record BrcQueuedMergeState {
+    local_rc    Int   // owner-thread non-atomic refcount (0..2)
+    shared_rc   Int   // non-owner atomic shared refcount (-2..2)
+    queued      Bool  // queued bit set by non-owner when shared_rc <= 0
+    merged      Bool  // merged bit set once owner reconciles local_rc into shared_rc
+    owner_alive Bool  // true while owner thread is running
+    freed       Bool
+    owner_live  Int   // ghost: true live refs held by owner (0..2)
+    other_live  Int   // ghost: true live refs held by non-owner (0..2)
+    uaf         Bool
+    leaked      Bool  // true if owner exited & total_live == 0 & !freed
+    where 0 <= self.local_rc && self.local_rc <= 2
+    where -2 <= self.shared_rc && self.shared_rc <= 2
+    where 0 <= self.owner_live && self.owner_live <= 2
+    where 0 <= self.other_live && self.other_live <= 2
+}
+
+pub pure fn init_brc_queue() BrcQueuedMergeState {
+    // Object created by owner (local_rc=1, owner_live=1) and handed off to worker
+    // (owner transferred its ref via shared container: owner_live=0, other_live=1, local_rc=1, shared_rc=0).
+    BrcQueuedMergeState {
+        local_rc = 1, shared_rc = 0, queued = false, merged = false,
+        owner_alive = true, freed = false, owner_live = 0, other_live = 1,
+        uaf = false, leaked = false,
+    }
+}
+
+pub pure fn brc_queue_safe_events(s BrcQueuedMergeState) List[BrcQueueEvent] {
+    [BrcOtherDecAndQueue, BrcOwnerDec, BrcOwnerDrainQueue, BrcOwnerExitMerge]
+}
+
+pub pure fn brc_queue_fault_events(s BrcQueuedMergeState) List[BrcQueueEvent] {
+    [BrcOtherDecAndQueue, BrcOwnerDec, BrcOwnerDrainQueue, BrcOwnerExitMerge, FaultDropWithoutQueue]
+}
+
+pub pure fn inv_brc_queued_merge_safe(s BrcQueuedMergeState) Bool {
+    let total_live = s.owner_live + s.other_live
+    !s.uaf && !s.leaked
+        && (!s.freed || total_live == 0)
+        && (s.freed || (s.local_rc + s.shared_rc == total_live))
+}
+
+@verify.model_check(
+    name = "m11_brc_queued_merge_safe",
+    init = init_brc_queue,
+    events = brc_queue_safe_events,
+    invariants = [inv_brc_queued_merge_safe],
+    max_states = 256
+)
+@verify.model_check(
+    name = "m11_brc_queued_merge_fault_leak",
+    baseline = m11_brc_queued_merge_safe,
+    fault_action = FaultDropWithoutQueue,
+    init = init_brc_queue,
+    events = brc_queue_fault_events,
+    invariants = [inv_brc_queued_merge_safe],
+    expect_violation = "inv_brc_queued_merge_safe",
+    max_states = 256
+)
+impl StateMachine for BrcQueuedMergeState {
+    type Event = BrcQueueEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev BrcQueueEvent) Result[BrcQueuedMergeState, ProtoReject] {
+        if self.freed || self.leaked { return Err(Disabled) }
+        match ev {
+            BrcOtherDecAndQueue => {
+                if self.other_live > 0 && self.shared_rc > -2 {
+                    let ns = self.shared_rc - 1
+                    let nother = self.other_live - 1
+                    if self.merged {
+                        let do_free = ns <= 0
+                        let bad_uaf = do_free && (self.owner_live + nother > 0)
+                        Ok(BrcQueuedMergeState {
+                                local_rc = 0, shared_rc = ns, queued = false, merged = true,
+                                owner_alive = self.owner_alive, freed = do_free,
+                                owner_live = self.owner_live, other_live = nother,
+                                uaf = bad_uaf, leaked = false,
+                        })
+                    } else {
+                        Ok(BrcQueuedMergeState {
+                                local_rc = self.local_rc, shared_rc = ns, queued = true, merged = false,
+                                owner_alive = self.owner_alive, freed = false,
+                                owner_live = self.owner_live, other_live = nother,
+                                uaf = false, leaked = false,
+                        })
+                    }
+                } else { Err(Disabled) }
+            }
+            BrcOwnerDec => {
+                if self.owner_alive && !self.merged && self.owner_live > 0 && self.local_rc > 0 {
+                    let nl = self.local_rc - 1
+                    let nol = self.owner_live - 1
+                    if nl == 0 {
+                        let do_free = self.shared_rc <= 0
+                        let bad_uaf = do_free && (nol + self.other_live > 0)
+                        Ok(BrcQueuedMergeState {
+                                local_rc = 0, shared_rc = self.shared_rc, queued = false, merged = true,
+                                owner_alive = true, freed = do_free,
+                                owner_live = nol, other_live = self.other_live,
+                                uaf = bad_uaf, leaked = false,
+                        })
+                    } else {
+                        Ok(BrcQueuedMergeState {
+                                local_rc = nl, shared_rc = self.shared_rc, queued = self.queued, merged = false,
+                                owner_alive = true, freed = false,
+                                owner_live = nol, other_live = self.other_live,
+                                uaf = false, leaked = false,
+                        })
+                    }
+                } else { Err(Disabled) }
+            }
+            BrcOwnerDrainQueue => {
+                if self.owner_alive && self.queued && !self.merged {
+                    let tot = self.local_rc + self.shared_rc
+                    let do_free = tot <= 0
+                    let bad_uaf = do_free && (self.owner_live + self.other_live > 0)
+                    Ok(BrcQueuedMergeState {
+                            local_rc = 0, shared_rc = tot, queued = false, merged = true,
+                            owner_alive = true, freed = do_free,
+                            owner_live = self.owner_live, other_live = self.other_live,
+                            uaf = bad_uaf, leaked = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            BrcOwnerExitMerge => {
+                if self.owner_alive && !self.merged && self.owner_live == 0 {
+                    let tot = self.local_rc + self.shared_rc
+                    let do_free = tot <= 0
+                    let bad_uaf = do_free && self.other_live > 0
+                    Ok(BrcQueuedMergeState {
+                            local_rc = 0, shared_rc = tot, queued = false, merged = true,
+                            owner_alive = false, freed = do_free,
+                            owner_live = 0, other_live = self.other_live,
+                            uaf = bad_uaf, leaked = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            FaultDropWithoutQueue => {
+                // Pre-M11 P0-03 bug: non-owner decrements shared_rc without setting queued/merging
+                // and owner exits without reconciling -> live==0 yet object is never freed (permanent leak)!
+                if self.owner_alive && !self.merged && self.other_live == 1 && self.owner_live == 0 {
+                    Ok(BrcQueuedMergeState {
+                            local_rc = self.local_rc, shared_rc = self.shared_rc - 1,
+                            queued = false, merged = false, owner_alive = false, freed = false,
+                            owner_live = 0, other_live = 0, uaf = false, leaked = true,
+                    })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 7. M11 P0-05 JIT Side-Effect & Deopt Non-Repetition Protocol
+//    Proves that `jit/verify_ir.taut` forbids any deopt-to-entry path after
+//    an observable heap/container mutation has committed.
+// =========================================================================
+pub enum JitMutEvent {
+    JmGuardOk
+    JmDeoptBeforeMut
+    JmCommitMut
+    JmFinishOk
+    FaultDeoptAfterMut
+}
+
+pub record JitMutDeoptState {
+    committed_muts Int  // 0..2
+    deopted        Bool
+    finished       Bool
+    duplicate_mut  Bool
+    where 0 <= self.committed_muts && self.committed_muts <= 2
+}
+
+pub pure fn init_jit_mut() JitMutDeoptState {
+    JitMutDeoptState { committed_muts = 0, deopted = false, finished = false, duplicate_mut = false }
+}
+
+pub pure fn jit_mut_safe_events(s JitMutDeoptState) List[JitMutEvent] {
+    [JmGuardOk, JmDeoptBeforeMut, JmCommitMut, JmFinishOk]
+}
+
+pub pure fn jit_mut_fault_events(s JitMutDeoptState) List[JitMutEvent] {
+    [JmGuardOk, JmDeoptBeforeMut, JmCommitMut, JmFinishOk, FaultDeoptAfterMut]
+}
+
+pub pure fn inv_jit_no_repeat_mut(s JitMutDeoptState) Bool {
+    !s.duplicate_mut && !(s.deopted && s.committed_muts > 0)
+}
+
+@verify.model_check(
+    name = "m11_jit_no_repeat_mut_safe",
+    init = init_jit_mut,
+    events = jit_mut_safe_events,
+    invariants = [inv_jit_no_repeat_mut],
+    max_states = 128
+)
+@verify.model_check(
+    name = "m11_jit_no_repeat_mut_fault",
+    baseline = m11_jit_no_repeat_mut_safe,
+    fault_action = FaultDeoptAfterMut,
+    init = init_jit_mut,
+    events = jit_mut_fault_events,
+    invariants = [inv_jit_no_repeat_mut],
+    expect_violation = "inv_jit_no_repeat_mut",
+    max_states = 128
+)
+impl StateMachine for JitMutDeoptState {
+    type Event = JitMutEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev JitMutEvent) Result[JitMutDeoptState, ProtoReject] {
+        if self.finished || self.deopted { return Err(Disabled) }
+        match ev {
+            JmGuardOk => Ok(self)
+            JmDeoptBeforeMut => {
+                if self.committed_muts == 0 {
+                    Ok(JitMutDeoptState {
+                            committed_muts = 0, deopted = true, finished = true, duplicate_mut = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            JmCommitMut => {
+                if self.committed_muts < 2 {
+                    Ok(JitMutDeoptState {
+                            committed_muts = self.committed_muts + 1, deopted = false,
+                            finished = false, duplicate_mut = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            JmFinishOk => {
+                Ok(JitMutDeoptState {
+                        committed_muts = self.committed_muts, deopted = false,
+                        finished = true, duplicate_mut = false,
+                })
+            }
+            FaultDeoptAfterMut => {
+                // Pre-M11 P0-05 bug: guard fails AFTER mutation committed, restarting function from entry!
+                if self.committed_muts > 0 {
+                    Ok(JitMutDeoptState {
+                            committed_muts = self.committed_muts, deopted = true,
+                            finished = true, duplicate_mut = true,
+                    })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}
