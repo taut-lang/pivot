@@ -524,6 +524,9 @@ pub record PivotCtrlBlock {
     gc_state       Int64
     compile_hook   Int64
     locals_hook    Int64
+    thread_epoch   Int64
+    exc_tb_head    Int64
+    exc_tb_lock    Int64
 }
 
 pub const CTRL_BLOCK_SIZE     Int = comptime size_of[PivotCtrlBlock]()
@@ -573,6 +576,135 @@ pub const CTRL_RC_QUEUE_LOCK  Int = comptime offset_of[PivotCtrlBlock, rc_queue_
 pub const CTRL_GC_STATE       Int = comptime offset_of[PivotCtrlBlock, gc_state]()
 pub const CTRL_COMPILE_HOOK   Int = comptime offset_of[PivotCtrlBlock, compile_hook]()
 pub const CTRL_LOCALS_HOOK    Int = comptime offset_of[PivotCtrlBlock, locals_hook]()
+pub const CTRL_THREAD_EPOCH   Int = comptime offset_of[PivotCtrlBlock, thread_epoch]()
+pub const CTRL_EXC_TB_HEAD    Int = comptime offset_of[PivotCtrlBlock, exc_tb_head]()
+pub const CTRL_EXC_TB_LOCK    Int = comptime offset_of[PivotCtrlBlock, exc_tb_lock]()
+
+// Unforgeable high-32 ob_meta tag for genuine Pivot traceback objects ('TBK1' = 0x54424B31).
+pub const TB_META_MAGIC       Int = 1413630769
+
+pub fn py_mark_traceback_obj(tb Int) {
+    if val_is_ptr(tb) {
+        let p = val_as_ptr(tb)
+        if obj_kind(p) == KIND_MODULE {
+            let lo = (read_i64(p, OFF_OB_META) as UInt64) & 0xFFFFFFFFu64
+            let hi = ((TB_META_MAGIC as UInt64) << 32u64)
+            write_i64(p, OFF_OB_META, (lo | hi) as Int)
+        }
+    }
+}
+
+pub fn py_is_traceback_obj(v Int) Bool {
+    if !val_is_ptr(v) { return false }
+    let p = val_as_ptr(v)
+    if obj_kind(p) != KIND_MODULE { return false }
+    (((read_i64(p, OFF_OB_META) as UInt64) >> 32u64) as Int) == TB_META_MAGIC
+}
+
+fn exc_tb_lock_acq(ctrl Int) {
+    while !atomic_cas32(ctrl, CTRL_EXC_TB_LOCK, 0, 1) {}
+}
+
+fn exc_tb_lock_rel(ctrl Int) {
+    atomic_store32(ctrl, CTRL_EXC_TB_LOCK, 0)
+}
+
+pub fn py_exc_set_tb(ev Int, tb Int) {
+    if !val_is_ptr(ev) { return }
+    let ep = val_as_ptr(ev)
+    if obj_kind(ep) != KIND_EXCEPTION { return }
+    let clear_tb = tb == VAL_NONE || tb == 0
+    if !clear_tb {
+        if !py_is_traceback_obj(tb) { return }
+        py_incref(tb)
+    }
+    let ctrl = rt_ctrl()
+    exc_tb_lock_acq(ctrl)
+    var prev = 0
+    var cur = atomic_load64(ctrl, CTRL_EXC_TB_HEAD)
+    var old_tb = 0
+    var found = false
+    while cur != 0 {
+        if read_i64(cur, 0) == ep {
+            found = true
+            old_tb = read_i64(cur, 8)
+            if clear_tb {
+                let nxt = read_i64(cur, 16)
+                if prev == 0 {
+                    atomic_store64(ctrl, CTRL_EXC_TB_HEAD, nxt)
+                } else {
+                    write_i64(prev, 16, nxt)
+                }
+                mem_free(cur)
+            } else {
+                write_i64(cur, 8, tb)
+            }
+            break
+        }
+        prev = cur
+        cur = read_i64(cur, 16)
+    }
+    if !found && !clear_tb {
+        let node = mem_alloc(24)
+        write_i64(node, 0, ep)
+        write_i64(node, 8, tb)
+        write_i64(node, 16, atomic_load64(ctrl, CTRL_EXC_TB_HEAD))
+        atomic_store64(ctrl, CTRL_EXC_TB_HEAD, node)
+    }
+    exc_tb_lock_rel(ctrl)
+    if old_tb != 0 { py_decref(old_tb) }
+}
+
+pub fn py_exc_get_tb(exc_ptr Int) Int {
+    let ctrl = rt_ctrl()
+    if atomic_load64(ctrl, CTRL_EXC_TB_HEAD) == 0 { return 0 }
+    exc_tb_lock_acq(ctrl)
+    var cur = atomic_load64(ctrl, CTRL_EXC_TB_HEAD)
+    var out = 0
+    while cur != 0 {
+        if read_i64(cur, 0) == exc_ptr {
+            out = read_i64(cur, 8)
+            if out != 0 { py_incref(out) }
+            break
+        }
+        cur = read_i64(cur, 16)
+    }
+    exc_tb_lock_rel(ctrl)
+    out
+}
+
+fn exc_tb_remove_on_destroy(exc_ptr Int) {
+    let ctrl = rt_ctrl()
+    if atomic_load64(ctrl, CTRL_EXC_TB_HEAD) == 0 { return }
+    exc_tb_lock_acq(ctrl)
+    var prev = 0
+    var cur = atomic_load64(ctrl, CTRL_EXC_TB_HEAD)
+    var old_tb = 0
+    while cur != 0 {
+        if read_i64(cur, 0) == exc_ptr {
+            old_tb = read_i64(cur, 8)
+            let nxt = read_i64(cur, 16)
+            if prev == 0 {
+                atomic_store64(ctrl, CTRL_EXC_TB_HEAD, nxt)
+            } else {
+                write_i64(prev, 16, nxt)
+            }
+            mem_free(cur)
+            break
+        }
+        prev = cur
+        cur = read_i64(cur, 16)
+    }
+    exc_tb_lock_rel(ctrl)
+    if old_tb != 0 { py_decref(old_tb) }
+}
+
+fn destroy_py_obj_safe(obj Int) {
+    if obj_kind(obj) == KIND_EXCEPTION {
+        exc_tb_remove_on_destroy(obj)
+    }
+    obj_destroy_payload(obj)
+}
 
 // Segmented 256-slot thread table layout (P0-04 / P0-03 / P1-21 / P1-28):
 //   Segment header (16B): +0 next_seg, +8 reserved
@@ -629,6 +761,7 @@ pub fn os_thread_spawn(start_fn Int, arg Int) Int {
     if !qsbr_enter_spawn_gate() {
         return 0
     }
+    discard atomic_add64(rt_ctrl(), CTRL_THREAD_EPOCH, 1)
     os_thread_spawn_raw(start_fn, arg)
 }
 
@@ -719,6 +852,7 @@ pub fn thread_register_qsbr() {
     if s_addr == 0 {
         panic("fatal: failed to allocate QSBR thread slot (P0-04 fail-closed)")
     }
+    discard atomic_add64(ctrl, CTRL_THREAD_EPOCH, 1)
     discard atomic_add64(ctrl, CTRL_ACTIVE_THREADS, 1)
     let cur_ep = atomic_load64(ctrl, CTRL_QSBR_EPOCH)
     atomic_store64(s_addr, 32, cur_ep)
@@ -773,6 +907,7 @@ pub fn thread_exit_qsbr() {
             done = true
         }
     }
+    discard atomic_add64(ctrl, CTRL_THREAD_EPOCH, 1)
     discard atomic_add64(ctrl, CTRL_ACTIVE_THREADS, -1)
 }
 
@@ -1074,7 +1209,7 @@ impl QsbrDetachedList {
         while to_free != 0 {
             let nxt = read_i64(to_free, 16)
             let fobj = read_i64(to_free, 0)
-            obj_destroy_payload(fobj)
+            destroy_py_obj_safe(fobj)
             mem_free(to_free)
             to_free = nxt
         }
@@ -1087,7 +1222,7 @@ fn qsbr_retire_or_free(obj Int) {
     let n_threads = atomic_load64(ctrl, CTRL_ACTIVE_THREADS)
     if n_threads <= 1 {
         // Single-threaded fast path: immediate deterministic Perceus-style free!
-        obj_destroy_payload(obj)
+        destroy_py_obj_safe(obj)
         return
     }
     // Multi-threaded QSBR path: `@linear` detach-before-unlock enforces non-reentrant teardown
@@ -1165,7 +1300,7 @@ pub fn py_decref_ptr_tid(obj Int, tid Int) {
         write_u32(obj, OFF_OB_REF_LOCAL, 0)
         atomic_store64(obj, OFF_OB_TID, 0)
         if atomic_load64(obj, OFF_OB_REF_SHARED) == 0 {
-            obj_destroy_payload(obj)
+            destroy_py_obj_safe(obj)
             return
         }
         var done_m = false
