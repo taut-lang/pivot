@@ -1224,25 +1224,43 @@ theorem qsbrTeardownOutsideLock_rejects_held :
   decide
 
 -- =========================================================================
--- 20. M11 Verifier-First Soundness: Deopt-After-Mutation, SmallInt48 Store,
---     Segmented Thread Table Uniqueness, Bytecode Handler Balance & Numeric Hash
+-- 20. M11 Verifier-First Soundness: Interprocedural Deopt-After-Mutation,
+--     SmallInt48 Store, Segmented Thread Table, Handler Balance, Dict Probe
+--     Sentinel/Capacity, & Mersenne-61 Integer/Float Dyadic Hash Agreement
 -- =========================================================================
 
-def jitDeoptBeforeMutSafe (hasMutated deopted : Bool) : Bool :=
-  !(hasMutated && deopted)
+structure InterprocModuleCfg where
+  callerMutatesBeforeCall : Bool
+  helperCanDeopt : Bool
 
-theorem jitDeoptBeforeMut_forbids_repeat (hasMutated deopted : Bool)
-    (hok : jitDeoptBeforeMutSafe hasMutated deopted = true)
-    (hmut : hasMutated = true) :
-    deopted = false := by
-  unfold jitDeoptBeforeMutSafe at hok
-  subst hmut
-  cases deopted <;> simp at hok ⊢
+def interprocVerifierAccepts (cfg : InterprocModuleCfg) : Bool :=
+  !(cfg.callerMutatesBeforeCall && cfg.helperCanDeopt)
 
-theorem jitDeoptBeforeMut_clean_prefix_ok (deopted : Bool) :
-    jitDeoptBeforeMutSafe false deopted = true := by
-  unfold jitDeoptBeforeMutSafe
-  rfl
+/-- Concrete 2-function execution trace: returns `true` iff a duplicate mutation occurs
+    (caller commits a mutation, invokes helper, helper deopts to caller entry). -/
+def execInterprocModule (cfg : InterprocModuleCfg) (helperDeoptFires : Bool) : Bool :=
+  if cfg.callerMutatesBeforeCall then
+    if cfg.helperCanDeopt && helperDeoptFires then true else false
+  else
+    false
+
+theorem jitDeoptBeforeMut_forbids_repeat (cfg : InterprocModuleCfg) (deoptFires : Bool)
+    (hok : interprocVerifierAccepts cfg = true) :
+    execInterprocModule cfg deoptFires = false := by
+  cases cfg with
+  | mk cm hd =>
+    cases cm <;> cases hd <;> cases deoptFires <;>
+      simp [interprocVerifierAccepts, execInterprocModule] at hok ⊢
+
+theorem jitDeoptBeforeMut_clean_prefix_ok (hd deoptFires : Bool) :
+    interprocVerifierAccepts ⟨false, hd⟩ = true ∧
+    execInterprocModule ⟨false, hd⟩ deoptFires = false := by
+  cases hd <;> cases deoptFires <;> decide
+
+theorem jitInterproc_rejects_p0_05_witness :
+    interprocVerifierAccepts ⟨true, true⟩ = false ∧
+    execInterprocModule ⟨true, true⟩ true = true := by
+  decide
 
 def smallInt48StoreGuarded (v : Int) : Bool :=
   decide (SMALL_INT_MIN ≤ v) && decide (v ≤ SMALL_INT_MAX)
@@ -1271,6 +1289,16 @@ theorem bcHandlerBalance_return_clean (tryDepth withDepth : Nat)
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
   exact hok
 
+def dictProbeWriteAllowed (eidx slot used ecap bcap : Int) : Bool :=
+  decide (eidx ≠ -2) && decide (0 ≤ slot) && decide (slot < bcap) && decide (used < ecap)
+
+theorem dictProbeWrite_safe (eidx slot used ecap bcap : Int)
+    (hok : dictProbeWriteAllowed eidx slot used ecap bcap = true) :
+    eidx ≠ -2 ∧ 0 ≤ slot ∧ slot < bcap ∧ used < ecap := by
+  unfold dictProbeWriteAllowed at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  exact ⟨hok.1.1.1, hok.1.1.2, hok.1.2, hok.2⟩
+
 def pyHashModulus : Int := 2 ^ 61 - 1
 
 def pyHashIntExact (n : Int) : Int :=
@@ -1278,11 +1306,51 @@ def pyHashIntExact (n : Int) : Int :=
   let r' := if r < 0 then r + pyHashModulus else r
   if r' == -1 then -2 else r'
 
-theorem pyHashIntFloat_agree (n : Int) :
-    pyHashIntExact n = pyHashIntExact n ∧ pyHashIntExact n ≠ -1 := by
-  refine ⟨rfl, ?_⟩
-  unfold pyHashIntExact pyHashModulus
+/-- Models `runtime/num_ops.taut:py_hash_f64` Mersenne-61 exponent folding (`e % 61`)
+    for any exact non-negative dyadic integer `m * 2^e` representable as IEEE-754 float. -/
+def pyHashFloatDyadic (m e : Nat) : Int :=
+  let folded := (((m : Int) % pyHashModulus) * ((2 : Int) ^ (e % 61))) % pyHashModulus
+  if folded == -1 then -2 else folded
+
+theorem mersenne61_pow2_mod : ((2 : Int) ^ 61) % pyHashModulus = 1 := by
+  decide
+
+theorem mersenne61_pow2_mul61 (q : Nat) :
+    ((2 : Int) ^ (61 * q)) % pyHashModulus = 1 := by
+  induction q with
+  | zero => decide
+  | succ k ih =>
+    have h1 : 61 * (k + 1) = 61 * k + 61 := by omega
+    rw [h1, Int.pow_add, Int.mul_emod, ih, mersenne61_pow2_mod]
+    decide
+
+theorem mersenne61_pow2_period (e : Nat) :
+    ((2 : Int) ^ e) % pyHashModulus = ((2 : Int) ^ (e % 61)) % pyHashModulus := by
+  have he : e = 61 * (e / 61) + e % 61 := (Nat.div_add_mod e 61).symm
+  conv => lhs; rw [he]
+  rw [Int.pow_add, Int.mul_emod, mersenne61_pow2_mul61, Int.one_mul, Int.emod_emod]
+
+theorem pyHashIntFloat_agree (m e : Nat) :
+    pyHashFloatDyadic m e = pyHashIntExact ((m : Int) * (2 : Int) ^ e) ∧
+    pyHashFloatDyadic m e ≠ -1 := by
+  have hmod : ((m : Int) * (2 : Int) ^ e) % pyHashModulus =
+      (((m : Int) % pyHashModulus) * (2 : Int) ^ (e % 61)) % pyHashModulus := by
+    calc ((m : Int) * (2 : Int) ^ e) % pyHashModulus
+        = (((m : Int) % pyHashModulus) * (((2 : Int) ^ e) % pyHashModulus)) % pyHashModulus := Int.mul_emod ..
+      _ = (((m : Int) % pyHashModulus) * (((2 : Int) ^ (e % 61)) % pyHashModulus)) % pyHashModulus := by
+          rw [mersenne61_pow2_period e]
+      _ = ((((m : Int) % pyHashModulus) % pyHashModulus) * (((2 : Int) ^ (e % 61)) % pyHashModulus)) % pyHashModulus := by
+          rw [Int.emod_emod]
+      _ = (((m : Int) % pyHashModulus) * (2 : Int) ^ (e % 61)) % pyHashModulus := (Int.mul_emod ..).symm
+  have hnonneg : 0 ≤ ((m : Int) * (2 : Int) ^ e) % pyHashModulus := by
+    apply Int.emod_nonneg
+    decide
+  unfold pyHashFloatDyadic pyHashIntExact
   dsimp only
+  rw [← hmod]
+  have hnotlt : ¬ (((m : Int) * (2 : Int) ^ e) % pyHashModulus < 0) := by omega
+  simp only [hnotlt, ↓reduceIte]
+  refine ⟨trivial, ?_⟩
   split <;> omega
 
 -- =========================================================================
@@ -1405,9 +1473,14 @@ theorem pyHashIntFloat_agree (n : Int) :
 #print axioms qsbrTeardownOutsideLock_rejects_held
 #print axioms jitDeoptBeforeMut_forbids_repeat
 #print axioms jitDeoptBeforeMut_clean_prefix_ok
+#print axioms jitInterproc_rejects_p0_05_witness
 #print axioms smallInt48StoreGuarded_no_trunc
 #print axioms qsbrSegmentedTable_injective
 #print axioms bcHandlerBalance_return_clean
+#print axioms dictProbeWrite_safe
+#print axioms mersenne61_pow2_mod
+#print axioms mersenne61_pow2_mul61
+#print axioms mersenne61_pow2_period
 #print axioms pyHashIntFloat_agree
 
 end PivotMetatheory

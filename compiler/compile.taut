@@ -21,7 +21,8 @@ record LoopCtx {
 record FinallyCtx {
     body    List[Int]
     has_try Bool
-    kind    Int  // 0 = try/finally, 1 = with, 2 = except
+    kind    Int      // 0 = try/finally, 1 = with, 2 = except, 3 = async with
+    cm_slot Int = -1 // local slot holding async context manager when kind == 3
 }
 
 record FnCompiler {
@@ -53,6 +54,7 @@ record FnCompiler {
     ic_count      abi.IcSlot
     loops         List[LoopCtx]
     finals        List[FinallyCtx]
+    optimize      Int
 }
 
 impl FnCompiler {
@@ -86,6 +88,7 @@ impl FnCompiler {
             ic_count = abi.IcSlot.zero(),
             loops = [],
             finals = [],
+            optimize = 0,
         }
     }
 
@@ -435,6 +438,18 @@ impl FnCompiler {
             if capture_check && !self.is_module && !self.is_class {
                 var nested = collections.Set[Text].new()
                 self.collect_stmts_names(s.body, nested)
+                var pi = 0
+                while pi < len(s.params) {
+                    if s.params[pi].default_ex >= 0 {
+                        self.collect_nested_captures_expr(s.params[pi].default_ex, nested)
+                    }
+                    pi += 1
+                }
+                var di = 0
+                while di < len(s.decorators) {
+                    self.collect_nested_captures_expr(s.decorators[di], nested)
+                    di += 1
+                }
                 if nested.contains("super") && len(self.varnames) > 0 {
                     let first_v = self.varnames[0]
                     discard self.add_cellvar(first_v)
@@ -450,6 +465,21 @@ impl FnCompiler {
             if s.kind == front.ST_CLASSDEF && capture_check && !self.is_module && !self.is_class {
                 var nested = collections.Set[Text].new()
                 self.collect_stmts_names(s.body, nested)
+                var di = 0
+                while di < len(s.decorators) {
+                    self.collect_nested_captures_expr(s.decorators[di], nested)
+                    di += 1
+                }
+                var bi = 0
+                while bi < len(s.targets) {
+                    self.collect_nested_captures_expr(s.targets[bi], nested)
+                    bi += 1
+                }
+                var ki = 0
+                while ki < len(s.kw_vals) {
+                    self.collect_nested_captures_expr(s.kw_vals[ki], nested)
+                    ki += 1
+                }
                 self.capture_nested(nested)
             }
             return
@@ -791,6 +821,7 @@ impl FnCompiler {
             let (cann_names, cann_exes, cann_srcs) = self.collect_class_annotations(s.body)
             // Compile class body as a code object (passing enclosing function vars for `class` inside `def`!)
             var body_cc = FnCompiler.new(self.ast, s.name, false, true, self.make_outer_set())
+            body_cc.optimize = self.optimize
             if len(cann_names) == 0 {
                 discard body_cc.emit(OP_BUILD_MAP, 0, 0)
                 body_cc.emit_store_name("__annotations__")
@@ -907,6 +938,7 @@ impl FnCompiler {
             return Ok(0)
         }
         if k == front.ST_ASSERT {
+            if self.optimize >= 1 { return Ok(0) }
             self.compile_expr(s.a)?
             let j_ok = self.emit(OP_POP_JUMP_IF_TRUE, 0, 0)
             let ni = self.add_name("AssertionError")
@@ -1296,23 +1328,32 @@ impl FnCompiler {
 
     fn finalize_code(self) Result[Int, Text] {
         var flags = 0
+        if !self.is_module && !self.is_class { flags = flags | CODE_FLAG_FUNC }
         if self.is_gen { flags = flags | CODE_FLAG_GENERATOR }
         if self.is_coro { flags = flags | CODE_FLAG_COROUTINE }
         if self.vararg_slot >= 0 { flags = flags | CODE_FLAG_VARARG }
         if self.kwarg_slot >= 0 { flags = flags | CODE_FLAG_KWARG }
         flags = flags | ((self.kwonly_count & 65535) << 16)
-        // Explicit deterministic cell_idx -> local_slot mapping (handles arbitrary capture order & >30 params — P0-10!)
+        // Explicit deterministic cell_idx -> local_slot + name mapping (P0-10 & P1-28!)
         var cell_slots List[Int] = []
+        var cell_names List[Text] = []
         var cmask = 0
         var ci = 0
         while ci < len(self.cellvars) {
             let ls = self.find_local(self.cellvars[ci])
             let is_param = ls >= 0 && (ls < self.argcount || ls == self.vararg_slot || ls == self.kwarg_slot)
             cell_slots.push(if is_param { ls } else { -1 })
+            cell_names.push(self.cellvars[ci])
             if is_param && ls < 30 {
                 cmask = cmask | (1 << ls)
             }
             ci += 1
+        }
+        var fi = 0
+        while fi < len(self.freevars) {
+            cell_slots.push(-1)
+            cell_names.push(self.freevars[fi])
+            fi += 1
         }
         let cmeta = ((len(self.cellvars) & 65535) << 32) | (cmask & 0xFFFFFFFF)
         let co = code_alloc(
@@ -1329,7 +1370,7 @@ impl FnCompiler {
             cmeta,
             self.ic_count.index(),
         )
-        code_set_ext(co, cell_slots, self.posonly_count)
+        code_set_ext(co, cell_slots, cell_names, self.posonly_count)
         discard verify_code_obj(co)?
         Ok(co)
     }

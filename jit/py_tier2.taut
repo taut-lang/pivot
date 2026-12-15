@@ -39,7 +39,9 @@ pub pure fn is_jty_container(jt Int) Bool {
 //   +296 : expected_gdict_ver (Int — py_dict_ver(gdict) snapshot for P1-04)
 //   +304 : expected_bdict_ver (Int — py_dict_ver(builtins) snapshot for P1-04)
 //   +312 : co_ptr             (Int — CodeObj pointer for slow-path global revalidation)
-const JMETA_SIZE Int = 320
+//   +320 : guarded_math_dict  (Int — `math.__dict__` pointer if `math` module specialized, or 0)
+//   +328 : expected_math_ver  (Int — `py_dict_ver(math.__dict__)` snapshot for P1-04)
+const JMETA_SIZE Int = 336
 
 pub record JitVal {
     vid     Int
@@ -197,6 +199,7 @@ pub fn try_call_jit(co Int, gdict Int, args List[Int], has_kwargs Bool) (Bool, I
             | compiler.CODE_FLAG_KWARG | compiler.CODE_FLAG_NO_JIT)) != 0 {
         return (false, 0)
     }
+    if ((flags >> 16) & 65535) != 0 { return (false, 0) }
     if runtime.read_i64(co, compiler.CODE_OFF_NCELLS) != 0 { return (false, 0) }
     let argc = runtime.read_i64(co, compiler.CODE_OFF_ARGCOUNT)
     if len(args) != argc || argc > 14 { return (false, 0) }
@@ -269,18 +272,22 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) (Bool, Int) {
     let ret_jty = runtime.read_i64(jmeta, 24)
     if len(args) != argc { return (false, 0) }
 
-    // P1-04: Validate global & builtin binding versions BEFORE entering native code!
+    // P1-04: Validate global, builtin, and `math.__dict__` versions BEFORE entering native code!
     let exp_gdict = runtime.read_i64(jmeta, 288)
     if exp_gdict != 0 {
         let cur_gver = if gdict == exp_gdict && runtime.val_is_ptr(gdict) { runtime.py_dict_ver(gdict) } else { -1 }
         let bdict = runtime.init_builtins_dict()
         let cur_bver = runtime.py_dict_ver(bdict)
+        let exp_mdict = runtime.read_i64(jmeta, 320)
+        let cur_mver = if exp_mdict != 0 && runtime.val_is_ptr(exp_mdict) { runtime.py_dict_ver(exp_mdict) } else { 0 }
         if gdict != exp_gdict || cur_gver != runtime.read_i64(jmeta, 296)
-            || cur_bver != runtime.read_i64(jmeta, 304) {
+            || cur_bver != runtime.read_i64(jmeta, 304)
+            || (exp_mdict != 0 && cur_mver != runtime.read_i64(jmeta, 328)) {
             let co_ptr = runtime.read_i64(jmeta, 312)
             if gdict == exp_gdict && revalidate_jit_globals(co_ptr, gdict) {
                 runtime.write_i64(jmeta, 296, cur_gver)
                 runtime.write_i64(jmeta, 304, cur_bver)
+                if exp_mdict != 0 { runtime.write_i64(jmeta, 328, cur_mver) }
             } else {
                 discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.CTRL_JIT_DEOPTS, 1)
                 return (false, 0)
@@ -445,9 +452,8 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
     let (root_fb, ret_jty) = lower_code_to_kbc_fn(
         co, gdict, "pivot_jit_fn", 0, use_direct, p_jtys, p_metas, helpers,
     )?
-    let root_env = root_fb.param_vid(0)
-    discard verify_kbc_jit_soundness(root_fb, root_env, false, [])?
     var fbs List[KbcBuilder] = [root_fb]
+    var env_vids List[Int] = [root_fb.param_vid(0)]
 
     // Compile every discovered intra-module sibling helper into the SAME `.kbc` module
     // so Kova `-O3` emits direct native calls + automatic inlining!
@@ -459,10 +465,13 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
         let (h_fb, _) = lower_code_to_kbc_fn(
             hs.co.addr(), gdict, f"pivot_jit_h{hs.fn_idx.index()}", hs.fn_idx.index(), true, hs.arg_jtys, h_metas, helpers,
         )?
-        discard verify_kbc_jit_soundness(h_fb, h_fb.param_vid(0), false, [])?
+        env_vids.push(h_fb.param_vid(0))
         fbs.push(h_fb)
         hi += 1
     }
+
+    // Module-wide interprocedural soundness gate (blocks P0-05 across sibling helper calls!)
+    discard verify_kbc_module_soundness(fbs, env_vids, false, [])?
 
     let kbc = encode_kbc_multi_fn_module(fbs)
     // Compile with Kova -O3 (opt_level = 4)!
@@ -480,9 +489,12 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
         pi += 1
     }
     let has_globals = runtime.read_i64(co, compiler.CODE_OFF_NAMES_LEN) > 0 && gdict != 0 && runtime.val_is_ptr(gdict)
+    let mdict = if has_globals { gdict_math_dict(gdict) } else { 0 }
     runtime.write_i64(jmeta, 288, if has_globals { gdict } else { 0 })
     runtime.write_i64(jmeta, 296, if has_globals { gdict_ver } else { 0 })
     runtime.write_i64(jmeta, 304, if has_globals { runtime.py_dict_ver(runtime.init_builtins_dict()) } else { 0 })
     runtime.write_i64(jmeta, 312, co)
+    runtime.write_i64(jmeta, 320, mdict)
+    runtime.write_i64(jmeta, 328, if mdict != 0 { runtime.py_dict_ver(mdict) } else { 0 })
     Ok(jmeta)
 }

@@ -274,20 +274,19 @@ pub fn vm_exec_code_raw(
             compiler.OP_LOAD_ATTR_CACHED => {
                 let obj = runtime.read_i64(stk, (sp - 1) * 8)
                 let st_ok = runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1
-                if st_ok && ic_ptr != 0 && aux < ic_len && runtime.val_is_ptr(obj) {
+                if st_ok && ic_ptr != 0 && aux < ic_len && runtime.read_i64(ic_ptr, aux * 32) == obj {
                     let p = runtime.val_as_ptr(obj)
-                    if runtime.obj_kind(p) == runtime.KIND_MODULE
-                        && runtime.read_i64(ic_ptr, aux * 32) == p
-                        && runtime.py_dict_ver(runtime.read_i64(p, 48)) == runtime.read_i64(ic_ptr, aux * 32 + 16) {
+                    if runtime.py_dict_ver(runtime.read_i64(p, 48)) == runtime.read_i64(ic_ptr, aux * 32 + 16) {
                         let cv = runtime.read_i64(ic_ptr, aux * 32 + 8)
-                        runtime.py_incref(cv)
-                        runtime.py_decref(obj)
+                        runtime.py_incref(cv); runtime.py_decref(obj)
                         runtime.write_i64(stk, (sp - 1) * 8, cv)
                     } else {
+                        vm_ic_clear_slot(ic_ptr, aux)
                         quicken_opcode(ins_ptr, pc - 1, compiler.OP_LOAD_ATTR)
                         pc -= 1
                     }
                 } else {
+                    if st_ok && ic_ptr != 0 && aux < ic_len { vm_ic_clear_slot(ic_ptr, aux) }
                     quicken_opcode(ins_ptr, pc - 1, compiler.OP_LOAD_ATTR)
                     pc -= 1
                 }
@@ -778,7 +777,14 @@ pub fn vm_exec_code_raw(
                 sp -= 2
                 let kv = runtime.read_i64(stk, sp * 8)
                 let vv = runtime.read_i64(stk, (sp + 1) * 8)
-                runtime.py_dict_set(runtime.read_i64(stk, (sp - arg) * 8), kv, vv)
+                let md = runtime.read_i64(stk, (sp - arg) * 8)
+                if aux == 1 && runtime.py_dict_contains(md, kv) {
+                    vm_set_err(f"TypeError: got multiple values for keyword argument '{runtime.py_val_to_str(kv)}'")
+                    has_err = true
+                } else {
+                    runtime.py_dict_set(md, kv, vv)
+                    if runtime.exc_occurred() { has_err = true }
+                }
                 runtime.py_decref(kv); runtime.py_decref(vv)
             }
             compiler.OP_UNPACK_SEQ => {
@@ -803,23 +809,14 @@ pub fn vm_exec_code_raw(
             }
             compiler.OP_LOAD_ATTR => {
                 let obj = runtime.read_i64(stk, (sp - 1) * 8)
-                let aname = runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8))
-                match runtime.py_getattr_opt(obj, aname) {
+                let name_val = runtime.read_i64(names_ptr, arg * 8)
+                match vm_load_attr_with_ic(obj, name_val, ic_ptr, ic_len, aux, ctrl, ins_ptr, pc - 1) {
                     Some(v) => {
-                        if ic_ptr != 0 && aux < ic_len && runtime.val_is_ptr(obj)
-                            && runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1 {
-                            let p = runtime.val_as_ptr(obj)
-                            if runtime.obj_kind(p) == runtime.KIND_MODULE {
-                                runtime.write_i64(ic_ptr, aux * 32, p)
-                                runtime.write_i64(ic_ptr, aux * 32 + 8, v)
-                                runtime.write_i64(ic_ptr, aux * 32 + 16, runtime.py_dict_ver(runtime.read_i64(p, 48)))
-                                quicken_opcode(ins_ptr, pc - 1, compiler.OP_LOAD_ATTR_CACHED)
-                            }
-                        }
                         runtime.py_decref(obj); runtime.write_i64(stk, (sp - 1) * 8, v)
                     }
                     None => {
                         if !runtime.exc_occurred() {
+                            let aname = runtime.py_str_to_text(name_val)
                             vm_set_err(f"AttributeError: '{runtime.py_type_name(obj)}' object has no attribute '{aname}'")
                         }
                         has_err = true
@@ -873,6 +870,8 @@ pub fn vm_exec_code_raw(
                         if dv != runtime.VAL_UNBOUND {
                             runtime.py_decref(obj); runtime.py_decref(idx)
                             sp -= 1; runtime.write_i64(stk, (sp - 1) * 8, dv); fast_done = true
+                        } else if runtime.exc_occurred_c(ctrl) {
+                            has_err = true; fast_done = true
                         }
                     } else if ok_k == runtime.KIND_LIST && runtime.val_is_small_int(idx)
                         && runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1 {
@@ -915,6 +914,7 @@ pub fn vm_exec_code_raw(
                             runtime.py_dict_set(obj, idx, val)
                         }
                         runtime.py_decref(val); runtime.py_decref(obj); runtime.py_decref(idx)
+                        if runtime.exc_occurred_c(ctrl) { has_err = true }
                         fast_done = true
                     } else if ok_k == runtime.KIND_LIST && runtime.val_is_small_int(idx)
                         && runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1 {
@@ -1248,7 +1248,7 @@ pub fn vm_exec_code_raw(
                 if err_f { has_err = true }
             }
             compiler.OP_DICT_UPDATE => {
-                let (nsp, err_f) = vm_exec_dict_update(stk, sp)
+                let (nsp, err_f) = vm_exec_dict_update(stk, sp, aux)
                 sp = nsp
                 if err_f { has_err = true }
             }
@@ -1326,19 +1326,19 @@ pub fn vm_exec_code_raw(
             }
             compiler.OP_SETUP_WITH => {
                 let ctx = runtime.read_i64(stk, (sp - 1) * 8)
-                if with_sp >= with_cap {
-                    let ncap = if with_cap == 0 { 8 } else { with_cap * 2 }
-                    let nbuf = runtime.mem_alloc(ncap * 8)
-                    if with_buf != 0 {
-                        runtime.mem_copy(nbuf, with_buf, with_sp * 8)
-                        runtime.mem_free(with_buf)
-                    }
-                    with_buf = nbuf; with_cap = ncap
-                }
-                runtime.write_i64(with_buf, with_sp * 8, ctx)
-                with_sp += 1
                 let entered = vm_enter_with(ctx, ctrl, bdict)
                 if entered != runtime.VAL_UNBOUND {
+                    if with_sp >= with_cap {
+                        let ncap = if with_cap == 0 { 8 } else { with_cap * 2 }
+                        let nbuf = runtime.mem_alloc(ncap * 8)
+                        if with_buf != 0 {
+                            runtime.mem_copy(nbuf, with_buf, with_sp * 8)
+                            runtime.mem_free(with_buf)
+                        }
+                        with_buf = nbuf; with_cap = ncap
+                    }
+                    runtime.write_i64(with_buf, with_sp * 8, ctx)
+                    with_sp += 1
                     runtime.write_i64(stk, (sp - 1) * 8, entered)
                 } else {
                     has_err = true

@@ -197,6 +197,64 @@ pub fn py_dict_update_full(self_val Int, args List[Int], kw_names List[Text], kw
     Ok(VAL_NONE)
 }
 
+fn py_sort_call_rich_cmp(a Int, b Int, dunder Text) Result[Option[Bool], Text] {
+    if !val_is_ptr(a) || obj_kind(val_as_ptr(a)) != KIND_INSTANCE {
+        return Ok(None)
+    }
+    let cls = read_i64(val_as_ptr(a), 40)
+    match py_class_lookup(cls, dunder) {
+        Some(m) => {
+            let r = py_call_reentrant_exc(m, [a, b], 0)
+            py_decref(m)
+            match r {
+                Ok(rv) => {
+                    if rv == py_notimpl_val() {
+                        py_decref(rv)
+                        return Ok(None)
+                    }
+                    let tr = py_val_truthy_fallible(rv)
+                    py_decref(rv)
+                    match tr {
+                        Ok(t) => Ok(Some(t))
+                        Err(e) => Err(e)
+                    }
+                }
+                Err(ev) => {
+                    let msg = py_exc_format(ev)
+                    exc_set(ev)
+                    Err(msg)
+                }
+            }
+        }
+        None => Ok(None)
+    }
+}
+
+fn py_sort_lt(a Int, b Int) Result[Bool, Text] {
+    // Fast path for non-instance primitives (ints, floats, strings, tuples, etc.)
+    let a_inst = val_is_ptr(a) && obj_kind(val_as_ptr(a)) == KIND_INSTANCE
+    let b_inst = val_is_ptr(b) && obj_kind(val_as_ptr(b)) == KIND_INSTANCE
+    if a_inst || b_inst {
+        if a_inst {
+            match py_sort_call_rich_cmp(a, b, "__lt__")? {
+                Some(res) => { return Ok(res) }
+                None => {}
+            }
+        }
+        if b_inst {
+            match py_sort_call_rich_cmp(b, a, "__gt__")? {
+                Some(res) => { return Ok(res) }
+                None => {}
+            }
+        }
+    }
+    let c = py_val_cmp(a, b)
+    if c == -2 {
+        return Err(f"TypeError: '<' not supported between instances of '{py_type_name(a)}' and '{py_type_name(b)}'")
+    }
+    Ok(c < 0)
+}
+
 fn sort_merge_keys_step(
     vals List[Int],
     keys List[Int],
@@ -205,10 +263,12 @@ fn sort_merge_keys_step(
     n Int,
     width Int,
     rev Bool,
-)
+) Result[Int, Text]
     requires n >= 0 && n <= 134217728 && width >= 1 && width <= 134217728
 {
-    // Bottom-up O(N log N) stable merge sort over `(vals, keys)` parallel buffers (P2-08)
+    // Bottom-up O(N log N) stable merge sort over `(vals, keys)` using ONLY `<` (P1-30 / P2-08):
+    //   forward: take left unless `keys[j] < keys[i]` (preserves order for equal/equivalent keys!)
+    //   reverse: take left unless `keys[i] < keys[j]` (exact CPython reverse stability!)
     var left = 0
     while left >= 0 && left < n {
         let mid = if left + width < n { left + width } else { n }
@@ -217,10 +277,12 @@ fn sort_merge_keys_step(
         var j = mid
         var k = left
         while i >= 0 && i < mid && j >= 0 && j < right && k >= 0 && k < n {
-            let c = py_val_cmp(keys[i], keys[j])
-            // Stable: when keys tie (`c == 0`), always take left (`i`) first!
-            let take_left = if rev { c >= 0 } else { c <= 0 }
-            if take_left {
+            let take_right = if rev {
+                py_sort_lt(keys[i], keys[j])?
+            } else {
+                py_sort_lt(keys[j], keys[i])?
+            }
+            if !take_right {
                 unsafe {
                     write_i64(out_vals as Int, k * 8, vals[i])
                     write_i64(out_keys as Int, k * 8, keys[i])
@@ -253,6 +315,20 @@ fn sort_merge_keys_step(
         }
         left = right
     }
+    Ok(0)
+}
+
+fn sort_decref_pair_lists(vals List[Int], keys List[Int]) {
+    var ci = 0
+    while ci < len(vals) {
+        py_decref(vals[ci])
+        ci += 1
+    }
+    ci = 0
+    while ci < len(keys) {
+        py_decref(keys[ci])
+        ci += 1
+    }
 }
 
 pub fn py_list_sort_full(self_val Int, kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
@@ -261,61 +337,106 @@ pub fn py_list_sort_full(self_val Int, kw_names List[Text], kw_vals List[Int]) R
     var ki = 0
     while ki < len(kw_names) && ki < len(kw_vals) {
         if kw_names[ki] == "reverse" { rev = py_val_truthy_fallible(kw_vals[ki])? }
-        if kw_names[ki] == "key" && kw_vals[ki] != VAL_NONE { key_fn = kw_vals[ki] }
+        else if kw_names[ki] == "key" {
+            if kw_vals[ki] != VAL_NONE { key_fn = kw_vals[ki] }
+        } else {
+            return Err(f"TypeError: '{kw_names[ki]}' is an invalid keyword argument for sort()")
+        }
         ki += 1
     }
-    if key_fn == 0 {
-        py_list_sort_inplace(self_val, rev)
+    let p = val_as_ptr(self_val)
+    // Snapshot owned references up-front under lock so mutations during `key()`/`__lt__()` cannot cause UAF/OOB!
+    py_lock(p)
+    let n = read_len(p, OFF_OB_SIZE)
+    if n <= 0 || n > 134217728 {
+        py_unlock(p)
         return Ok(VAL_NONE)
     }
-    let n = py_list_len(self_val)
-    if n <= 1 || n > 134217728 { return Ok(VAL_NONE) }
+    if n == 1 && key_fn == 0 {
+        py_unlock(p)
+        return Ok(VAL_NONE)
+    }
+    let orig_items = read_i64(p, 48)
     var vals List[Int] = []
-    var keys List[Int] = []
     var i = 0
     while i < n {
-        let item = py_list_get(self_val, i)?
-        match py_call_reentrant(key_fn, [item], 0) {
-            Ok(kv) => {
-                vals.push(item)
-                keys.push(kv)
-            }
-            Err(e) => {
-                py_decref(item)
-                var ci = 0
-                while ci < len(vals) {
-                    py_decref(vals[ci])
-                    py_decref(keys[ci])
-                    ci += 1
-                }
-                return Err(e)
-            }
-        }
+        let it = read_i64(orig_items, i * 8)
+        py_incref(it)
+        vals.push(it)
         i += 1
     }
-    // O(N log N) stable bottom-up merge sort (P2-08)
-    let tmp_v = mem_alloc(n * 8)
-    let tmp_k = mem_alloc(n * 8)
-    var width = 1
-    while width >= 1 && width < n {
-        sort_merge_keys_step(vals, keys, tmp_v as MutPtr[Int], tmp_k as MutPtr[Int], n, width, rev)
-        var ci = 0
-        while ci < n {
-            vals[ci] = read_i64(tmp_v, ci * 8)
-            keys[ci] = read_i64(tmp_k, ci * 8)
-            ci += 1
+    py_unlock(p)
+
+    var keys List[Int] = []
+    if key_fn != 0 {
+        i = 0
+        while i < n {
+            match py_call_reentrant_exc(key_fn, [vals[i]], 0) {
+                Ok(kv) => { keys.push(kv) }
+                Err(ev) => {
+                    let msg = py_exc_format(ev)
+                    exc_set(ev)
+                    sort_decref_pair_lists(vals, keys)
+                    return Err(msg)
+                }
+            }
+            i += 1
         }
-        width = width * 2
+    } else {
+        i = 0
+        while i < n {
+            py_incref(vals[i])
+            keys.push(vals[i])
+            i += 1
+        }
     }
-    mem_free(tmp_v)
-    mem_free(tmp_k)
-    let p = val_as_ptr(self_val)
+
+    // O(N log N) stable bottom-up merge sort (skip merge passes if n == 1, after evaluating key_fn!)
+    if n > 1 {
+        let tmp_v = mem_alloc(n * 8)
+        let tmp_k = mem_alloc(n * 8)
+        var width = 1
+        while width >= 1 && width < n {
+            match sort_merge_keys_step(vals, keys, tmp_v as MutPtr[Int], tmp_k as MutPtr[Int], n, width, rev) {
+                Ok(_) => {}
+                Err(e) => {
+                    mem_free(tmp_v)
+                    mem_free(tmp_k)
+                    sort_decref_pair_lists(vals, keys)
+                    return Err(e)
+                }
+            }
+            var ci = 0
+            while ci < n {
+                vals[ci] = read_i64(tmp_v, ci * 8)
+                keys[ci] = read_i64(tmp_k, ci * 8)
+                ci += 1
+            }
+            width = width * 2
+        }
+        mem_free(tmp_v)
+        mem_free(tmp_k)
+    }
+
+    // Re-validate list length under lock before writeback (CPython ValueError on mutation during sort!)
+    py_lock(p)
+    if read_len(p, OFF_OB_SIZE) != n {
+        py_unlock(p)
+        sort_decref_pair_lists(vals, keys)
+        return Err("ValueError: list modified during sort")
+    }
     let items = read_i64(p, 48)
+    var old_vals List[Int] = []
     i = 0
     while i < n {
-        let old_v = read_i64(items, i * 8)
+        old_vals.push(read_i64(items, i * 8))
         write_i64(items, i * 8, vals[i])
-        py_decref(old_v)
+        i += 1
+    }
+    py_unlock(p)
+    i = 0
+    while i < n {
+        py_decref(old_vals[i])
         py_decref(keys[i])
         i += 1
     }

@@ -380,6 +380,7 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
     let nlocals = runtime.read_i64(gp, 64)
 
     // P1-22 (PEP 380): Forward `.throw(exc)` / `.close()` into active `yield from` delegate!
+    var delegate_close_err = false
     if st == 1 && (mode == 1 || mode == 2) {
         let del_it = runtime.read_i64(gp, 128)
         if del_it != 0 {
@@ -390,7 +391,10 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
                     let dr = vm_gen_step_full(del_it, runtime.VAL_NONE, 2)
                     match dr {
                         Ok((_, rv)) => { runtime.py_decref(rv) }
-                        Err(e) => { return Err(e) }
+                        Err(e) => {
+                            if !runtime.exc_occurred() { vm_set_err(e) }
+                            delegate_close_err = true
+                        }
                     }
                 } else {
                     match runtime.py_getattr_opt(del_it, "close") {
@@ -399,13 +403,16 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
                             runtime.py_decref(cm)
                             match dr {
                                 Ok(rv) => { runtime.py_decref(rv) }
-                                Err(e) => { return Err(e) }
+                                Err(e) => {
+                                    if !runtime.exc_occurred() { vm_set_err(e) }
+                                    delegate_close_err = true
+                                }
                             }
                         }
                         None => {}
                     }
                 }
-                // Pop delegate off operand stack before throwing GeneratorExit into outer generator
+                // Pop delegate off operand stack before injecting GeneratorExit (or delegate close error) into parent
                 let stk0 = runtime.read_i64(gp, 72)
                 let sp0 = runtime.read_i64(gp, 80)
                 if sp0 > 0 {
@@ -464,6 +471,44 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
                             match tr {
                                 Ok(yv) => { return Ok((true, yv)) }
                                 Err(_) => {
+                                    if runtime.exc_occurred()
+                                        && runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_STOP_ITER) {
+                                        let ev = runtime.exc_get()
+                                        let sv = runtime.read_i64(runtime.val_as_ptr(ev), 72)
+                                        let ret_v = if sv != 0 { sv } else { runtime.VAL_NONE }
+                                        runtime.py_incref(ret_v)
+                                        runtime.exc_clear()
+                                        runtime.write_i64(gp, 128, 0)
+                                        let stk0 = runtime.read_i64(gp, 72)
+                                        let sp0 = runtime.read_i64(gp, 80)
+                                        if sp0 > 0 {
+                                            runtime.py_decref(runtime.read_i64(stk0, (sp0 - 1) * 8))
+                                            runtime.write_i64(stk0, (sp0 - 1) * 8, ret_v)
+                                        } else {
+                                            runtime.py_decref(ret_v)
+                                        }
+                                        runtime.write_i64(gp, 48, runtime.read_i64(gp, 48) + 1)
+                                        runtime.write_i64(gp, 88, 1)
+                                        let r_after = vm_exec_code(
+                                            co,
+                                            gdict,
+                                            lbuf,
+                                            nlocals,
+                                            closure,
+                                            gp,
+                                            runtime.read_i64(fp, 96)
+                                        )
+                                        match r_after {
+                                            Ok(rv) => {
+                                                if runtime.read_i64(gp, 88) == 2 { return Ok((false, rv)) }
+                                                return Ok((true, rv))
+                                            }
+                                            Err(msg) => {
+                                                runtime.write_i64(gp, 88, 2)
+                                                return Err(msg)
+                                            }
+                                        }
+                                    }
                                     runtime.write_i64(gp, 128, 0)
                                     let stk0 = runtime.read_i64(gp, 72)
                                     let sp0 = runtime.read_i64(gp, 80)
@@ -496,26 +541,13 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
         runtime.write_i64(stk, sp * 8, send_val)
         runtime.write_i64(gp, 80, sp + 1)
     } else if mode == 1 {
-        // Construct/throw exception into generator (reuse active exc if already propagated from delegate)
+        // Construct/throw validated BaseException into generator (reuse active exc if propagated from delegate)
         if !runtime.exc_occurred() {
-            var ev = 0
-            if runtime.val_is_ptr(send_val) {
-                let sk = runtime.obj_kind(runtime.val_as_ptr(send_val))
-                if sk == runtime.KIND_EXCEPTION {
-                    runtime.py_incref(send_val)
-                    ev = send_val
-                } else if sk == runtime.KIND_BUILTIN {
-                    let bid = runtime.read_i64(runtime.val_as_ptr(send_val), 40)
-                    let eid = if bid >= runtime.B_EXC_BASE { bid - runtime.B_EXC_BASE } else { runtime.EXC_EXCEPTION }
-                    ev = runtime.py_exc_new(eid, "")
-                } else if sk == runtime.KIND_CLASS {
-                    ev = vm_call_value(send_val, [], [], [])?
-                }
-            }
-            if ev == 0 { ev = runtime.py_exc_new(runtime.EXC_EXCEPTION, runtime.py_val_to_str(send_val)) }
+            runtime.py_incref(send_val)
+            let ev = vm_materialize_exc(send_val)?
             runtime.exc_set(ev)
         }
-    } else if mode == 2 {
+    } else if mode == 2 && !delegate_close_err {
         let ge = runtime.py_exc_new(runtime.EXC_GEN_EXIT, "")
         runtime.exc_set(ge)
     }
@@ -536,11 +568,21 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
         }
         Err(msg) => {
             runtime.write_i64(gp, 88, 2)
-            if mode == 2 && (msg.starts_with("GeneratorExit") || msg.starts_with("StopIteration")) {
+            let is_gen_exit = if runtime.exc_occurred() {
+                runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_GEN_EXIT)
+            } else {
+                msg.starts_with("GeneratorExit")
+            }
+            let is_stop_iter = if runtime.exc_occurred() {
+                runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_STOP_ITER)
+            } else {
+                msg.starts_with("StopIteration")
+            }
+            if mode == 2 && (is_gen_exit || is_stop_iter) {
                 runtime.exc_clear()
                 return Ok((false, runtime.VAL_NONE))
             }
-            if mode != 2 && msg.starts_with("StopIteration") {
+            if mode != 2 && is_stop_iter {
                 let orig = if runtime.exc_occurred() {
                     let e = runtime.exc_get()
                     runtime.py_incref(e)
@@ -774,7 +816,13 @@ pub pure fn classify_err_type(msg Text) Int {
     else if msg.starts_with("RuntimeError") || msg.starts_with("RecursionError") { runtime.EXC_RUNTIME_ERROR }
     else if msg.starts_with("SyntaxError") || msg.starts_with("IndentationError")
         || msg.starts_with("TabError") { runtime.EXC_SYNTAX_ERROR }
+    else if msg.starts_with("OverflowError") { runtime.EXC_OVERFLOW_ERROR }
     else if msg.starts_with("BufferError") { runtime.EXC_BUFFER_ERROR }
+    else if msg.starts_with("MemoryError") { runtime.EXC_MEMORY_ERROR }
+    else if msg.starts_with("NotImplementedError") { runtime.EXC_NOT_IMPL }
+    else if msg.starts_with("GeneratorExit") { runtime.EXC_GEN_EXIT }
+    else if msg.starts_with("SystemExit") { runtime.EXC_SYSTEM_EXIT }
+    else if msg.starts_with("KeyboardInterrupt") { runtime.EXC_KEYBOARD_INT }
     else { runtime.EXC_EXCEPTION }
 }
 
@@ -1010,24 +1058,43 @@ pub fn vm_exec_build_class_stk(stk Int, base Int, arg Int, nkw Int, gdict Int) R
 }
 
 fn vm_materialize_exc(ev Int) Result[Int, Text] {
-    if runtime.val_is_ptr(ev) && runtime.obj_kind(runtime.val_as_ptr(ev)) == runtime.KIND_BUILTIN {
-        let bid = runtime.read_i64(runtime.val_as_ptr(ev), 40)
-        let eid = if bid >= runtime.B_EXC_BASE { bid - runtime.B_EXC_BASE } else { runtime.EXC_EXCEPTION }
-        let inst = runtime.py_exc_new(eid, "")
-        runtime.py_decref(ev)
-        return Ok(inst)
+    if runtime.val_is_ptr(ev) {
+        let k = runtime.obj_kind(runtime.val_as_ptr(ev))
+        if k == runtime.KIND_EXCEPTION {
+            return Ok(ev)
+        }
+        if k == runtime.KIND_BUILTIN {
+            let bid = runtime.read_i64(runtime.val_as_ptr(ev), 40)
+            if bid >= runtime.B_EXC_BASE && bid < 100 {
+                let inst = runtime.py_exc_new(bid - runtime.B_EXC_BASE, "")
+                runtime.py_decref(ev)
+                return Ok(inst)
+            }
+            runtime.py_decref(ev)
+            return Err("TypeError: exceptions must derive from BaseException")
+        }
+        if k == runtime.KIND_CLASS {
+            if class_exc_base_id(ev) <= 0 {
+                runtime.py_decref(ev)
+                return Err("TypeError: exceptions must derive from BaseException")
+            }
+            let r = vm_call_value(ev, [], [], [])
+            runtime.py_decref(ev)
+            match r {
+                Ok(inst) => {
+                    if !runtime.val_is_ptr(inst)
+                        || runtime.obj_kind(runtime.val_as_ptr(inst)) != runtime.KIND_EXCEPTION {
+                        runtime.py_decref(inst)
+                        return Err("TypeError: calling exception class should have returned an instance of BaseException")
+                    }
+                    return Ok(inst)
+                }
+                Err(e) => { return Err(e) }
+            }
+        }
     }
-    if runtime.val_is_ptr(ev) && runtime.obj_kind(runtime.val_as_ptr(ev)) == runtime.KIND_CLASS {
-        let r = vm_call_value(ev, [], [], [])
-        runtime.py_decref(ev)
-        return r
-    }
-    if runtime.val_is_ptr(ev) && runtime.obj_kind(runtime.val_as_ptr(ev)) == runtime.KIND_EXCEPTION {
-        return Ok(ev)
-    }
-    let inst = runtime.py_exc_new(runtime.EXC_EXCEPTION, runtime.py_val_to_str(ev))
     runtime.py_decref(ev)
-    Ok(inst)
+    Err("TypeError: exceptions must derive from BaseException")
 }
 
 pub fn vm_exec_raise_one(ev Int) {
@@ -1147,6 +1214,38 @@ pub fn vm_exec_yield_from_step(stk Int, sp_in Int, pc_in Int, arg Int, gen_ptr I
         }
     }
     runtime.py_decref(send_v)
+    if runtime.val_is_ptr(sub_it) && runtime.obj_kind(runtime.val_as_ptr(sub_it)) == runtime.KIND_INSTANCE {
+        match runtime.py_getattr_opt(sub_it, "__next__") {
+            Some(nm) => {
+                let r = vm_call_value(nm, [], [], [])
+                runtime.py_decref(nm)
+                match r {
+                    Ok(yv) => {
+                        if gen_ptr != 0 { runtime.write_i64(gen_ptr, 128, sub_it) }
+                        runtime.write_i64(stk, sp * 8, yv)
+                        return (sp + 1, pc_in, false)
+                    }
+                    Err(e) => {
+                        if gen_ptr != 0 { runtime.write_i64(gen_ptr, 128, 0) }
+                        if runtime.exc_occurred()
+                            && runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_STOP_ITER) {
+                            let ev = runtime.exc_get()
+                            let sv = runtime.read_i64(runtime.val_as_ptr(ev), 72)
+                            let ret_v = if sv != 0 { sv } else { runtime.VAL_NONE }
+                            runtime.py_incref(ret_v)
+                            runtime.exc_clear()
+                            runtime.py_decref(sub_it)
+                            runtime.write_i64(stk, (sp - 1) * 8, ret_v)
+                            return (sp, arg, false)
+                        }
+                        vm_set_err(e)
+                        return (sp, pc_in, true)
+                    }
+                }
+            }
+            None => {}
+        }
+    }
     match runtime.py_iter_next_fallible(sub_it) {
         Ok(Some(yv)) => {
             if gen_ptr != 0 { runtime.write_i64(gen_ptr, 128, sub_it) }
@@ -1165,6 +1264,52 @@ pub fn vm_exec_yield_from_step(stk Int, sp_in Int, pc_in Int, arg Int, gen_ptr I
             (sp, pc_in, true)
         }
     }
+}
+
+// Race-free owned Module Attribute IC helpers (P0-11):
+// IC slot layout (32B): +0 owned module PyVal (0=empty), +8 owned attr PyVal, +16 dict_ver
+pub fn vm_ic_clear_slot(ic_ptr Int, aux Int) {
+    let old_mod = runtime.read_i64(ic_ptr, aux * 32)
+    if old_mod != 0 {
+        let old_cv = runtime.read_i64(ic_ptr, aux * 32 + 8)
+        runtime.write_i64(ic_ptr, aux * 32, 0)
+        runtime.write_i64(ic_ptr, aux * 32 + 8, 0)
+        runtime.write_i64(ic_ptr, aux * 32 + 16, 0)
+        runtime.py_decref(old_cv)
+        runtime.py_decref(old_mod)
+    }
+}
+
+pub fn vm_load_attr_with_ic(
+    obj Int,
+    name_val Int,
+    ic_ptr Int,
+    ic_len Int,
+    aux Int,
+    ctrl Int,
+    ins_ptr Int,
+    instr_pc Int,
+) Option[Int] {
+    let st0 = runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1
+    if runtime.val_is_ptr(obj) && runtime.obj_kind(runtime.val_as_ptr(obj)) == runtime.KIND_MODULE {
+        let mdict = runtime.read_i64(runtime.val_as_ptr(obj), 48)
+        let (ver, mv) = runtime.py_dict_get_raw_with_ver(mdict, name_val)
+        if mv != runtime.VAL_UNBOUND {
+            if st0 && ic_ptr != 0 && aux < ic_len
+                && runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1
+                && runtime.py_dict_ver(mdict) == ver {
+                vm_ic_clear_slot(ic_ptr, aux)
+                runtime.py_incref(obj)
+                runtime.py_incref(mv)
+                runtime.write_i64(ic_ptr, aux * 32, obj)
+                runtime.write_i64(ic_ptr, aux * 32 + 8, mv)
+                runtime.write_i64(ic_ptr, aux * 32 + 16, ver)
+                quicken_opcode(ins_ptr, instr_pc, compiler.OP_LOAD_ATTR_CACHED)
+            }
+            return Some(mv)
+        }
+    }
+    runtime.py_getattr_opt(obj, runtime.py_str_to_text(name_val))
 }
 
 pub fn vm_grow_stk(stk Int, sp Int, stk_cap Int, gen_ptr Int) (Int, Int) {

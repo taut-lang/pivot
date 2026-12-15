@@ -1101,36 +1101,51 @@ impl StateMachine for BrcQueuedMergeState {
 }
 
 // =========================================================================
-// 7. M11 P0-05 JIT Side-Effect & Deopt Non-Repetition Protocol
-//    Proves that `jit/verify_ir.taut` forbids any deopt-to-entry path after
-//    an observable heap/container mutation has committed.
+// 7. M11 P0-05 Interprocedural JIT Side-Effect & Deopt Non-Repetition Protocol
+//    Models a concrete 2-function module (caller + sibling helper) and proves
+//    that `jit/verify_ir.taut:verify_kbc_module_soundness` prevents duplicate
+//    mutations across ALL reachable interleavings, whereas bypassing the
+//    interprocedural verifier gate allows mutation -> helper deopt -> repeat!
 // =========================================================================
 pub enum JitMutEvent {
-    JmGuardOk
-    JmDeoptBeforeMut
-    JmCommitMut
+    JmPickPureProg
+    JmPickMutAndPureHelper
+    JmPickMutAndDeoptHelper
+    JmVerifyModule
+    JmExecMutate
+    JmCallHelper
     JmFinishOk
-    FaultDeoptAfterMut
+    FaultSkipInterprocVerify
 }
 
 pub record JitMutDeoptState {
-    committed_muts Int  // 0..2
+    phase          Int   // 0=pick prog, 1=verify, 2=exec, 3=done
+    prog_mutates   Bool
+    helper_deopts  Bool
+    in_vm          Bool
+    committed_muts Int   // 0..2
     deopted        Bool
-    finished       Bool
     duplicate_mut  Bool
+    where 0 <= self.phase && self.phase <= 3
     where 0 <= self.committed_muts && self.committed_muts <= 2
 }
 
 pub pure fn init_jit_mut() JitMutDeoptState {
-    JitMutDeoptState { committed_muts = 0, deopted = false, finished = false, duplicate_mut = false }
+    JitMutDeoptState {
+        phase = 0, prog_mutates = false, helper_deopts = false, in_vm = false,
+        committed_muts = 0, deopted = false, duplicate_mut = false,
+    }
 }
 
 pub pure fn jit_mut_safe_events(s JitMutDeoptState) List[JitMutEvent] {
-    [JmGuardOk, JmDeoptBeforeMut, JmCommitMut, JmFinishOk]
+    [JmPickPureProg, JmPickMutAndPureHelper, JmPickMutAndDeoptHelper, JmVerifyModule, JmExecMutate, JmCallHelper, JmFinishOk]
 }
 
 pub pure fn jit_mut_fault_events(s JitMutDeoptState) List[JitMutEvent] {
-    [JmGuardOk, JmDeoptBeforeMut, JmCommitMut, JmFinishOk, FaultDeoptAfterMut]
+    [
+        JmPickPureProg, JmPickMutAndPureHelper, JmPickMutAndDeoptHelper, JmVerifyModule,
+        JmExecMutate, JmCallHelper, JmFinishOk, FaultSkipInterprocVerify,
+    ]
 }
 
 pub pure fn inv_jit_no_repeat_mut(s JitMutDeoptState) Bool {
@@ -1142,53 +1157,237 @@ pub pure fn inv_jit_no_repeat_mut(s JitMutDeoptState) Bool {
     init = init_jit_mut,
     events = jit_mut_safe_events,
     invariants = [inv_jit_no_repeat_mut],
-    max_states = 128
+    max_states = 256
 )
 @verify.model_check(
     name = "m11_jit_no_repeat_mut_fault",
     baseline = m11_jit_no_repeat_mut_safe,
-    fault_action = FaultDeoptAfterMut,
+    fault_action = FaultSkipInterprocVerify,
     init = init_jit_mut,
     events = jit_mut_fault_events,
     invariants = [inv_jit_no_repeat_mut],
     expect_violation = "inv_jit_no_repeat_mut",
-    max_states = 128
+    max_states = 256
 )
 impl StateMachine for JitMutDeoptState {
     type Event = JitMutEvent
     type Rejection = ProtoReject
 
     pub pure fn step(self, ev JitMutEvent) Result[JitMutDeoptState, ProtoReject] {
-        if self.finished || self.deopted { return Err(Disabled) }
+        if self.phase == 3 { return Err(Disabled) }
         match ev {
-            JmGuardOk => Ok(self)
-            JmDeoptBeforeMut => {
-                if self.committed_muts == 0 {
+            JmPickPureProg => {
+                if self.phase == 0 {
                     Ok(JitMutDeoptState {
-                            committed_muts = 0, deopted = true, finished = true, duplicate_mut = false,
+                            phase = 1, prog_mutates = false, helper_deopts = true, in_vm = false,
+                            committed_muts = 0, deopted = false, duplicate_mut = false,
                     })
                 } else { Err(Disabled) }
             }
-            JmCommitMut => {
-                if self.committed_muts < 2 {
+            JmPickMutAndPureHelper => {
+                if self.phase == 0 {
                     Ok(JitMutDeoptState {
-                            committed_muts = self.committed_muts + 1, deopted = false,
-                            finished = false, duplicate_mut = false,
+                            phase = 1, prog_mutates = true, helper_deopts = false, in_vm = false,
+                            committed_muts = 0, deopted = false, duplicate_mut = false,
                     })
+                } else { Err(Disabled) }
+            }
+            JmPickMutAndDeoptHelper => {
+                if self.phase == 0 {
+                    Ok(JitMutDeoptState {
+                            phase = 1, prog_mutates = true, helper_deopts = true, in_vm = false,
+                            committed_muts = 0, deopted = false, duplicate_mut = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            JmVerifyModule => {
+                // Real interprocedural soundness gate: rejects iff caller mutates AND helper can deopt!
+                if self.phase == 1 {
+                    let reject = self.prog_mutates && self.helper_deopts
+                    Ok(JitMutDeoptState {
+                            phase = 2, prog_mutates = self.prog_mutates, helper_deopts = self.helper_deopts,
+                            in_vm = reject, committed_muts = 0, deopted = false, duplicate_mut = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            FaultSkipInterprocVerify => {
+                // Pre-R2 bug: per-function verifier ignores interprocedural helper deopt!
+                if self.phase == 1 {
+                    Ok(JitMutDeoptState {
+                            phase = 2, prog_mutates = self.prog_mutates, helper_deopts = self.helper_deopts,
+                            in_vm = false, committed_muts = 0, deopted = false, duplicate_mut = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            JmExecMutate => {
+                if self.phase == 2 && self.prog_mutates && self.committed_muts == 0 {
+                    Ok(JitMutDeoptState {
+                            phase = 2, prog_mutates = self.prog_mutates, helper_deopts = self.helper_deopts,
+                            in_vm = self.in_vm, committed_muts = 1, deopted = false, duplicate_mut = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            JmCallHelper => {
+                if self.phase == 2 {
+                    if !self.in_vm && self.helper_deopts {
+                        // Helper deopts back to caller entry -> repeats committed mutation if any!
+                        let dup = self.committed_muts > 0
+                        Ok(JitMutDeoptState {
+                                phase = 3, prog_mutates = self.prog_mutates, helper_deopts = self.helper_deopts,
+                                in_vm = false, committed_muts = self.committed_muts,
+                                deopted = true, duplicate_mut = dup,
+                        })
+                    } else {
+                        Ok(JitMutDeoptState {
+                                phase = 3, prog_mutates = self.prog_mutates, helper_deopts = self.helper_deopts,
+                                in_vm = self.in_vm, committed_muts = self.committed_muts,
+                                deopted = false, duplicate_mut = false,
+                        })
+                    }
                 } else { Err(Disabled) }
             }
             JmFinishOk => {
-                Ok(JitMutDeoptState {
-                        committed_muts = self.committed_muts, deopted = false,
-                        finished = true, duplicate_mut = false,
-                })
-            }
-            FaultDeoptAfterMut => {
-                // Pre-M11 P0-05 bug: guard fails AFTER mutation committed, restarting function from entry!
-                if self.committed_muts > 0 {
+                if self.phase == 2 {
                     Ok(JitMutDeoptState {
-                            committed_muts = self.committed_muts, deopted = true,
-                            finished = true, duplicate_mut = true,
+                            phase = 3, prog_mutates = self.prog_mutates, helper_deopts = self.helper_deopts,
+                            in_vm = self.in_vm, committed_muts = self.committed_muts,
+                            deopted = false, duplicate_mut = false,
+                    })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// 8. M11 P0-02 Re-Entrant Dictionary Probe Sentinel & Capacity Re-Check Protocol
+//    Models `runtime/containers.taut:py_dict_set` under re-entrant `__eq__` callbacks
+//    that either raise an exception (`probe_err = true`) or fill the table (`used = ecap`).
+// =========================================================================
+pub enum DictProbeEvent {
+    DpProbeFoundEmpty
+    DpProbeReenterFill
+    DpProbeEqError
+    DpSafeRehashAndRetry
+    DpSafeInsert
+    DpSafeAbortErr
+    FaultInsertIgnoringErrOrCap
+}
+
+pub record DictProbeState {
+    used        Int  // 0..2
+    ecap        Int  // 1..2
+    probed      Bool
+    probe_err   Bool
+    corrupt_b0  Bool
+    oob_write   Bool
+    done        Bool
+    where 0 <= self.used && self.used <= 2
+    where 1 <= self.ecap && self.ecap <= 2
+}
+
+pub pure fn init_dict_probe() DictProbeState {
+    DictProbeState {
+        used = 0, ecap = 1, probed = false, probe_err = false,
+        corrupt_b0 = false, oob_write = false, done = false,
+    }
+}
+
+pub pure fn dict_probe_safe_events(s DictProbeState) List[DictProbeEvent] {
+    [DpProbeFoundEmpty, DpProbeReenterFill, DpProbeEqError, DpSafeRehashAndRetry, DpSafeInsert, DpSafeAbortErr]
+}
+
+pub pure fn dict_probe_fault_events(s DictProbeState) List[DictProbeEvent] {
+    [
+        DpProbeFoundEmpty, DpProbeReenterFill, DpProbeEqError, DpSafeRehashAndRetry,
+        DpSafeInsert, DpSafeAbortErr, FaultInsertIgnoringErrOrCap,
+    ]
+}
+
+pub pure fn inv_dict_probe_safe(s DictProbeState) Bool {
+    !s.corrupt_b0 && !s.oob_write && s.used <= s.ecap
+}
+
+@verify.model_check(
+    name = "m11_dict_reentrant_probe_safe",
+    init = init_dict_probe,
+    events = dict_probe_safe_events,
+    invariants = [inv_dict_probe_safe],
+    max_states = 128
+)
+@verify.model_check(
+    name = "m11_dict_reentrant_probe_fault",
+    baseline = m11_dict_reentrant_probe_safe,
+    fault_action = FaultInsertIgnoringErrOrCap,
+    init = init_dict_probe,
+    events = dict_probe_fault_events,
+    invariants = [inv_dict_probe_safe],
+    expect_violation = "inv_dict_probe_safe",
+    max_states = 128
+)
+impl StateMachine for DictProbeState {
+    type Event = DictProbeEvent
+    type Rejection = ProtoReject
+
+    pub pure fn step(self, ev DictProbeEvent) Result[DictProbeState, ProtoReject] {
+        if self.done { return Err(Disabled) }
+        match ev {
+            DpProbeFoundEmpty => {
+                if !self.probed {
+                    Ok(DictProbeState {
+                            used = self.used, ecap = self.ecap, probed = true, probe_err = false,
+                            corrupt_b0 = false, oob_write = false, done = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            DpProbeReenterFill => {
+                // Re-entrant `__eq__` fills table to capacity while lock was released!
+                if !self.probed && self.used < self.ecap {
+                    Ok(DictProbeState {
+                            used = self.ecap, ecap = self.ecap, probed = true, probe_err = false,
+                            corrupt_b0 = false, oob_write = false, done = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            DpProbeEqError => {
+                // `__eq__` raises or retry limit hit -> returns distinct sentinel `(-1, -2)`!
+                if !self.probed {
+                    Ok(DictProbeState {
+                            used = self.used, ecap = self.ecap, probed = true, probe_err = true,
+                            corrupt_b0 = false, oob_write = false, done = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            DpSafeAbortErr => {
+                if self.probed && self.probe_err {
+                    Ok(DictProbeState {
+                            used = self.used, ecap = self.ecap, probed = true, probe_err = true,
+                            corrupt_b0 = false, oob_write = false, done = true,
+                    })
+                } else { Err(Disabled) }
+            }
+            DpSafeRehashAndRetry => {
+                if self.probed && !self.probe_err && self.used >= self.ecap && self.ecap < 2 {
+                    Ok(DictProbeState {
+                            used = self.used, ecap = 2, probed = false, probe_err = false,
+                            corrupt_b0 = false, oob_write = false, done = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            DpSafeInsert => {
+                if self.probed && !self.probe_err && self.used < self.ecap {
+                    Ok(DictProbeState {
+                            used = self.used + 1, ecap = self.ecap, probed = true, probe_err = false,
+                            corrupt_b0 = false, oob_write = false, done = true,
+                    })
+                } else { Err(Disabled) }
+            }
+            FaultInsertIgnoringErrOrCap => {
+                // Pre-R2 bug: setter ignores probe error sentinel -> corrupts bucket 0, or inserts when used >= ecap!
+                if self.probed && (self.probe_err || self.used >= self.ecap) {
+                    Ok(DictProbeState {
+                            used = self.used, ecap = self.ecap, probed = true, probe_err = self.probe_err,
+                            corrupt_b0 = self.probe_err, oob_write = !self.probe_err, done = true,
                     })
                 } else { Err(Disabled) }
             }

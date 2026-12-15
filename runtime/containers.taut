@@ -508,7 +508,7 @@ fn dict_find_slot_impl(p Int, key Int, h Int, is_locked Bool) (Int, Int) {
                         py_decref(ek)
                         if is_locked { py_lock(p) }
                         if exc_occurred() {
-                            return (0, -1)
+                            return (-1, -2)
                         }
                         let cur_ver = ((atomic_load64(p, OFF_OB_META) as UInt64) >> 32u64) as Int
                         let same_layout = cur_ver == ver && read_i64(p, 72) == bkts && read_i64(p, 48) == ents
@@ -531,11 +531,12 @@ fn dict_find_slot_impl(p Int, key Int, h Int, is_locked Bool) (Int, Int) {
             probes += 1
         }
         if !restart {
-            return (if first_tomb >= 0 { first_tomb } else { 0 }, -1)
+            if first_tomb >= 0 { return (first_tomb, -1) }
+            return (-1, -2)
         }
         retries += 1
     }
-    (0, -1)
+    (-1, -2)
 }
 
 pub fn py_dict_set(d Int, key Int, val Int) {
@@ -544,46 +545,79 @@ pub fn py_dict_set(d Int, key Int, val Int) {
     py_incref(key)
     py_incref(val)
     py_lock(p)
-    var used = read_len(p, 56)
-    var ecap = read_len(p, 64)
-    if used >= ecap {
-        let live = read_len(p, OFF_OB_SIZE)
+    var tries = 0
+    while tries < 64 {
+        let used0 = read_len(p, 56)
+        let ecap0 = read_len(p, 64)
+        if used0 >= ecap0 {
+            let live = read_len(p, OFF_OB_SIZE)
+            let bcap = read_len(p, 80)
+            let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
+            dict_rehash_locked(p, next_bcap)
+        }
+        let (slot_r, eidx) = dict_find_slot_impl(p, key, h, true)
+        if eidx == -2 || slot_r < 0 {
+            py_unlock(p)
+            py_decref(key)
+            py_decref(val)
+            if !exc_occurred() {
+                exc_set(py_exc_new(EXC_RUNTIME_ERROR, "dictionary probe failed"))
+            }
+            return
+        }
+        let ents = read_i64(p, 48)
+        if eidx >= 0 && eidx < 134217728 {
+            let old_v = read_i64(ents, eidx * 24 + 16)
+            write_i64(ents, eidx * 24 + 16, val)
+            dict_bump_ver(p)
+            py_unlock(p)
+            py_decref(key)
+            py_decref(old_v)
+            return
+        }
+        let used = read_len(p, 56)
+        let ecap = read_len(p, 64)
         let bcap = read_len(p, 80)
-        let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
-        dict_rehash_locked(p, next_bcap)
+        if used < ecap && slot_r < bcap {
+            let bkts = read_i64(p, 72)
+            write_i64(ents, used * 24, h)
+            write_i64(ents, used * 24 + 8, key)
+            write_i64(ents, used * 24 + 16, val)
+            write_i64(bkts, slot_r * 8, used)
+            write_i64(p, 56, used + 1)
+            let cur_sz = read_len(p, OFF_OB_SIZE)
+            write_i64(p, OFF_OB_SIZE, cur_sz + 1)
+            atomic_store64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
+            dict_bump_ver(p)
+            py_unlock(p)
+            return
+        }
+        tries += 1
     }
-    var (slot_r, eidx) = dict_find_slot_impl(p, key, h, true)
-    if eidx < 0 && read_len(p, 56) >= read_len(p, 64) {
-        let live = read_len(p, OFF_OB_SIZE)
-        let bcap = read_len(p, 80)
-        dict_rehash_locked(p, if live * 2 >= bcap { bcap * 2 } else { bcap })
-        let (sr2, ei2) = dict_find_slot_impl(p, key, h, true)
-        slot_r = sr2
-        eidx = ei2
-    }
-    let slot = clamp_nonneg_len(slot_r)
-    let ents = read_i64(p, 48)
-    if eidx >= 0 && eidx < 134217728 {
-        let old_v = read_i64(ents, eidx * 24 + 16)
-        write_i64(ents, eidx * 24 + 16, val)
-        dict_bump_ver(p)
-        py_unlock(p)
-        py_decref(key)
-        py_decref(old_v)
-        return
-    }
-    used = read_len(p, 56)
-    let bkts = read_i64(p, 72)
-    write_i64(ents, used * 24, h)
-    write_i64(ents, used * 24 + 8, key)
-    write_i64(ents, used * 24 + 16, val)
-    write_i64(bkts, slot * 8, used)
-    write_i64(p, 56, used + 1)
-    let cur_sz = read_len(p, OFF_OB_SIZE)
-    write_i64(p, OFF_OB_SIZE, cur_sz + 1)
-    write_i64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
-    dict_bump_ver(p)
     py_unlock(p)
+    py_decref(key)
+    py_decref(val)
+    if !exc_occurred() {
+        exc_set(py_exc_new(EXC_RUNTIME_ERROR, "dictionary insertion retry limit exceeded"))
+    }
+}
+
+// Atomic lookup returning `(dict_ver, owned_val)` under the same lock (P0-11 race-free IC publication).
+pub fn py_dict_get_raw_with_ver(d Int, key Int) (Int, Int) {
+    let p = val_as_ptr(d)
+    let h = py_val_hash(key)
+    py_lock(p)
+    let (_, eidx) = dict_find_slot_impl(p, key, h, true)
+    if eidx < 0 || eidx >= 134217728 {
+        py_unlock(p)
+        return (-1, VAL_UNBOUND)
+    }
+    let ents = read_i64(p, 48)
+    let v = read_i64(ents, eidx * 24 + 16)
+    let ver = py_dict_ver(d)
+    py_incref(v)
+    py_unlock(p)
+    (ver, v)
 }
 
 // Zero-allocation raw dict lookup (returns `VAL_UNBOUND` on miss; avoids `Option[Int]` heap churn in hot VM loops)
@@ -624,44 +658,57 @@ pub fn py_dict_set_st(d Int, key Int, val Int) {
     }
     py_incref(key)
     py_incref(val)
-    var used = read_len(p, 56)
-    let ecap = read_len(p, 64)
-    if used >= ecap {
-        let live = read_len(p, OFF_OB_SIZE)
+    var tries = 0
+    while tries < 64 {
+        let used0 = read_len(p, 56)
+        let ecap0 = read_len(p, 64)
+        if used0 >= ecap0 {
+            let live = read_len(p, OFF_OB_SIZE)
+            let bcap = read_len(p, 80)
+            let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
+            dict_rehash_locked(p, next_bcap)
+        }
+        let (slot_r, eidx) = dict_find_slot_impl(p, key, h, false)
+        if eidx == -2 || slot_r < 0 {
+            py_decref(key)
+            py_decref(val)
+            if !exc_occurred() {
+                exc_set(py_exc_new(EXC_RUNTIME_ERROR, "dictionary probe failed"))
+            }
+            return
+        }
+        let ents = read_i64(p, 48)
+        if eidx >= 0 && eidx < 134217728 {
+            let old_v = read_i64(ents, eidx * 24 + 16)
+            write_i64(ents, eidx * 24 + 16, val)
+            dict_bump_ver(p)
+            py_decref(key)
+            py_decref(old_v)
+            return
+        }
+        let used = read_len(p, 56)
+        let ecap = read_len(p, 64)
         let bcap = read_len(p, 80)
-        let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
-        dict_rehash_locked(p, next_bcap)
+        if used < ecap && slot_r < bcap {
+            let bkts = read_i64(p, 72)
+            write_i64(ents, used * 24, h)
+            write_i64(ents, used * 24 + 8, key)
+            write_i64(ents, used * 24 + 16, val)
+            write_i64(bkts, slot_r * 8, used)
+            write_i64(p, 56, used + 1)
+            let cur_sz = read_len(p, OFF_OB_SIZE)
+            write_i64(p, OFF_OB_SIZE, cur_sz + 1)
+            atomic_store64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
+            dict_bump_ver(p)
+            return
+        }
+        tries += 1
     }
-    var (slot_r, eidx) = dict_find_slot_impl(p, key, h, false)
-    if eidx < 0 && read_len(p, 56) >= read_len(p, 64) {
-        let live = read_len(p, OFF_OB_SIZE)
-        let bcap = read_len(p, 80)
-        dict_rehash_locked(p, if live * 2 >= bcap { bcap * 2 } else { bcap })
-        let (sr2, ei2) = dict_find_slot_impl(p, key, h, false)
-        slot_r = sr2
-        eidx = ei2
+    py_decref(key)
+    py_decref(val)
+    if !exc_occurred() {
+        exc_set(py_exc_new(EXC_RUNTIME_ERROR, "dictionary insertion retry limit exceeded"))
     }
-    let slot = clamp_nonneg_len(slot_r)
-    let ents = read_i64(p, 48)
-    if eidx >= 0 && eidx < 134217728 {
-        let old_v = read_i64(ents, eidx * 24 + 16)
-        write_i64(ents, eidx * 24 + 16, val)
-        dict_bump_ver(p)
-        py_decref(key)
-        py_decref(old_v)
-        return
-    }
-    used = read_len(p, 56)
-    let bkts = read_i64(p, 72)
-    write_i64(ents, used * 24, h)
-    write_i64(ents, used * 24 + 8, key)
-    write_i64(ents, used * 24 + 16, val)
-    write_i64(bkts, slot * 8, used)
-    write_i64(p, 56, used + 1)
-    let cur_sz = read_len(p, OFF_OB_SIZE)
-    write_i64(p, OFF_OB_SIZE, cur_sz + 1)
-    write_i64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
-    dict_bump_ver(p)
 }
 
 pub fn py_dict_get_st(d Int, key Int) Int {
@@ -706,37 +753,50 @@ pub fn py_dict_set_small_int_st(d Int, key Int, i64_val Int) Int {
     } else {
         py_val_hash(key)
     }
-    var used = read_len(p, 56)
-    let ecap = read_len(p, 64)
-    if used >= ecap {
-        let live = read_len(p, OFF_OB_SIZE)
+    var tries = 0
+    while tries < 64 {
+        let used0 = read_len(p, 56)
+        let ecap0 = read_len(p, 64)
+        if used0 >= ecap0 {
+            let live = read_len(p, OFF_OB_SIZE)
+            let bcap = read_len(p, 80)
+            let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
+            dict_rehash_locked(p, next_bcap)
+        }
+        let (slot_r, eidx) = dict_find_slot_impl(p, key, h, false)
+        if eidx == -2 || slot_r < 0 {
+            py_decref(val)
+            return 1
+        }
+        let ents = read_i64(p, 48)
+        if eidx >= 0 && eidx < 134217728 {
+            let old_v = read_i64(ents, eidx * 24 + 16)
+            write_i64(ents, eidx * 24 + 16, val)
+            dict_bump_ver(p)
+            if val_is_ptr(old_v) { py_decref(old_v) }
+            return 0
+        }
+        let used = read_len(p, 56)
+        let ecap = read_len(p, 64)
         let bcap = read_len(p, 80)
-        let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
-        dict_rehash_locked(p, next_bcap)
+        if used < ecap && slot_r < bcap {
+            py_incref(key)
+            let bkts = read_i64(p, 72)
+            write_i64(ents, used * 24, h)
+            write_i64(ents, used * 24 + 8, key)
+            write_i64(ents, used * 24 + 16, val)
+            write_i64(bkts, slot_r * 8, used)
+            write_i64(p, 56, used + 1)
+            let cur_sz = read_len(p, OFF_OB_SIZE)
+            write_i64(p, OFF_OB_SIZE, cur_sz + 1)
+            atomic_store64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
+            dict_bump_ver(p)
+            return 0
+        }
+        tries += 1
     }
-    let (slot_r, eidx) = dict_find_slot_impl(p, key, h, false)
-    let slot = clamp_nonneg_len(slot_r)
-    let ents = read_i64(p, 48)
-    if eidx >= 0 && eidx < 134217728 {
-        let old_v = read_i64(ents, eidx * 24 + 16)
-        write_i64(ents, eidx * 24 + 16, val)
-        dict_bump_ver(p)
-        if val_is_ptr(old_v) { py_decref(old_v) }
-        return 0
-    }
-    py_incref(key)
-    used = read_len(p, 56)
-    let bkts = read_i64(p, 72)
-    write_i64(ents, used * 24, h)
-    write_i64(ents, used * 24 + 8, key)
-    write_i64(ents, used * 24 + 16, val)
-    write_i64(bkts, slot * 8, used)
-    write_i64(p, 56, used + 1)
-    let cur_sz = read_len(p, OFF_OB_SIZE)
-    write_i64(p, OFF_OB_SIZE, cur_sz + 1)
-    write_i64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
-    dict_bump_ver(p)
-    0
+    py_decref(val)
+    1
 }
 
 pub fn py_dict_contains_st(d Int, key Int) Int {
@@ -764,41 +824,50 @@ pub fn py_dict_inc_i64_st(d Int, key Int, def_i Int, delta Int) Int {
     } else {
         py_val_hash(key)
     }
-    var used = read_len(p, 56)
-    let ecap = read_len(p, 64)
-    if used >= ecap {
-        let live = read_len(p, OFF_OB_SIZE)
-        let bcap = read_len(p, 80)
-        let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
-        dict_rehash_locked(p, next_bcap)
-    }
-    let (slot_r, eidx) = dict_find_slot_impl(p, key, h, false)
-    let slot = clamp_nonneg_len(slot_r)
-    let ents = read_i64(p, 48)
-    if eidx >= 0 && eidx < 134217728 {
-        let old_v = read_i64(ents, eidx * 24 + 16)
-        if !val_is_small_int(old_v) || val_is_bool(old_v) { return 1 }
-        let nv = val_as_small_int(old_v) + delta
+    var tries = 0
+    while tries < 64 {
+        let used0 = read_len(p, 56)
+        let ecap0 = read_len(p, 64)
+        if used0 >= ecap0 {
+            let live = read_len(p, OFF_OB_SIZE)
+            let bcap = read_len(p, 80)
+            let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
+            dict_rehash_locked(p, next_bcap)
+        }
+        let (slot_r, eidx) = dict_find_slot_impl(p, key, h, false)
+        if eidx == -2 || slot_r < 0 { return 1 }
+        let ents = read_i64(p, 48)
+        if eidx >= 0 && eidx < 134217728 {
+            let old_v = read_i64(ents, eidx * 24 + 16)
+            if !val_is_small_int(old_v) || val_is_bool(old_v) { return 1 }
+            let nv = val_as_small_int(old_v) + delta
+            if !fits_small_int(nv) { return 1 }
+            write_i64(ents, eidx * 24 + 16, val_small_int(nv))
+            dict_bump_ver(p)
+            return 0
+        }
+        let nv = def_i + delta
         if !fits_small_int(nv) { return 1 }
-        write_i64(ents, eidx * 24 + 16, val_small_int(nv))
-        dict_bump_ver(p)
-        return 0
+        let used = read_len(p, 56)
+        let ecap = read_len(p, 64)
+        let bcap = read_len(p, 80)
+        if used < ecap && slot_r < bcap {
+            py_incref(key)
+            let bkts = read_i64(p, 72)
+            write_i64(ents, used * 24, h)
+            write_i64(ents, used * 24 + 8, key)
+            write_i64(ents, used * 24 + 16, val_small_int(nv))
+            write_i64(bkts, slot_r * 8, used)
+            write_i64(p, 56, used + 1)
+            let cur_sz = read_len(p, OFF_OB_SIZE)
+            write_i64(p, OFF_OB_SIZE, cur_sz + 1)
+            atomic_store64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
+            dict_bump_ver(p)
+            return 0
+        }
+        tries += 1
     }
-    let nv = def_i + delta
-    if !fits_small_int(nv) { return 1 }
-    py_incref(key)
-    used = read_len(p, 56)
-    let bkts = read_i64(p, 72)
-    write_i64(ents, used * 24, h)
-    write_i64(ents, used * 24 + 8, key)
-    write_i64(ents, used * 24 + 16, val_small_int(nv))
-    write_i64(bkts, slot * 8, used)
-    write_i64(p, 56, used + 1)
-    let cur_sz = read_len(p, OFF_OB_SIZE)
-    write_i64(p, OFF_OB_SIZE, cur_sz + 1)
-    write_i64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
-    dict_bump_ver(p)
-    0
+    1
 }
 
 pub fn py_list_append_i64_st(lst Int, i64_val Int) Int {
@@ -863,6 +932,11 @@ pub fn py_dict_set_move_st_tid(d Int, key Int, val Int, tid Int) {
         dict_rehash_locked(p, next_bcap)
     }
     let (slot_r, eidx) = dict_find_slot_impl(p, key, h, false)
+    if eidx == -2 || slot_r < 0 {
+        py_decref_tid(key, tid)
+        py_decref_tid(val, tid)
+        return
+    }
     let slot = clamp_nonneg_len(slot_r)
     let ents = read_i64(p, 48)
     if eidx >= 0 && eidx < 134217728 {
@@ -882,7 +956,7 @@ pub fn py_dict_set_move_st_tid(d Int, key Int, val Int, tid Int) {
     write_i64(p, 56, used + 1)
     let cur_sz = read_len(p, OFF_OB_SIZE)
     write_i64(p, OFF_OB_SIZE, cur_sz + 1)
-    write_i64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
+    atomic_store64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
     dict_bump_ver(p)
 }
 
@@ -920,7 +994,7 @@ pub fn py_dict_del(d Int, key Int) Option[Int] {
     let cur_sz = read_len(p, OFF_OB_SIZE)
     write_i64(p, OFF_OB_SIZE, if cur_sz > 0 { cur_sz - 1 } else { 0 })
     let del_sh = wrapping { ((read_i64(p, 88) as UInt64) ^ 0x9e3779b97f4a7c15u64) * 1099511628211u64 }
-    write_i64(p, 88, del_sh as Int)
+    atomic_store64(p, 88, del_sh as Int)
     dict_bump_ver(p)
     py_unlock(p)
     py_decref(old_k)
@@ -940,9 +1014,10 @@ pub fn py_dict_get_str(d Int, name Text) Option[Int] {
     r
 }
 
-pub fn py_dict_keys_list(d Int) Int {
+pub fn py_dict_keys_snapshot_with_shape(d Int) (Int, Int) {
     let p = val_as_ptr(d)
     py_lock(p)
+    let sh = atomic_load64(p, 88)
     let used = read_len(p, 56)
     let ents = read_i64(p, 48)
     let out = py_list_new(read_len(p, OFF_OB_SIZE))
@@ -955,6 +1030,11 @@ pub fn py_dict_keys_list(d Int) Int {
         i += 1
     }
     py_unlock(p)
+    (out, sh)
+}
+
+pub fn py_dict_keys_list(d Int) Int {
+    let (out, _) = py_dict_keys_snapshot_with_shape(d)
     out
 }
 
@@ -1040,7 +1120,7 @@ pub fn py_dict_clear(d Int) {
     }
     write_i64(p, OFF_OB_SIZE, 0)
     write_i64(p, 56, 0)
-    write_i64(p, 88, dict_mix_shape_hash(read_i64(p, 88), 0x1234567))
+    atomic_store64(p, 88, dict_mix_shape_hash(read_i64(p, 88), 0x1234567))
     dict_bump_ver(p)
     py_unlock(p)
 }
