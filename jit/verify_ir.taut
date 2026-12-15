@@ -3,25 +3,34 @@
 // Fail-closed gate executed BEFORE `encode_kbc_*` & `kova_compile_and_publish`:
 //   1. CFG Integrity: every reachable block ends with a valid terminator (`JMP`/`BR`/`RET`/`UNREACH`),
 //      all branch targets lie in `[0, nblocks)`.
-//   2. Deopt-After-Mutation Soundness (blocks P0-05 structurally!):
-//      Tracks pointer provenance (`PTR_STACK` vs `PTR_ENV` vs `PTR_EXTERNAL`).
-//      Computes forward CFG reachability of observable external heap/container mutations
-//      (`K_OP_STORE` to `PTR_EXTERNAL`, `K_INTRIN_V128_STORE`, mutating `K_OP_CALL_INDIRECT`).
-//      FAILS CLOSED if ANY deopt bail (storing non-zero deopt flag to `env_vid + 0`) is reachable
-//      AFTER an observable external mutation (unless in OSR mode at a clean checkpoint where the
-//      deopt bail writes `cur` + modified state back to `env_vid` before returning).
-//   3. Division-by-Zero Guard Discipline (blocks P1-03 structurally!):
-//      Every `K_OP_FDIV` with a non-constant (or zero constant) divisor MUST have a preceding
-//      `K_OP_FCMP` comparing the divisor against `0.0`.
-//   4. SmallInt48 Store Truncation Guard Discipline (blocks P0-07 structurally!):
-//      Every external store of a newly tagged SmallInt (`K_OP_OR` with `TAG_INT_U64`) MUST have
-//      a range check (`K_ICMP_SGE`/`K_ICMP_SLE`/`K_ICMP_ULT`) guarding the signed 48-bit payload.
+//   2. Order-Independent SSA Types & Fixpoint Provenance (`PTR_STACK` vs `PTR_ENV` vs `PTR_EXTERNAL`):
+//      Populates ALL SSA types, constants, and block-param types across all reachable blocks BEFORE
+//      checking any operand (CFG dominance does not require numerical block order!), then computes
+//      pointer/alias/offset/SmallInt48 provenance to a fixed point. Non-entry `K_TY_PTR` block params
+//      and `SELECT` merges involving `PTR_ENV` fail closed as unknown-offset `PTR_ENV`.
+//   3. Deopt-After-Mutation & Verified Callee-Deopt Propagation Soundness (blocks P0-05 structurally!):
+//      - Byte-range disjointness from the 8-byte deopt flag `[0, 8)` at `env_vid`: ONLY `off >= 8` is
+//        disjoint; `off == 0` is the deopt flag; negative (`off < 0`), overlapping (`1 <= off < 8`),
+//        and dynamic `PTR_ENV` stores are rejected fail-closed!
+//      - Forward CFG reachability forbids ANY deopt bail or call to a deopting helper after an
+//        observable external mutation.
+//      - Flow-sensitive `pending_deopt` verification REQUIRES a fresh post-call `K_TY_I64` load of
+//        `env_vid + 0` checked against `0` (`K_OP_BR`) before ANY subsequent observable mutation!
+//   4. Division-by-Zero Guard Discipline (blocks P1-03 structurally!):
+//      Every `K_OP_FDIV` with a non-constant (or zero constant) divisor MUST have a `K_OP_FCMP` against `0.0`.
+//   5. SmallInt48 Store Truncation Guard Discipline (blocks P0-07 structurally!):
+//      Every external store or runtime-call argument of a newly tagged SmallInt (`K_OP_OR` with
+//      `TAG_INT_U64`) MUST use the exact `0xFFFFFFFFFFFF` 48-bit payload mask AND be dominated by
+//      the true edge of `ICMP_EQ(ASHR(SHL(x, 16), 16), x)` on the exact unmasked `x`!
 
 import pivot.runtime
 
 const PTR_EXTERNAL Int = 0
 const PTR_STACK    Int = 1
 const PTR_ENV      Int = 2
+
+const ENV_OFF_LIM  Int = 1048576
+const MASK48_I64   Int = 281474976710655
 
 fn is_term_kop(op Int) Bool {
     op == K_OP_JMP || op == K_OP_BR || op == K_OP_RET || op == K_OP_UNREACH
@@ -106,6 +115,24 @@ fn summarize_fn_direct_effects(
     var iconst_val = List.filled(vsz, 0)
     var is_zero_iconst = List.filled(vsz, false)
     var is_pure_fnptr = List.filled(vsz, false)
+
+    // Pass 0 (order-independent): block parameters, constants, STACK_SLOT, and env_vid.
+    var bp_b = 0
+    while bp_b < nb && bp_b < len(fb.blk_param_vids) && bp_b < len(fb.blk_param_tys) {
+        if reachable[bp_b] && bp_b > 0 {
+            var pk_i = 0
+            while pk_i < len(fb.blk_param_vids[bp_b]) && pk_i < len(fb.blk_param_tys[bp_b]) {
+                let pv = fb.blk_param_vids[bp_b][pk_i]
+                if pv >= 0 && pv < vsz && fb.blk_param_tys[bp_b][pk_i] == K_TY_PTR {
+                    // Fail-closed: non-entry pointer block param may carry an unknown-offset env alias.
+                    ptr_kind[pv] = PTR_ENV
+                    env_off_known[pv] = false
+                }
+                pk_i += 1
+            }
+        }
+        bp_b += 1
+    }
     if env_vid >= 0 && env_vid < vsz {
         ptr_kind[env_vid] = PTR_ENV
         env_off_known[env_vid] = true
@@ -122,22 +149,9 @@ fn summarize_fn_direct_effects(
                 let vid = ins.vid as Int
                 let op = ins.op as Int
                 let a0 = ins.a0 as Int
-                let a1 = ins.a1 as Int
                 if vid >= 0 && vid < vsz {
                     if op == K_OP_STACK_SLOT {
                         ptr_kind[vid] = PTR_STACK
-                    } else if op == K_OP_PTR_ADD {
-                        if a0 >= 0 && a0 < vsz {
-                            ptr_kind[vid] = ptr_kind[a0]
-                            if ptr_kind[a0] == PTR_ENV {
-                                if env_off_known[a0] && a1 >= 0 && a1 < vsz && iconst_known[a1] {
-                                    env_off_known[vid] = true
-                                    env_off[vid] = env_off[a0] + iconst_val[a1]
-                                } else {
-                                    env_off_known[vid] = false
-                                }
-                            }
-                        }
                     } else if op == K_OP_CONST_INT {
                         if a0 >= 0 && a0 < len(fb.consts) {
                             let cv = fb.consts[a0] as Int
@@ -153,21 +167,90 @@ fn summarize_fn_direct_effects(
                                 pi += 1
                             }
                         }
-                    } else if op == K_OP_BITCAST {
-                        if a0 >= 0 && a0 < vsz {
-                            if is_pure_fnptr[a0] { is_pure_fnptr[vid] = true }
-                            if ptr_kind[a0] != PTR_EXTERNAL {
-                                ptr_kind[vid] = ptr_kind[a0]
-                                env_off_known[vid] = env_off_known[a0]
-                                env_off[vid] = env_off[a0]
-                            }
-                        }
                     }
                 }
                 ii += 1
             }
         }
         bb += 1
+    }
+
+    // Pass 0.5 (order-independent fixpoint): pointer provenance, env offsets, pure fnptrs.
+    var pchanged = true
+    var piters = 0
+    while pchanged && piters < vsz + nb + 8 {
+        pchanged = false
+        piters += 1
+        bb = 0
+        while bb < nb {
+            if reachable[bb] {
+                let insts = fb.blk_insts[bb]
+                var ii = 0
+                while ii < len(insts) {
+                    let ins = insts[ii]
+                    let vid = ins.vid as Int
+                    let op = ins.op as Int
+                    let a0 = ins.a0 as Int
+                    let a1 = ins.a1 as Int
+                    if vid >= 0 && vid < vsz {
+                        if op == K_OP_PTR_ADD && a0 >= 0 && a0 < vsz && ptr_kind[a0] != PTR_EXTERNAL {
+                            let npk = ptr_kind[a0]
+                            var nok = false
+                            var noff = 0
+                            if npk == PTR_ENV && env_off_known[a0] && a1 >= 0 && a1 < vsz && iconst_known[a1] {
+                                let o0 = env_off[a0]
+                                let o1 = iconst_val[a1]
+                                if o0 >= -ENV_OFF_LIM && o0 <= ENV_OFF_LIM && o1 >= -ENV_OFF_LIM && o1 <= ENV_OFF_LIM {
+                                    nok = true
+                                    noff = o0 + o1
+                                }
+                            }
+                            if ptr_kind[vid] != npk || env_off_known[vid] != nok || env_off[vid] != noff {
+                                ptr_kind[vid] = npk
+                                env_off_known[vid] = nok
+                                env_off[vid] = noff
+                                pchanged = true
+                            }
+                        } else if op == K_OP_BITCAST && a0 >= 0 && a0 < vsz {
+                            if is_pure_fnptr[a0] && !is_pure_fnptr[vid] {
+                                is_pure_fnptr[vid] = true
+                                pchanged = true
+                            }
+                            if ptr_kind[a0] != PTR_EXTERNAL {
+                                if ptr_kind[vid] != ptr_kind[a0] || env_off_known[vid] != env_off_known[a0]
+                                    || env_off[vid] != env_off[a0] {
+                                    ptr_kind[vid] = ptr_kind[a0]
+                                    env_off_known[vid] = env_off_known[a0]
+                                    env_off[vid] = env_off[a0]
+                                    pchanged = true
+                                }
+                            }
+                        } else if op == K_OP_SELECT && a1 >= 3 && a0 >= 0 && a0 + 2 < len(fb.pool_vids) {
+                            let tv = fb.pool_vids[a0 + 1] as Int
+                            let fv = fb.pool_vids[a0 + 2] as Int
+                            let tpk = if tv >= 0 && tv < vsz { ptr_kind[tv] } else { PTR_EXTERNAL }
+                            let fpk = if fv >= 0 && fv < vsz { ptr_kind[fv] } else { PTR_EXTERNAL }
+                            if tpk == PTR_ENV || fpk == PTR_ENV {
+                                if ptr_kind[vid] != PTR_ENV || env_off_known[vid] {
+                                    ptr_kind[vid] = PTR_ENV
+                                    env_off_known[vid] = false
+                                    env_off[vid] = 0
+                                    pchanged = true
+                                }
+                            } else if (tpk == PTR_STACK || fpk == PTR_STACK) && ptr_kind[vid] == PTR_EXTERNAL {
+                                ptr_kind[vid] = PTR_STACK
+                                pchanged = true
+                            }
+                        }
+                    }
+                    ii += 1
+                }
+            }
+            bb += 1
+        }
+    }
+    if pchanged {
+        return Err(f"JitVerifyError({fb.name}): cyclic SSA provenance in effect summary")
     }
 
     var can_deopt = false
@@ -186,11 +269,12 @@ fn summarize_fn_direct_effects(
                 if op == K_OP_STORE {
                     let pk = if a0 >= 0 && a0 < vsz { ptr_kind[a0] } else { PTR_EXTERNAL }
                     if env_vid >= 0 && pk == PTR_ENV {
-                        // Catch BOTH direct `env_vid` AND aliased `PTR_ADD(env_vid, 0)` or dynamic `env+off`!
-                        let known_nonzero_off = a0 >= 0 && a0 < vsz && env_off_known[a0] && env_off[a0] != 0
-                        if !known_nonzero_off {
+                        // Only `off >= 8` is byte-range disjoint from the 8-byte deopt flag `[0, 8)`.
+                        let known_disjoint = a0 >= 0 && a0 < vsz && env_off_known[a0] && env_off[a0] >= 8
+                        if !known_disjoint {
+                            let exact_zero_off = a0 >= 0 && a0 < vsz && env_off_known[a0] && env_off[a0] == 0
                             let is_zero = a1 >= 0 && a1 < vsz && is_zero_iconst[a1]
-                            if !is_zero || !(a0 >= 0 && a0 < vsz && env_off_known[a0]) {
+                            if !exact_zero_off || !is_zero {
                                 can_deopt = true
                             }
                         }
@@ -198,7 +282,12 @@ fn summarize_fn_direct_effects(
                         can_mutate = true
                     }
                 } else if op == K_OP_INTRIN && (ins.extra as Int) == K_INTRIN_V128_STORE {
-                    can_mutate = true
+                    let dst = if a0 >= 0 && a0 < len(fb.pool_vids) { fb.pool_vids[a0] as Int } else { -1 }
+                    if dst >= 0 && dst < vsz && ptr_kind[dst] == PTR_ENV {
+                        can_deopt = true
+                    } else {
+                        can_mutate = true
+                    }
                 } else if is_mutating_ext_call(ins, is_pure_fnptr) {
                     can_mutate = true
                 } else if op == K_OP_CALL {
@@ -224,9 +313,8 @@ fn verify_kbc_fn_with_summaries(
     let nb = len(fb.blk_insts)
     let max_vid = fb.next_vid.id()
     let vsz = if max_vid > 0 { max_vid + 1 } else { 1 }
+    let bad_tag_sentinel = vsz
 
-    // Pass 1: Track IR types, pointer provenance + exact env offsets, constants,
-    // pure runtime function pointers, tagged SmallInt values, and exact 48-bit fit predicates.
     var vreg_ty = List.filled(vsz, K_TY_VOID)
     var ptr_kind = List.filled(vsz, PTR_EXTERNAL)
     var env_off_known = List.filled(vsz, false)
@@ -235,6 +323,7 @@ fn verify_kbc_fn_with_summaries(
     var iconst_val = List.filled(vsz, 0)
     var is_zero_iconst = List.filled(vsz, false)
     var is_const16 = List.filled(vsz, false)
+    var is_mask48_const = List.filled(vsz, false)
     var is_zero_fconst = List.filled(vsz, false)
     var is_nonzero_fconst = List.filled(vsz, false)
     var is_tag_int_const = List.filled(vsz, false)
@@ -246,13 +335,24 @@ fn verify_kbc_fn_with_summaries(
     var fit48_cond_src = List.filled(vsz, -1)
     var fzero_checked_vid = List.filled(vsz, false)
 
+    // Pass 0 (order-independent): populate ALL block param types, instruction SSA types, and constants.
     var bp_b = 0
     while bp_b < nb && bp_b < len(fb.blk_param_vids) && bp_b < len(fb.blk_param_tys) {
-        var pk_i = 0
-        while pk_i < len(fb.blk_param_vids[bp_b]) && pk_i < len(fb.blk_param_tys[bp_b]) {
-            let pv = fb.blk_param_vids[bp_b][pk_i]
-            if pv >= 0 && pv < vsz { vreg_ty[pv] = fb.blk_param_tys[bp_b][pk_i] }
-            pk_i += 1
+        if reachable[bp_b] {
+            var pk_i = 0
+            while pk_i < len(fb.blk_param_vids[bp_b]) && pk_i < len(fb.blk_param_tys[bp_b]) {
+                let pv = fb.blk_param_vids[bp_b][pk_i]
+                let pt = fb.blk_param_tys[bp_b][pk_i]
+                if pv >= 0 && pv < vsz {
+                    vreg_ty[pv] = pt
+                    if bp_b > 0 && pt == K_TY_PTR {
+                        // Fail-closed: non-entry pointer block params may carry unknown-offset PTR_ENV aliases.
+                        ptr_kind[pv] = PTR_ENV
+                        env_off_known[pv] = false
+                    }
+                }
+                pk_i += 1
+            }
         }
         bp_b += 1
     }
@@ -265,133 +365,233 @@ fn verify_kbc_fn_with_summaries(
     let tag_int_i64 = (runtime.TAG_INT_U64) as Int
     var bb = 0
     while bb < nb {
-        if !reachable[bb] {
-            bb += 1
-            continue
+        if reachable[bb] {
+            let insts = fb.blk_insts[bb]
+            var ii = 0
+            while ii < len(insts) {
+                let ins = insts[ii]
+                let vid = ins.vid as Int
+                let op = ins.op as Int
+                let a0 = ins.a0 as Int
+                if vid >= 0 && vid < vsz {
+                    vreg_ty[vid] = ins.ty as Int
+                    if op == K_OP_STACK_SLOT {
+                        ptr_kind[vid] = PTR_STACK
+                    } else if op == K_OP_CONST_INT {
+                        if a0 >= 0 && a0 < len(fb.consts) {
+                            let cv = fb.consts[a0] as Int
+                            iconst_known[vid] = true
+                            iconst_val[vid] = cv
+                            if cv == 0 { is_zero_iconst[vid] = true }
+                            if cv == 16 { is_const16[vid] = true }
+                            if cv == MASK48_I64 { is_mask48_const[vid] = true }
+                            if cv == tag_int_i64 { is_tag_int_const[vid] = true }
+                            var pi = 0
+                            while pi < len(pure_call_addrs) {
+                                if pure_call_addrs[pi] == cv {
+                                    is_pure_fnptr[vid] = true
+                                    break
+                                }
+                                pi += 1
+                            }
+                        }
+                    } else if op == K_OP_CONST_FLT {
+                        if a0 >= 0 && a0 < len(fb.consts) {
+                            let fv = Float.from_bits(fb.consts[a0] as Int)
+                            if fv == 0.0 { is_zero_fconst[vid] = true }
+                            else { is_nonzero_fconst[vid] = true }
+                        }
+                    }
+                }
+                ii += 1
+            }
         }
-        let insts = fb.blk_insts[bb]
-        var ii = 0
-        while ii < len(insts) {
-            let ins = insts[ii]
-            let vid = ins.vid as Int
-            let op = ins.op as Int
-            let a0 = ins.a0 as Int
-            let a1 = ins.a1 as Int
+        bb += 1
+    }
 
-            if vid >= 0 && vid < vsz {
-                vreg_ty[vid] = ins.ty as Int
-            }
-
-            // Full IR-type & provenance pointer-vs-integer blocker (P0-07 argument-swap gate!):
-            // NO K_TY_PTR / PTR_ENV / PTR_STACK vreg may ever enter ANY integer/bitwise/shift instruction!
-            if op == K_OP_ADD || op == K_OP_SUB || op == K_OP_MUL || op == K_OP_SDIV || op == K_OP_SREM
-                || op == K_OP_AND || op == K_OP_OR || op == K_OP_XOR
-                || op == K_OP_SHL || op == K_OP_LSHR || op == K_OP_ASHR {
-                let bad0 = a0 >= 0 && a0 < vsz
-                    && (vreg_ty[a0] == K_TY_PTR || ptr_kind[a0] == PTR_ENV || ptr_kind[a0] == PTR_STACK)
-                let bad1 = a1 >= 0 && a1 < vsz
-                    && (vreg_ty[a1] == K_TY_PTR || ptr_kind[a1] == PTR_ENV || ptr_kind[a1] == PTR_STACK)
-                if bad0 || bad1 {
-                    return Err(
-                        f"JitVerifyError({fb.name}@bb{bb}): pointer vreg used in integer op {op} — possible swapped env_vid/val_vid (P0-07)"
-                    )
-                }
-            }
-
-            if vid >= 0 && vid < vsz {
-                if op == K_OP_STACK_SLOT {
-                    ptr_kind[vid] = PTR_STACK
-                } else if op == K_OP_PTR_ADD {
-                    if a0 >= 0 && a0 < vsz {
-                        ptr_kind[vid] = ptr_kind[a0]
-                        if ptr_kind[a0] == PTR_ENV {
-                            if env_off_known[a0] && a1 >= 0 && a1 < vsz && iconst_known[a1] {
-                                env_off_known[vid] = true
-                                env_off[vid] = env_off[a0] + iconst_val[a1]
-                            } else {
-                                env_off_known[vid] = false
+    // Pass 0.5 (order-independent fixpoint): propagate pointer provenance, exact env offsets,
+    // exact 48-bit mask/sign-extension predicates, SmallInt48 tagging provenance, and fzero checks!
+    var pchanged = true
+    var piters = 0
+    while pchanged && piters < vsz + nb + 8 {
+        pchanged = false
+        piters += 1
+        bb = 0
+        while bb < nb {
+            if reachable[bb] {
+                let insts = fb.blk_insts[bb]
+                var ii = 0
+                while ii < len(insts) {
+                    let ins = insts[ii]
+                    let vid = ins.vid as Int
+                    let op = ins.op as Int
+                    let a0 = ins.a0 as Int
+                    let a1 = ins.a1 as Int
+                    if vid >= 0 && vid < vsz {
+                        if op == K_OP_PTR_ADD && a0 >= 0 && a0 < vsz && ptr_kind[a0] != PTR_EXTERNAL {
+                            let npk = ptr_kind[a0]
+                            var nok = false
+                            var noff = 0
+                            if npk == PTR_ENV && env_off_known[a0] && a1 >= 0 && a1 < vsz && iconst_known[a1] {
+                                let o0 = env_off[a0]
+                                let o1 = iconst_val[a1]
+                                if o0 >= -ENV_OFF_LIM && o0 <= ENV_OFF_LIM && o1 >= -ENV_OFF_LIM && o1 <= ENV_OFF_LIM {
+                                    nok = true
+                                    noff = o0 + o1
+                                }
                             }
-                        }
-                    }
-                } else if op == K_OP_CONST_INT {
-                    let ci = a0
-                    if ci >= 0 && ci < len(fb.consts) {
-                        let cv = fb.consts[ci] as Int
-                        iconst_known[vid] = true
-                        iconst_val[vid] = cv
-                        if cv == 0 { is_zero_iconst[vid] = true }
-                        if cv == 16 { is_const16[vid] = true }
-                        if cv == tag_int_i64 { is_tag_int_const[vid] = true }
-                        var pi = 0
-                        while pi < len(pure_call_addrs) {
-                            if pure_call_addrs[pi] == cv {
+                            if ptr_kind[vid] != npk || env_off_known[vid] != nok || env_off[vid] != noff {
+                                ptr_kind[vid] = npk
+                                env_off_known[vid] = nok
+                                env_off[vid] = noff
+                                pchanged = true
+                            }
+                        } else if op == K_OP_BITCAST && a0 >= 0 && a0 < vsz {
+                            if is_pure_fnptr[a0] && !is_pure_fnptr[vid] {
                                 is_pure_fnptr[vid] = true
-                                break
+                                pchanged = true
                             }
-                            pi += 1
+                            if ptr_kind[a0] != PTR_EXTERNAL {
+                                if ptr_kind[vid] != ptr_kind[a0] || env_off_known[vid] != env_off_known[a0]
+                                    || env_off[vid] != env_off[a0] {
+                                    ptr_kind[vid] = ptr_kind[a0]
+                                    env_off_known[vid] = env_off_known[a0]
+                                    env_off[vid] = env_off[a0]
+                                    pchanged = true
+                                }
+                            }
+                            if tagged_small_int_src[a0] >= 0 && tagged_small_int_src[vid] != tagged_small_int_src[a0] {
+                                tagged_small_int_src[vid] = tagged_small_int_src[a0]
+                                pchanged = true
+                            }
+                        } else if op == K_OP_SELECT && a1 >= 3 && a0 >= 0 && a0 + 2 < len(fb.pool_vids) {
+                            let tv = fb.pool_vids[a0 + 1] as Int
+                            let fv = fb.pool_vids[a0 + 2] as Int
+                            let tpk = if tv >= 0 && tv < vsz { ptr_kind[tv] } else { PTR_EXTERNAL }
+                            let fpk = if fv >= 0 && fv < vsz { ptr_kind[fv] } else { PTR_EXTERNAL }
+                            if tpk == PTR_ENV || fpk == PTR_ENV {
+                                if ptr_kind[vid] != PTR_ENV || env_off_known[vid] {
+                                    ptr_kind[vid] = PTR_ENV
+                                    env_off_known[vid] = false
+                                    env_off[vid] = 0
+                                    pchanged = true
+                                }
+                            } else if (tpk == PTR_STACK || fpk == PTR_STACK) && ptr_kind[vid] == PTR_EXTERNAL {
+                                ptr_kind[vid] = PTR_STACK
+                                pchanged = true
+                            }
+                            let tts = if tv >= 0 && tv < vsz { tagged_small_int_src[tv] } else { -1 }
+                            let fts = if fv >= 0 && fv < vsz { tagged_small_int_src[fv] } else { -1 }
+                            if tts >= 0 || fts >= 0 {
+                                let nts = if tts == fts && tts >= 0 { tts } else { bad_tag_sentinel }
+                                if tagged_small_int_src[vid] != nts {
+                                    tagged_small_int_src[vid] = nts
+                                    pchanged = true
+                                }
+                            }
+                        } else if op == K_OP_SHL {
+                            if a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz && is_const16[a1] && shl16_src[vid] != a0 {
+                                shl16_src[vid] = a0
+                                pchanged = true
+                            }
+                        } else if op == K_OP_ASHR {
+                            if a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz && is_const16[a1] && shl16_src[a0] >= 0
+                                && sext48_src[vid] != shl16_src[a0] {
+                                sext48_src[vid] = shl16_src[a0]
+                                pchanged = true
+                            }
+                        } else if op == K_OP_AND && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
+                            // ONLY exact 0xFFFFFFFFFFFF payload mask carries SmallInt48 provenance!
+                            if is_mask48_const[a1] && mask48_src[vid] != a0 {
+                                mask48_src[vid] = a0
+                                pchanged = true
+                            } else if is_mask48_const[a0] && mask48_src[vid] != a1 {
+                                mask48_src[vid] = a1
+                                pchanged = true
+                            }
+                        } else if op == K_OP_OR && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
+                            var nts = -1
+                            if is_tag_int_const[a0] {
+                                nts = if mask48_src[a1] >= 0 { mask48_src[a1] } else { bad_tag_sentinel }
+                            } else if is_tag_int_const[a1] {
+                                nts = if mask48_src[a0] >= 0 { mask48_src[a0] } else { bad_tag_sentinel }
+                            } else if tagged_small_int_src[a0] >= 0 || tagged_small_int_src[a1] >= 0 {
+                                nts = bad_tag_sentinel
+                            }
+                            if nts >= 0 && tagged_small_int_src[vid] != nts {
+                                tagged_small_int_src[vid] = nts
+                                pchanged = true
+                            }
+                        } else if (op == K_OP_ADD || op == K_OP_XOR) && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
+                            if (tagged_small_int_src[a0] >= 0 || tagged_small_int_src[a1] >= 0)
+                                && tagged_small_int_src[vid] != bad_tag_sentinel {
+                                tagged_small_int_src[vid] = bad_tag_sentinel
+                                pchanged = true
+                            }
+                        } else if op == K_OP_FCMP && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
+                            if is_zero_fconst[a1] && !fzero_checked_vid[a0] {
+                                fzero_checked_vid[a0] = true
+                                pchanged = true
+                            }
+                            if is_zero_fconst[a0] && !fzero_checked_vid[a1] {
+                                fzero_checked_vid[a1] = true
+                                pchanged = true
+                            }
+                        } else if op == K_OP_ICMP {
+                            let pred = ins.extra as Int
+                            // Exact SmallInt48 sign-extension roundtrip predicate ONLY: `ICMP_EQ(ASHR(SHL(x, 16), 16), x)`!
+                            if pred == K_ICMP_EQ && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
+                                if sext48_src[a0] == a1 && fit48_cond_src[vid] != a1 {
+                                    fit48_cond_src[vid] = a1
+                                    pchanged = true
+                                } else if sext48_src[a1] == a0 && fit48_cond_src[vid] != a0 {
+                                    fit48_cond_src[vid] = a0
+                                    pchanged = true
+                                }
+                            }
                         }
                     }
-                } else if op == K_OP_CONST_FLT {
-                    let ci = a0
-                    if ci >= 0 && ci < len(fb.consts) {
-                        let bits = fb.consts[ci] as Int
-                        let fv = Float.from_bits(bits)
-                        if fv == 0.0 {
-                            is_zero_fconst[vid] = true
-                        } else {
-                            is_nonzero_fconst[vid] = true
-                        }
-                    }
-                } else if op == K_OP_BITCAST {
-                    if a0 >= 0 && a0 < vsz {
-                        if is_pure_fnptr[a0] { is_pure_fnptr[vid] = true }
-                        if ptr_kind[a0] != PTR_EXTERNAL {
-                            ptr_kind[vid] = ptr_kind[a0]
-                            env_off_known[vid] = env_off_known[a0]
-                            env_off[vid] = env_off[a0]
-                        }
-                    }
-                } else if op == K_OP_SHL {
-                    if a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz && is_const16[a1] {
-                        shl16_src[vid] = a0
-                    }
-                } else if op == K_OP_ASHR {
-                    if a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz && is_const16[a1] && shl16_src[a0] >= 0 {
-                        sext48_src[vid] = shl16_src[a0]
-                    }
-                } else if op == K_OP_AND {
-                    if a0 >= 0 && a0 < vsz { mask48_src[vid] = a0 }
-                } else if op == K_OP_OR {
-                    if a0 >= 0 && a0 < vsz && is_tag_int_const[a0] && a1 >= 0 && a1 < vsz {
-                        tagged_small_int_src[vid] = if mask48_src[a1] >= 0 { mask48_src[a1] } else { a1 }
-                    } else if a1 >= 0 && a1 < vsz && is_tag_int_const[a1] && a0 >= 0 && a0 < vsz {
-                        tagged_small_int_src[vid] = if mask48_src[a0] >= 0 { mask48_src[a0] } else { a0 }
-                    }
-                } else if op == K_OP_FCMP {
-                    if a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
-                        if is_zero_fconst[a1] { fzero_checked_vid[a0] = true }
-                        if is_zero_fconst[a0] { fzero_checked_vid[a1] = true }
-                    }
-                } else if op == K_OP_ICMP {
-                    let pred = ins.extra as Int
-                    // Exact SmallInt48 sign-extension roundtrip predicate ONLY: `ICMP_EQ(ASHR(SHL(x, 16), 16), x)`!
-                    if pred == K_ICMP_EQ && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
-                        if sext48_src[a0] == a1 {
-                            fit48_cond_src[vid] = a1
-                        } else if sext48_src[a1] == a0 {
-                            fit48_cond_src[vid] = a0
-                        }
-                    }
+                    ii += 1
                 }
             }
-            ii += 1
+            bb += 1
+        }
+    }
+    if pchanged {
+        return Err(f"JitVerifyError({fb.name}): cyclic SSA provenance in verifier")
+    }
+
+    // Pass 1 (order-independent): validate NO K_TY_PTR / PTR_ENV / PTR_STACK enters ANY integer/bitwise/shift op!
+    bb = 0
+    while bb < nb {
+        if reachable[bb] {
+            let insts = fb.blk_insts[bb]
+            var ii = 0
+            while ii < len(insts) {
+                let ins = insts[ii]
+                let op = ins.op as Int
+                let a0 = ins.a0 as Int
+                let a1 = ins.a1 as Int
+                if op == K_OP_ADD || op == K_OP_SUB || op == K_OP_MUL || op == K_OP_SDIV || op == K_OP_SREM
+                    || op == K_OP_AND || op == K_OP_OR || op == K_OP_XOR
+                    || op == K_OP_SHL || op == K_OP_LSHR || op == K_OP_ASHR {
+                    let bad0 = a0 >= 0 && a0 < vsz
+                        && (vreg_ty[a0] == K_TY_PTR || ptr_kind[a0] == PTR_ENV || ptr_kind[a0] == PTR_STACK)
+                    let bad1 = a1 >= 0 && a1 < vsz
+                        && (vreg_ty[a1] == K_TY_PTR || ptr_kind[a1] == PTR_ENV || ptr_kind[a1] == PTR_STACK)
+                    if bad0 || bad1 {
+                        return Err(
+                            f"JitVerifyError({fb.name}@bb{bb}): pointer vreg used in integer op {op} — possible swapped env_vid/val_vid (P0-07)"
+                        )
+                    }
+                }
+                ii += 1
+            }
         }
         bb += 1
     }
 
     // Pass 1.5: Forward CFG intersection dataflow for dominating exact SmallInt48 guards!
-    // A vreg `x` is proven SmallInt48-safe at block `bb` iff EVERY path from entry to `bb`
-    // passed through the `true` edge of `K_OP_BR(ICMP_EQ(ASHR(SHL(x, 16), 16), x), tbb, fbb)`.
     var vid_to_c48_bit = List.filled(vsz, -1)
     var n_c48_bits = 0
     var cv_i = 0
@@ -476,8 +676,8 @@ fn verify_kbc_fn_with_summaries(
         }
     }
 
-    // Pass 2: Per-block checks for FDIV zero-guard, dominating SmallInt48 store/call guard,
-    // direct & aliased deopt bails, interprocedural K_OP_CALL deopt/mutation propagation, and external mutations.
+    // Pass 2: Per-block checks for FDIV zero-guard, byte-range PTR_ENV disjointness,
+    // dominating SmallInt48 store/call guards, deopt bails, and external mutations.
     var blk_deopt = List.filled(nb, false)
     var blk_mutates = List.filled(nb, false)
 
@@ -506,11 +706,13 @@ fn verify_kbc_fn_with_summaries(
             if op == K_OP_STORE {
                 let pk = if a0 >= 0 && a0 < vsz { ptr_kind[a0] } else { PTR_EXTERNAL }
                 if env_vid >= 0 && pk == PTR_ENV {
-                    let known_nonzero_off = a0 >= 0 && a0 < vsz && env_off_known[a0] && env_off[a0] != 0
-                    if !known_nonzero_off {
-                        if !(a0 >= 0 && a0 < vsz && env_off_known[a0]) {
+                    // Byte-range disjointness from `[0, 8)`: ONLY `off >= 8` is disjoint from deopt flag!
+                    let known_disjoint = a0 >= 0 && a0 < vsz && env_off_known[a0] && env_off[a0] >= 8
+                    if !known_disjoint {
+                        let exact_zero_off = a0 >= 0 && a0 < vsz && env_off_known[a0] && env_off[a0] == 0
+                        if !exact_zero_off {
                             return Err(
-                                f"JitVerifyError({fb.name}@bb{bb}): dynamic PTR_ENV store offset rejected fail-closed (P0-05)"
+                                f"JitVerifyError({fb.name}@bb{bb}): overlapping/negative/dynamic PTR_ENV store offset rejected fail-closed (P0-05)"
                             )
                         }
                         let is_zero = a1 >= 0 && a1 < vsz && is_zero_iconst[a1]
@@ -538,10 +740,13 @@ fn verify_kbc_fn_with_summaries(
                     blk_mutates[bb] = true
                 }
             } else if op == K_OP_INTRIN && (ins.extra as Int) == K_INTRIN_V128_STORE {
+                let dst = if a0 >= 0 && a0 < len(fb.pool_vids) { fb.pool_vids[a0] as Int } else { -1 }
+                if dst >= 0 && dst < vsz && ptr_kind[dst] == PTR_ENV {
+                    return Err(f"JitVerifyError({fb.name}@bb{bb}): V128_STORE to PTR_ENV rejected fail-closed (P0-05)")
+                }
                 local_mut = true
                 blk_mutates[bb] = true
             } else if op == K_OP_CALL_INDIRECT {
-                // Verify no unguarded SmallInt48-boxed value is passed to a runtime helper!
                 let n_args = ins.extra as Int
                 var ai = 0
                 while ai < n_args && a1 + ai >= 0 && a1 + ai < len(fb.pool_vids) {
@@ -563,7 +768,6 @@ fn verify_kbc_fn_with_summaries(
                     blk_mutates[bb] = true
                 }
             } else if op == K_OP_CALL {
-                // Interprocedural P0-05 gate: direct calls to helpers that can deopt are deopt points!
                 let callee = ins.extra as Int
                 if callee < 0 || callee >= len(fn_can_deopt) {
                     return Err(f"JitVerifyError({fb.name}@bb{bb}): K_OP_CALL callee {callee} outside module")
@@ -586,8 +790,7 @@ fn verify_kbc_fn_with_summaries(
         bb += 1
     }
 
-    // Pass 3: Forward CFG dataflow for `mut_on_entry[bb]` (P0-05 soundness blocker!)
-    // Propagate `out_mut` on ALL CFG edges (pure bail blocks end in K_OP_RET so have no successors).
+    // Pass 3: Forward CFG dataflow for `mut_on_entry[bb]` (forbids deopt after mutation across blocks!).
     var mut_on_entry = List.filled(nb, false)
     var changed = true
     var iters = 0
@@ -645,12 +848,124 @@ fn verify_kbc_fn_with_summaries(
         bb += 1
     }
 
+    // Pass 3.5: Flow-sensitive callee-deopt propagation verification (P0-05 interprocedural)!
+    // Calling a helper with `fn_can_deopt[callee]` sets `pending_deopt = true`. No observable external
+    // mutation may execute while `pending_deopt` is true; ONLY a fresh post-call `K_TY_I64` load of
+    // `PTR_ENV + 0` compared against `0` (`K_OP_BR`) clears `pending_deopt` on the zero-flag edge!
+    var pend_in = List.filled(nb, false)
+    var pd_changed = true
+    var pd_iters = 0
+    while pd_changed && pd_iters < nb * 4 + 8 {
+        pd_changed = false
+        pd_iters += 1
+        bb = 0
+        while bb < nb {
+            if !reachable[bb] {
+                bb += 1
+                continue
+            }
+            let insts = fb.blk_insts[bb]
+            let ni = len(insts)
+            if ni == 0 {
+                bb += 1
+                continue
+            }
+            var pend = pend_in[bb]
+            var fresh_df = -1
+            var fresh_eq0 = -1
+            var fresh_ne0 = -1
+            var ii = 0
+            while ii < ni {
+                let ins = insts[ii]
+                let vid = ins.vid as Int
+                let op = ins.op as Int
+                let a0 = ins.a0 as Int
+                let a1 = ins.a1 as Int
+                if op == K_OP_CALL {
+                    let callee = ins.extra as Int
+                    if callee >= 0 && callee < len(fn_mutates) && fn_mutates[callee] && pend {
+                        return Err(
+                            f"JitVerifyError({fb.name}@bb{bb}): mutating call #{callee} while callee deopt flag is unchecked (P0-05)"
+                        )
+                    }
+                    if callee >= 0 && callee < len(fn_can_deopt) && fn_can_deopt[callee] {
+                        pend = true
+                        fresh_df = -1
+                        fresh_eq0 = -1
+                        fresh_ne0 = -1
+                    }
+                } else if op == K_OP_LOAD {
+                    if env_vid >= 0 && a0 >= 0 && a0 < vsz && ptr_kind[a0] == PTR_ENV
+                        && env_off_known[a0] && env_off[a0] == 0 && (ins.ty as Int) == K_TY_I64 {
+                        fresh_df = vid
+                    }
+                } else if op == K_OP_ICMP && fresh_df >= 0 {
+                    let pred = ins.extra as Int
+                    let cmp_df0 = (a0 == fresh_df && a1 >= 0 && a1 < vsz && is_zero_iconst[a1])
+                        || (a1 == fresh_df && a0 >= 0 && a0 < vsz && is_zero_iconst[a0])
+                    if cmp_df0 {
+                        if pred == K_ICMP_EQ { fresh_eq0 = vid }
+                        else if pred == K_ICMP_NE { fresh_ne0 = vid }
+                    }
+                } else if op == K_OP_STORE {
+                    let pk = if a0 >= 0 && a0 < vsz { ptr_kind[a0] } else { PTR_EXTERNAL }
+                    if pk == PTR_EXTERNAL && pend {
+                        return Err(
+                            f"JitVerifyError({fb.name}@bb{bb}): external store while callee deopt flag is unchecked (P0-05)"
+                        )
+                    }
+                    if env_vid >= 0 && pk == PTR_ENV && a0 >= 0 && a0 < vsz && env_off_known[a0] && env_off[a0] == 0
+                        && !(a1 >= 0 && a1 < vsz && is_zero_iconst[a1]) {
+                        pend = true
+                        fresh_df = -1
+                        fresh_eq0 = -1
+                        fresh_ne0 = -1
+                    }
+                } else if (op == K_OP_INTRIN && (ins.extra as Int) == K_INTRIN_V128_STORE)
+                    || is_mutating_ext_call(ins, is_pure_fnptr) {
+                    if pend {
+                        return Err(
+                            f"JitVerifyError({fb.name}@bb{bb}): observable mutation while callee deopt flag is unchecked (P0-05)"
+                        )
+                    }
+                }
+                ii += 1
+            }
+            let last = insts[ni - 1]
+            let lop = last.op as Int
+            if lop == K_OP_JMP {
+                let tgt = last.extra as Int
+                if pend && tgt >= 0 && tgt < nb && !pend_in[tgt] {
+                    pend_in[tgt] = true
+                    pd_changed = true
+                }
+            } else if lop == K_OP_BR {
+                let cond = last.a0 as Int
+                let br = fb.br_descs[last.a1 as Int]
+                let tb = br.tbb as Int
+                let fbb = br.fbb as Int
+                let t_pend = if cond >= 0 && cond == fresh_eq0 { false } else { pend }
+                let f_pend = if cond >= 0 && cond == fresh_ne0 { false } else { pend }
+                if t_pend && tb >= 0 && tb < nb && !pend_in[tb] {
+                    pend_in[tb] = true
+                    pd_changed = true
+                }
+                if f_pend && fbb >= 0 && fbb < nb && !pend_in[fbb] {
+                    pend_in[fbb] = true
+                    pd_changed = true
+                }
+            }
+            bb += 1
+        }
+    }
+
     Ok(nb)
 }
 
 /// Interprocedural structural soundness verifier for a multi-function Kova `.kbc` module.
 /// Computes module-wide fixpoint summaries `(fn_can_deopt, fn_mutates)` over `K_OP_CALL` so
-/// a caller committing a mutation before calling a deopting helper is ALWAYS rejected fail-closed!
+/// a caller committing a mutation before calling a deopting helper (or without verified deopt
+/// propagation afterward!) is ALWAYS rejected fail-closed!
 pub fn verify_kbc_module_soundness(
     fbs List[KbcBuilder],
     env_vids List[Int],

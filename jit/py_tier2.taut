@@ -275,10 +275,16 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) (Bool, Int) {
     if len(args) != argc { return (false, 0) }
 
     // P1-04: Validate global, builtin, and exact specialization dependencies BEFORE entering native code!
-    // Check `gdict` version FIRST before reading `guarded_math_dict` so a rebound `math` module can never deref a stale dict!
+    // Under multi-threaded NoGIL execution, conservatively fall back to the interpreter whenever
+    // a function relies on mutable global/builtin/math specializations (eliminates TOCTOU races).
+    let single_th = runtime.atomic_load64(runtime.rt_ctrl(), runtime.CTRL_ACTIVE_THREADS) <= 1
     let exp_gdict = runtime.read_i64(jmeta, 288)
     let dep_count = runtime.read_i64(jmeta, 344)
     if exp_gdict != 0 && dep_count > 0 {
+        if !single_th {
+            discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.CTRL_JIT_DEOPTS, 1)
+            return (false, 0)
+        }
         let cur_gver = if gdict == exp_gdict && runtime.val_is_ptr(gdict) { runtime.py_dict_ver(gdict) } else { -1 }
         let bdict = runtime.init_builtins_dict()
         let cur_bver = runtime.py_dict_ver(bdict)
@@ -306,7 +312,6 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) (Bool, Int) {
     }
 
     // Validate runtime argument type guards BEFORE entering native code!
-    let single_th = runtime.atomic_load64(runtime.rt_ctrl(), runtime.CTRL_ACTIVE_THREADS) <= 1
     var i = 0
     while i < argc {
         let exp_t = runtime.read_i64(jmeta, 32 + i * 8)
@@ -456,13 +461,26 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
     let needs_deopt = code_needs_env_mode(co)
     let use_direct = !has_container && !needs_deopt && argc <= 4
     let call_mode = if use_direct { 1 } else { 2 }
+    // Snapshot coherent pre-lowering dependency versions (and retain `math.__dict__`) so
+    // any concurrent mutation during lowering/compilation is detected fail-closed before publication!
+    let bdict = runtime.init_builtins_dict()
     let gdict_ver = if gdict != 0 && runtime.val_is_ptr(gdict) { runtime.py_dict_ver(gdict) } else { 0 }
+    let bdict_ver = runtime.py_dict_ver(bdict)
+    let mdict0 = gdict_math_dict_owned(gdict)
+    let mver0 = if mdict0 != 0 { runtime.py_dict_ver(mdict0) } else { 0 }
 
     var helpers List[JitHelperSpec] = []
     var deps List[JitSpecDep] = []
-    let (root_fb, ret_jty) = lower_code_to_kbc_fn(
+    let root_r = lower_code_to_kbc_fn(
         co, gdict, "pivot_jit_fn", 0, use_direct, p_jtys, p_metas, helpers, deps,
-    )?
+    )
+    let (root_fb, ret_jty) = match root_r {
+        Ok(pair) => pair
+        Err(e) => {
+            if mdict0 != 0 { runtime.py_decref(mdict0) }
+            return Err(e)
+        }
+    }
     var fbs List[KbcBuilder] = [root_fb]
     var env_vids List[Int] = [root_fb.param_vid(0)]
 
@@ -470,10 +488,13 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
     // so Kova `-O3` emits direct native calls + automatic inlining!
     var hi = 0
     while hi < len(helpers) {
-        if hi >= 16 { return Err("too many sibling helpers for Tier-2 JIT module") }
+        if hi >= 16 {
+            if mdict0 != 0 { runtime.py_decref(mdict0) }
+            return Err("too many sibling helpers for Tier-2 JIT module")
+        }
         let hs = helpers[hi]
         let h_metas = List.filled(len(hs.arg_jtys), 0)
-        let (h_fb, _) = lower_code_to_kbc_fn(
+        let hr = lower_code_to_kbc_fn(
             hs.co.addr(),
             gdict,
             f"pivot_jit_h{hs.fn_idx.index()}",
@@ -483,18 +504,64 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
             h_metas,
             helpers,
             deps,
-        )?
+        )
+        let (h_fb, _) = match hr {
+            Ok(pair) => pair
+            Err(e) => {
+                if mdict0 != 0 { runtime.py_decref(mdict0) }
+                return Err(e)
+            }
+        }
         env_vids.push(h_fb.param_vid(0))
         fbs.push(h_fb)
         hi += 1
     }
 
     // Module-wide interprocedural soundness gate (blocks P0-05 across sibling helper calls!)
-    discard verify_kbc_module_soundness(fbs, env_vids, false, [])?
+    match verify_kbc_module_soundness(fbs, env_vids, false, []) {
+        Ok(_) => {}
+        Err(e) => {
+            if mdict0 != 0 { runtime.py_decref(mdict0) }
+            return Err(e)
+        }
+    }
+
+    let (deps_buf, dep_count) = serialize_jit_deps(deps)
+    var mdict = 0
+    var di = 0
+    while di < len(deps) {
+        if deps[di].mod_dict != 0 {
+            mdict = deps[di].mod_dict
+            break
+        }
+        di += 1
+    }
+    let has_deps = dep_count > 0 && gdict != 0 && runtime.val_is_ptr(gdict)
+    if dep_count > 0 {
+        let coherent = has_deps
+            && runtime.py_dict_ver(gdict) == gdict_ver
+            && runtime.py_dict_ver(bdict) == bdict_ver
+            && (mdict == 0 || (mdict == mdict0 && runtime.py_dict_ver(mdict0) == mver0))
+            && revalidate_jit_deps(deps_buf, dep_count, gdict)
+        if !coherent {
+            if deps_buf != 0 { runtime.mem_free(deps_buf) }
+            if mdict0 != 0 { runtime.py_decref(mdict0) }
+            return Err("concurrent dependency mutation during JIT compilation")
+        }
+    }
 
     let kbc = encode_kbc_multi_fn_module(fbs)
     // Compile with Kova -O3 (opt_level = 4)!
-    let (_, entry_addr, _) = kova_compile_and_publish(kbc, 4)?
+    let pub_r = kova_compile_and_publish(kbc, 4)
+    let entry_addr = match pub_r {
+        Ok((_, ea, _)) => ea
+        Err(e) => {
+            if deps_buf != 0 { runtime.mem_free(deps_buf) }
+            if mdict0 != 0 { runtime.py_decref(mdict0) }
+            return Err(e)
+        }
+    }
+    if mdict0 != 0 { runtime.py_decref(mdict0) }
 
     let jmeta = runtime.mem_alloc(JMETA_SIZE)
     runtime.write_i64(jmeta, 0, entry_addr)
@@ -507,23 +574,12 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
         runtime.write_i64(jmeta, 160 + pi * 8, p_metas[pi])
         pi += 1
     }
-    let (deps_buf, dep_count) = serialize_jit_deps(deps)
-    var mdict = 0
-    var di = 0
-    while di < len(deps) {
-        if deps[di].mod_dict != 0 {
-            mdict = deps[di].mod_dict
-            break
-        }
-        di += 1
-    }
-    let has_deps = dep_count > 0 && gdict != 0 && runtime.val_is_ptr(gdict)
     runtime.write_i64(jmeta, 288, if has_deps { gdict } else { 0 })
     runtime.write_i64(jmeta, 296, if has_deps { gdict_ver } else { 0 })
-    runtime.write_i64(jmeta, 304, if has_deps { runtime.py_dict_ver(runtime.init_builtins_dict()) } else { 0 })
+    runtime.write_i64(jmeta, 304, if has_deps { bdict_ver } else { 0 })
     runtime.write_i64(jmeta, 312, co)
-    runtime.write_i64(jmeta, 320, mdict)
-    runtime.write_i64(jmeta, 328, if mdict != 0 { runtime.py_dict_ver(mdict) } else { 0 })
+    runtime.write_i64(jmeta, 320, if has_deps { mdict } else { 0 })
+    runtime.write_i64(jmeta, 328, if has_deps && mdict != 0 { mver0 } else { 0 })
     runtime.write_i64(jmeta, 336, deps_buf)
     runtime.write_i64(jmeta, 344, dep_count)
     Ok(jmeta)
