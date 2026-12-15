@@ -32,6 +32,15 @@ pub fn py_list_len(v Int) Int
     read_len(val_as_ptr(v), OFF_OB_SIZE)
 }
 
+pub fn py_list_ver(v Int) Int {
+    if !val_is_ptr(v) { return 0 }
+    ((atomic_load64(val_as_ptr(v), OFF_OB_META) as UInt64) >> 32u64) as Int
+}
+
+pub fn list_bump_ver(p Int) {
+    discard atomic_add64(p, OFF_OB_META, 4294967296)
+}
+
 pub fn py_list_append(lst Int, item Int) {
     let p = val_as_ptr(lst)
     py_incref(item)
@@ -47,6 +56,7 @@ pub fn py_list_append(lst Int, item Int) {
     }
     write_i64(items, n * 8, item)
     write_i64(p, OFF_OB_SIZE, n + 1)
+    list_bump_ver(p)
     py_unlock(p)
 }
 
@@ -88,6 +98,7 @@ pub fn py_list_set(lst Int, idx Int, val Int) Result[Int, Text] {
     let items = read_i64(p, 48)
     let old = read_i64(items, ii * 8)
     write_i64(items, ii * 8, val)
+    list_bump_ver(p)
     py_unlock(p)
     py_decref(old)
     Ok(VAL_NONE)
@@ -113,6 +124,7 @@ pub fn py_list_pop(lst Int, idx Int, has_idx Bool) Result[Int, Text] {
         mem_move(addr_add(items, ii * 8), addr_add(items, (ii + 1) * 8), (n - 1 - ii) * 8)
     }
     write_i64(p, OFF_OB_SIZE, n - 1)
+    list_bump_ver(p)
     py_unlock(p)
     Ok(v)
 }
@@ -138,6 +150,7 @@ pub fn py_list_insert(lst Int, idx Int, val Int) {
     }
     write_i64(items, ii * 8, val)
     write_i64(p, OFF_OB_SIZE, n + 1)
+    list_bump_ver(p)
     py_unlock(p)
 }
 
@@ -170,6 +183,7 @@ pub fn py_list_clear(lst Int) {
         write_i64(items, i * 8, 0)
         i += 1
     }
+    list_bump_ver(p)
     py_unlock(p)
     i = 0
     while i < len(detached) {
@@ -193,6 +207,7 @@ pub fn py_list_reverse(lst Int) {
         lo += 1
         hi -= 1
     }
+    list_bump_ver(p)
     py_unlock(p)
 }
 
@@ -532,9 +547,15 @@ fn dict_find_slot_impl(p Int, key Int, h Int, is_locked Bool) (Int, Int) {
         }
         if !restart {
             if first_tomb >= 0 { return (first_tomb, -1) }
+            if !exc_occurred() {
+                exc_set(py_exc_new(EXC_RUNTIME_ERROR, "dictionary table full without tombstone during probe"))
+            }
             return (-1, -2)
         }
         retries += 1
+    }
+    if !exc_occurred() {
+        exc_set(py_exc_new(EXC_RUNTIME_ERROR, "dictionary mutated continuously during probe"))
     }
     (-1, -2)
 }
@@ -884,6 +905,7 @@ pub fn py_list_append_i64_st(lst Int, i64_val Int) Int {
     }
     write_i64(items, n * 8, val)
     write_i64(p, OFF_OB_SIZE, n + 1)
+    list_bump_ver(p)
     0
 }
 
@@ -901,6 +923,7 @@ pub fn py_list_append_st(lst Int, val Int) {
     }
     write_i64(items, n * 8, val)
     write_i64(p, OFF_OB_SIZE, n + 1)
+    list_bump_ver(p)
 }
 
 // Ownership-transferring unlocked list append (caller transfers ref; zero incref/decref!)
@@ -917,47 +940,64 @@ pub fn py_list_append_move_st(lst Int, val Int) {
     }
     write_i64(items, n * 8, val)
     write_i64(p, OFF_OB_SIZE, n + 1)
+    list_bump_ver(p)
 }
 
 // Ownership-transferring unlocked dict insert for freshly built dicts (e.g. JSON parser)
 pub fn py_dict_set_move_st_tid(d Int, key Int, val Int, tid Int) {
     let p = val_as_ptr(d)
     let h = py_str_hash(val_as_ptr(key))
-    var used = read_len(p, 56)
-    let ecap = read_len(p, 64)
-    if used >= ecap {
-        let live = read_len(p, OFF_OB_SIZE)
+    var tries = 0
+    while tries < 64 {
+        let used0 = read_len(p, 56)
+        let ecap0 = read_len(p, 64)
+        if used0 >= ecap0 {
+            let live = read_len(p, OFF_OB_SIZE)
+            let bcap = read_len(p, 80)
+            let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
+            dict_rehash_locked(p, next_bcap)
+        }
+        let (slot_r, eidx) = dict_find_slot_impl(p, key, h, false)
+        if eidx == -2 || slot_r < 0 {
+            py_decref_tid(key, tid)
+            py_decref_tid(val, tid)
+            if !exc_occurred() {
+                exc_set(py_exc_new(EXC_RUNTIME_ERROR, "dictionary probe failed"))
+            }
+            return
+        }
+        let ents = read_i64(p, 48)
+        if eidx >= 0 && eidx < 134217728 {
+            let old_v = read_i64(ents, eidx * 24 + 16)
+            write_i64(ents, eidx * 24 + 16, val)
+            dict_bump_ver(p)
+            py_decref_tid(key, tid)
+            py_decref_tid(old_v, tid)
+            return
+        }
+        let used = read_len(p, 56)
+        let ecap = read_len(p, 64)
         let bcap = read_len(p, 80)
-        let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
-        dict_rehash_locked(p, next_bcap)
+        if used < ecap && slot_r < bcap {
+            let bkts = read_i64(p, 72)
+            write_i64(ents, used * 24, h)
+            write_i64(ents, used * 24 + 8, key)
+            write_i64(ents, used * 24 + 16, val)
+            write_i64(bkts, slot_r * 8, used)
+            write_i64(p, 56, used + 1)
+            let cur_sz = read_len(p, OFF_OB_SIZE)
+            write_i64(p, OFF_OB_SIZE, cur_sz + 1)
+            atomic_store64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
+            dict_bump_ver(p)
+            return
+        }
+        tries += 1
     }
-    let (slot_r, eidx) = dict_find_slot_impl(p, key, h, false)
-    if eidx == -2 || slot_r < 0 {
-        py_decref_tid(key, tid)
-        py_decref_tid(val, tid)
-        return
+    py_decref_tid(key, tid)
+    py_decref_tid(val, tid)
+    if !exc_occurred() {
+        exc_set(py_exc_new(EXC_RUNTIME_ERROR, "dictionary capacity limit or retry limit exceeded"))
     }
-    let slot = clamp_nonneg_len(slot_r)
-    let ents = read_i64(p, 48)
-    if eidx >= 0 && eidx < 134217728 {
-        let old_v = read_i64(ents, eidx * 24 + 16)
-        write_i64(ents, eidx * 24 + 16, val)
-        dict_bump_ver(p)
-        py_decref_tid(key, tid)
-        py_decref_tid(old_v, tid)
-        return
-    }
-    used = read_len(p, 56)
-    let bkts = read_i64(p, 72)
-    write_i64(ents, used * 24, h)
-    write_i64(ents, used * 24 + 8, key)
-    write_i64(ents, used * 24 + 16, val)
-    write_i64(bkts, slot * 8, used)
-    write_i64(p, 56, used + 1)
-    let cur_sz = read_len(p, OFF_OB_SIZE)
-    write_i64(p, OFF_OB_SIZE, cur_sz + 1)
-    atomic_store64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
-    dict_bump_ver(p)
 }
 
 pub fn py_dict_get_opt(d Int, key Int) Option[Int] {

@@ -55,6 +55,8 @@ record FnCompiler {
     loops         List[LoopCtx]
     finals        List[FinallyCtx]
     optimize      Int
+    cells_frozen  Bool
+    future_flags  Int
 }
 
 impl FnCompiler {
@@ -89,6 +91,8 @@ impl FnCompiler {
             loops = [],
             finals = [],
             optimize = 0,
+            cells_frozen = false,
+            future_flags = 0,
         }
     }
 
@@ -156,6 +160,29 @@ impl FnCompiler {
                 idx
             }
         }
+    }
+
+    // Allocate a collision-free compiler-internal temporary slot (unnamed; never collides with user vars or leaks into `locals()`).
+    fn add_hidden_local(inout self) Int {
+        let idx = len(self.varnames)
+        self.varnames.push("")
+        idx
+    }
+
+    // Fail-closed closure slot resolution: once cellvars are frozen post-prescan, a local cannot be promoted late!
+    fn resolve_closure_slot_m11(inout self, fv Text) Result[Int, Text] {
+        var cs = self.find_cell(fv)
+        if cs < 0 {
+            if self.find_local(fv) >= 0 {
+                if self.cells_frozen {
+                    return Err(f"CompileError: late cellvar promotion of '{fv}' after prescan")
+                }
+                cs = self.add_cellvar(fv)
+            } else {
+                cs = self.add_freevar(fv)
+            }
+        }
+        Ok(cs)
     }
 
     fn find_cell(self, s Text) Int {
@@ -354,9 +381,25 @@ impl FnCompiler {
                 let s = self.ast.stmts[sid]
                 if s.a >= 0 { self.collect_expr_names(s.a, out) }
                 if s.b >= 0 { self.collect_expr_names(s.b, out) }
+                if s.kind == front.ST_ANNASSIGN && s.op >= 0 { self.collect_expr_names(s.op, out) }
                 var j = 0
                 while j < len(s.targets) {
                     self.collect_expr_names(s.targets[j], out)
+                    j += 1
+                }
+                j = 0
+                while j < len(s.params) {
+                    if s.params[j].default_ex >= 0 { self.collect_expr_names(s.params[j].default_ex, out) }
+                    j += 1
+                }
+                j = 0
+                while j < len(s.decorators) {
+                    self.collect_expr_names(s.decorators[j], out)
+                    j += 1
+                }
+                j = 0
+                while j < len(s.kw_vals) {
+                    self.collect_expr_names(s.kw_vals[j], out)
                     j += 1
                 }
                 if s.kind == front.ST_NONLOCAL {
@@ -371,11 +414,13 @@ impl FnCompiler {
                 self.collect_stmts_names(s.finalbody, out)
                 j = 0
                 while j < len(s.handlers) {
+                    if s.handlers[j].exc_type >= 0 { self.collect_expr_names(s.handlers[j].exc_type, out) }
                     self.collect_stmts_names(s.handlers[j].body, out)
                     j += 1
                 }
                 j = 0
                 while j < len(s.cases) {
+                    if s.cases[j].guard_ex >= 0 { self.collect_expr_names(s.cases[j].guard_ex, out) }
                     self.collect_stmts_names(s.cases[j].body, out)
                     j += 1
                 }
@@ -822,6 +867,7 @@ impl FnCompiler {
             // Compile class body as a code object (passing enclosing function vars for `class` inside `def`!)
             var body_cc = FnCompiler.new(self.ast, s.name, false, true, self.make_outer_set())
             body_cc.optimize = self.optimize
+            body_cc.future_flags = self.future_flags
             if len(cann_names) == 0 {
                 discard body_cc.emit(OP_BUILD_MAP, 0, 0)
                 body_cc.emit_store_name("__annotations__")
@@ -835,15 +881,7 @@ impl FnCompiler {
             if len(body_cc.freevars) > 0 && !self.is_module && !self.is_class {
                 var fi = 0
                 while fi < len(body_cc.freevars) {
-                    let fv = body_cc.freevars[fi]
-                    var cs = self.find_cell(fv)
-                    if cs < 0 {
-                        if self.find_local(fv) >= 0 {
-                            cs = self.add_cellvar(fv)
-                        } else {
-                            cs = self.add_freevar(fv)
-                        }
-                    }
+                    let cs = self.resolve_closure_slot_m11(body_cc.freevars[fi])?
                     discard self.emit(OP_LOAD_CLOSURE, 0, cs)
                     fi += 1
                 }
@@ -901,6 +939,21 @@ impl FnCompiler {
             return Ok(0)
         }
         if k == front.ST_IMPORTFROM {
+            if s.name == "__future__" {
+                var fi = 0
+                while fi < len(s.names) {
+                    let fnm = s.names[fi]
+                    if fnm == "division" { self.future_flags = self.future_flags | 0x20000 }
+                    else if fnm == "absolute_import" { self.future_flags = self.future_flags | 0x40000 }
+                    else if fnm == "with_statement" { self.future_flags = self.future_flags | 0x80000 }
+                    else if fnm == "print_function" { self.future_flags = self.future_flags | 0x100000 }
+                    else if fnm == "unicode_literals" { self.future_flags = self.future_flags | 0x200000 }
+                    else if fnm == "barry_as_FLUFL" { self.future_flags = self.future_flags | 0x400000 }
+                    else if fnm == "generator_stop" { self.future_flags = self.future_flags | 0x800000 }
+                    else if fnm == "annotations" { self.future_flags = self.future_flags | 0x1000000 }
+                    fi += 1
+                }
+            }
             let mi = self.add_name(s.name)
             discard self.emit(OP_IMPORT_NAME, 1, mi)
             var i = 0
@@ -1334,6 +1387,7 @@ impl FnCompiler {
         if self.vararg_slot >= 0 { flags = flags | CODE_FLAG_VARARG }
         if self.kwarg_slot >= 0 { flags = flags | CODE_FLAG_KWARG }
         flags = flags | ((self.kwonly_count & 65535) << 16)
+        flags = flags | ((self.future_flags & 0x1FE0000) << 32)
         // Explicit deterministic cell_idx -> local_slot + name mapping (P0-10 & P1-28!)
         var cell_slots List[Int] = []
         var cell_names List[Text] = []

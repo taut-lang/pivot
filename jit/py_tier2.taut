@@ -38,10 +38,12 @@ pub pure fn is_jty_container(jt Int) Bool {
 //   +288 : guarded_gdict      (Int — gdict pointer whose bindings were specialized, or 0)
 //   +296 : expected_gdict_ver (Int — py_dict_ver(gdict) snapshot for P1-04)
 //   +304 : expected_bdict_ver (Int — py_dict_ver(builtins) snapshot for P1-04)
-//   +312 : co_ptr             (Int — CodeObj pointer for slow-path global revalidation)
+//   +312 : co_ptr             (Int — CodeObj pointer)
 //   +320 : guarded_math_dict  (Int — `math.__dict__` pointer if `math` module specialized, or 0)
 //   +328 : expected_math_ver  (Int — `py_dict_ver(math.__dict__)` snapshot for P1-04)
-const JMETA_SIZE Int = 336
+//   +336 : deps_buf           (Int — C-heap serialized JitSpecDep table, 32B/entry)
+//   +344 : dep_count          (Int — number of exact specialization dependencies)
+const JMETA_SIZE Int = 352
 
 pub record JitVal {
     vid     Int
@@ -272,22 +274,30 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) (Bool, Int) {
     let ret_jty = runtime.read_i64(jmeta, 24)
     if len(args) != argc { return (false, 0) }
 
-    // P1-04: Validate global, builtin, and `math.__dict__` versions BEFORE entering native code!
+    // P1-04: Validate global, builtin, and exact specialization dependencies BEFORE entering native code!
+    // Check `gdict` version FIRST before reading `guarded_math_dict` so a rebound `math` module can never deref a stale dict!
     let exp_gdict = runtime.read_i64(jmeta, 288)
-    if exp_gdict != 0 {
+    let dep_count = runtime.read_i64(jmeta, 344)
+    if exp_gdict != 0 && dep_count > 0 {
         let cur_gver = if gdict == exp_gdict && runtime.val_is_ptr(gdict) { runtime.py_dict_ver(gdict) } else { -1 }
         let bdict = runtime.init_builtins_dict()
         let cur_bver = runtime.py_dict_ver(bdict)
         let exp_mdict = runtime.read_i64(jmeta, 320)
-        let cur_mver = if exp_mdict != 0 && runtime.val_is_ptr(exp_mdict) { runtime.py_dict_ver(exp_mdict) } else { 0 }
-        if gdict != exp_gdict || cur_gver != runtime.read_i64(jmeta, 296)
+        var need_reval = gdict != exp_gdict || cur_gver != runtime.read_i64(jmeta, 296)
             || cur_bver != runtime.read_i64(jmeta, 304)
-            || (exp_mdict != 0 && cur_mver != runtime.read_i64(jmeta, 328)) {
-            let co_ptr = runtime.read_i64(jmeta, 312)
-            if gdict == exp_gdict && revalidate_jit_globals(co_ptr, gdict) {
+        var cur_mver = 0
+        if !need_reval && exp_mdict != 0 && runtime.val_is_ptr(exp_mdict) {
+            cur_mver = runtime.py_dict_ver(exp_mdict)
+            if cur_mver != runtime.read_i64(jmeta, 328) { need_reval = true }
+        }
+        if need_reval {
+            let deps_buf = runtime.read_i64(jmeta, 336)
+            if gdict == exp_gdict && revalidate_jit_deps(deps_buf, dep_count, gdict) {
                 runtime.write_i64(jmeta, 296, cur_gver)
                 runtime.write_i64(jmeta, 304, cur_bver)
-                if exp_mdict != 0 { runtime.write_i64(jmeta, 328, cur_mver) }
+                if exp_mdict != 0 && runtime.val_is_ptr(exp_mdict) {
+                    runtime.write_i64(jmeta, 328, runtime.py_dict_ver(exp_mdict))
+                }
             } else {
                 discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.CTRL_JIT_DEOPTS, 1)
                 return (false, 0)
@@ -449,8 +459,9 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
     let gdict_ver = if gdict != 0 && runtime.val_is_ptr(gdict) { runtime.py_dict_ver(gdict) } else { 0 }
 
     var helpers List[JitHelperSpec] = []
+    var deps List[JitSpecDep] = []
     let (root_fb, ret_jty) = lower_code_to_kbc_fn(
-        co, gdict, "pivot_jit_fn", 0, use_direct, p_jtys, p_metas, helpers,
+        co, gdict, "pivot_jit_fn", 0, use_direct, p_jtys, p_metas, helpers, deps,
     )?
     var fbs List[KbcBuilder] = [root_fb]
     var env_vids List[Int] = [root_fb.param_vid(0)]
@@ -463,7 +474,15 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
         let hs = helpers[hi]
         let h_metas = List.filled(len(hs.arg_jtys), 0)
         let (h_fb, _) = lower_code_to_kbc_fn(
-            hs.co.addr(), gdict, f"pivot_jit_h{hs.fn_idx.index()}", hs.fn_idx.index(), true, hs.arg_jtys, h_metas, helpers,
+            hs.co.addr(),
+            gdict,
+            f"pivot_jit_h{hs.fn_idx.index()}",
+            hs.fn_idx.index(),
+            true,
+            hs.arg_jtys,
+            h_metas,
+            helpers,
+            deps,
         )?
         env_vids.push(h_fb.param_vid(0))
         fbs.push(h_fb)
@@ -488,13 +507,24 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
         runtime.write_i64(jmeta, 160 + pi * 8, p_metas[pi])
         pi += 1
     }
-    let has_globals = runtime.read_i64(co, compiler.CODE_OFF_NAMES_LEN) > 0 && gdict != 0 && runtime.val_is_ptr(gdict)
-    let mdict = if has_globals { gdict_math_dict(gdict) } else { 0 }
-    runtime.write_i64(jmeta, 288, if has_globals { gdict } else { 0 })
-    runtime.write_i64(jmeta, 296, if has_globals { gdict_ver } else { 0 })
-    runtime.write_i64(jmeta, 304, if has_globals { runtime.py_dict_ver(runtime.init_builtins_dict()) } else { 0 })
+    let (deps_buf, dep_count) = serialize_jit_deps(deps)
+    var mdict = 0
+    var di = 0
+    while di < len(deps) {
+        if deps[di].mod_dict != 0 {
+            mdict = deps[di].mod_dict
+            break
+        }
+        di += 1
+    }
+    let has_deps = dep_count > 0 && gdict != 0 && runtime.val_is_ptr(gdict)
+    runtime.write_i64(jmeta, 288, if has_deps { gdict } else { 0 })
+    runtime.write_i64(jmeta, 296, if has_deps { gdict_ver } else { 0 })
+    runtime.write_i64(jmeta, 304, if has_deps { runtime.py_dict_ver(runtime.init_builtins_dict()) } else { 0 })
     runtime.write_i64(jmeta, 312, co)
     runtime.write_i64(jmeta, 320, mdict)
     runtime.write_i64(jmeta, 328, if mdict != 0 { runtime.py_dict_ver(mdict) } else { 0 })
+    runtime.write_i64(jmeta, 336, deps_buf)
+    runtime.write_i64(jmeta, 344, dep_count)
     Ok(jmeta)
 }

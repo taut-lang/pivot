@@ -39,6 +39,7 @@ const AW_LOCK_ACQ       Int = -3
 const AW_GATHER_ALL     Int = -4
 const AW_TASKGROUP_EXIT Int = -5
 const AW_ITER_DRV       Int = -10
+const AW_GATHER         Int = -11
 
 // Active Event Loop struct (raw C-heap, 72B):
 //   +0  : q_buf (Int* ring buffer of ready root tasks/coros)
@@ -285,6 +286,107 @@ fn make_await_iter_drv(aw_iter Int, waiter Int) Int {
     val_ptr(obj)
 }
 
+fn make_gather_await(tlist Int, waiter Int) Int {
+    let obj = obj_alloc(KIND_SLEEP_AWAIT, 80)
+    py_incref(tlist)
+    if waiter != 0 { py_incref(waiter) }
+    write_i64(obj, 40, AW_GATHER)
+    write_i64(obj, 48, tlist)
+    write_i64(obj, 56, waiter)
+    write_i64(obj, 64, 0)
+    write_i64(obj, 72, 0)
+    val_ptr(obj)
+}
+
+fn detach_and_decref_tasks(tasks List[Int]) {
+    var i = 0
+    while i < len(tasks) {
+        let t = tasks[i]
+        if val_is_ptr(t) && obj_kind(val_as_ptr(t)) == KIND_ASYNC_TASK {
+            let inner = read_i64(val_as_ptr(t), 40)
+            if inner != 0 && val_is_ptr(inner) && obj_kind(val_as_ptr(inner)) == KIND_COROUTINE {
+                let ip = val_as_ptr(inner)
+                if read_i64(ip, 128) == t {
+                    write_i64(ip, 128, 0)
+                }
+            }
+        }
+        py_decref(t)
+        i += 1
+    }
+}
+
+fn is_valid_awaitable_arg(av Int) Bool {
+    if !val_is_ptr(av) { return false }
+    let k = obj_kind(val_as_ptr(av))
+    if k == KIND_ASYNC_TASK || k == KIND_COROUTINE || k == KIND_SLEEP_AWAIT { return true }
+    match py_getattr_opt(av, "__await__") {
+        Some(m) => {
+            py_decref(m)
+            true
+        }
+        None => false
+    }
+}
+
+fn step_gather_waiter(lp Int, g_drv Int) {
+    let gp = val_as_ptr(g_drv)
+    let tlist = read_i64(gp, 48)
+    let waiter = read_i64(gp, 56)
+    if waiter == 0 || tlist == 0 { return }
+    let n = py_list_len(tlist)
+    var fi = 0
+    while fi < n {
+        let tp = val_as_ptr(py_list_get_fast(tlist, fi))
+        if read_i64(tp, 48) == 2 {
+            write_i64(gp, 56, 0)
+            write_i64(gp, 48, 0)
+            let ev_raw = read_i64(tp, 72)
+            let ev = if ev_raw != 0 {
+                py_incref(ev_raw)
+                ev_raw
+            } else {
+                py_exc_new(EXC_RUNTIME_ERROR, "gathered task failed")
+            }
+            wake_waiter_coro_exc(lp, waiter, ev)
+            py_decref(ev)
+            py_decref(tlist)
+            py_decref(waiter)
+            return
+        }
+        fi += 1
+    }
+    var idx = read_i64(gp, 72)
+    while idx < n {
+        let tv = py_list_get_fast(tlist, idx)
+        let tp = val_as_ptr(tv)
+        if read_i64(tp, 48) == 0 {
+            write_i64(gp, 72, idx)
+            var wl = read_i64(tp, 64)
+            if wl == 0 {
+                wl = py_list_new(4)
+                write_i64(tp, 64, wl)
+            }
+            py_list_append(wl, g_drv)
+            return
+        }
+        idx += 1
+    }
+    let out = py_list_new(n)
+    var i = 0
+    while i < n {
+        let tp = val_as_ptr(py_list_get_fast(tlist, i))
+        py_list_append(out, read_i64(tp, 56))
+        i += 1
+    }
+    write_i64(gp, 56, 0)
+    write_i64(gp, 48, 0)
+    wake_waiter_coro(lp, waiter, out)
+    py_decref(out)
+    py_decref(tlist)
+    py_decref(waiter)
+}
+
 fn wake_waiter_coro(lp Int, waiter Int, val Int) {
     if waiter == 0 || !val_is_ptr(waiter) { return }
     let wp = val_as_ptr(waiter)
@@ -303,6 +405,8 @@ fn wake_waiter_coro(lp Int, waiter Int, val Int) {
         write_i64(wp, 64, val)
         write_i64(wp, 72, 0)
         if old_p != 0 { py_decref(old_p) }
+        evloop_push(lp, waiter)
+    } else if wk == KIND_SLEEP_AWAIT && read_i64(wp, 40) == AW_GATHER {
         evloop_push(lp, waiter)
     }
 }
@@ -417,6 +521,8 @@ fn wake_waiter_coro_exc(lp Int, waiter Int, ev Int) {
         write_i64(wp, 72, 1)
         if old_p != 0 { py_decref(old_p) }
         evloop_push(lp, waiter)
+    } else if wk == KIND_SLEEP_AWAIT && read_i64(wp, 40) == AW_GATHER {
+        evloop_push(lp, waiter)
     }
 }
 
@@ -432,8 +538,8 @@ fn propagate_coro_error_obj(lp Int, coro_v Int, ev_obj Int, err_msg Text, root_c
     let pk = obj_kind(val_as_ptr(parent))
     if pk == KIND_ASYNC_TASK {
         let tp = val_as_ptr(parent)
-        if read_i64(tp, 80) != 0 {
-            // Task belongs to an `asyncio.TaskGroup`: capture exact exception object & mark failed (`done = 2`)!
+        if read_i64(tp, 80) != 0 || read_i64(tp, 64) != 0 {
+            // Task belongs to `TaskGroup`/`gather` or has active waiters: capture exception & wake waiters!
             let ev = if ev_obj != 0 { ev_obj } else { py_exc_new(EXC_EXCEPTION, err_msg) }
             write_i64(tp, 72, ev)
             write_i64(tp, 48, 2)
@@ -549,6 +655,12 @@ fn dispatch_sleep_await(ctrl Int, lp Int, yielded Int, waiter_v Int) Result[Int,
         } else {
             py_deque_append(read_i64(lkp, 48), waiter_v)
         }
+        return Ok(0)
+    }
+    if tag == AW_GATHER {
+        let g_drv = make_gather_await(pay, waiter_v)
+        step_gather_waiter(lp, g_drv)
+        py_decref(g_drv)
         return Ok(0)
     }
     if tag == AW_TASKGROUP_EXIT {
@@ -703,9 +815,21 @@ fn step_custom_await_drv(ctrl Int, lp Int, drv_v Int) Result[Int, Text] {
                     py_decref(yv)
                     return Ok(0)
                 }
+                if schedule_custom_awaitable(lp, yv, drv_v)? {
+                    py_decref(yv)
+                    return Ok(0)
+                }
             }
+            if yv == VAL_NONE {
+                evloop_push(lp, drv_v)
+                return Ok(0)
+            }
+            let re = py_exc_new(EXC_RUNTIME_ERROR, f"Task got bad yield: {py_val_to_repr(yv)}")
             py_decref(yv)
-            evloop_push(lp, drv_v)
+            write_i64(dp, 56, 0)
+            wake_waiter_coro_exc(lp, waiter, re)
+            py_decref(re)
+            if waiter != 0 { py_decref(waiter) }
             Ok(0)
         }
         Err(ev) => {
@@ -738,19 +862,16 @@ fn schedule_custom_awaitable(lp Int, obj Int, waiter_v Int) Result[Bool, Text] {
                         py_decref(te)
                         return Ok(true)
                     }
-                    let is_iter = match py_getattr_opt(aw_v, "__next__") {
-                        Some(nf) => {
-                            py_decref(nf)
-                            true
-                        }
-                        None => {
-                            match py_getattr_opt(aw_v, "send") {
-                                Some(sf) => {
-                                    py_decref(sf)
-                                    true
-                                }
-                                None => false
+                    let ak = if val_is_ptr(aw_v) { obj_kind(val_as_ptr(aw_v)) } else { 0 }
+                    let is_iter = if ak == KIND_GENERATOR || ak == KIND_ITER {
+                        true
+                    } else {
+                        match py_getattr_opt(aw_v, "__next__") {
+                            Some(nf) => {
+                                py_decref(nf)
+                                true
                             }
+                            None => false
                         }
                     }
                     if !is_iter {
@@ -787,8 +908,15 @@ fn step_one_coro(
 ) Result[Int, Text] {
     if !val_is_ptr(coro_v) { return Ok(0) }
     let ck = obj_kind(val_as_ptr(coro_v))
-    if ck == KIND_SLEEP_AWAIT && read_i64(val_as_ptr(coro_v), 40) == AW_ITER_DRV {
-        return step_custom_await_drv(ctrl, lp, coro_v)
+    if ck == KIND_SLEEP_AWAIT {
+        let stag = read_i64(val_as_ptr(coro_v), 40)
+        if stag == AW_ITER_DRV {
+            return step_custom_await_drv(ctrl, lp, coro_v)
+        }
+        if stag == AW_GATHER {
+            step_gather_waiter(lp, coro_v)
+            return Ok(0)
+        }
     }
     if ck != KIND_COROUTINE {
         return Ok(0)
@@ -921,6 +1049,14 @@ pub fn async_stackless_gather(aws List[Int]) Result[Int, Text] {
         py_decref(empty_l)
         return Ok(aw0)
     }
+    // Pre-validate EVERY argument BEFORE scheduling any child task (zero leaked/dangling tasks!)
+    var vi = 0
+    while vi < n {
+        if !is_valid_awaitable_arg(aws[vi]) {
+            return Err("TypeError: An asyncio.Future, a coroutine or an awaitable is required")
+        }
+        vi += 1
+    }
     let ctrl = rt_ctrl()
     let prev_lp = read_i64(ctrl, CTRL_EVENT_LOOP)
     let lp = if prev_lp != 0 { prev_lp } else { evloop_new(ctrl) }
@@ -930,30 +1066,28 @@ pub fn async_stackless_gather(aws List[Int]) Result[Int, Text] {
     var i = 0
     while i < n {
         let av = aws[i]
-        if val_is_ptr(av) && obj_kind(val_as_ptr(av)) == KIND_ASYNC_TASK {
+        let ak = obj_kind(val_as_ptr(av))
+        if ak == KIND_ASYNC_TASK {
             py_incref(av)
             tasks.push(av)
-        } else if val_is_ptr(av) && obj_kind(val_as_ptr(av)) == KIND_COROUTINE {
+        } else if ak == KIND_COROUTINE {
             let tv = py_async_task_new(av)
+            write_i64(val_as_ptr(tv), 80, 1)
             tasks.push(tv)
-        } else if val_is_ptr(av) && obj_kind(val_as_ptr(av)) == KIND_SLEEP_AWAIT {
+        } else if ak == KIND_SLEEP_AWAIT {
             let tv_obj = obj_alloc(KIND_ASYNC_TASK, 88)
             write_i64(tv_obj, 40, VAL_NONE)
             write_i64(tv_obj, 48, 0)
             write_i64(tv_obj, 56, VAL_NONE)
             write_i64(tv_obj, 64, 0)
             write_i64(tv_obj, 72, 0)
-            write_i64(tv_obj, 80, 0)
+            write_i64(tv_obj, 80, 1)
             let tv = val_ptr(tv_obj)
             match dispatch_sleep_await(ctrl, lp, av, tv) {
                 Ok(_) => { tasks.push(tv) }
                 Err(e) => {
                     py_decref(tv)
-                    var ci = 0
-                    while ci < len(tasks) {
-                        py_decref(tasks[ci])
-                        ci += 1
-                    }
+                    detach_and_decref_tasks(tasks)
                     if prev_lp == 0 {
                         write_i64(ctrl, CTRL_EVENT_LOOP, 0)
                         evloop_free(lp)
@@ -961,43 +1095,53 @@ pub fn async_stackless_gather(aws List[Int]) Result[Int, Text] {
                     return Err(e)
                 }
             }
-        } else if val_is_ptr(av) {
+        } else {
             let tv_obj = obj_alloc(KIND_ASYNC_TASK, 88)
             write_i64(tv_obj, 40, VAL_NONE)
             write_i64(tv_obj, 48, 0)
             write_i64(tv_obj, 56, VAL_NONE)
             write_i64(tv_obj, 64, 0)
             write_i64(tv_obj, 72, 0)
-            write_i64(tv_obj, 80, 0)
+            write_i64(tv_obj, 80, 1)
             let tv = val_ptr(tv_obj)
-            if schedule_custom_awaitable(lp, av, tv)? {
-                tasks.push(tv)
-            } else {
-                py_decref(tv)
-                var ci = 0
-                while ci < len(tasks) {
-                    py_decref(tasks[ci])
-                    ci += 1
+            match schedule_custom_awaitable(lp, av, tv) {
+                Ok(true) => { tasks.push(tv) }
+                Ok(false) => {
+                    py_decref(tv)
+                    detach_and_decref_tasks(tasks)
+                    if prev_lp == 0 {
+                        write_i64(ctrl, CTRL_EVENT_LOOP, 0)
+                        evloop_free(lp)
+                    }
+                    return Err("TypeError: An asyncio.Future, a coroutine or an awaitable is required")
                 }
-                if prev_lp == 0 {
-                    write_i64(ctrl, CTRL_EVENT_LOOP, 0)
-                    evloop_free(lp)
+                Err(e) => {
+                    py_decref(tv)
+                    detach_and_decref_tasks(tasks)
+                    if prev_lp == 0 {
+                        write_i64(ctrl, CTRL_EVENT_LOOP, 0)
+                        evloop_free(lp)
+                    }
+                    return Err(e)
                 }
-                return Err("TypeError: An asyncio.Future, a coroutine or an awaitable is required")
             }
-        } else {
-            var ci = 0
-            while ci < len(tasks) {
-                py_decref(tasks[ci])
-                ci += 1
-            }
-            if prev_lp == 0 {
-                write_i64(ctrl, CTRL_EVENT_LOOP, 0)
-                evloop_free(lp)
-            }
-            return Err("TypeError: An asyncio.Future, a coroutine or an awaitable is required")
         }
         i += 1
+    }
+
+    // Cooperative path: when inside an active event loop, return a live `AW_GATHER` awaitable
+    // so the outer loop drives sibling tasks, queues, locks, and timers without blocking or fabricating `[None]`!
+    if prev_lp != 0 {
+        let tlist = py_list_new(n)
+        i = 0
+        while i < n {
+            py_list_append(tlist, tasks[i])
+            py_decref(tasks[i])
+            i += 1
+        }
+        let aw = make_gather_await(tlist, 0)
+        py_decref(tlist)
+        return Ok(aw)
     }
 
     var dummy_done = false
@@ -1021,15 +1165,9 @@ pub fn async_stackless_gather(aws List[Int]) Result[Int, Text] {
         match sr {
             Ok(_) => {}
             Err(e) => {
-                var ti = 0
-                while ti < n {
-                    py_decref(tasks[ti])
-                    ti += 1
-                }
-                if prev_lp == 0 {
-                    write_i64(ctrl, CTRL_EVENT_LOOP, 0)
-                    evloop_free(lp)
-                }
+                detach_and_decref_tasks(tasks)
+                write_i64(ctrl, CTRL_EVENT_LOOP, 0)
+                evloop_free(lp)
                 return Err(e)
             }
         }
@@ -1046,18 +1184,18 @@ pub fn async_stackless_gather(aws List[Int]) Result[Int, Text] {
                 msg = py_exc_format(ev)
                 exc_set(ev)
             }
-            var ti = 0
-            while ti < n {
-                py_decref(tasks[ti])
-                ti += 1
-            }
-            if prev_lp == 0 {
-                write_i64(ctrl, CTRL_EVENT_LOOP, 0)
-                evloop_free(lp)
-            }
+            detach_and_decref_tasks(tasks)
+            write_i64(ctrl, CTRL_EVENT_LOOP, 0)
+            evloop_free(lp)
             return Err(msg)
         }
         i += 1
+    }
+    if next_check < n {
+        detach_and_decref_tasks(tasks)
+        write_i64(ctrl, CTRL_EVENT_LOOP, 0)
+        evloop_free(lp)
+        return Err("RuntimeError: deadlock: gathered awaitable never completed")
     }
 
     let out = py_list_new(n)
@@ -1068,10 +1206,8 @@ pub fn async_stackless_gather(aws List[Int]) Result[Int, Text] {
         py_decref(tasks[i])
         i += 1
     }
-    if prev_lp == 0 {
-        write_i64(ctrl, CTRL_EVENT_LOOP, 0)
-        evloop_free(lp)
-    }
+    write_i64(ctrl, CTRL_EVENT_LOOP, 0)
+    evloop_free(lp)
     let aw = make_special_await(0, out)
     py_decref(out)
     Ok(aw)

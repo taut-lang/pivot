@@ -49,6 +49,21 @@ pub fn vm_exec_call_ex(
             while ei < used {
                 let ek = runtime.read_i64(ents, ei * 24 + 8)
                 if ek != runtime.VAL_UNBOUND {
+                    if !runtime.val_is_ptr(ek) || runtime.obj_kind(runtime.val_as_ptr(ek)) != runtime.KIND_STR {
+                        runtime.py_decref(base_pos); runtime.py_decref(star_seq)
+                        runtime.py_decref(base_kw); runtime.py_decref(star_kw); runtime.py_decref(callee)
+                        var ci = 0
+                        while ci < len(pos) {
+                            runtime.py_decref(pos[ci])
+                            ci += 1
+                        }
+                        ci = 0
+                        while ci < len(kwv) {
+                            runtime.py_decref(kwv[ci])
+                            ci += 1
+                        }
+                        return Err("TypeError: keywords must be strings")
+                    }
                     kwn.push(runtime.py_str_to_text(ek))
                     let ev = runtime.read_i64(ents, ei * 24 + 16)
                     runtime.py_incref(ev)
@@ -353,13 +368,11 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
     if st == 2 {
         if mode == 2 { return Ok((false, runtime.VAL_NONE)) }
         if mode == 1 {
-            if runtime.val_is_ptr(send_val)
-                && runtime.obj_kind(runtime.val_as_ptr(send_val)) == runtime.KIND_EXCEPTION {
-                runtime.py_incref(send_val)
-                runtime.exc_set(send_val)
-                return Err(runtime.py_exc_format(send_val))
-            }
-            return Err("Exception")
+            runtime.py_incref(send_val)
+            let ev = vm_materialize_exc(send_val)?
+            let msg = runtime.py_exc_format(ev)
+            runtime.exc_set(ev)
+            return Err(msg)
         }
         return Ok((false, runtime.VAL_NONE))
     }
@@ -379,12 +392,28 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
     let lbuf = runtime.read_i64(gp, 56)
     let nlocals = runtime.read_i64(gp, 64)
 
+    // Validate & materialize thrown exception BEFORE touching `del_it` or operand stack!
+    // Prevents invalid `g.throw(123)` from popping the active delegate or corrupting generator state.
+    var throw_ev = 0
+    if mode == 1 {
+        if runtime.exc_occurred() {
+            throw_ev = runtime.exc_get()
+            runtime.py_incref(throw_ev)
+        } else {
+            runtime.py_incref(send_val)
+            throw_ev = vm_materialize_exc(send_val)?
+        }
+    }
+
     // P1-22 (PEP 380): Forward `.throw(exc)` / `.close()` into active `yield from` delegate!
     var delegate_close_err = false
     if st == 1 && (mode == 1 || mode == 2) {
         let del_it = runtime.read_i64(gp, 128)
         if del_it != 0 {
-            if mode == 2 {
+            let close_del = mode == 2
+                || (mode == 1 && throw_ev != 0 && runtime.py_exc_matches_id(throw_ev, runtime.EXC_GEN_EXIT))
+            if close_del {
+                runtime.exc_clear()
                 runtime.write_i64(gp, 128, 0)
                 if runtime.val_is_ptr(del_it)
                     && runtime.obj_kind(runtime.val_as_ptr(del_it)) == runtime.KIND_GENERATOR {
@@ -412,6 +441,10 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
                         None => {}
                     }
                 }
+                if delegate_close_err && throw_ev != 0 {
+                    runtime.py_decref(throw_ev)
+                    throw_ev = 0
+                }
                 // Pop delegate off operand stack before injecting GeneratorExit (or delegate close error) into parent
                 let stk0 = runtime.read_i64(gp, 72)
                 let sp0 = runtime.read_i64(gp, 80)
@@ -420,11 +453,13 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
                     runtime.write_i64(gp, 80, sp0 - 1)
                 }
             } else {
-                // mode == 1 (throw): forward to delegate first!
+                // mode == 1 (non-GeneratorExit throw): forward validated `throw_ev` to delegate first!
+                runtime.exc_clear()
                 if runtime.val_is_ptr(del_it)
                     && runtime.obj_kind(runtime.val_as_ptr(del_it)) == runtime.KIND_GENERATOR {
-                    match vm_gen_step_full(del_it, send_val, 1) {
+                    match vm_gen_step_full(del_it, throw_ev, 1) {
                         Ok((is_y, yv)) => {
+                            runtime.py_decref(throw_ev)
                             if is_y {
                                 // Delegate caught exc and yielded `yv`! Keep outer suspended at same PC.
                                 return Ok((true, yv))
@@ -452,7 +487,10 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
                                 }
                             }
                         }
-                        Err(_) => {
+                        Err(e) => {
+                            if !runtime.exc_occurred() { vm_set_err(e) }
+                            runtime.py_decref(throw_ev)
+                            throw_ev = 0
                             // Delegate did not catch exception -> pop delegate and throw into outer generator!
                             runtime.write_i64(gp, 128, 0)
                             let stk0 = runtime.read_i64(gp, 72)
@@ -466,11 +504,14 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
                 } else {
                     match runtime.py_getattr_opt(del_it, "throw") {
                         Some(tm) => {
-                            let tr = vm_call_value(tm, [send_val], [], [])
+                            let tr = vm_call_value(tm, [throw_ev], [], [])
                             runtime.py_decref(tm)
                             match tr {
-                                Ok(yv) => { return Ok((true, yv)) }
-                                Err(_) => {
+                                Ok(yv) => {
+                                    runtime.py_decref(throw_ev)
+                                    return Ok((true, yv))
+                                }
+                                Err(e) => {
                                     if runtime.exc_occurred()
                                         && runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_STOP_ITER) {
                                         let ev = runtime.exc_get()
@@ -478,6 +519,7 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
                                         let ret_v = if sv != 0 { sv } else { runtime.VAL_NONE }
                                         runtime.py_incref(ret_v)
                                         runtime.exc_clear()
+                                        runtime.py_decref(throw_ev)
                                         runtime.write_i64(gp, 128, 0)
                                         let stk0 = runtime.read_i64(gp, 72)
                                         let sp0 = runtime.read_i64(gp, 80)
@@ -509,6 +551,9 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
                                             }
                                         }
                                     }
+                                    if !runtime.exc_occurred() { vm_set_err(e) }
+                                    runtime.py_decref(throw_ev)
+                                    throw_ev = 0
                                     runtime.write_i64(gp, 128, 0)
                                     let stk0 = runtime.read_i64(gp, 72)
                                     let sp0 = runtime.read_i64(gp, 80)
@@ -541,11 +586,14 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
         runtime.write_i64(stk, sp * 8, send_val)
         runtime.write_i64(gp, 80, sp + 1)
     } else if mode == 1 {
-        // Construct/throw validated BaseException into generator (reuse active exc if propagated from delegate)
-        if !runtime.exc_occurred() {
-            runtime.py_incref(send_val)
-            let ev = vm_materialize_exc(send_val)?
-            runtime.exc_set(ev)
+        // Install validated BaseException unless delegate already raised an active exception
+        if throw_ev != 0 {
+            if !runtime.exc_occurred() {
+                runtime.exc_set(throw_ev)
+            } else {
+                runtime.py_decref(throw_ev)
+            }
+            throw_ev = 0
         }
     } else if mode == 2 && !delegate_close_err {
         let ge = runtime.py_exc_new(runtime.EXC_GEN_EXIT, "")
