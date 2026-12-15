@@ -277,37 +277,66 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) (Bool, Int) {
     // P1-04: Validate global, builtin, and exact specialization dependencies BEFORE entering native code!
     // Under multi-threaded NoGIL execution, conservatively fall back to the interpreter whenever
     // a function relies on mutable global/builtin/math specializations (eliminates TOCTOU races).
-    let single_th = runtime.atomic_load64(runtime.rt_ctrl(), runtime.CTRL_ACTIVE_THREADS) <= 1
+    // Never dereference a cached raw math.__dict__ pointer: always retain via `gdict_math_dict_owned`,
+    // and only update cached versions when single-threaded BEFORE and AFTER revalidation with pre == post!
+    let ctrl = runtime.rt_ctrl()
+    let single_th = runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1
     let exp_gdict = runtime.read_i64(jmeta, 288)
     let dep_count = runtime.read_i64(jmeta, 344)
     if exp_gdict != 0 && dep_count > 0 {
         if !single_th {
-            discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.CTRL_JIT_DEOPTS, 1)
+            discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
             return (false, 0)
         }
         let cur_gver = if gdict == exp_gdict && runtime.val_is_ptr(gdict) { runtime.py_dict_ver(gdict) } else { -1 }
         let bdict = runtime.init_builtins_dict()
         let cur_bver = runtime.py_dict_ver(bdict)
-        let exp_mdict = runtime.read_i64(jmeta, 320)
+        let has_math_dep = runtime.read_i64(jmeta, 320) != 0
         var need_reval = gdict != exp_gdict || cur_gver != runtime.read_i64(jmeta, 296)
             || cur_bver != runtime.read_i64(jmeta, 304)
-        var cur_mver = 0
-        if !need_reval && exp_mdict != 0 && runtime.val_is_ptr(exp_mdict) {
-            cur_mver = runtime.py_dict_ver(exp_mdict)
-            if cur_mver != runtime.read_i64(jmeta, 328) { need_reval = true }
+        if !need_reval && has_math_dep {
+            let cur_md = gdict_math_dict_owned(gdict)
+            let cur_mver = if cur_md != 0 { runtime.py_dict_ver(cur_md) } else { -1 }
+            if cur_md != 0 { runtime.py_decref(cur_md) }
+            if cur_md == 0 || cur_mver != runtime.read_i64(jmeta, 328) { need_reval = true }
         }
         if need_reval {
-            let deps_buf = runtime.read_i64(jmeta, 336)
-            if gdict == exp_gdict && revalidate_jit_deps(deps_buf, dep_count, gdict) {
-                runtime.write_i64(jmeta, 296, cur_gver)
-                runtime.write_i64(jmeta, 304, cur_bver)
-                if exp_mdict != 0 && runtime.val_is_ptr(exp_mdict) {
-                    runtime.write_i64(jmeta, 328, runtime.py_dict_ver(exp_mdict))
-                }
-            } else {
-                discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.CTRL_JIT_DEOPTS, 1)
+            if gdict != exp_gdict || !runtime.val_is_ptr(gdict) {
+                discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
                 return (false, 0)
             }
+            let gver_pre = runtime.py_dict_ver(gdict)
+            let bver_pre = runtime.py_dict_ver(bdict)
+            let md_pre = if has_math_dep { gdict_math_dict_owned(gdict) } else { 0 }
+            let mver_pre = if md_pre != 0 { runtime.py_dict_ver(md_pre) } else { -1 }
+            let deps_buf = runtime.read_i64(jmeta, 336)
+            let ok_reval = revalidate_jit_deps(deps_buf, dep_count, gdict)
+            if !ok_reval {
+                if md_pre != 0 { runtime.py_decref(md_pre) }
+                discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
+                return (false, 0)
+            }
+            let single_post = runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1
+            let gver_post = runtime.py_dict_ver(gdict)
+            let bver_post = runtime.py_dict_ver(bdict)
+            let md_post = if has_math_dep { gdict_math_dict_owned(gdict) } else { 0 }
+            let mver_post = if md_post != 0 { runtime.py_dict_ver(md_post) } else { -1 }
+            if md_pre != 0 { runtime.py_decref(md_pre) }
+            if md_post != 0 { runtime.py_decref(md_post) }
+            if !single_post || gver_post != gver_pre || bver_post != bver_pre
+                || (has_math_dep && (md_post == 0 || md_post != md_pre || mver_post != mver_pre)) {
+                discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
+                return (false, 0)
+            }
+            runtime.write_i64(jmeta, 296, gver_pre)
+            runtime.write_i64(jmeta, 304, bver_pre)
+            if has_math_dep {
+                runtime.write_i64(jmeta, 328, mver_pre)
+            }
+        }
+        if runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) > 1 {
+            discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
+            return (false, 0)
         }
     }
 
@@ -578,7 +607,8 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
     runtime.write_i64(jmeta, 296, if has_deps { gdict_ver } else { 0 })
     runtime.write_i64(jmeta, 304, if has_deps { bdict_ver } else { 0 })
     runtime.write_i64(jmeta, 312, co)
-    runtime.write_i64(jmeta, 320, if has_deps { mdict } else { 0 })
+    // Store boolean `has_math_dep` (0/1) rather than a raw unowned `math.__dict__` pointer!
+    runtime.write_i64(jmeta, 320, if has_deps && mdict != 0 { 1 } else { 0 })
     runtime.write_i64(jmeta, 328, if has_deps && mdict != 0 { mver0 } else { 0 })
     runtime.write_i64(jmeta, 336, deps_buf)
     runtime.write_i64(jmeta, 344, dep_count)

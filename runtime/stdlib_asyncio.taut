@@ -41,7 +41,7 @@ const AW_TASKGROUP_EXIT Int = -5
 const AW_ITER_DRV       Int = -10
 const AW_GATHER         Int = -11
 
-// Active Event Loop struct (raw C-heap, 72B):
+// Active Event Loop struct (raw C-heap, 80B):
 //   +0  : q_buf (Int* ring buffer of ready root tasks/coros)
 //   +8  : q_cap (power of 2)
 //   +16 : q_head
@@ -51,8 +51,9 @@ const AW_GATHER         Int = -11
 //   +48 : t_buf (24B timer slots: +0 wake_ns, +8 waiter coro/task, +16 payload)
 //   +56 : t_len
 //   +64 : t_cap
+//   +72 : bg_tasks (lazy PyList retaining still-pending task wrappers after early gather failure)
 fn evloop_new(ctrl Int) Int {
-    let lp = mem_alloc(72)
+    let lp = mem_alloc(80)
     let cap = 256
     write_i64(lp, 0, mem_alloc(cap * 8))
     write_i64(lp, 8, cap)
@@ -63,7 +64,33 @@ fn evloop_new(ctrl Int) Int {
     write_i64(lp, 48, 0)
     write_i64(lp, 56, 0)
     write_i64(lp, 64, 0)
+    write_i64(lp, 72, 0)
     lp
+}
+
+fn evloop_retain_bg_task(lp Int, tv Int) {
+    if lp == 0 || tv == 0 { return }
+    var bgl = read_i64(lp, 72)
+    if bgl == 0 {
+        bgl = py_list_new(4)
+        write_i64(lp, 72, bgl)
+    } else if py_list_len(bgl) >= 64 {
+        let kept = py_list_new(8)
+        let n = py_list_len(bgl)
+        var i = 0
+        while i < n {
+            let item = py_list_get_fast(bgl, i)
+            if val_is_ptr(item) && obj_kind(val_as_ptr(item)) == KIND_ASYNC_TASK
+                && read_i64(val_as_ptr(item), 48) == 0 {
+                py_list_append(kept, item)
+            }
+            i += 1
+        }
+        write_i64(lp, 72, kept)
+        py_decref(bgl)
+        bgl = kept
+    }
+    py_list_append(bgl, tv)
 }
 
 fn evloop_free(lp Int) {
@@ -93,6 +120,8 @@ fn evloop_free(lp Int) {
         }
         mem_free(tb)
     }
+    let bgl = read_i64(lp, 72)
+    if bgl != 0 { py_decref(bgl) }
     mem_free(lp)
 }
 
@@ -339,6 +368,18 @@ fn is_valid_awaitable_arg(av Int) Bool {
 fn fail_gather_waiter(lp Int, gp Int, tlist Int, waiter Int, tp Int) {
     write_i64(gp, 56, 0)
     write_i64(gp, 48, 0)
+    // Keep still-pending sibling task wrappers owned by the active event loop until they complete
+    // (or loop teardown) so suspended child coroutines never lose their task wrapper or exception capture!
+    let n = py_list_len(tlist)
+    var i = 0
+    while i < n {
+        let tv = py_list_get_fast(tlist, i)
+        if val_is_ptr(tv) && obj_kind(val_as_ptr(tv)) == KIND_ASYNC_TASK
+            && read_i64(val_as_ptr(tv), 48) == 0 {
+            evloop_retain_bg_task(lp, tv)
+        }
+        i += 1
+    }
     let ev_raw = read_i64(tp, 72)
     let ev = if ev_raw != 0 {
         py_incref(ev_raw)

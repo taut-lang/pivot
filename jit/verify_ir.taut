@@ -2,35 +2,43 @@
 //
 // Fail-closed gate executed BEFORE `encode_kbc_*` & `kova_compile_and_publish`:
 //   1. CFG Integrity: every reachable block ends with a valid terminator (`JMP`/`BR`/`RET`/`UNREACH`),
-//      all branch targets lie in `[0, nblocks)`.
-//   2. Order-Independent SSA Types & Fixpoint Provenance (`PTR_STACK` vs `PTR_ENV` vs `PTR_EXTERNAL`):
-//      Populates ALL SSA types, constants, and block-param types across all reachable blocks BEFORE
-//      checking any operand (CFG dominance does not require numerical block order!), then computes
-//      pointer/alias/offset/SmallInt48 provenance to a fixed point. Non-entry `K_TY_PTR` block params
-//      and `SELECT` merges involving `PTR_ENV` fail closed as unknown-offset `PTR_ENV`.
+//      all branch targets lie in `[0, nblocks)`, and CFG edge argument arities match block params.
+//   2. Order-Independent SSA Types & Conservative Bitmask Provenance Lattice:
+//      `MAY_STACK = 1`, `MAY_EXT = 2`, `MAY_ENV = 4` joined via bitwise OR across `SELECT` and
+//      CFG block-parameter edges (mixed `SELECT(stack, ext)` retains `MAY_EXT`!).
+//      No `MAY_ENV` pointer may ever be stored to memory or passed to an opaque indirect call
+//      (blocking env spill+reload bypasses structurally!).
 //   3. Deopt-After-Mutation & Verified Callee-Deopt Propagation Soundness (blocks P0-05 structurally!):
-//      - Byte-range disjointness from the 8-byte deopt flag `[0, 8)` at `env_vid`: ONLY `off >= 8` is
-//        disjoint; `off == 0` is the deopt flag; negative (`off < 0`), overlapping (`1 <= off < 8`),
-//        and dynamic `PTR_ENV` stores are rejected fail-closed!
-//      - Forward CFG reachability forbids ANY deopt bail or call to a deopting helper after an
-//        observable external mutation.
-//      - Flow-sensitive `pending_deopt` verification REQUIRES a fresh post-call `K_TY_I64` load of
-//        `env_vid + 0` checked against `0` (`K_OP_BR`) before ANY subsequent observable mutation!
-//   4. Division-by-Zero Guard Discipline (blocks P1-03 structurally!):
-//      Every `K_OP_FDIV` with a non-constant (or zero constant) divisor MUST have a `K_OP_FCMP` against `0.0`.
-//   5. SmallInt48 Store Truncation Guard Discipline (blocks P0-07 structurally!):
-//      Every external store or runtime-call argument of a newly tagged SmallInt (`K_OP_OR` with
-//      `TAG_INT_U64`) MUST use the exact `0xFFFFFFFFFFFF` 48-bit payload mask AND be dominated by
-//      the true edge of `ICMP_EQ(ASHR(SHL(x, 16), 16), x)` on the exact unmasked `x`!
+//      - Byte-range disjointness from the 8-byte deopt flag `[0, 8)` at `env_vid`: ONLY `off >= 8`
+//        is disjoint; negative, overlapping `1..7`, dynamic, and mixed-provenance `MAY_ENV` stores
+//        fail closed; storing `0` or a non-constant value into `env[0]` fails closed (blocking
+//        caller-erased deopt flags structurally!).
+//      - Forward CFG reachability forbids ANY deopt bail or deopting helper call after external mutation.
+//      - Flow-sensitive Pass 3.5 REQUIRES a fresh post-call `K_TY_I64` load of pure `MAY_ENV + 0`
+//        compared against `0` (`K_OP_BR`) before ANY subsequent observable external mutation!
+//   4. Division-by-Zero Guard Discipline (blocks P1-03 structurally!).
+//   5. SmallInt48 Guard Lattice (`TAG_UNSEEN`/`TAG_UNTAGGED`/`TAG_EXACT(x)`/`TAG_BAD`):
+//      Propagates across `BITCAST`, `SELECT`, arithmetic, and CFG block-parameter edges; ONLY the
+//      exact `0xFFFFFFFFFFFF` mask carries `TAG_EXACT(x)`, and ANY store or call consuming a tagged
+//      SmallInt requires a dominating `ICMP_EQ(ASHR(SHL(x, 16), 16), x)` true-edge guard!
 
 import pivot.runtime
 
-const PTR_EXTERNAL Int = 0
-const PTR_STACK    Int = 1
-const PTR_ENV      Int = 2
+const MAY_STACK       Int = 1
+const MAY_EXT         Int = 2
+const MAY_ENV         Int = 4
 
-const ENV_OFF_LIM  Int = 1048576
-const MASK48_I64   Int = 281474976710655
+const ENV_OFF_NONE    Int = 0
+const ENV_OFF_KNOWN   Int = 1
+const ENV_OFF_UNKNOWN Int = 2
+
+const TAG_UNSEEN      Int = 0
+const TAG_UNTAGGED    Int = 1
+const TAG_EXACT       Int = 2
+const TAG_BAD         Int = 3
+
+const ENV_OFF_LIM     Int = 1048576
+const MASK48_I64      Int = 281474976710655
 
 fn is_term_kop(op Int) Bool {
     op == K_OP_JMP || op == K_OP_BR || op == K_OP_RET || op == K_OP_UNREACH
@@ -43,6 +51,152 @@ fn is_mutating_ext_call(inst KbcInst, pure_fn_vids List[Bool]) Bool {
         return false
     }
     true
+}
+
+fn merge_ptr_prov(
+    inout ptr_mask List[Int],
+    inout env_off_state List[Int],
+    inout env_off List[Int],
+    vid Int,
+    add_mask Int,
+    add_eos Int,
+    add_off Int,
+) Bool {
+    if vid < 0 || vid >= len(ptr_mask) || add_mask == 0 { return false }
+    let old_m = ptr_mask[vid]
+    let old_s = env_off_state[vid]
+    let old_o = env_off[vid]
+    let nm = old_m | add_mask
+    var ns = old_s
+    var noff = old_o
+    if (add_mask & MAY_ENV) != 0 {
+        if add_eos != ENV_OFF_KNOWN {
+            ns = ENV_OFF_UNKNOWN
+            noff = 0
+        } else if old_s == ENV_OFF_NONE {
+            ns = ENV_OFF_KNOWN
+            noff = add_off
+        } else if old_s == ENV_OFF_KNOWN && old_o != add_off {
+            ns = ENV_OFF_UNKNOWN
+            noff = 0
+        }
+    }
+    if nm != old_m || ns != old_s || noff != old_o {
+        ptr_mask[vid] = nm
+        env_off_state[vid] = ns
+        env_off[vid] = noff
+        return true
+    }
+    false
+}
+
+fn join_tag_prov(
+    inout tag_state List[Int],
+    inout tag_src List[Int],
+    dst Int,
+    src_st Int,
+    src_v Int,
+) Bool {
+    if dst < 0 || dst >= len(tag_state) || src_st == TAG_UNSEEN { return false }
+    let old_s = tag_state[dst]
+    let old_v = tag_src[dst]
+    var ns = old_s
+    var nv = old_v
+    if old_s == TAG_UNSEEN {
+        ns = src_st
+        nv = if src_st == TAG_EXACT { src_v } else { -1 }
+    } else if old_s == TAG_BAD || src_st == TAG_BAD {
+        ns = TAG_BAD
+        nv = -1
+    } else if old_s == TAG_UNTAGGED && src_st == TAG_UNTAGGED {
+        ns = TAG_UNTAGGED
+        nv = -1
+    } else if old_s == TAG_EXACT && src_st == TAG_EXACT && old_v == src_v {
+        ns = TAG_EXACT
+        nv = old_v
+    } else {
+        // Mixing tagged SmallInt with untagged I64 or distinct tagged sources -> unguardable!
+        ns = TAG_BAD
+        nv = -1
+    }
+    if ns != old_s || nv != old_v {
+        tag_state[dst] = ns
+        tag_src[dst] = nv
+        return true
+    }
+    false
+}
+
+fn propagate_edge_ptr_only(
+    fb KbcBuilder,
+    tgt Int,
+    start Int,
+    cnt Int,
+    vsz Int,
+    inout ptr_mask List[Int],
+    inout env_off_state List[Int],
+    inout env_off List[Int],
+) Result[Bool, Text] {
+    let np = if tgt >= 0 && tgt < len(fb.blk_param_vids) { len(fb.blk_param_vids[tgt]) } else { 0 }
+    if cnt != np {
+        return Err(f"JitVerifyError({fb.name}): CFG edge arg count {cnt} != target bb{tgt} param count {np}")
+    }
+    var ch = false
+    var k = 0
+    while k < cnt {
+        if start + k < 0 || start + k >= len(fb.pool_vids) {
+            return Err(f"JitVerifyError({fb.name}): CFG edge arg pool index out of bounds")
+        }
+        let av = fb.pool_vids[start + k] as Int
+        let pv = fb.blk_param_vids[tgt][k]
+        if av >= 0 && av < vsz && pv >= 0 && pv < vsz && ptr_mask[av] != 0 {
+            if merge_ptr_prov(ptr_mask, env_off_state, env_off, pv, ptr_mask[av], env_off_state[av], env_off[av]) {
+                ch = true
+            }
+        }
+        k += 1
+    }
+    Ok(ch)
+}
+
+fn propagate_edge_full(
+    fb KbcBuilder,
+    tgt Int,
+    start Int,
+    cnt Int,
+    vsz Int,
+    inout ptr_mask List[Int],
+    inout env_off_state List[Int],
+    inout env_off List[Int],
+    inout tag_state List[Int],
+    inout tag_src List[Int],
+) Result[Bool, Text] {
+    let np = if tgt >= 0 && tgt < len(fb.blk_param_vids) { len(fb.blk_param_vids[tgt]) } else { 0 }
+    if cnt != np {
+        return Err(f"JitVerifyError({fb.name}): CFG edge arg count {cnt} != target bb{tgt} param count {np}")
+    }
+    var ch = false
+    var k = 0
+    while k < cnt {
+        if start + k < 0 || start + k >= len(fb.pool_vids) {
+            return Err(f"JitVerifyError({fb.name}): CFG edge arg pool index out of bounds")
+        }
+        let av = fb.pool_vids[start + k] as Int
+        let pv = fb.blk_param_vids[tgt][k]
+        if av >= 0 && av < vsz && pv >= 0 && pv < vsz {
+            if ptr_mask[av] != 0 {
+                if merge_ptr_prov(ptr_mask, env_off_state, env_off, pv, ptr_mask[av], env_off_state[av], env_off[av]) {
+                    ch = true
+                }
+            }
+            let ast = if tag_state[av] == TAG_UNSEEN { TAG_UNTAGGED } else { tag_state[av] }
+            if join_tag_prov(tag_state, tag_src, pv, ast, tag_src[av]) {
+                ch = true
+            }
+        }
+        k += 1
+    }
+    Ok(ch)
 }
 
 fn compute_reachable_blocks(fb KbcBuilder) Result[List[Bool], Text] {
@@ -108,35 +262,30 @@ fn summarize_fn_direct_effects(
     let nb = len(fb.blk_insts)
     let max_vid = fb.next_vid.id()
     let vsz = if max_vid > 0 { max_vid + 1 } else { 1 }
-    var ptr_kind = List.filled(vsz, PTR_EXTERNAL)
-    var env_off_known = List.filled(vsz, false)
+    var ptr_mask = List.filled(vsz, 0)
+    var env_off_state = List.filled(vsz, ENV_OFF_NONE)
     var env_off = List.filled(vsz, 0)
     var iconst_known = List.filled(vsz, false)
     var iconst_val = List.filled(vsz, 0)
-    var is_zero_iconst = List.filled(vsz, false)
     var is_pure_fnptr = List.filled(vsz, false)
 
-    // Pass 0 (order-independent): block parameters, constants, STACK_SLOT, and env_vid.
-    var bp_b = 0
-    while bp_b < nb && bp_b < len(fb.blk_param_vids) && bp_b < len(fb.blk_param_tys) {
-        if reachable[bp_b] && bp_b > 0 {
-            var pk_i = 0
-            while pk_i < len(fb.blk_param_vids[bp_b]) && pk_i < len(fb.blk_param_tys[bp_b]) {
-                let pv = fb.blk_param_vids[bp_b][pk_i]
-                if pv >= 0 && pv < vsz && fb.blk_param_tys[bp_b][pk_i] == K_TY_PTR {
-                    // Fail-closed: non-entry pointer block param may carry an unknown-offset env alias.
-                    ptr_kind[pv] = PTR_ENV
-                    env_off_known[pv] = false
+    // Pass 0: seed entry params, constants, STACK_SLOT, and pointer-producing loads/calls.
+    if nb > 0 && len(fb.blk_param_vids) > 0 && len(fb.blk_param_tys) > 0 {
+        var pk_i = 0
+        while pk_i < len(fb.blk_param_vids[0]) && pk_i < len(fb.blk_param_tys[0]) {
+            let pv = fb.blk_param_vids[0][pk_i]
+            if pv >= 0 && pv < vsz && fb.blk_param_tys[0][pk_i] == K_TY_PTR {
+                if pv == env_vid {
+                    discard merge_ptr_prov(ptr_mask, env_off_state, env_off, pv, MAY_ENV, ENV_OFF_KNOWN, 0)
+                } else {
+                    discard merge_ptr_prov(ptr_mask, env_off_state, env_off, pv, MAY_EXT, ENV_OFF_NONE, 0)
                 }
-                pk_i += 1
             }
+            pk_i += 1
         }
-        bp_b += 1
     }
     if env_vid >= 0 && env_vid < vsz {
-        ptr_kind[env_vid] = PTR_ENV
-        env_off_known[env_vid] = true
-        env_off[env_vid] = 0
+        discard merge_ptr_prov(ptr_mask, env_off_state, env_off, env_vid, MAY_ENV, ENV_OFF_KNOWN, 0)
     }
 
     var bb = 0
@@ -151,13 +300,12 @@ fn summarize_fn_direct_effects(
                 let a0 = ins.a0 as Int
                 if vid >= 0 && vid < vsz {
                     if op == K_OP_STACK_SLOT {
-                        ptr_kind[vid] = PTR_STACK
+                        discard merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, MAY_STACK, ENV_OFF_NONE, 0)
                     } else if op == K_OP_CONST_INT {
                         if a0 >= 0 && a0 < len(fb.consts) {
                             let cv = fb.consts[a0] as Int
                             iconst_known[vid] = true
                             iconst_val[vid] = cv
-                            if cv == 0 { is_zero_iconst[vid] = true }
                             var pi = 0
                             while pi < len(pure_call_addrs) {
                                 if pure_call_addrs[pi] == cv {
@@ -167,6 +315,9 @@ fn summarize_fn_direct_effects(
                                 pi += 1
                             }
                         }
+                    } else if (ins.ty as Int) == K_TY_PTR && op != K_OP_PTR_ADD && op != K_OP_BITCAST
+                        && op != K_OP_SELECT {
+                        discard merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, MAY_EXT, ENV_OFF_NONE, 0)
                     }
                 }
                 ii += 1
@@ -175,10 +326,10 @@ fn summarize_fn_direct_effects(
         bb += 1
     }
 
-    // Pass 0.5 (order-independent fixpoint): pointer provenance, env offsets, pure fnptrs.
+    // Pass 0.5 (order-independent fixpoint): bitmask pointer provenance across PTR_ADD, BITCAST, SELECT, CFG edges.
     var pchanged = true
     var piters = 0
-    while pchanged && piters < vsz + nb + 8 {
+    while pchanged && piters < vsz * 2 + nb * 2 + 16 {
         pchanged = false
         piters += 1
         bb = 0
@@ -193,22 +344,26 @@ fn summarize_fn_direct_effects(
                     let a0 = ins.a0 as Int
                     let a1 = ins.a1 as Int
                     if vid >= 0 && vid < vsz {
-                        if op == K_OP_PTR_ADD && a0 >= 0 && a0 < vsz && ptr_kind[a0] != PTR_EXTERNAL {
-                            let npk = ptr_kind[a0]
-                            var nok = false
+                        if op == K_OP_PTR_ADD && a0 >= 0 && a0 < vsz {
+                            let bm = if ptr_mask[a0] != 0 { ptr_mask[a0] } else { MAY_EXT }
+                            var neos = ENV_OFF_NONE
                             var noff = 0
-                            if npk == PTR_ENV && env_off_known[a0] && a1 >= 0 && a1 < vsz && iconst_known[a1] {
-                                let o0 = env_off[a0]
-                                let o1 = iconst_val[a1]
-                                if o0 >= -ENV_OFF_LIM && o0 <= ENV_OFF_LIM && o1 >= -ENV_OFF_LIM && o1 <= ENV_OFF_LIM {
-                                    nok = true
-                                    noff = o0 + o1
+                            if (bm & MAY_ENV) != 0 {
+                                if env_off_state[a0] == ENV_OFF_KNOWN && a1 >= 0 && a1 < vsz && iconst_known[a1] {
+                                    let o0 = env_off[a0]
+                                    let o1 = iconst_val[a1]
+                                    if o0 >= -ENV_OFF_LIM && o0 <= ENV_OFF_LIM && o1 >= -ENV_OFF_LIM
+                                        && o1 <= ENV_OFF_LIM {
+                                        neos = ENV_OFF_KNOWN
+                                        noff = o0 + o1
+                                    } else {
+                                        neos = ENV_OFF_UNKNOWN
+                                    }
+                                } else {
+                                    neos = ENV_OFF_UNKNOWN
                                 }
                             }
-                            if ptr_kind[vid] != npk || env_off_known[vid] != nok || env_off[vid] != noff {
-                                ptr_kind[vid] = npk
-                                env_off_known[vid] = nok
-                                env_off[vid] = noff
+                            if merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, bm, neos, noff) {
                                 pchanged = true
                             }
                         } else if op == K_OP_BITCAST && a0 >= 0 && a0 < vsz {
@@ -216,31 +371,49 @@ fn summarize_fn_direct_effects(
                                 is_pure_fnptr[vid] = true
                                 pchanged = true
                             }
-                            if ptr_kind[a0] != PTR_EXTERNAL {
-                                if ptr_kind[vid] != ptr_kind[a0] || env_off_known[vid] != env_off_known[a0]
-                                    || env_off[vid] != env_off[a0] {
-                                    ptr_kind[vid] = ptr_kind[a0]
-                                    env_off_known[vid] = env_off_known[a0]
-                                    env_off[vid] = env_off[a0]
-                                    pchanged = true
-                                }
+                            let am = if ptr_mask[a0] != 0 {
+                                ptr_mask[a0]
+                            } else if (ins.ty as Int) == K_TY_PTR {
+                                MAY_EXT
+                            } else { 0 }
+                            if am != 0
+                                && merge_ptr_prov(
+                                ptr_mask,
+                                env_off_state,
+                                env_off,
+                                vid,
+                                am,
+                                env_off_state[a0],
+                                env_off[a0]
+                            ) {
+                                pchanged = true
                             }
                         } else if op == K_OP_SELECT && a1 >= 3 && a0 >= 0 && a0 + 2 < len(fb.pool_vids) {
                             let tv = fb.pool_vids[a0 + 1] as Int
                             let fv = fb.pool_vids[a0 + 2] as Int
-                            let tpk = if tv >= 0 && tv < vsz { ptr_kind[tv] } else { PTR_EXTERNAL }
-                            let fpk = if fv >= 0 && fv < vsz { ptr_kind[fv] } else { PTR_EXTERNAL }
-                            if tpk == PTR_ENV || fpk == PTR_ENV {
-                                if ptr_kind[vid] != PTR_ENV || env_off_known[vid] {
-                                    ptr_kind[vid] = PTR_ENV
-                                    env_off_known[vid] = false
-                                    env_off[vid] = 0
+                            if tv >= 0 && tv < vsz && ptr_mask[tv] != 0 {
+                                if merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, ptr_mask[tv], env_off_state[tv], env_off[tv]) {
                                     pchanged = true
                                 }
-                            } else if (tpk == PTR_STACK || fpk == PTR_STACK) && ptr_kind[vid] == PTR_EXTERNAL {
-                                ptr_kind[vid] = PTR_STACK
-                                pchanged = true
                             }
+                            if fv >= 0 && fv < vsz && ptr_mask[fv] != 0 {
+                                if merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, ptr_mask[fv], env_off_state[fv], env_off[fv]) {
+                                    pchanged = true
+                                }
+                            }
+                        }
+                    }
+                    if op == K_OP_JMP {
+                        if propagate_edge_ptr_only(fb, ins.extra as Int, a0, a1, vsz, ptr_mask, env_off_state, env_off)? {
+                            pchanged = true
+                        }
+                    } else if op == K_OP_BR {
+                        let br = fb.br_descs[a1]
+                        if propagate_edge_ptr_only(fb, br.tbb as Int, br.tstart as Int, br.tcnt as Int, vsz, ptr_mask, env_off_state, env_off)? {
+                            pchanged = true
+                        }
+                        if propagate_edge_ptr_only(fb, br.fbb as Int, br.fstart as Int, br.fcnt as Int, vsz, ptr_mask, env_off_state, env_off)? {
+                            pchanged = true
                         }
                     }
                     ii += 1
@@ -250,7 +423,7 @@ fn summarize_fn_direct_effects(
         }
     }
     if pchanged {
-        return Err(f"JitVerifyError({fb.name}): cyclic SSA provenance in effect summary")
+        return Err(f"JitVerifyError({fb.name}): non-convergent SSA provenance in effect summary")
     }
 
     var can_deopt = false
@@ -267,29 +440,32 @@ fn summarize_fn_direct_effects(
                 let a0 = ins.a0 as Int
                 let a1 = ins.a1 as Int
                 if op == K_OP_STORE {
-                    let pk = if a0 >= 0 && a0 < vsz { ptr_kind[a0] } else { PTR_EXTERNAL }
-                    if env_vid >= 0 && pk == PTR_ENV {
-                        // Only `off >= 8` is byte-range disjoint from the 8-byte deopt flag `[0, 8)`.
-                        let known_disjoint = a0 >= 0 && a0 < vsz && env_off_known[a0] && env_off[a0] >= 8
-                        if !known_disjoint {
-                            let exact_zero_off = a0 >= 0 && a0 < vsz && env_off_known[a0] && env_off[a0] == 0
-                            let is_zero = a1 >= 0 && a1 < vsz && is_zero_iconst[a1]
-                            if !exact_zero_off || !is_zero {
-                                can_deopt = true
-                            }
-                        }
-                    } else if pk == PTR_EXTERNAL {
+                    if a1 >= 0 && a1 < vsz && (ptr_mask[a1] & MAY_ENV) != 0 {
+                        can_deopt = true
+                    }
+                    let pm = if a0 >= 0 && a0 < vsz { ptr_mask[a0] } else { MAY_EXT }
+                    if env_vid >= 0 && (pm & MAY_ENV) != 0 {
+                        let known_disjoint = a0 >= 0 && a0 < vsz && env_off_state[a0] == ENV_OFF_KNOWN
+                            && env_off[a0] >= 8
+                        if !known_disjoint { can_deopt = true }
+                    }
+                    if (pm & MAY_EXT) != 0 || pm == 0 {
                         can_mutate = true
                     }
                 } else if op == K_OP_INTRIN && (ins.extra as Int) == K_INTRIN_V128_STORE {
                     let dst = if a0 >= 0 && a0 < len(fb.pool_vids) { fb.pool_vids[a0] as Int } else { -1 }
-                    if dst >= 0 && dst < vsz && ptr_kind[dst] == PTR_ENV {
-                        can_deopt = true
-                    } else {
-                        can_mutate = true
+                    let pm = if dst >= 0 && dst < vsz { ptr_mask[dst] } else { MAY_EXT }
+                    if (pm & MAY_ENV) != 0 { can_deopt = true }
+                    if (pm & MAY_EXT) != 0 || pm == 0 { can_mutate = true }
+                } else if op == K_OP_CALL_INDIRECT {
+                    let n_args = ins.extra as Int
+                    var ai = 0
+                    while ai < n_args && a1 + ai >= 0 && a1 + ai < len(fb.pool_vids) {
+                        let av = fb.pool_vids[a1 + ai] as Int
+                        if av >= 0 && av < vsz && (ptr_mask[av] & MAY_ENV) != 0 { can_deopt = true }
+                        ai += 1
                     }
-                } else if is_mutating_ext_call(ins, is_pure_fnptr) {
-                    can_mutate = true
+                    if is_mutating_ext_call(ins, is_pure_fnptr) { can_mutate = true }
                 } else if op == K_OP_CALL {
                     callees.push(ins.extra as Int)
                 }
@@ -313,11 +489,10 @@ fn verify_kbc_fn_with_summaries(
     let nb = len(fb.blk_insts)
     let max_vid = fb.next_vid.id()
     let vsz = if max_vid > 0 { max_vid + 1 } else { 1 }
-    let bad_tag_sentinel = vsz
 
     var vreg_ty = List.filled(vsz, K_TY_VOID)
-    var ptr_kind = List.filled(vsz, PTR_EXTERNAL)
-    var env_off_known = List.filled(vsz, false)
+    var ptr_mask = List.filled(vsz, 0)
+    var env_off_state = List.filled(vsz, ENV_OFF_NONE)
     var env_off = List.filled(vsz, 0)
     var iconst_known = List.filled(vsz, false)
     var iconst_val = List.filled(vsz, 0)
@@ -328,7 +503,8 @@ fn verify_kbc_fn_with_summaries(
     var is_nonzero_fconst = List.filled(vsz, false)
     var is_tag_int_const = List.filled(vsz, false)
     var is_pure_fnptr = List.filled(vsz, false)
-    var tagged_small_int_src = List.filled(vsz, -1)
+    var tag_state = List.filled(vsz, TAG_UNSEEN)
+    var tag_src = List.filled(vsz, -1)
     var mask48_src = List.filled(vsz, -1)
     var shl16_src = List.filled(vsz, -1)
     var sext48_src = List.filled(vsz, -1)
@@ -345,10 +521,16 @@ fn verify_kbc_fn_with_summaries(
                 let pt = fb.blk_param_tys[bp_b][pk_i]
                 if pv >= 0 && pv < vsz {
                     vreg_ty[pv] = pt
-                    if bp_b > 0 && pt == K_TY_PTR {
-                        // Fail-closed: non-entry pointer block params may carry unknown-offset PTR_ENV aliases.
-                        ptr_kind[pv] = PTR_ENV
-                        env_off_known[pv] = false
+                    if bp_b == 0 {
+                        if pt == K_TY_PTR {
+                            if pv == env_vid {
+                                discard merge_ptr_prov(ptr_mask, env_off_state, env_off, pv, MAY_ENV, ENV_OFF_KNOWN, 0)
+                            } else {
+                                discard merge_ptr_prov(ptr_mask, env_off_state, env_off, pv, MAY_EXT, ENV_OFF_NONE, 0)
+                            }
+                        } else if pt == K_TY_I64 {
+                            tag_state[pv] = TAG_UNTAGGED
+                        }
                     }
                 }
                 pk_i += 1
@@ -357,9 +539,7 @@ fn verify_kbc_fn_with_summaries(
         bp_b += 1
     }
     if env_vid >= 0 && env_vid < vsz {
-        ptr_kind[env_vid] = PTR_ENV
-        env_off_known[env_vid] = true
-        env_off[env_vid] = 0
+        discard merge_ptr_prov(ptr_mask, env_off_state, env_off, env_vid, MAY_ENV, ENV_OFF_KNOWN, 0)
     }
 
     let tag_int_i64 = (runtime.TAG_INT_U64) as Int
@@ -376,8 +556,9 @@ fn verify_kbc_fn_with_summaries(
                 if vid >= 0 && vid < vsz {
                     vreg_ty[vid] = ins.ty as Int
                     if op == K_OP_STACK_SLOT {
-                        ptr_kind[vid] = PTR_STACK
+                        discard merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, MAY_STACK, ENV_OFF_NONE, 0)
                     } else if op == K_OP_CONST_INT {
+                        tag_state[vid] = TAG_UNTAGGED
                         if a0 >= 0 && a0 < len(fb.consts) {
                             let cv = fb.consts[a0] as Int
                             iconst_known[vid] = true
@@ -401,6 +582,9 @@ fn verify_kbc_fn_with_summaries(
                             if fv == 0.0 { is_zero_fconst[vid] = true }
                             else { is_nonzero_fconst[vid] = true }
                         }
+                    } else if (ins.ty as Int) == K_TY_PTR && op != K_OP_PTR_ADD && op != K_OP_BITCAST
+                        && op != K_OP_SELECT {
+                        discard merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, MAY_EXT, ENV_OFF_NONE, 0)
                     }
                 }
                 ii += 1
@@ -409,11 +593,11 @@ fn verify_kbc_fn_with_summaries(
         bb += 1
     }
 
-    // Pass 0.5 (order-independent fixpoint): propagate pointer provenance, exact env offsets,
-    // exact 48-bit mask/sign-extension predicates, SmallInt48 tagging provenance, and fzero checks!
+    // Pass 0.5 (order-independent fixpoint): bitmask pointer provenance + SmallInt48 tag lattice
+    // across PTR_ADD, BITCAST, SELECT, bitwise/arith ops, AND CFG block-parameter edges!
     var pchanged = true
     var piters = 0
-    while pchanged && piters < vsz + nb + 8 {
+    while pchanged && piters < vsz * 2 + nb * 2 + 16 {
         pchanged = false
         piters += 1
         bb = 0
@@ -428,22 +612,26 @@ fn verify_kbc_fn_with_summaries(
                     let a0 = ins.a0 as Int
                     let a1 = ins.a1 as Int
                     if vid >= 0 && vid < vsz {
-                        if op == K_OP_PTR_ADD && a0 >= 0 && a0 < vsz && ptr_kind[a0] != PTR_EXTERNAL {
-                            let npk = ptr_kind[a0]
-                            var nok = false
+                        if op == K_OP_PTR_ADD && a0 >= 0 && a0 < vsz {
+                            let bm = if ptr_mask[a0] != 0 { ptr_mask[a0] } else { MAY_EXT }
+                            var neos = ENV_OFF_NONE
                             var noff = 0
-                            if npk == PTR_ENV && env_off_known[a0] && a1 >= 0 && a1 < vsz && iconst_known[a1] {
-                                let o0 = env_off[a0]
-                                let o1 = iconst_val[a1]
-                                if o0 >= -ENV_OFF_LIM && o0 <= ENV_OFF_LIM && o1 >= -ENV_OFF_LIM && o1 <= ENV_OFF_LIM {
-                                    nok = true
-                                    noff = o0 + o1
+                            if (bm & MAY_ENV) != 0 {
+                                if env_off_state[a0] == ENV_OFF_KNOWN && a1 >= 0 && a1 < vsz && iconst_known[a1] {
+                                    let o0 = env_off[a0]
+                                    let o1 = iconst_val[a1]
+                                    if o0 >= -ENV_OFF_LIM && o0 <= ENV_OFF_LIM && o1 >= -ENV_OFF_LIM
+                                        && o1 <= ENV_OFF_LIM {
+                                        neos = ENV_OFF_KNOWN
+                                        noff = o0 + o1
+                                    } else {
+                                        neos = ENV_OFF_UNKNOWN
+                                    }
+                                } else {
+                                    neos = ENV_OFF_UNKNOWN
                                 }
                             }
-                            if ptr_kind[vid] != npk || env_off_known[vid] != nok || env_off[vid] != noff {
-                                ptr_kind[vid] = npk
-                                env_off_known[vid] = nok
-                                env_off[vid] = noff
+                            if merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, bm, neos, noff) {
                                 pchanged = true
                             }
                         } else if op == K_OP_BITCAST && a0 >= 0 && a0 < vsz {
@@ -451,41 +639,63 @@ fn verify_kbc_fn_with_summaries(
                                 is_pure_fnptr[vid] = true
                                 pchanged = true
                             }
-                            if ptr_kind[a0] != PTR_EXTERNAL {
-                                if ptr_kind[vid] != ptr_kind[a0] || env_off_known[vid] != env_off_known[a0]
-                                    || env_off[vid] != env_off[a0] {
-                                    ptr_kind[vid] = ptr_kind[a0]
-                                    env_off_known[vid] = env_off_known[a0]
-                                    env_off[vid] = env_off[a0]
-                                    pchanged = true
-                                }
+                            let am = if ptr_mask[a0] != 0 {
+                                ptr_mask[a0]
+                            } else if (ins.ty as Int) == K_TY_PTR {
+                                MAY_EXT
+                            } else { 0 }
+                            if am != 0
+                                && merge_ptr_prov(
+                                ptr_mask,
+                                env_off_state,
+                                env_off,
+                                vid,
+                                am,
+                                env_off_state[a0],
+                                env_off[a0]
+                            ) {
+                                pchanged = true
                             }
-                            if tagged_small_int_src[a0] >= 0 && tagged_small_int_src[vid] != tagged_small_int_src[a0] {
-                                tagged_small_int_src[vid] = tagged_small_int_src[a0]
+                            if tag_state[a0] != TAG_UNSEEN
+                                && join_tag_prov(tag_state, tag_src, vid, tag_state[a0], tag_src[a0]) {
                                 pchanged = true
                             }
                         } else if op == K_OP_SELECT && a1 >= 3 && a0 >= 0 && a0 + 2 < len(fb.pool_vids) {
                             let tv = fb.pool_vids[a0 + 1] as Int
                             let fv = fb.pool_vids[a0 + 2] as Int
-                            let tpk = if tv >= 0 && tv < vsz { ptr_kind[tv] } else { PTR_EXTERNAL }
-                            let fpk = if fv >= 0 && fv < vsz { ptr_kind[fv] } else { PTR_EXTERNAL }
-                            if tpk == PTR_ENV || fpk == PTR_ENV {
-                                if ptr_kind[vid] != PTR_ENV || env_off_known[vid] {
-                                    ptr_kind[vid] = PTR_ENV
-                                    env_off_known[vid] = false
-                                    env_off[vid] = 0
+                            if tv >= 0 && tv < vsz {
+                                if ptr_mask[tv] != 0
+                                    && merge_ptr_prov(
+                                    ptr_mask,
+                                    env_off_state,
+                                    env_off,
+                                    vid,
+                                    ptr_mask[tv],
+                                    env_off_state[tv],
+                                    env_off[tv]
+                                ) {
                                     pchanged = true
                                 }
-                            } else if (tpk == PTR_STACK || fpk == PTR_STACK) && ptr_kind[vid] == PTR_EXTERNAL {
-                                ptr_kind[vid] = PTR_STACK
-                                pchanged = true
+                                let tst = if tag_state[tv] == TAG_UNSEEN { TAG_UNTAGGED } else { tag_state[tv] }
+                                if join_tag_prov(tag_state, tag_src, vid, tst, tag_src[tv]) {
+                                    pchanged = true
+                                }
                             }
-                            let tts = if tv >= 0 && tv < vsz { tagged_small_int_src[tv] } else { -1 }
-                            let fts = if fv >= 0 && fv < vsz { tagged_small_int_src[fv] } else { -1 }
-                            if tts >= 0 || fts >= 0 {
-                                let nts = if tts == fts && tts >= 0 { tts } else { bad_tag_sentinel }
-                                if tagged_small_int_src[vid] != nts {
-                                    tagged_small_int_src[vid] = nts
+                            if fv >= 0 && fv < vsz {
+                                if ptr_mask[fv] != 0
+                                    && merge_ptr_prov(
+                                    ptr_mask,
+                                    env_off_state,
+                                    env_off,
+                                    vid,
+                                    ptr_mask[fv],
+                                    env_off_state[fv],
+                                    env_off[fv]
+                                ) {
+                                    pchanged = true
+                                }
+                                let fst = if tag_state[fv] == TAG_UNSEEN { TAG_UNTAGGED } else { tag_state[fv] }
+                                if join_tag_prov(tag_state, tag_src, vid, fst, tag_src[fv]) {
                                     pchanged = true
                                 }
                             }
@@ -510,23 +720,21 @@ fn verify_kbc_fn_with_summaries(
                                 pchanged = true
                             }
                         } else if op == K_OP_OR && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
-                            var nts = -1
                             if is_tag_int_const[a0] {
-                                nts = if mask48_src[a1] >= 0 { mask48_src[a1] } else { bad_tag_sentinel }
+                                let ns = if mask48_src[a1] >= 0 { TAG_EXACT } else { TAG_BAD }
+                                if join_tag_prov(tag_state, tag_src, vid, ns, mask48_src[a1]) { pchanged = true }
                             } else if is_tag_int_const[a1] {
-                                nts = if mask48_src[a0] >= 0 { mask48_src[a0] } else { bad_tag_sentinel }
-                            } else if tagged_small_int_src[a0] >= 0 || tagged_small_int_src[a1] >= 0 {
-                                nts = bad_tag_sentinel
+                                let ns = if mask48_src[a0] >= 0 { TAG_EXACT } else { TAG_BAD }
+                                if join_tag_prov(tag_state, tag_src, vid, ns, mask48_src[a0]) { pchanged = true }
+                            } else if tag_state[a0] == TAG_EXACT || tag_state[a0] == TAG_BAD
+                                || tag_state[a1] == TAG_EXACT || tag_state[a1] == TAG_BAD {
+                                if join_tag_prov(tag_state, tag_src, vid, TAG_BAD, -1) { pchanged = true }
                             }
-                            if nts >= 0 && tagged_small_int_src[vid] != nts {
-                                tagged_small_int_src[vid] = nts
-                                pchanged = true
-                            }
-                        } else if (op == K_OP_ADD || op == K_OP_XOR) && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
-                            if (tagged_small_int_src[a0] >= 0 || tagged_small_int_src[a1] >= 0)
-                                && tagged_small_int_src[vid] != bad_tag_sentinel {
-                                tagged_small_int_src[vid] = bad_tag_sentinel
-                                pchanged = true
+                        } else if (op == K_OP_ADD || op == K_OP_SUB || op == K_OP_XOR) && a0 >= 0 && a0 < vsz && a1 >= 0
+                            && a1 < vsz {
+                            if tag_state[a0] == TAG_EXACT || tag_state[a0] == TAG_BAD
+                                || tag_state[a1] == TAG_EXACT || tag_state[a1] == TAG_BAD {
+                                if join_tag_prov(tag_state, tag_src, vid, TAG_BAD, -1) { pchanged = true }
                             }
                         } else if op == K_OP_FCMP && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
                             if is_zero_fconst[a1] && !fzero_checked_vid[a0] {
@@ -539,7 +747,6 @@ fn verify_kbc_fn_with_summaries(
                             }
                         } else if op == K_OP_ICMP {
                             let pred = ins.extra as Int
-                            // Exact SmallInt48 sign-extension roundtrip predicate ONLY: `ICMP_EQ(ASHR(SHL(x, 16), 16), x)`!
                             if pred == K_ICMP_EQ && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
                                 if sext48_src[a0] == a1 && fit48_cond_src[vid] != a1 {
                                     fit48_cond_src[vid] = a1
@@ -551,6 +758,19 @@ fn verify_kbc_fn_with_summaries(
                             }
                         }
                     }
+                    if op == K_OP_JMP {
+                        if propagate_edge_full(fb, ins.extra as Int, a0, a1, vsz, ptr_mask, env_off_state, env_off, tag_state, tag_src)? {
+                            pchanged = true
+                        }
+                    } else if op == K_OP_BR {
+                        let br = fb.br_descs[a1]
+                        if propagate_edge_full(fb, br.tbb as Int, br.tstart as Int, br.tcnt as Int, vsz, ptr_mask, env_off_state, env_off, tag_state, tag_src)? {
+                            pchanged = true
+                        }
+                        if propagate_edge_full(fb, br.fbb as Int, br.fstart as Int, br.fcnt as Int, vsz, ptr_mask, env_off_state, env_off, tag_state, tag_src)? {
+                            pchanged = true
+                        }
+                    }
                     ii += 1
                 }
             }
@@ -558,10 +778,10 @@ fn verify_kbc_fn_with_summaries(
         }
     }
     if pchanged {
-        return Err(f"JitVerifyError({fb.name}): cyclic SSA provenance in verifier")
+        return Err(f"JitVerifyError({fb.name}): non-convergent SSA provenance in verifier")
     }
 
-    // Pass 1 (order-independent): validate NO K_TY_PTR / PTR_ENV / PTR_STACK enters ANY integer/bitwise/shift op!
+    // Pass 1 (order-independent): validate NO K_TY_PTR / MAY_ENV / MAY_STACK enters ANY integer/bitwise/shift op!
     bb = 0
     while bb < nb {
         if reachable[bb] {
@@ -576,9 +796,9 @@ fn verify_kbc_fn_with_summaries(
                     || op == K_OP_AND || op == K_OP_OR || op == K_OP_XOR
                     || op == K_OP_SHL || op == K_OP_LSHR || op == K_OP_ASHR {
                     let bad0 = a0 >= 0 && a0 < vsz
-                        && (vreg_ty[a0] == K_TY_PTR || ptr_kind[a0] == PTR_ENV || ptr_kind[a0] == PTR_STACK)
+                        && (vreg_ty[a0] == K_TY_PTR || (ptr_mask[a0] & (MAY_ENV | MAY_STACK)) != 0)
                     let bad1 = a1 >= 0 && a1 < vsz
-                        && (vreg_ty[a1] == K_TY_PTR || ptr_kind[a1] == PTR_ENV || ptr_kind[a1] == PTR_STACK)
+                        && (vreg_ty[a1] == K_TY_PTR || (ptr_mask[a1] & (MAY_ENV | MAY_STACK)) != 0)
                     if bad0 || bad1 {
                         return Err(
                             f"JitVerifyError({fb.name}@bb{bb}): pointer vreg used in integer op {op} — possible swapped env_vid/val_vid (P0-07)"
@@ -676,8 +896,8 @@ fn verify_kbc_fn_with_summaries(
         }
     }
 
-    // Pass 2: Per-block checks for FDIV zero-guard, byte-range PTR_ENV disjointness,
-    // dominating SmallInt48 store/call guards, deopt bails, and external mutations.
+    // Pass 2: Per-block checks for FDIV zero-guard, env pointer non-escape, byte-range PTR_ENV disjointness,
+    // forbidden env[0] zero-clear, dominating SmallInt48 guards, deopt bails, and external mutations!
     var blk_deopt = List.filled(nb, false)
     var blk_mutates = List.filled(nb, false)
 
@@ -704,61 +924,86 @@ fn verify_kbc_fn_with_summaries(
             }
 
             if op == K_OP_STORE {
-                let pk = if a0 >= 0 && a0 < vsz { ptr_kind[a0] } else { PTR_EXTERNAL }
-                if env_vid >= 0 && pk == PTR_ENV {
-                    // Byte-range disjointness from `[0, 8)`: ONLY `off >= 8` is disjoint from deopt flag!
-                    let known_disjoint = a0 >= 0 && a0 < vsz && env_off_known[a0] && env_off[a0] >= 8
+                // Block `MAY_ENV` pointer spill/escape into stack or external memory (P0-05 spill-bypass gate!)
+                if a1 >= 0 && a1 < vsz && (ptr_mask[a1] & MAY_ENV) != 0 {
+                    return Err(
+                        f"JitVerifyError({fb.name}@bb{bb}): storing MAY_ENV pointer to memory rejected fail-closed (P0-05)"
+                    )
+                }
+                // Check SmallInt48 tag soundness on EVERY store (including stack spills so TAG_BAD cannot be smuggled!)
+                if a1 >= 0 && a1 < vsz && (tag_state[a1] == TAG_EXACT || tag_state[a1] == TAG_BAD) {
+                    let src_v = tag_src[a1]
+                    let bidx = if tag_state[a1] == TAG_EXACT && src_v >= 0
+                        && src_v < vsz { vid_to_c48_bit[src_v] } else { -1 }
+                    let guarded = bidx >= 0 && bidx < 62 && (checked48_in[bb] & (1 << bidx)) != 0
+                    if !guarded {
+                        return Err(
+                            f"JitVerifyError({fb.name}@bb{bb}): unguarded or malformed SmallInt48 truncation store (P0-07)"
+                        )
+                    }
+                }
+                let pm = if a0 >= 0 && a0 < vsz { ptr_mask[a0] } else { MAY_EXT }
+                if env_vid >= 0 && (pm & MAY_ENV) != 0 {
+                    let known_disjoint = a0 >= 0 && a0 < vsz && env_off_state[a0] == ENV_OFF_KNOWN && env_off[a0] >= 8
                     if !known_disjoint {
-                        let exact_zero_off = a0 >= 0 && a0 < vsz && env_off_known[a0] && env_off[a0] == 0
-                        if !exact_zero_off {
+                        let exact_pure_zero = pm == MAY_ENV && a0 >= 0 && a0 < vsz
+                            && env_off_state[a0] == ENV_OFF_KNOWN && env_off[a0] == 0
+                        if !exact_pure_zero {
                             return Err(
-                                f"JitVerifyError({fb.name}@bb{bb}): overlapping/negative/dynamic PTR_ENV store offset rejected fail-closed (P0-05)"
+                                f"JitVerifyError({fb.name}@bb{bb}): overlapping/negative/dynamic/mixed MAY_ENV store offset rejected fail-closed (P0-05)"
                             )
                         }
-                        let is_zero = a1 >= 0 && a1 < vsz && is_zero_iconst[a1]
-                        if !is_zero {
-                            if local_mut {
-                                return Err(
-                                    f"JitVerifyError({fb.name}@bb{bb}): deopt bail in same block AFTER observable external mutation (P0-05)"
-                                )
-                            }
-                            blk_deopt[bb] = true
-                        }
-                    }
-                } else if pk == PTR_EXTERNAL {
-                    if a1 >= 0 && a1 < vsz && tagged_small_int_src[a1] >= 0 {
-                        let src_v = tagged_small_int_src[a1]
-                        let bidx = if src_v >= 0 && src_v < vsz { vid_to_c48_bit[src_v] } else { -1 }
-                        let guarded = bidx >= 0 && bidx < 62 && (checked48_in[bb] & (1 << bidx)) != 0
-                        if !guarded {
+                        // Forbid storing `0` or any non-constant value into `env[0]` (blocks caller-erased deopt flags!)
+                        let provably_nonzero = a1 >= 0 && a1 < vsz && iconst_known[a1] && iconst_val[a1] != 0
+                        if !provably_nonzero {
                             return Err(
-                                f"JitVerifyError({fb.name}@bb{bb}): unguarded SmallInt48 truncation store (P0-07)"
+                                f"JitVerifyError({fb.name}@bb{bb}): clearing or non-constant store to env[0] deopt flag rejected fail-closed (P0-05)"
                             )
                         }
+                        if local_mut {
+                            return Err(
+                                f"JitVerifyError({fb.name}@bb{bb}): deopt bail in same block AFTER observable external mutation (P0-05)"
+                            )
+                        }
+                        blk_deopt[bb] = true
                     }
+                }
+                // Independently check `MAY_EXT` so mixed `SELECT(stack, ext)` ALWAYS counts as an external mutation!
+                if (pm & MAY_EXT) != 0 || pm == 0 {
                     local_mut = true
                     blk_mutates[bb] = true
                 }
             } else if op == K_OP_INTRIN && (ins.extra as Int) == K_INTRIN_V128_STORE {
                 let dst = if a0 >= 0 && a0 < len(fb.pool_vids) { fb.pool_vids[a0] as Int } else { -1 }
-                if dst >= 0 && dst < vsz && ptr_kind[dst] == PTR_ENV {
-                    return Err(f"JitVerifyError({fb.name}@bb{bb}): V128_STORE to PTR_ENV rejected fail-closed (P0-05)")
+                let pm = if dst >= 0 && dst < vsz { ptr_mask[dst] } else { MAY_EXT }
+                if (pm & MAY_ENV) != 0 {
+                    return Err(f"JitVerifyError({fb.name}@bb{bb}): V128_STORE to MAY_ENV rejected fail-closed (P0-05)")
                 }
-                local_mut = true
-                blk_mutates[bb] = true
+                if (pm & MAY_EXT) != 0 || pm == 0 {
+                    local_mut = true
+                    blk_mutates[bb] = true
+                }
             } else if op == K_OP_CALL_INDIRECT {
                 let n_args = ins.extra as Int
                 var ai = 0
                 while ai < n_args && a1 + ai >= 0 && a1 + ai < len(fb.pool_vids) {
                     let av = fb.pool_vids[a1 + ai] as Int
-                    if av >= 0 && av < vsz && tagged_small_int_src[av] >= 0 {
-                        let src_v = tagged_small_int_src[av]
-                        let bidx = if src_v >= 0 && src_v < vsz { vid_to_c48_bit[src_v] } else { -1 }
-                        let guarded = bidx >= 0 && bidx < 62 && (checked48_in[bb] & (1 << bidx)) != 0
-                        if !guarded {
+                    if av >= 0 && av < vsz {
+                        if (ptr_mask[av] & MAY_ENV) != 0 {
                             return Err(
-                                f"JitVerifyError({fb.name}@bb{bb}): unguarded SmallInt48 truncation passed to call (P0-07)"
+                                f"JitVerifyError({fb.name}@bb{bb}): passing MAY_ENV pointer to indirect call rejected fail-closed (P0-05)"
                             )
+                        }
+                        if tag_state[av] == TAG_EXACT || tag_state[av] == TAG_BAD {
+                            let src_v = tag_src[av]
+                            let bidx = if tag_state[av] == TAG_EXACT && src_v >= 0
+                                && src_v < vsz { vid_to_c48_bit[src_v] } else { -1 }
+                            let guarded = bidx >= 0 && bidx < 62 && (checked48_in[bb] & (1 << bidx)) != 0
+                            if !guarded {
+                                return Err(
+                                    f"JitVerifyError({fb.name}@bb{bb}): unguarded or malformed SmallInt48 passed to call (P0-07)"
+                                )
+                            }
                         }
                     }
                     ai += 1
@@ -771,6 +1016,33 @@ fn verify_kbc_fn_with_summaries(
                 let callee = ins.extra as Int
                 if callee < 0 || callee >= len(fn_can_deopt) {
                     return Err(f"JitVerifyError({fb.name}@bb{bb}): K_OP_CALL callee {callee} outside module")
+                }
+                var ai = 0
+                while ai < a1 && a0 + ai >= 0 && a0 + ai < len(fb.pool_vids) {
+                    let av = fb.pool_vids[a0 + ai] as Int
+                    if av >= 0 && av < vsz {
+                        if (ptr_mask[av] & MAY_ENV) != 0 {
+                            let ok_env_fwd = ai == 0 && ptr_mask[av] == MAY_ENV
+                                && env_off_state[av] == ENV_OFF_KNOWN && env_off[av] == 0
+                            if !ok_env_fwd {
+                                return Err(
+                                    f"JitVerifyError({fb.name}@bb{bb}): non-canonical MAY_ENV arg passed to K_OP_CALL rejected fail-closed (P0-05)"
+                                )
+                            }
+                        }
+                        if tag_state[av] == TAG_EXACT || tag_state[av] == TAG_BAD {
+                            let src_v = tag_src[av]
+                            let bidx = if tag_state[av] == TAG_EXACT && src_v >= 0
+                                && src_v < vsz { vid_to_c48_bit[src_v] } else { -1 }
+                            let guarded = bidx >= 0 && bidx < 62 && (checked48_in[bb] & (1 << bidx)) != 0
+                            if !guarded {
+                                return Err(
+                                    f"JitVerifyError({fb.name}@bb{bb}): unguarded SmallInt48 passed to K_OP_CALL (P0-07)"
+                                )
+                            }
+                        }
+                    }
+                    ai += 1
                 }
                 if fn_can_deopt[callee] {
                     if local_mut {
@@ -849,9 +1121,9 @@ fn verify_kbc_fn_with_summaries(
     }
 
     // Pass 3.5: Flow-sensitive callee-deopt propagation verification (P0-05 interprocedural)!
-    // Calling a helper with `fn_can_deopt[callee]` sets `pending_deopt = true`. No observable external
-    // mutation may execute while `pending_deopt` is true; ONLY a fresh post-call `K_TY_I64` load of
-    // `PTR_ENV + 0` compared against `0` (`K_OP_BR`) clears `pending_deopt` on the zero-flag edge!
+    // Because Pass 2 forbids clearing `env[0]` anywhere, once a deopting helper sets `env[0] != 0`,
+    // ONLY a fresh post-call `K_TY_I64` load of pure `MAY_ENV + 0` compared against `0` (`K_OP_BR`)
+    // proves the deopt flag is still zero on the taken edge!
     var pend_in = List.filled(nb, false)
     var pd_changed = true
     var pd_iters = 0
@@ -895,8 +1167,8 @@ fn verify_kbc_fn_with_summaries(
                         fresh_ne0 = -1
                     }
                 } else if op == K_OP_LOAD {
-                    if env_vid >= 0 && a0 >= 0 && a0 < vsz && ptr_kind[a0] == PTR_ENV
-                        && env_off_known[a0] && env_off[a0] == 0 && (ins.ty as Int) == K_TY_I64 {
+                    if env_vid >= 0 && a0 >= 0 && a0 < vsz && ptr_mask[a0] == MAY_ENV
+                        && env_off_state[a0] == ENV_OFF_KNOWN && env_off[a0] == 0 && (ins.ty as Int) == K_TY_I64 {
                         fresh_df = vid
                     }
                 } else if op == K_OP_ICMP && fresh_df >= 0 {
@@ -908,14 +1180,14 @@ fn verify_kbc_fn_with_summaries(
                         else if pred == K_ICMP_NE { fresh_ne0 = vid }
                     }
                 } else if op == K_OP_STORE {
-                    let pk = if a0 >= 0 && a0 < vsz { ptr_kind[a0] } else { PTR_EXTERNAL }
-                    if pk == PTR_EXTERNAL && pend {
+                    let pm = if a0 >= 0 && a0 < vsz { ptr_mask[a0] } else { MAY_EXT }
+                    if ((pm & MAY_EXT) != 0 || pm == 0) && pend {
                         return Err(
                             f"JitVerifyError({fb.name}@bb{bb}): external store while callee deopt flag is unchecked (P0-05)"
                         )
                     }
-                    if env_vid >= 0 && pk == PTR_ENV && a0 >= 0 && a0 < vsz && env_off_known[a0] && env_off[a0] == 0
-                        && !(a1 >= 0 && a1 < vsz && is_zero_iconst[a1]) {
+                    if env_vid >= 0 && (pm & MAY_ENV) != 0 && a0 >= 0 && a0 < vsz
+                        && env_off_state[a0] == ENV_OFF_KNOWN && env_off[a0] == 0 {
                         pend = true
                         fresh_df = -1
                         fresh_eq0 = -1
@@ -963,9 +1235,6 @@ fn verify_kbc_fn_with_summaries(
 }
 
 /// Interprocedural structural soundness verifier for a multi-function Kova `.kbc` module.
-/// Computes module-wide fixpoint summaries `(fn_can_deopt, fn_mutates)` over `K_OP_CALL` so
-/// a caller committing a mutation before calling a deopting helper (or without verified deopt
-/// propagation afterward!) is ALWAYS rejected fail-closed!
 pub fn verify_kbc_module_soundness(
     fbs List[KbcBuilder],
     env_vids List[Int],
