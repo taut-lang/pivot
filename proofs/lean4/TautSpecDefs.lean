@@ -519,12 +519,27 @@ structure PyVarObjectHdr where
   ob_size : Int
   deriving Inhabited
 
+def ThreadSlotState_name (self : ThreadSlotState) : String :=
+  (match self with | ThreadSlotState.Empty => "Empty" | ThreadSlotState.Claiming => "Claiming" | ThreadSlotState.Active => "Active")
+
+def TagClass_name (self : TagClass) : String :=
+  (match self with | TagClass.Float => "Float" | TagClass.Special => "Special" | TagClass.SmallInt => "SmallInt" | TagClass.HeapPtr => "HeapPtr" | TagClass.Reserved => "Reserved")
+
+def StdlibMountMode_name (self : StdlibMountMode) : String :=
+  (match self with | StdlibMountMode.Auto => "Auto" | StdlibMountMode.Mounted => "Mounted" | StdlibMountMode.Strict => "Strict" | StdlibMountMode.EmbeddedOnly => "EmbeddedOnly")
+
+def ConfVerdict_name (self : ConfVerdict) : String :=
+  (match self with | ConfVerdict.Pass => "Pass" | ConfVerdict.Fail => "Fail" | ConfVerdict.XFail => "XFail" | ConfVerdict.NotApplicable => "NotApplicable" | ConfVerdict.XPass => "XPass")
+
 def ThreadSlotState_tag (self : ThreadSlotState) : Int :=
   (match self with | ThreadSlotState.Empty => 0 | ThreadSlotState.Claiming => 1 | ThreadSlotState.Active => 2)
 
 -- Taut Obligation: ThreadSlotState_tag::ensures_0 [ensures] sha256=8bd95dcbd3120476
 theorem taut_obl_ThreadSlotState_tag_ensures_0 (self : ThreadSlotState) : (let result := (ThreadSlotState_tag self); ((result ≥ 0) ∧ (result ≤ 2))) := by
   cases self <;> decide
+
+def ThreadSlotState_from_tag (v : Int) : (Option ThreadSlotState) :=
+  (match v with | 0 => (Option.some ThreadSlotState.Empty) | 1 => (Option.some ThreadSlotState.Claiming) | 2 => (Option.some ThreadSlotState.Active) | _ => Option.none)
 
 def TagClass_tag (self : TagClass) : Int :=
   (match self with | TagClass.Float => 0 | TagClass.Special => 1 | TagClass.SmallInt => 2 | TagClass.HeapPtr => 3 | TagClass.Reserved => 4)
@@ -533,6 +548,9 @@ def TagClass_tag (self : TagClass) : Int :=
 theorem taut_obl_TagClass_tag_ensures_0 (self : TagClass) : (let result := (TagClass_tag self); ((result ≥ 0) ∧ (result ≤ 4))) := by
   cases self <;> decide
 
+def TagClass_from_tag (v : Int) : (Option TagClass) :=
+  (match v with | 0 => (Option.some TagClass.Float) | 1 => (Option.some TagClass.Special) | 2 => (Option.some TagClass.SmallInt) | 3 => (Option.some TagClass.HeapPtr) | 4 => (Option.some TagClass.Reserved) | _ => Option.none)
+
 def StdlibMountMode_tag (self : StdlibMountMode) : Int :=
   (match self with | StdlibMountMode.Auto => 0 | StdlibMountMode.Mounted => 1 | StdlibMountMode.Strict => 2 | StdlibMountMode.EmbeddedOnly => 3)
 
@@ -540,12 +558,18 @@ def StdlibMountMode_tag (self : StdlibMountMode) : Int :=
 theorem taut_obl_StdlibMountMode_tag_ensures_0 (self : StdlibMountMode) : (let result := (StdlibMountMode_tag self); ((result ≥ 0) ∧ (result ≤ 3))) := by
   cases self <;> decide
 
+def StdlibMountMode_from_tag (v : Int) : (Option StdlibMountMode) :=
+  (match v with | 0 => (Option.some StdlibMountMode.Auto) | 1 => (Option.some StdlibMountMode.Mounted) | 2 => (Option.some StdlibMountMode.Strict) | 3 => (Option.some StdlibMountMode.EmbeddedOnly) | _ => Option.none)
+
 def ConfVerdict_tag (self : ConfVerdict) : Int :=
   (match self with | ConfVerdict.Pass => 0 | ConfVerdict.Fail => 1 | ConfVerdict.XFail => 2 | ConfVerdict.NotApplicable => 3 | ConfVerdict.XPass => 4)
 
 -- Taut Obligation: ConfVerdict_tag::ensures_0 [ensures] sha256=13a0c306a791b7b5
 theorem taut_obl_ConfVerdict_tag_ensures_0 (self : ConfVerdict) : (let result := (ConfVerdict_tag self); ((result ≥ 0) ∧ (result ≤ 4))) := by
   cases self <;> decide
+
+def ConfVerdict_from_tag (v : Int) : (Option ConfVerdict) :=
+  (match v with | 0 => (Option.some ConfVerdict.Pass) | 1 => (Option.some ConfVerdict.Fail) | 2 => (Option.some ConfVerdict.XFail) | 3 => (Option.some ConfVerdict.NotApplicable) | 4 => (Option.some ConfVerdict.XPass) | _ => Option.none)
 
 def QsbrSlotIdx_index (self : Int) : Int :=
   self
@@ -562,11 +586,14 @@ def TypeId_id (self : Int) : Int :=
 def BytecodePc_index (self : Int) : Int :=
   self
 
+def BytecodePc_in_bounds (self : Int) (code_len : Int) : Bool :=
+  (decide (self < code_len))
+
 def SlotIdx_index (self : Int) : Int :=
   self
 
 def abi_val_hi16 (v : Int) : Int :=
-  (tautBand (tautUshr v 48) 65535)
+  (tautBand (tautUshr (v % 18446744073709551616) 48) 65535)
 
 -- Taut Obligation: abi_val_hi16::ensures_0 [ensures] sha256=a6a3ec5a6f76cfc0
 theorem taut_obl_abi_val_hi16_ensures_0 (v : Int) : (let result := (abi_val_hi16 v); ((result ≥ 0) ∧ (result ≤ 65535))) := by
@@ -574,7 +601,7 @@ theorem taut_obl_abi_val_hi16_ensures_0 (v : Int) : (let result := (abi_val_hi16
   repeat (first | exact tautBand_mask_bounds _ 16 (by omega) | split)
 
 def abi_val_lo48 (v : Int) : Int :=
-  (tautBand v 281474976710655)
+  (tautBand (v % 18446744073709551616) 281474976710655)
 
 -- Taut Obligation: abi_val_lo48::ensures_0 [ensures] sha256=a5e5e71f71b0a7c0
 theorem taut_obl_abi_val_lo48_ensures_0 (v : Int) : (let result := (abi_val_lo48 v); ((result ≥ 0) ∧ (result ≤ 281474976710655))) := by
@@ -621,7 +648,7 @@ theorem taut_obl_abi_tag_class_from_hi16_ensures_5 (hi : Int) (h_ref_hi : ((0 �
   repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
 
 def abi_tag_class (v : Int) : Int :=
-  (let hi := (tautBand (tautUshr v 48) 65535); (if (hi < 65528) then 0 else (if (hi = 65528) then 1 else (if (hi = 65529) then 2 else (if (hi = 65530) then 3 else 4)))))
+  (let hi := (tautBand (tautUshr (v % 18446744073709551616) 48) 65535); (if (hi < 65528) then 0 else (if (hi = 65528) then 1 else (if (hi = 65529) then 2 else (if (hi = 65530) then 3 else 4)))))
 
 -- Taut Obligation: abi_tag_class::ensures_0 [ensures] sha256=4017ea4b7d0b9b35
 theorem taut_obl_abi_tag_class_ensures_0 (v : Int) : (let result := (abi_tag_class v); ((result ≥ 0) ∧ (result ≤ 4))) := by
@@ -677,7 +704,7 @@ theorem taut_obl_abi_small_int_roundtrip_ensures_1 (n : Int) (h_ref_n : (((-1407
   repeat (first | omega | split | decide | (intro _h; exact _h) | trivial)
 
 def abi_encode_small_int (n : Int) : Int :=
-  (let raw_u := (abi_small_int_payload n); (tautBor (-1970324836974592) (tautBand raw_u 281474976710655)))
+  (let raw_u := (abi_small_int_payload n); ((((tautBor (-1970324836974592) (tautBand raw_u 281474976710655)) + 9223372036854775808) % 18446744073709551616) - 9223372036854775808))
 
 def abi_decode_small_int (v : Int) : Int :=
   (abi_small_int_decode_lo (abi_val_lo48 v))
@@ -925,7 +952,7 @@ def abi_pack_instr_hdr (op : Int) (aux : Int) (specialized : Int) (guarded : Int
 theorem taut_obl_abi_pack_instr_hdr_ensures_0 (op : Int) (aux : Int) (specialized : Int) (guarded : Int) (h_ref_op : ((0 ≤ op) ∧ (op ≤ 255))) (h_ref_aux : ((0 ≤ aux) ∧ (aux ≤ 255))) (h_ref_specialized : ((0 ≤ specialized) ∧ (specialized ≤ 1))) (h_ref_guarded : ((0 ≤ guarded) ∧ (guarded ≤ 1))) : (let result := (abi_pack_instr_hdr op aux specialized guarded); ((tautBand result 255) = op)) := by
   dsimp only [abi_pack_instr_hdr]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_and_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_and_or]
   rw [show ((8 : Int)).toNat = 8 from rfl, show ((16 : Int)).toNat = 16 from rfl, show ((17 : Int)).toNat = 17 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (255 : Int) = ((2^8 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi0 _ 17 8 (by omega) (by omega), taut_bv_disjoint_hi0 _ 16 8 (by omega) (by omega), taut_bv_disjoint_hi0 _ 8 8 (by omega) (by omega), taut_bv_extract_self0 op 8 (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -933,7 +960,7 @@ theorem taut_obl_abi_pack_instr_hdr_ensures_0 (op : Int) (aux : Int) (specialize
 theorem taut_obl_abi_pack_instr_hdr_ensures_1 (op : Int) (aux : Int) (specialized : Int) (guarded : Int) (h_ref_op : ((0 ≤ op) ∧ (op ≤ 255))) (h_ref_aux : ((0 ≤ aux) ∧ (aux ≤ 255))) (h_ref_specialized : ((0 ≤ specialized) ∧ (specialized ≤ 1))) (h_ref_guarded : ((0 ≤ guarded) ∧ (guarded ≤ 1))) : (let result := (abi_pack_instr_hdr op aux specialized guarded); ((tautBand (tautShr result 8) 255) = aux)) := by
   dsimp only [abi_pack_instr_hdr]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((8 : Int)).toNat = 8 from rfl, show ((16 : Int)).toNat = 16 from rfl, show ((17 : Int)).toNat = 17 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (255 : Int) = ((2^8 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi _ 17 8 8 (by omega) (by omega), taut_bv_disjoint_hi _ 16 8 8 (by omega) (by omega), taut_bv_extract_masked_self aux 8 8 (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 8 8 8 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -941,7 +968,7 @@ theorem taut_obl_abi_pack_instr_hdr_ensures_1 (op : Int) (aux : Int) (specialize
 theorem taut_obl_abi_pack_instr_hdr_ensures_2 (op : Int) (aux : Int) (specialized : Int) (guarded : Int) (h_ref_op : ((0 ≤ op) ∧ (op ≤ 255))) (h_ref_aux : ((0 ≤ aux) ∧ (aux ≤ 255))) (h_ref_specialized : ((0 ≤ specialized) ∧ (specialized ≤ 1))) (h_ref_guarded : ((0 ≤ guarded) ∧ (guarded ≤ 1))) : (let result := (abi_pack_instr_hdr op aux specialized guarded); ((tautBand (tautShr result 16) 1) = specialized)) := by
   dsimp only [abi_pack_instr_hdr]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((8 : Int)).toNat = 8 from rfl, show ((16 : Int)).toNat = 16 from rfl, show ((17 : Int)).toNat = 17 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (255 : Int) = ((2^8 - 1 : Nat) : Int) from rfl, taut_bv_disjoint_hi _ 17 16 1 (by omega) (by omega), taut_bv_extract_masked_self specialized 16 1 (by omega) (by omega), taut_bv_disjoint_lo_masked _ 8 8 16 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 8 16 1 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
@@ -949,15 +976,15 @@ theorem taut_obl_abi_pack_instr_hdr_ensures_2 (op : Int) (aux : Int) (specialize
 theorem taut_obl_abi_pack_instr_hdr_ensures_3 (op : Int) (aux : Int) (specialized : Int) (guarded : Int) (h_ref_op : ((0 ≤ op) ∧ (op ≤ 255))) (h_ref_aux : ((0 ≤ aux) ∧ (aux ≤ 255))) (h_ref_specialized : ((0 ≤ specialized) ∧ (specialized ≤ 1))) (h_ref_guarded : ((0 ≤ guarded) ∧ (guarded ≤ 1))) : (let result := (abi_pack_instr_hdr op aux specialized guarded); ((tautBand (tautShr result 17) 1) = guarded)) := by
   dsimp only [abi_pack_instr_hdr]
   apply taut_bv_band_eq_int _ _ _ (by omega)
-  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
+  simp only [taut_bv_ofInt_band, taut_bv_ofInt_shr, taut_bv_ofInt_ushr, taut_bv_ofInt_bor, taut_bv_ofInt_shl, taut_bv_and_idem, taut_bv_extract_or]
   rw [show ((8 : Int)).toNat = 8 from rfl, show ((16 : Int)).toNat = 16 from rfl, show ((17 : Int)).toNat = 17 from rfl, show (1 : Int) = ((2^1 - 1 : Nat) : Int) from rfl, show (255 : Int) = ((2^8 - 1 : Nat) : Int) from rfl, taut_bv_extract_masked_self guarded 17 1 (by omega) (by omega), taut_bv_disjoint_lo_masked _ 1 16 17 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked _ 8 8 17 1 (by omega) (by omega) (by omega), taut_bv_disjoint_lo_masked0 _ 8 17 1 (by omega) (by omega) (by omega)]
   simp only [BitVec.zero_or, BitVec.or_zero]
 
 def abi_encode_instr (op : Int) (aux : Int) (arg : Int) : Int :=
-  (let arg_u := (if (arg < 0) then (arg + 4294967296) else arg); let packed := (tautBor (tautBor op (tautShl aux 8)) (tautShl (tautBand arg_u 4294967295) 16)); packed)
+  (let arg_u := (if (arg < 0) then (arg + 4294967296) else arg); let packed := (tautBor (tautBor op (tautShl aux 8)) (tautShl (tautBand arg_u 4294967295) 16)); (((packed + 9223372036854775808) % 18446744073709551616) - 9223372036854775808))
 
 def abi_decode_op (ins : Int) : Int :=
-  (tautBand ins 255)
+  (tautBand (ins % 18446744073709551616) 255)
 
 -- Taut Obligation: abi_decode_op::ensures_0 [ensures] sha256=0608110e4f5a3553
 theorem taut_obl_abi_decode_op_ensures_0 (ins : Int) : (let result := (abi_decode_op ins); ((result ≥ 0) ∧ (result ≤ 255))) := by
@@ -965,7 +992,7 @@ theorem taut_obl_abi_decode_op_ensures_0 (ins : Int) : (let result := (abi_decod
   repeat (first | exact tautBand_mask_bounds _ 8 (by omega) | split)
 
 def abi_decode_aux (ins : Int) : Int :=
-  (tautBand (tautUshr ins 8) 255)
+  (tautBand (tautUshr (ins % 18446744073709551616) 8) 255)
 
 -- Taut Obligation: abi_decode_aux::ensures_0 [ensures] sha256=89a37fd1ca469e4b
 theorem taut_obl_abi_decode_aux_ensures_0 (ins : Int) : (let result := (abi_decode_aux ins); ((result ≥ 0) ∧ (result ≤ 255))) := by
@@ -973,7 +1000,7 @@ theorem taut_obl_abi_decode_aux_ensures_0 (ins : Int) : (let result := (abi_deco
   repeat (first | exact tautBand_mask_bounds _ 8 (by omega) | split)
 
 def abi_decode_arg_u32 (ins : Int) : Int :=
-  (tautBand (tautUshr ins 16) 4294967295)
+  (tautBand (tautUshr (ins % 18446744073709551616) 16) 4294967295)
 
 -- Taut Obligation: abi_decode_arg_u32::ensures_0 [ensures] sha256=1932ee75879e36cf
 theorem taut_obl_abi_decode_arg_u32_ensures_0 (ins : Int) : (let result := (abi_decode_arg_u32 ins); ((result ≥ 0) ∧ (result ≤ 4294967295))) := by
@@ -1256,9 +1283,6 @@ theorem taut_obl_abi_coro_frame_step_valid_ensures_3 (cur_state : Int) (next_sta
 def abi_tag_class_enum (hi : Int) : TagClass :=
   (if (hi < 65528) then TagClass.Float else (if (hi = 65528) then TagClass.Special else (if (hi = 65529) then TagClass.SmallInt else (if (hi = 65530) then TagClass.HeapPtr else TagClass.Reserved))))
 
-def abi_pc_in_bounds (pc : Int) (code_len : Int) : Bool :=
-  (decide (pc < code_len))
-
 def abi_jit_loop_bounds_hoist (base : Int) (start : Int) (stop : Int) (buf_len : Int) : Int :=
   (if (start ≥ stop) then 1 else (if (((base + start) ≥ 0) ∧ ((base + stop) ≤ buf_len)) then 1 else 0))
 
@@ -1430,17 +1454,26 @@ def LocalIdx_zero  : Int :=
 def LocalIdx_index (self : Int) : Int :=
   self
 
+def LocalIdx_in_bounds (self : Int) (nlocals : Int) : Bool :=
+  (decide (self < nlocals))
+
 def ConstIdx_zero  : Int :=
   0
 
 def ConstIdx_index (self : Int) : Int :=
   self
 
+def ConstIdx_in_bounds (self : Int) (nconsts : Int) : Bool :=
+  (decide (self < nconsts))
+
 def NameIdx_zero  : Int :=
   0
 
 def NameIdx_index (self : Int) : Int :=
   self
+
+def NameIdx_in_bounds (self : Int) (nnames : Int) : Bool :=
+  (decide (self < nnames))
 
 def IcSlot_zero  : Int :=
   0
@@ -1451,11 +1484,17 @@ def IcSlot_index (self : Int) : Int :=
 def IcSlot_is_valid (self : Int) : Bool :=
   (decide (self ≥ 0))
 
+def IcSlot_in_bounds (self : Int) (ic_len : Int) : Bool :=
+  ((decide (self ≥ 0)) && (decide (self < ic_len)))
+
 def CellIdx_zero  : Int :=
   0
 
 def CellIdx_index (self : Int) : Int :=
   self
+
+def CellIdx_in_bounds (self : Int) (ncells : Int) : Bool :=
+  (decide (self < ncells))
 
 def ShapeId_none  : Int :=
   0
@@ -1480,6 +1519,9 @@ def QsbrEpoch_zero  : Int :=
 
 def QsbrEpoch_value (self : Int) : Int :=
   self
+
+def QsbrEpoch_can_reclaim (self : Int) (retire_ep : Int) : Bool :=
+  (decide (self > retire_ep))
 
 def NativeCodePtr_null  : Int :=
   0
@@ -1526,23 +1568,11 @@ def BigIntLimb_value (self : Int) : Int :=
 def AccelModId_id (self : Int) : Int :=
   self
 
-def abi_local_in_bounds (slot : Int) (nlocals : Int) : Bool :=
-  (decide (slot < nlocals))
+def StdlibMountMode_display (self : StdlibMountMode) : String :=
+  (StdlibMountMode_name self)
 
-def abi_const_in_bounds (idx : Int) (nconsts : Int) : Bool :=
-  (decide (idx < nconsts))
-
-def abi_name_in_bounds (idx : Int) (nnames : Int) : Bool :=
-  (decide (idx < nnames))
-
-def abi_ic_slot_in_bounds (slot : Int) (ic_len : Int) : Bool :=
-  ((decide (slot ≥ 0)) && (decide (slot < ic_len)))
-
-def abi_cell_in_bounds (idx : Int) (ncells : Int) : Bool :=
-  (decide (idx < ncells))
-
-def abi_qsbr_epoch_reclaimable (min_reader : Int) (retire_ep : Int) : Bool :=
-  (decide (min_reader > retire_ep))
+def ConfVerdict_display (self : ConfVerdict) : String :=
+  (ConfVerdict_name self)
 
 def QsbrSlotIdx_try_from (v : Int) : (Option Int) :=
   (if ((0 ≤ v) ∧ (v < QSBR_SLOTS)) then (Option.some v) else Option.none)
@@ -1585,29 +1615,5 @@ def BigIntLimb_try_from (v : Int) : (Option Int) :=
 
 def AccelModId_try_from (v : Int) : (Option Int) :=
   (if (v ≥ 0) then (Option.some v) else Option.none)
-
-def ThreadSlotState_name (self : ThreadSlotState) : String :=
-  (match self with | ThreadSlotState.Empty => "Empty" | ThreadSlotState.Claiming => "Claiming" | ThreadSlotState.Active => "Active")
-
-def TagClass_name (self : TagClass) : String :=
-  (match self with | TagClass.Float => "Float" | TagClass.Special => "Special" | TagClass.SmallInt => "SmallInt" | TagClass.HeapPtr => "HeapPtr" | TagClass.Reserved => "Reserved")
-
-def StdlibMountMode_name (self : StdlibMountMode) : String :=
-  (match self with | StdlibMountMode.Auto => "Auto" | StdlibMountMode.Mounted => "Mounted" | StdlibMountMode.Strict => "Strict" | StdlibMountMode.EmbeddedOnly => "EmbeddedOnly")
-
-def ConfVerdict_name (self : ConfVerdict) : String :=
-  (match self with | ConfVerdict.Pass => "Pass" | ConfVerdict.Fail => "Fail" | ConfVerdict.XFail => "XFail" | ConfVerdict.NotApplicable => "NotApplicable" | ConfVerdict.XPass => "XPass")
-
-def ThreadSlotState_from_tag (v : Int) : (Option ThreadSlotState) :=
-  (match v with | 0 => (Option.some ThreadSlotState.Empty) | 1 => (Option.some ThreadSlotState.Claiming) | 2 => (Option.some ThreadSlotState.Active) | _ => Option.none)
-
-def TagClass_from_tag (v : Int) : (Option TagClass) :=
-  (match v with | 0 => (Option.some TagClass.Float) | 1 => (Option.some TagClass.Special) | 2 => (Option.some TagClass.SmallInt) | 3 => (Option.some TagClass.HeapPtr) | 4 => (Option.some TagClass.Reserved) | _ => Option.none)
-
-def StdlibMountMode_from_tag (v : Int) : (Option StdlibMountMode) :=
-  (match v with | 0 => (Option.some StdlibMountMode.Auto) | 1 => (Option.some StdlibMountMode.Mounted) | 2 => (Option.some StdlibMountMode.Strict) | 3 => (Option.some StdlibMountMode.EmbeddedOnly) | _ => Option.none)
-
-def ConfVerdict_from_tag (v : Int) : (Option ConfVerdict) :=
-  (match v with | 0 => (Option.some ConfVerdict.Pass) | 1 => (Option.some ConfVerdict.Fail) | 2 => (Option.some ConfVerdict.XFail) | 3 => (Option.some ConfVerdict.NotApplicable) | 4 => (Option.some ConfVerdict.XPass) | _ => Option.none)
 
 end core
