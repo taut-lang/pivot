@@ -140,7 +140,8 @@ fn vm_iter_next(it Int) Result[Option[Int], Text] {
                     match r {
                         Ok(v) => { return Ok(Some(v)) }
                         Err(e) => {
-                            if e.starts_with("StopIteration") {
+                            if runtime.exc_occurred()
+                                && runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_STOP_ITER) {
                                 runtime.exc_clear()
                                 return Ok(None)
                             }
@@ -284,7 +285,7 @@ pub fn vm_exec_set_update(stk Int, sp Int) (Int, Bool) {
     }
 }
 
-pub fn vm_exec_dict_update(stk Int, sp Int) (Int, Bool) {
+pub fn vm_exec_dict_update(stk Int, sp Int, aux Int) (Int, Bool) {
     let mapping = runtime.read_i64(stk, (sp - 1) * 8)
     let dst = runtime.read_i64(stk, (sp - 2) * 8)
     var ok = true
@@ -298,15 +299,52 @@ pub fn vm_exec_dict_update(stk Int, sp Int) (Int, Bool) {
         else { 0 }
         if src_d != 0 {
             let sdp = runtime.val_as_ptr(src_d)
+            var snap_k List[Int] = []
+            var snap_v List[Int] = []
+            runtime.py_lock(sdp)
             let used = runtime.read_i64(sdp, 56)
             let ents = runtime.read_i64(sdp, 48)
             var i = 0
             while i < used {
                 let ek = runtime.read_i64(ents, i * 24 + 8)
                 if ek != runtime.VAL_UNBOUND {
-                    runtime.py_dict_set(dst, ek, runtime.read_i64(ents, i * 24 + 16))
+                    let ev = runtime.read_i64(ents, i * 24 + 16)
+                    runtime.py_incref(ek)
+                    runtime.py_incref(ev)
+                    snap_k.push(ek)
+                    snap_v.push(ev)
                 }
                 i += 1
+            }
+            runtime.py_unlock(sdp)
+            i = 0
+            while i < len(snap_k) {
+                let ek = snap_k[i]
+                if aux == 1 {
+                    if !runtime.val_is_ptr(ek) || runtime.obj_kind(runtime.val_as_ptr(ek)) != runtime.KIND_STR {
+                        ok = false
+                        err_msg = "TypeError: keywords must be strings"
+                        break
+                    }
+                    if runtime.py_dict_contains(dst, ek) {
+                        ok = false
+                        err_msg = f"TypeError: got multiple values for keyword argument '{runtime.py_str_to_text(ek)}'"
+                        break
+                    }
+                }
+                runtime.py_dict_set(dst, ek, snap_v[i])
+                if runtime.exc_occurred() {
+                    ok = false
+                    err_msg = runtime.py_exc_format(runtime.exc_get())
+                    break
+                }
+                i += 1
+            }
+            var ci = 0
+            while ci < len(snap_k) {
+                runtime.py_decref(snap_k[ci])
+                runtime.py_decref(snap_v[ci])
+                ci += 1
             }
         } else {
             match runtime.py_getattr_opt(mapping, "keys") {
@@ -318,6 +356,21 @@ pub fn vm_exec_dict_update(stk Int, sp Int) (Int, Bool) {
                                     while true {
                                         match vm_iter_next(it) {
                                             Ok(Some(k)) => {
+                                                if aux == 1 {
+                                                    if !runtime.val_is_ptr(k)
+                                                        || runtime.obj_kind(runtime.val_as_ptr(k)) != runtime.KIND_STR {
+                                                        ok = false
+                                                        err_msg = "TypeError: keywords must be strings"
+                                                        runtime.py_decref(k)
+                                                        break
+                                                    }
+                                                    if runtime.py_dict_contains(dst, k) {
+                                                        ok = false
+                                                        err_msg = f"TypeError: got multiple values for keyword argument '{runtime.py_str_to_text(k)}'"
+                                                        runtime.py_decref(k)
+                                                        break
+                                                    }
+                                                }
                                                 match vm_load_subscr(mapping, k) {
                                                     Ok(v) => {
                                                         runtime.py_dict_set(dst, k, v)
@@ -426,17 +479,21 @@ pub fn vm_binop_int_m10(op Int, a Int, b Int) Result[Int, Text] {
         }
         return Ok(runtime.val_float(runtime.c_pow(runtime.py_as_float(a), runtime.py_as_float(b))))
     }
+    let both_bool = runtime.val_is_bool(a) && runtime.val_is_bool(b)
     if op == compiler.OP_BIN_AND {
         if is_mp { return Ok(runtime.py_bigint_bitop(0, a, b)) }
-        return Ok(runtime.py_int_val(runtime.py_as_int(a) & runtime.py_as_int(b)))
+        let r = runtime.py_as_int(a) & runtime.py_as_int(b)
+        return Ok(if both_bool { runtime.val_bool(r != 0) } else { runtime.py_int_val(r) })
     }
     if op == compiler.OP_BIN_OR {
         if is_mp { return Ok(runtime.py_bigint_bitop(1, a, b)) }
-        return Ok(runtime.py_int_val(runtime.py_as_int(a) | runtime.py_as_int(b)))
+        let r = runtime.py_as_int(a) | runtime.py_as_int(b)
+        return Ok(if both_bool { runtime.val_bool(r != 0) } else { runtime.py_int_val(r) })
     }
     if op == compiler.OP_BIN_XOR {
         if is_mp { return Ok(runtime.py_bigint_bitop(2, a, b)) }
-        return Ok(runtime.py_int_val(runtime.py_as_int(a) ^ runtime.py_as_int(b)))
+        let r = runtime.py_as_int(a) ^ runtime.py_as_int(b)
+        return Ok(if both_bool { runtime.val_bool(r != 0) } else { runtime.py_int_val(r) })
     }
     if op == compiler.OP_BIN_LSHIFT {
         let sh = runtime.py_as_int(b)
@@ -800,14 +857,110 @@ pub fn vm_import_from_m10(mod_v Int, sym Text, gdict Int) Result[Int, Text] {
 }
 
 // =========================================================================
-// Re-entrant `exec()` and `eval()` Hooks (for `Lib/dataclasses.py`, `namedtuple`, `typing`)
+// Re-entrant `compile()`, `exec()`, and `eval()` Hooks (P1-27)
 // =========================================================================
-pub fn vm_exec_from_rt(src_v Int, gdict_in Int, ldict_in Int) Int {
-    let src = runtime.py_str_to_text(src_v)
-    let gdict = if gdict_in != 0 && runtime.val_is_ptr(gdict_in) { gdict_in } else { runtime.py_dict_new() }
-    match compiler.compile_source(src, "<string>") {
+pub fn vm_compile_from_rt(src_v Int, fn_v Int, mode_v Int, flags_i Int, dont_inherit_i Int, opt_i Int) Int {
+    // Reject negative or unrecognized compile flags (e.g. PyCF_ONLY_AST = 0x0400 is not supported as raw bytecode)
+    let allowed_flags = 0x1FF3200
+    if flags_i < 0 || (flags_i & (~allowed_flags)) != 0 {
+        vm_set_err("ValueError: compile(): unrecognised flags")
+        return runtime.VAL_UNBOUND
+    }
+    if opt_i < -1 || opt_i > 2 {
+        vm_set_err("ValueError: compile(): invalid optimize value")
+        return runtime.VAL_UNBOUND
+    }
+    let future_mask = 0x1FE0000
+    var inh_future = 0
+    if dont_inherit_i == 0 {
+        let top_f = runtime.vm_frame_top()
+        if top_f != 0 {
+            let pco = runtime.read_i64(top_f, 8)
+            if pco != 0 {
+                inh_future = (runtime.read_i64(pco, compiler.CODE_OFF_FLAGS) >> 32) & future_mask
+            }
+        }
+    }
+    let eff_future = (flags_i & future_mask) | inh_future
+    let mode = runtime.py_str_to_text(mode_v)
+    let fname = if fn_v != 0 && runtime.val_is_ptr(fn_v) { runtime.py_str_to_text(fn_v) } else { "<string>" }
+    var src = ""
+    if runtime.val_is_ptr(src_v) {
+        let sk = runtime.obj_kind(runtime.val_as_ptr(src_v))
+        if sk == runtime.KIND_STR {
+            src = runtime.py_str_to_text(src_v)
+        } else if sk == runtime.KIND_BYTES || sk == runtime.KIND_BYTEARRAY {
+            let sp = runtime.val_as_ptr(src_v)
+            let sv = runtime.py_str_from_bytes_raw(runtime.read_i64(sp, 48), runtime.read_i64(sp, runtime.OFF_OB_SIZE))
+            src = runtime.py_str_to_text(sv)
+            runtime.py_decref(sv)
+        } else if sk == runtime.KIND_CODE_VIEW {
+            runtime.py_incref(src_v)
+            return src_v
+        } else {
+            vm_set_err("TypeError: compile() arg 1 must be a string, bytes or AST object")
+            return runtime.VAL_UNBOUND
+        }
+    } else {
+        vm_set_err("TypeError: compile() arg 1 must be a string, bytes or AST object")
+        return runtime.VAL_UNBOUND
+    }
+    var mode_code = 0
+    var compile_src = src
+    if mode == "exec" {
+        mode_code = 0
+    } else if mode == "eval" {
+        mode_code = 1
+        let trimmed = src.trim()
+        if trimmed.is_empty() {
+            vm_set_err("SyntaxError: unexpected EOF while parsing")
+            return runtime.VAL_UNBOUND
+        }
+        compile_src = f"__pivot_eval_res__ = ({trimmed})\n"
+    } else if mode == "single" {
+        mode_code = 2
+    } else {
+        vm_set_err("ValueError: compile() mode must be 'exec', 'eval' or 'single'")
+        return runtime.VAL_UNBOUND
+    }
+    match compiler.compile_source_opts(compile_src, fname, opt_i) {
         Err(e) => {
-            vm_set_err(e)
+            let msg = if e.starts_with("SyntaxError")
+                || e.starts_with("IndentationError") { e } else { f"SyntaxError: {e}" }
+            vm_set_err(msg)
+            runtime.VAL_UNBOUND
+        }
+        Ok(co) => {
+            if eff_future != 0 {
+                let cur_fl = runtime.read_i64(co, compiler.CODE_OFF_FLAGS)
+                runtime.write_i64(co, compiler.CODE_OFF_FLAGS, cur_fl | ((eff_future & future_mask) << 32))
+            }
+            let fn_str = if fn_v != 0 && runtime.val_is_ptr(fn_v)
+                && runtime.obj_kind(runtime.val_as_ptr(fn_v)) == runtime.KIND_STR {
+                fn_v
+            } else {
+                0
+            }
+            runtime.py_code_view_new_compiled(co, fn_str, mode_code)
+        }
+    }
+}
+
+pub fn vm_exec_from_rt(src_v Int, gdict_in Int, ldict_in Int) Int {
+    let gdict = if gdict_in != 0 && runtime.val_is_ptr(gdict_in) { gdict_in } else { runtime.py_dict_new() }
+    var co_res Result[Int, Text] = Err("SyntaxError: empty code")
+    if runtime.val_is_ptr(src_v) && runtime.obj_kind(runtime.val_as_ptr(src_v)) == runtime.KIND_CODE_VIEW {
+        co_res = Ok(runtime.read_i64(runtime.val_as_ptr(src_v), 40))
+    } else {
+        let src = runtime.py_str_to_text(src_v)
+        co_res = compiler.compile_source(src, "<string>")
+    }
+    match co_res {
+        Err(e) => {
+            let msg = if e.starts_with("SyntaxError")
+                || e.starts_with("IndentationError") { e } else { f"SyntaxError: {e}" }
+            vm_set_err(msg)
+            if gdict_in == 0 { runtime.py_decref(gdict) }
             return runtime.VAL_UNBOUND
         }
         Ok(co) => {
@@ -863,8 +1016,6 @@ pub fn vm_exec_from_rt(src_v Int, gdict_in Int, ldict_in Int) Int {
 }
 
 pub fn vm_eval_from_rt(src_v Int, gdict_in Int, ldict_in Int) Int {
-    let src = runtime.py_str_to_text(src_v).trim()
-    let wrapped = f"__pivot_eval_res__ = ({src})\n"
     let gdict = if gdict_in != 0 && runtime.val_is_ptr(gdict_in) { gdict_in } else { runtime.py_dict_new() }
     let work = runtime.py_dict_new()
     let gp = runtime.val_as_ptr(gdict)
@@ -888,8 +1039,20 @@ pub fn vm_eval_from_rt(src_v Int, gdict_in Int, ldict_in Int) Int {
         }
     }
     var out = runtime.VAL_UNBOUND
-    match compiler.compile_source(wrapped, "<eval>") {
-        Err(e) => { vm_set_err(e) }
+    var co_res Result[Int, Text] = Err("SyntaxError: empty eval")
+    if runtime.val_is_ptr(src_v) && runtime.obj_kind(runtime.val_as_ptr(src_v)) == runtime.KIND_CODE_VIEW {
+        co_res = Ok(runtime.read_i64(runtime.val_as_ptr(src_v), 40))
+    } else {
+        let src = runtime.py_str_to_text(src_v).trim()
+        let wrapped = f"__pivot_eval_res__ = ({src})\n"
+        co_res = compiler.compile_source(wrapped, "<eval>")
+    }
+    match co_res {
+        Err(e) => {
+            let msg = if e.starts_with("SyntaxError")
+                || e.starts_with("IndentationError") { e } else { f"SyntaxError: {e}" }
+            vm_set_err(msg)
+        }
         Ok(co) => {
             match vm_exec_code(co, work, 0, 0, 0, 0, 0) {
                 Ok(rv) => {
@@ -1097,4 +1260,37 @@ fn vm_resolve_dotted_fallback(parent_mod Int, seg Text, cur_name Text, mods Int)
         }
     }
     runtime.load_embedded_stdlib_fallback(cur_name, mods)
+}
+
+pub fn vm_exec_make_function_stk(stk Int, sp_in Int, arg Int, active_cls Int, gdict Int) Int {
+    var sp = sp_in - 1
+    let co_val = runtime.read_i64(stk, sp * 8)
+    let child_co = runtime.py_as_int(co_val)
+    runtime.py_decref(co_val)
+    var clos = 0
+    var defs = 0
+    if (arg & 2) != 0 {
+        sp -= 1
+        clos = runtime.read_i64(stk, sp * 8)
+    }
+    if (arg & 1) != 0 {
+        sp -= 1
+        defs = runtime.read_i64(stk, sp * 8)
+    }
+    let fname = runtime.py_str_to_text(runtime.read_i64(child_co, compiler.CODE_OFF_NAME))
+    let fn_gdict = if active_cls != 0 && runtime.val_is_ptr(active_cls)
+        && runtime.obj_kind(runtime.val_as_ptr(active_cls)) == runtime.KIND_DICT {
+        active_cls
+    } else {
+        gdict
+    }
+    let fnv = runtime.py_func_new(child_co, fn_gdict, defs, clos, fname)
+    if active_cls != 0 && runtime.val_is_ptr(active_cls)
+        && runtime.obj_kind(runtime.val_as_ptr(active_cls)) == runtime.KIND_CLASS {
+        runtime.write_i64(runtime.val_as_ptr(fnv), 96, active_cls)
+    }
+    if clos != 0 { runtime.py_decref(clos) }
+    if defs != 0 { runtime.py_decref(defs) }
+    runtime.write_i64(stk, sp * 8, fnv)
+    sp + 1
 }

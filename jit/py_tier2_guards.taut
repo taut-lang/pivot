@@ -1,0 +1,406 @@
+// jit/py_tier2_guards.taut — Tier-2 JIT & OSR Global/Builtin/Assignment Soundness Guards
+//
+// Houses P1-04 global/builtin authenticity checks, P1-05 forward CFG definite-assignment
+// validation, in-place opcode normalization, and direct-call deopt propagation helpers.
+
+import pivot.compiler
+import pivot.front
+import pivot.runtime
+
+pub pure fn inplace_bin_to_op(bin_op Int) Int {
+    match bin_op {
+        front.BIN_ADD => compiler.OP_BIN_ADD
+        front.BIN_SUB => compiler.OP_BIN_SUB
+        front.BIN_MUL => compiler.OP_BIN_MUL
+        front.BIN_DIV => compiler.OP_BIN_DIV
+        front.BIN_FLOORDIV => compiler.OP_BIN_FLOORDIV
+        front.BIN_MOD => compiler.OP_BIN_MOD
+        front.BIN_POW => compiler.OP_BIN_POW
+        front.BIN_LSHIFT => compiler.OP_BIN_LSHIFT
+        front.BIN_RSHIFT => compiler.OP_BIN_RSHIFT
+        front.BIN_BITAND => compiler.OP_BIN_AND
+        front.BIN_BITOR => compiler.OP_BIN_OR
+        front.BIN_BITXOR => compiler.OP_BIN_XOR
+        _ => compiler.OP_NOP
+    }
+}
+
+pub fn gdict_shadows_name(gdict Int, name Text) Bool {
+    if gdict == 0 || !runtime.val_is_ptr(gdict) { return false }
+    match runtime.py_dict_get_str(gdict, name) {
+        Some(v) => {
+            runtime.py_decref(v)
+            true
+        }
+        None => false
+    }
+}
+
+pub const JDEP_BUILTIN   Int = 1
+pub const JDEP_MATH_MOD  Int = 2
+pub const JDEP_MATH_ATTR Int = 3
+pub const JDEP_MATH_FN   Int = 4
+pub const JDEP_SELF_CO   Int = 5
+pub const JDEP_HELPER_CO Int = 6
+
+pub record JitSpecDep {
+    kind     Int
+    name     Text
+    exp_id   Int
+    mod_dict Int
+}
+
+pub fn record_jit_dep(inout deps List[JitSpecDep], kind Int, name Text, exp_id Int, mod_dict Int) {
+    var i = 0
+    while i < len(deps) {
+        if deps[i].kind == kind && deps[i].name == name && deps[i].exp_id == exp_id && deps[i].mod_dict == mod_dict {
+            return
+        }
+        i += 1
+    }
+    deps.push(JitSpecDep { kind = kind, name = name, exp_id = exp_id, mod_dict = mod_dict })
+}
+
+// Serialize exact specialization dependencies into C-heap table (32B/entry: kind, immortal_str, exp_id, mod_dict).
+pub fn serialize_jit_deps(deps List[JitSpecDep]) (Int, Int) {
+    let n = len(deps)
+    if n <= 0 { return (0, 0) }
+    let buf = runtime.mem_alloc(n * 32)
+    var i = 0
+    while i < n {
+        let ns = runtime.py_str_new(deps[i].name)
+        runtime.obj_set_immortal(runtime.val_as_ptr(ns))
+        runtime.write_i64(buf, i * 32, deps[i].kind)
+        runtime.write_i64(buf, i * 32 + 8, ns)
+        runtime.write_i64(buf, i * 32 + 16, deps[i].exp_id)
+        runtime.write_i64(buf, i * 32 + 24, deps[i].mod_dict)
+        i += 1
+    }
+    (buf, n)
+}
+
+// Exact identity revalidation of every recorded specialization dependency (P1-04):
+// checks exact target kind + pointer/code-object/builtin identity (blocks `del abs` shadowed-helper bypass
+// AND stale `math.__dict__` after module rebinding!).
+pub fn revalidate_jit_deps(deps_buf Int, dep_count Int, gdict Int) Bool {
+    if dep_count <= 0 { return true }
+    if deps_buf == 0 || gdict == 0 || !runtime.val_is_ptr(gdict) { return false }
+    var i = 0
+    while i < dep_count {
+        let kind = runtime.read_i64(deps_buf, i * 32)
+        let nm = runtime.py_str_to_text(runtime.read_i64(deps_buf, i * 32 + 8))
+        let exp_id = runtime.read_i64(deps_buf, i * 32 + 16)
+        let exp_md = runtime.read_i64(deps_buf, i * 32 + 24)
+        if kind == JDEP_BUILTIN {
+            if !gdict_builtin_is_authentic(gdict, nm) { return false }
+        } else if kind == JDEP_MATH_MOD {
+            if !gdict_is_math_module(gdict) { return false }
+        } else if kind == JDEP_MATH_ATTR {
+            if !gdict_math_attr_is_authentic(gdict, nm) { return false }
+        } else if kind == JDEP_MATH_FN {
+            if !gdict_is_math_fn(gdict, nm) { return false }
+        } else if kind == JDEP_SELF_CO || kind == JDEP_HELPER_CO {
+            if !gdict_matches_self_co(gdict, nm, exp_id) { return false }
+        } else {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn expected_builtin_id(name Text) Int {
+    if name == "range" { return runtime.B_RANGE }
+    if name == "len" { return runtime.B_LEN }
+    if name == "float" { return runtime.B_FLOAT }
+    if name == "int" { return runtime.B_INT }
+    if name == "abs" { return runtime.B_ABS }
+    if name == "min" { return runtime.B_MIN }
+    if name == "max" { return runtime.B_MAX }
+    if name == "round" { return runtime.B_ROUND }
+    -1
+}
+
+pub fn expected_math_fn_id(name Text) Int {
+    if name == "sqrt" { return runtime.S_MATH_SQRT }
+    if name == "fabs" { return runtime.S_MATH_FABS }
+    if name == "floor" { return runtime.S_MATH_FLOOR }
+    if name == "ceil" { return runtime.S_MATH_CEIL }
+    -1
+}
+
+pub fn gdict_builtin_is_authentic(gdict Int, name Text) Bool {
+    let exp_id = expected_builtin_id(name)
+    if exp_id < 0 || gdict_shadows_name(gdict, name) { return false }
+    let bd = runtime.init_builtins_dict()
+    match runtime.py_dict_get_str(bd, name) {
+        Some(v) => {
+            let p = if runtime.val_is_ptr(v) { runtime.val_as_ptr(v) } else { 0 }
+            let ok = p != 0 && runtime.obj_kind(p) == runtime.KIND_BUILTIN
+                && runtime.read_i64(p, 40) == exp_id && runtime.read_i64(p, 56) == 0
+            runtime.py_decref(v)
+            ok
+        }
+        None => false
+    }
+}
+
+pub fn gdict_math_dict_owned(gdict Int) Int {
+    if gdict == 0 || !runtime.val_is_ptr(gdict) { return 0 }
+    match runtime.py_dict_get_str(gdict, "math") {
+        Some(v) => {
+            var mdict = 0
+            if runtime.val_is_ptr(v) {
+                let p = runtime.val_as_ptr(v)
+                if runtime.obj_kind(p) == runtime.KIND_MODULE
+                    && runtime.py_str_to_text(runtime.read_i64(p, 40)) == "math" {
+                    let md = runtime.read_i64(p, 48)
+                    if md != 0 && runtime.val_is_ptr(md) {
+                        runtime.py_incref(md)
+                        mdict = md
+                    }
+                }
+            }
+            runtime.py_decref(v)
+            mdict
+        }
+        None => 0
+    }
+}
+
+pub fn gdict_math_dict(gdict Int) Int {
+    let md = gdict_math_dict_owned(gdict)
+    if md != 0 { runtime.py_decref(md) }
+    md
+}
+
+pub fn gdict_is_math_module(gdict Int) Bool {
+    gdict_math_dict(gdict) != 0
+}
+
+pub fn gdict_math_attr_is_authentic(gdict Int, attr Text) Bool {
+    let exp_id = expected_math_fn_id(attr)
+    if exp_id < 0 { return false }
+    let mdict = gdict_math_dict_owned(gdict)
+    if mdict == 0 || !runtime.val_is_ptr(mdict) { return false }
+    let ok = match runtime.py_dict_get_str(mdict, attr) {
+        Some(v) => {
+            let p = if runtime.val_is_ptr(v) { runtime.val_as_ptr(v) } else { 0 }
+            let m = p != 0 && runtime.obj_kind(p) == runtime.KIND_BUILTIN
+                && runtime.read_i64(p, 40) == exp_id && runtime.read_i64(p, 56) == 0
+            runtime.py_decref(v)
+            m
+        }
+        None => false
+    }
+    runtime.py_decref(mdict)
+    ok
+}
+
+pub fn gdict_is_math_fn(gdict Int, name Text) Bool {
+    let exp_id = expected_math_fn_id(name)
+    if exp_id < 0 || gdict == 0 || !runtime.val_is_ptr(gdict) { return false }
+    match runtime.py_dict_get_str(gdict, name) {
+        Some(v) => {
+            let p = if runtime.val_is_ptr(v) { runtime.val_as_ptr(v) } else { 0 }
+            let ok = p != 0 && runtime.obj_kind(p) == runtime.KIND_BUILTIN
+                && runtime.read_i64(p, 40) == exp_id && runtime.read_i64(p, 56) == 0
+            runtime.py_decref(v)
+            ok
+        }
+        None => false
+    }
+}
+
+pub fn gdict_matches_self_co(gdict Int, fn_name Text, co Int) Bool {
+    if gdict == 0 || !runtime.val_is_ptr(gdict) { return false }
+    match runtime.py_dict_get_str(gdict, fn_name) {
+        Some(v) => {
+            let ok = runtime.val_is_ptr(v) && runtime.obj_kind(runtime.val_as_ptr(v)) == runtime.KIND_FUNC
+                && runtime.read_i64(runtime.val_as_ptr(v), 40) == co
+            runtime.py_decref(v)
+            ok
+        }
+        None => false
+    }
+}
+
+// P1-05: Forward CFG definite-assignment check — rejects functions with any reachable
+// `OP_LOAD_FAST` that could execute before the local is initialized on all paths.
+pub fn check_locals_definitely_assigned(co Int, argc Int) Bool {
+    let ins_ptr = runtime.read_i64(co, compiler.CODE_OFF_INS_PTR)
+    let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
+    let nlocals = runtime.read_i64(co, compiler.CODE_OFF_NLOCALS)
+    if ins_len <= 0 || nlocals > 63 { return false }
+    let init_mask = if argc <= 0 { 0 } else if argc >= 63 { -1 } else { (1 << argc) - 1 }
+    var seen = List.filled(ins_len, false)
+    var def_in = List.filled(ins_len, 0)
+    var w_pc List[Int] = [0]
+    var w_mask List[Int] = [init_mask]
+    var wi = 0
+    while wi < len(w_pc) {
+        let pc = w_pc[wi]
+        let cur = w_mask[wi]
+        wi += 1
+        if pc < 0 || pc >= ins_len { continue }
+        if seen[pc] {
+            let merged = def_in[pc] & cur
+            if merged == def_in[pc] { continue }
+            def_in[pc] = merged
+        } else {
+            seen[pc] = true
+            def_in[pc] = cur
+        }
+        let raw = runtime.read_i64(ins_ptr, pc * 8)
+        let op = compiler.decode_op(raw)
+        let arg = compiler.decode_arg(raw)
+        var out = def_in[pc]
+        if op == compiler.OP_STORE_FAST && arg >= 0 && arg < 63 {
+            out = out | (1 << arg)
+        } else if op == compiler.OP_DELETE_FAST && arg >= 0 && arg < 63 {
+            out = out & (~(1 << arg))
+        }
+        if op == compiler.OP_RETURN_VALUE || op == compiler.OP_RAISE_VARARGS {
+            continue
+        }
+        if op == compiler.OP_JUMP {
+            w_pc.push(arg); w_mask.push(out)
+            continue
+        }
+        if op == compiler.OP_POP_JUMP_IF_FALSE || op == compiler.OP_POP_JUMP_IF_TRUE
+            || op == compiler.OP_JUMP_IF_FALSE_POP || op == compiler.OP_JUMP_IF_TRUE_POP
+            || op == compiler.OP_FOR_ITER || op == compiler.OP_FOR_ITER_RANGE
+            || op == compiler.OP_FOR_ITER_LIST {
+            w_pc.push(pc + 1); w_mask.push(out)
+            w_pc.push(arg); w_mask.push(out)
+            continue
+        }
+        w_pc.push(pc + 1); w_mask.push(out)
+    }
+    var pc = 0
+    while pc < ins_len {
+        if seen[pc] {
+            let raw = runtime.read_i64(ins_ptr, pc * 8)
+            let op = compiler.decode_op(raw)
+            let arg = compiler.decode_arg(raw)
+            if op == compiler.OP_LOAD_FAST {
+                if arg < 0 || arg >= 63 || (def_in[pc] & (1 << arg)) == 0 {
+                    return false
+                }
+            }
+        }
+        pc += 1
+    }
+    true
+}
+
+pub fn compute_reachable_pcs(co Int) List[Bool] {
+    let ins_ptr = runtime.read_i64(co, compiler.CODE_OFF_INS_PTR)
+    let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
+    if ins_len <= 0 { return [] }
+    var seen = List.filled(ins_len, false)
+    var q List[Int] = [0]
+    seen[0] = true
+    var qi = 0
+    while qi < len(q) {
+        let pc = q[qi]
+        qi += 1
+        let raw = runtime.read_i64(ins_ptr, pc * 8)
+        let op = compiler.decode_op(raw)
+        let arg = compiler.decode_arg(raw)
+        if op == compiler.OP_RETURN_VALUE || op == compiler.OP_RAISE_VARARGS {
+            continue
+        }
+        if op == compiler.OP_JUMP {
+            if arg >= 0 && arg < ins_len && !seen[arg] {
+                seen[arg] = true
+                q.push(arg)
+            }
+            continue
+        }
+        if op == compiler.OP_POP_JUMP_IF_FALSE || op == compiler.OP_POP_JUMP_IF_TRUE
+            || op == compiler.OP_JUMP_IF_FALSE_POP || op == compiler.OP_JUMP_IF_TRUE_POP
+            || op == compiler.OP_FOR_ITER || op == compiler.OP_FOR_ITER_RANGE
+            || op == compiler.OP_FOR_ITER_LIST {
+            if pc + 1 < ins_len && !seen[pc + 1] {
+                seen[pc + 1] = true
+                q.push(pc + 1)
+            }
+            if arg >= 0 && arg < ins_len && !seen[arg] {
+                seen[arg] = true
+                q.push(arg)
+            }
+            continue
+        }
+        if pc + 1 < ins_len && !seen[pc + 1] {
+            seen[pc + 1] = true
+            q.push(pc + 1)
+        }
+    }
+    seen
+}
+
+// Re-validate globals referenced by `OP_LOAD_GLOBAL` in `co` when `gdict` or `builtins`
+// version changed since compilation (allows unrelated module bindings without false deopts
+// while failing closed whenever a shadowed builtin, math binding, or callee changed).
+pub fn revalidate_jit_globals(co Int, gdict Int) Bool {
+    if co == 0 || gdict == 0 || !runtime.val_is_ptr(gdict) { return false }
+    let ins_ptr = runtime.read_i64(co, compiler.CODE_OFF_INS_PTR)
+    let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
+    let names_ptr = runtime.read_i64(co, compiler.CODE_OFF_NAMES_PTR)
+    let names_len = runtime.read_i64(co, compiler.CODE_OFF_NAMES_LEN)
+    let fn_name = runtime.py_str_to_text(runtime.read_i64(co, compiler.CODE_OFF_NAME))
+    var pc = 0
+    while pc < ins_len {
+        let raw = runtime.read_i64(ins_ptr, pc * 8)
+        let op = compiler.decode_op(raw)
+        let arg = compiler.decode_arg(raw)
+        if op == compiler.OP_LOAD_GLOBAL {
+            if arg < 0 || arg >= names_len { return false }
+            let gn = runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8))
+            if gn == "range" || gn == "len" || gn == "float" || gn == "int"
+                || gn == "abs" || gn == "min" || gn == "max" || gn == "round" {
+                if !gdict_builtin_is_authentic(gdict, gn) { return false }
+            } else if gn == "math" {
+                if !gdict_is_math_module(gdict) { return false }
+                // Also verify every specialized `math.<attr>` referenced in `co` (P1-04)!
+                var apc = 0
+                while apc < ins_len {
+                    let araw = runtime.read_i64(ins_ptr, apc * 8)
+                    let aop = compiler.decode_op(araw)
+                    let aarg = compiler.decode_arg(araw)
+                    if (aop == compiler.OP_LOAD_ATTR || aop == compiler.OP_LOAD_ATTR_CACHED)
+                        && aarg >= 0 && aarg < names_len {
+                        let an = runtime.py_str_to_text(runtime.read_i64(names_ptr, aarg * 8))
+                        if expected_math_fn_id(an) >= 0 && !gdict_math_attr_is_authentic(gdict, an) {
+                            return false
+                        }
+                    }
+                    apc += 1
+                }
+            } else if gn == "sqrt" || gn == "fabs" || gn == "floor" || gn == "ceil" {
+                if !gdict_is_math_fn(gdict, gn) { return false }
+            } else if gn == fn_name {
+                if !gdict_matches_self_co(gdict, fn_name, co) { return false }
+            } else {
+                // Non-builtin / sibling helper global — fail closed when gdict changed!
+                return false
+            }
+        }
+        pc += 1
+    }
+    true
+}
+
+pub fn emit_propagate_call_deopt(inout fb KbcBuilder, env_vid Int) {
+    if env_vid < 0 { return }
+    let df = fb.load_ty(env_vid, K_TY_I64, 8)
+    let z0 = fb.const_i64(0)
+    let ok = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, df, z0, MK_A0_A1_VID)
+    let ok_bb = fb.new_block()
+    let bail_bb = fb.new_block()
+    fb.emit_br(ok, ok_bb, bail_bb)
+    fb.switch_to(bail_bb)
+    fb.emit_ret1(z0)
+    fb.switch_to(ok_bb)
+}

@@ -342,12 +342,12 @@ fn parse_hex_ptr_cstr(p Ptr[UInt8]) Int {
         acc = (acc << 4u64) | (d as UInt64)
         i += 1
     }
-    acc as Int
+    wrapping { acc as Int }
 }
 
 fn fmt_hex_ptr(addr Int) Text {
     let hx = "0123456789abcdef"
-    let u = addr as UInt64
+    let u = wrapping { addr as UInt64 }
     var out = ""
     var sh = 60
     while sh >= 0 {
@@ -426,7 +426,7 @@ pub fn read_u32(addr Int, off Int) Int {
 }
 
 pub fn write_u32(addr Int, off Int, v Int) {
-    unsafe { (wrapping { addr + off } as MutPtr[UInt32]).write(v as UInt32) }
+    unsafe { (wrapping { addr + off } as MutPtr[UInt32]).write(wrapping { v as UInt32 }) }
 }
 
 pub fn read_u8(addr Int, off Int) Int {
@@ -434,7 +434,7 @@ pub fn read_u8(addr Int, off Int) Int {
 }
 
 pub fn write_u8(addr Int, off Int, v Int) {
-    unsafe { (wrapping { addr + off } as MutPtr[UInt8]).write(v as UInt8) }
+    unsafe { (wrapping { addr + off } as MutPtr[UInt8]).write(wrapping { v as UInt8 }) }
 }
 
 pub fn read_f64(addr Int, off Int) Float64 {
@@ -459,6 +459,11 @@ pub fn atomic_add64(addr Int, off Int, delta Int) Int {
 
 pub fn atomic_cas32(addr Int, off Int, expected Int, desired Int) Bool {
     let prev = unsafe { sync.atomic_mem_cas(wrapping { addr + off } as MutPtr[UInt8], 4, expected, desired) }
+    prev == expected
+}
+
+pub fn atomic_cas64(addr Int, off Int, expected Int, desired Int) Bool {
+    let prev = unsafe { sync.atomic_mem_cas(wrapping { addr + off } as MutPtr[UInt8], 8, expected, desired) }
     prev == expected
 }
 
@@ -515,6 +520,13 @@ pub record PivotCtrlBlock {
     exec_hook      Int64
     eval_hook      Int64
     cur_gdict      Int64
+    rc_queue_lock  Int64
+    gc_state       Int64
+    compile_hook   Int64
+    locals_hook    Int64
+    thread_epoch   Int64
+    exc_tb_head    Int64
+    exc_tb_lock    Int64
 }
 
 pub const CTRL_BLOCK_SIZE     Int = comptime size_of[PivotCtrlBlock]()
@@ -560,6 +572,164 @@ pub const CTRL_STDLIB_MODE    Int = comptime offset_of[PivotCtrlBlock, stdlib_mo
 pub const CTRL_EXEC_HOOK      Int = comptime offset_of[PivotCtrlBlock, exec_hook]()
 pub const CTRL_EVAL_HOOK      Int = comptime offset_of[PivotCtrlBlock, eval_hook]()
 pub const CTRL_CUR_GDICT      Int = comptime offset_of[PivotCtrlBlock, cur_gdict]()
+pub const CTRL_RC_QUEUE_LOCK  Int = comptime offset_of[PivotCtrlBlock, rc_queue_lock]()
+pub const CTRL_GC_STATE       Int = comptime offset_of[PivotCtrlBlock, gc_state]()
+pub const CTRL_COMPILE_HOOK   Int = comptime offset_of[PivotCtrlBlock, compile_hook]()
+pub const CTRL_LOCALS_HOOK    Int = comptime offset_of[PivotCtrlBlock, locals_hook]()
+pub const CTRL_THREAD_EPOCH   Int = comptime offset_of[PivotCtrlBlock, thread_epoch]()
+pub const CTRL_EXC_TB_HEAD    Int = comptime offset_of[PivotCtrlBlock, exc_tb_head]()
+pub const CTRL_EXC_TB_LOCK    Int = comptime offset_of[PivotCtrlBlock, exc_tb_lock]()
+
+// Unforgeable high-32 ob_meta tag for genuine Pivot traceback objects ('TBK1' = 0x54424B31).
+pub const TB_META_MAGIC       Int = 1413630769
+
+pub fn py_mark_traceback_obj(tb Int) {
+    if val_is_ptr(tb) {
+        let p = val_as_ptr(tb)
+        if obj_kind(p) == KIND_MODULE {
+            let lo = wrapping { (read_i64(p, OFF_OB_META) as UInt64) & 0xFFFFFFFFu64 }
+            let hi = ((TB_META_MAGIC as UInt64) << 32u64)
+            write_i64(p, OFF_OB_META, wrapping { (lo | hi) as Int })
+        }
+    }
+}
+
+pub fn py_is_traceback_obj(v Int) Bool {
+    if !val_is_ptr(v) { return false }
+    let p = val_as_ptr(v)
+    if obj_kind(p) != KIND_MODULE { return false }
+    wrapping { (((read_i64(p, OFF_OB_META) as UInt64) >> 32u64) as Int) } == TB_META_MAGIC
+}
+
+fn exc_tb_lock_acq(ctrl Int) {
+    while !atomic_cas32(ctrl, CTRL_EXC_TB_LOCK, 0, 1) {}
+}
+
+fn exc_tb_lock_rel(ctrl Int) {
+    atomic_store32(ctrl, CTRL_EXC_TB_LOCK, 0)
+}
+
+pub fn py_exc_set_tb(ev Int, tb Int) {
+    if !val_is_ptr(ev) { return }
+    let ep = val_as_ptr(ev)
+    if obj_kind(ep) != KIND_EXCEPTION { return }
+    let clear_tb = tb == VAL_NONE || tb == 0
+    if !clear_tb {
+        if !py_is_traceback_obj(tb) { return }
+        py_incref(tb)
+    }
+    let ctrl = rt_ctrl()
+    exc_tb_lock_acq(ctrl)
+    var prev = 0
+    var cur = atomic_load64(ctrl, CTRL_EXC_TB_HEAD)
+    var old_tb = 0
+    var found = false
+    while cur != 0 {
+        if read_i64(cur, 0) == ep {
+            found = true
+            old_tb = read_i64(cur, 8)
+            if clear_tb {
+                let nxt = read_i64(cur, 16)
+                if prev == 0 {
+                    atomic_store64(ctrl, CTRL_EXC_TB_HEAD, nxt)
+                } else {
+                    write_i64(prev, 16, nxt)
+                }
+                mem_free(cur)
+            } else {
+                write_i64(cur, 8, tb)
+            }
+            break
+        }
+        prev = cur
+        cur = read_i64(cur, 16)
+    }
+    if !found && !clear_tb {
+        let node = mem_alloc(24)
+        write_i64(node, 0, ep)
+        write_i64(node, 8, tb)
+        write_i64(node, 16, atomic_load64(ctrl, CTRL_EXC_TB_HEAD))
+        atomic_store64(ctrl, CTRL_EXC_TB_HEAD, node)
+    }
+    // Preserve explicit `None` distinction via ob_meta bit 32 on `KIND_EXCEPTION` (zero leaked nodes!).
+    let cur_meta = wrapping { atomic_load64(ep, OFF_OB_META) as UInt64 }
+    if clear_tb {
+        atomic_store64(ep, OFF_OB_META, wrapping { (cur_meta | 0x100000000u64) as Int })
+    } else {
+        atomic_store64(ep, OFF_OB_META, wrapping { (cur_meta & (~0x100000000u64)) as Int })
+    }
+    exc_tb_lock_rel(ctrl)
+    if old_tb != 0 { py_decref(old_tb) }
+}
+
+pub fn py_exc_get_tb(exc_ptr Int) Int {
+    let ctrl = rt_ctrl()
+    exc_tb_lock_acq(ctrl)
+    if wrapping { (atomic_load64(exc_ptr, OFF_OB_META) as UInt64) & 0x100000000u64 } != 0u64 {
+        exc_tb_lock_rel(ctrl)
+        return VAL_NONE
+    }
+    var cur = atomic_load64(ctrl, CTRL_EXC_TB_HEAD)
+    var out = 0
+    while cur != 0 {
+        if read_i64(cur, 0) == exc_ptr {
+            out = read_i64(cur, 8)
+            if out != 0 { py_incref(out) }
+            break
+        }
+        cur = read_i64(cur, 16)
+    }
+    exc_tb_lock_rel(ctrl)
+    out
+}
+
+fn exc_tb_remove_on_destroy(exc_ptr Int) {
+    let ctrl = rt_ctrl()
+    if atomic_load64(ctrl, CTRL_EXC_TB_HEAD) == 0 { return }
+    exc_tb_lock_acq(ctrl)
+    var prev = 0
+    var cur = atomic_load64(ctrl, CTRL_EXC_TB_HEAD)
+    var old_tb = 0
+    while cur != 0 {
+        if read_i64(cur, 0) == exc_ptr {
+            old_tb = read_i64(cur, 8)
+            let nxt = read_i64(cur, 16)
+            if prev == 0 {
+                atomic_store64(ctrl, CTRL_EXC_TB_HEAD, nxt)
+            } else {
+                write_i64(prev, 16, nxt)
+            }
+            mem_free(cur)
+            break
+        }
+        prev = cur
+        cur = read_i64(cur, 16)
+    }
+    exc_tb_lock_rel(ctrl)
+    if old_tb != 0 { py_decref(old_tb) }
+}
+
+fn destroy_py_obj_safe(obj Int) {
+    if obj_kind(obj) == KIND_EXCEPTION {
+        exc_tb_remove_on_destroy(obj)
+    }
+    obj_destroy_payload(obj)
+}
+
+// Segmented 256-slot thread table layout (P0-04 / P0-03 / P1-21 / P1-28):
+//   Segment header (16B): +0 next_seg, +8 reserved
+//   Slots[0..QSBR_SLOTS] (64B each):
+//     +0  tid (i64)
+//     +8  state (u32: Empty=0, Claiming=1, Active=2)
+//     +16 cur_exc (i64)
+//     +24 handled_exc_head (i64 linked stack for nested except!)
+//     +32 epoch (i64 QSBR reader epoch)
+//     +40 brc_merge_head (i64 per-thread biased-RC merge queue!)
+//     +48 frame_head (i64 thread-local VM execution frame stack!)
+//     +56 reserved (i64)
+pub const TSEG_HDR_SIZE    Int = 16
+pub const TSLOT_STRIDE     Int = 64
+pub const TSEG_BYTES       Int = 16 + abi.QSBR_SLOTS * 64
 
 /// DEF-127 `D-72` security/safety gate: MUST register the calling parent thread's QSBR quiescent
 /// epoch before spawning any OS worker thread so concurrent QSBR drain observes the parent slot.
@@ -601,6 +771,7 @@ pub fn os_thread_spawn(start_fn Int, arg Int) Int {
     if !qsbr_enter_spawn_gate() {
         return 0
     }
+    discard atomic_add64(rt_ctrl(), CTRL_THREAD_EPOCH, 1)
     os_thread_spawn_raw(start_fn, arg)
 }
 
@@ -639,25 +810,25 @@ pub fn rt_ctrl() Int {
     write_i64(ctrl, CTRL_ACTIVE_THREADS, 1)
     write_i64(ctrl, CTRL_JIT_ENABLED, 1)
     write_i64(ctrl, CTRL_CLASS_VER, 100)
-    let epochs = mem_alloc(abi.QSBR_SLOTS * abi.QSBR_EPOCH_STRIDE)
-    write_i64(ctrl, CTRL_THREAD_EPOCHS, epochs)
-    let tslots = mem_alloc(abi.QSBR_SLOTS * abi.QSBR_SLOT_STRIDE)
-    write_i64(ctrl, CTRL_THREAD_SLOTS, tslots)
+    let seg0 = mem_alloc(TSEG_BYTES)
+    write_i64(ctrl, CTRL_THREAD_EPOCHS, 0)
+    write_i64(ctrl, CTRL_THREAD_SLOTS, seg0)
     set_env_ro_cstr(c"PIVOT_RT_CTRL", fmt_hex_ptr(ctrl))
     ctrl
 }
 
-fn tid_slot_idx_c(ctrl Int, tid Int) Int
-    ensures result >= 0 && result < abi.QSBR_SLOTS
+// Search/claim a unique slot in a single 256-slot segment using `abi.abi_qsbr_slot_idx`.
+// Returns slot index in `[0, QSBR_SLOTS)`, or `-1` when segment is full (NEVER aliases a live thread!).
+fn tid_slot_idx_c(seg Int, tid Int) Int
+    ensures result >= -1 && result < abi.QSBR_SLOTS
 {
-    let tslots = read_i64(ctrl, CTRL_THREAD_SLOTS)
     let st_empty = abi.ThreadSlotState.Empty.tag() as Int
     let st_claim = abi.ThreadSlotState.Claiming.tag() as Int
     let st_active = abi.ThreadSlotState.Active.tag() as Int
     let raw_h = ((wrapping { (tid as UInt64) * 11400714819323198485u64 } >> 56u64) & (abi.QSBR_SLOT_MASK as UInt64)) as Int
     let h = if raw_h >= 0 && raw_h < abi.QSBR_SLOTS { raw_h } else { 0 }
-    if atomic_load32(tslots, h * abi.QSBR_SLOT_STRIDE + 8) == st_active
-        && atomic_load64(tslots, h * abi.QSBR_SLOT_STRIDE) == tid {
+    let h_off = TSEG_HDR_SIZE + h * TSLOT_STRIDE
+    if atomic_load32(seg, h_off + 8) == st_active && atomic_load64(seg, h_off) == tid {
         return h
     }
     var step = 0
@@ -665,61 +836,102 @@ fn tid_slot_idx_c(ctrl Int, tid Int) Int
         invariant 0 <= step && step <= abi.QSBR_SLOTS
     {
         let idx = abi.abi_qsbr_slot_idx(h, step)
-        let base_off = idx * abi.QSBR_SLOT_STRIDE
-        let st = atomic_load32(tslots, base_off + 8)
-        if st == st_active && atomic_load64(tslots, base_off) == tid {
+        let base_off = TSEG_HDR_SIZE + idx * TSLOT_STRIDE
+        let st = atomic_load32(seg, base_off + 8)
+        if st == st_active && atomic_load64(seg, base_off) == tid {
             return idx
         }
-        if st == st_empty && atomic_cas32(tslots, base_off + 8, st_empty, st_claim) {
-            atomic_store64(tslots, base_off, tid)
-            atomic_store64(tslots, base_off + 16, 0)
-            atomic_store64(tslots, base_off + 24, 0)
-            atomic_store32(tslots, base_off + 8, st_active)
+        if st == st_empty && atomic_cas32(seg, base_off + 8, st_empty, st_claim) {
+            atomic_store64(seg, base_off, tid)
+            atomic_store64(seg, base_off + 16, 0)
+            atomic_store64(seg, base_off + 24, 0)
+            atomic_store64(seg, base_off + 32, 0)
+            atomic_store64(seg, base_off + 40, 0)
+            atomic_store64(seg, base_off + 48, 0)
+            atomic_store32(seg, base_off + 8, st_active)
             return idx
         }
         step += 1
     }
-    h
+    -1
 }
 
 pub fn thread_register_qsbr() {
     let ctrl = rt_ctrl()
-    let slot = tid_slot_idx_c(ctrl, current_tid())
+    let s_addr = tid_slot_addr_c(ctrl, current_tid())
+    if s_addr == 0 {
+        panic("fatal: failed to allocate QSBR thread slot (P0-04 fail-closed)")
+    }
+    discard atomic_add64(ctrl, CTRL_THREAD_EPOCH, 1)
     discard atomic_add64(ctrl, CTRL_ACTIVE_THREADS, 1)
-    let epochs = read_i64(ctrl, CTRL_THREAD_EPOCHS)
     let cur_ep = atomic_load64(ctrl, CTRL_QSBR_EPOCH)
-    atomic_store64(epochs, slot * abi.QSBR_EPOCH_STRIDE, cur_ep)
+    atomic_store64(s_addr, 32, cur_ep)
 }
 
-pub fn thread_register_qsbr_only() {
+pub fn thread_register_qsbr_only() Bool {
     let ctrl = rt_ctrl()
-    let slot = tid_slot_idx_c(ctrl, current_tid())
-    let epochs = read_i64(ctrl, CTRL_THREAD_EPOCHS)
+    let s_addr = tid_slot_addr_c(ctrl, current_tid())
+    if s_addr == 0 { return false }
+    discard atomic_add64(ctrl, CTRL_THREAD_EPOCH, 1)
     let cur_ep = atomic_load64(ctrl, CTRL_QSBR_EPOCH)
-    atomic_store64(epochs, slot * abi.QSBR_EPOCH_STRIDE, cur_ep)
+    atomic_store64(s_addr, 32, cur_ep)
+    true
 }
 
 pub fn thread_exit_qsbr() {
     let ctrl = rt_ctrl()
-    let slot = tid_slot_idx_c(ctrl, current_tid())
-    let epochs = read_i64(ctrl, CTRL_THREAD_EPOCHS)
-    atomic_store64(epochs, slot * abi.QSBR_EPOCH_STRIDE, 0)
-    let tslots = read_i64(ctrl, CTRL_THREAD_SLOTS)
-    let base_off = slot * abi.QSBR_SLOT_STRIDE
+    let tid = current_tid()
     let st_empty = abi.ThreadSlotState.Empty.tag() as Int
-    atomic_store64(tslots, base_off + 16, 0)
-    atomic_store64(tslots, base_off + 24, 0)
-    atomic_store64(tslots, base_off, 0)
-    atomic_store32(tslots, base_off + 8, st_empty)
+    let st_active = abi.ThreadSlotState.Active.tag() as Int
+    // P0-03: Keep the owner slot published (`Active`) until ALL thread-local decrefs
+    // (exception stacks, active exc, and queued biased-RC merges) have completely drained,
+    // so no other thread can concurrently merge our `OFF_OB_REF_LOCAL` while we decref!
+    var done = false
+    while !done {
+        brc_lock(ctrl)
+        let s_addr = tid_slot_find_active(ctrl, tid)
+        if s_addr == 0 || atomic_load32(s_addr, 8) != st_active || atomic_load64(s_addr, 0) != tid {
+            brc_unlock(ctrl)
+            done = true
+            continue
+        }
+        let detached_brc = atomic_load64(s_addr, 40)
+        let detached_exc = atomic_load64(s_addr, 24)
+        let detached_cur_exc = atomic_load64(s_addr, 16)
+        if detached_brc != 0 || detached_exc != 0 || detached_cur_exc != 0 {
+            atomic_store64(s_addr, 40, 0)
+            atomic_store64(s_addr, 24, 0)
+            atomic_store64(s_addr, 16, 0)
+            atomic_store64(s_addr, 48, 0)
+            brc_unlock(ctrl)
+            if detached_cur_exc != 0 { py_decref(detached_cur_exc) }
+            exc_free_handled_stack(detached_exc)
+            brc_merge_list(detached_brc)
+        } else {
+            // Queue is empty and this thread will perform zero further local decrefs:
+            // publish slot `Empty` atomically under `brc_lock`!
+            atomic_store64(s_addr, 48, 0)
+            atomic_store64(s_addr, 32, 0)
+            atomic_store64(s_addr, 0, 0)
+            atomic_store32(s_addr, 8, st_empty)
+            brc_unlock(ctrl)
+            done = true
+        }
+    }
+    discard atomic_add64(ctrl, CTRL_THREAD_EPOCH, 1)
     discard atomic_add64(ctrl, CTRL_ACTIVE_THREADS, -1)
 }
 
 pub fn qsbr_quiescent_state() {
     let ctrl = rt_ctrl()
-    let slot = tid_slot_idx_c(ctrl, current_tid())
-    let epochs = read_i64(ctrl, CTRL_THREAD_EPOCHS)
+    let s_addr = tid_slot_addr_c(ctrl, current_tid())
     let cur_ep = atomic_load64(ctrl, CTRL_QSBR_EPOCH)
-    atomic_store64(epochs, slot * abi.QSBR_EPOCH_STRIDE, cur_ep)
+    if s_addr != 0 {
+        atomic_store64(s_addr, 32, cur_ep)
+        if atomic_load64(s_addr, 40) != 0 {
+            brc_drain_slot(ctrl, s_addr)
+        }
+    }
 }
 
 // Per-object critical-section spin/yield lock (PEP 703 per-object mutex)
@@ -762,51 +974,60 @@ pub fn py_unlock2(a Int, b Int) {
     py_unlock(lo)
 }
 
-// Per-OS-thread exception state stored in lock-free tid-indexed slot table (zero GIL!)
+// Per-OS-thread exception state stored in segmented lock-free tid-indexed slot table (zero GIL!)
+// + linked stack of handled exceptions (`+24`) preserving outer exceptions across nested `except` (P1-21).
 pub fn exc_get_c(ctrl Int) Int {
-    let tslots = read_i64(ctrl, CTRL_THREAD_SLOTS)
-    let slot = tid_slot_idx_c(ctrl, current_tid())
-    atomic_load64(tslots, slot * 32 + 16)
+    let s_addr = tid_slot_addr_c(ctrl, current_tid())
+    if s_addr == 0 { return 0 }
+    atomic_load64(s_addr, 16)
 }
 
 pub fn exc_set_c(ctrl Int, v Int) {
-    let tslots = read_i64(ctrl, CTRL_THREAD_SLOTS)
-    let slot = tid_slot_idx_c(ctrl, current_tid())
-    atomic_store64(tslots, slot * 32 + 16, v)
+    let s_addr = tid_slot_addr_c(ctrl, current_tid())
+    if s_addr == 0 { return }
+    atomic_store64(s_addr, 16, v)
 }
 
 pub fn exc_clear_c(ctrl Int) {
-    let tslots = read_i64(ctrl, CTRL_THREAD_SLOTS)
-    let slot = tid_slot_idx_c(ctrl, current_tid())
-    atomic_store64(tslots, slot * 32 + 16, 0)
+    let s_addr = tid_slot_addr_c(ctrl, current_tid())
+    if s_addr == 0 { return }
+    atomic_store64(s_addr, 16, 0)
 }
 
 pub fn exc_handled_get() Int {
     let ctrl = rt_ctrl()
-    let tslots = read_i64(ctrl, CTRL_THREAD_SLOTS)
-    let slot = tid_slot_idx_c(ctrl, current_tid())
-    atomic_load64(tslots, slot * 32 + 24)
+    let s_addr = tid_slot_addr_c(ctrl, current_tid())
+    if s_addr == 0 { return 0 }
+    let head = atomic_load64(s_addr, 24)
+    if head == 0 { return 0 }
+    read_i64(head, 0)
 }
 
 pub fn exc_enter_except() {
     let ctrl = rt_ctrl()
-    let tslots = read_i64(ctrl, CTRL_THREAD_SLOTS)
-    let slot = tid_slot_idx_c(ctrl, current_tid())
-    let cur = atomic_load64(tslots, slot * 32 + 16)
-    let old_h = atomic_load64(tslots, slot * 32 + 24)
+    let s_addr = tid_slot_addr_c(ctrl, current_tid())
+    if s_addr == 0 { return }
+    let cur = atomic_load64(s_addr, 16)
+    let prev_head = atomic_load64(s_addr, 24)
     if cur != 0 { py_incref(cur) }
-    atomic_store64(tslots, slot * 32 + 24, cur)
-    atomic_store64(tslots, slot * 32 + 16, 0)
-    if old_h != 0 { py_decref(old_h) }
+    let node = mem_alloc(16)
+    write_i64(node, 0, cur)
+    write_i64(node, 8, prev_head)
+    atomic_store64(s_addr, 24, node)
+    atomic_store64(s_addr, 16, 0)
 }
 
 pub fn exc_leave_except() {
     let ctrl = rt_ctrl()
-    let tslots = read_i64(ctrl, CTRL_THREAD_SLOTS)
-    let slot = tid_slot_idx_c(ctrl, current_tid())
-    let old_h = atomic_load64(tslots, slot * 32 + 24)
-    atomic_store64(tslots, slot * 32 + 24, 0)
-    if old_h != 0 { py_decref(old_h) }
+    let s_addr = tid_slot_addr_c(ctrl, current_tid())
+    if s_addr == 0 { return }
+    let head = atomic_load64(s_addr, 24)
+    if head == 0 { return }
+    let ev = read_i64(head, 0)
+    let prev_head = read_i64(head, 8)
+    atomic_store64(s_addr, 24, prev_head)
+    mem_free(head)
+    if ev != 0 { py_decref(ev) }
 }
 
 pub fn exc_occurred_c(ctrl Int) Bool {
@@ -878,6 +1099,7 @@ pub fn obj_alloc(kind Int, size Int) Int {
     write_i64(obj, OFF_OB_REF_SHARED, 0)
     write_i64(obj, OFF_OB_TYPE, 0)
     write_i64(obj, OFF_OB_META, kind & 65535)
+    if gc_kind_is_tracked(kind) { gc_track(obj) }
     obj
 }
 
@@ -889,6 +1111,7 @@ pub fn obj_alloc_raw_tid(kind Int, size Int, tid Int) Int {
     write_i64(obj, OFF_OB_REF_SHARED, 0)
     write_i64(obj, OFF_OB_TYPE, 0)
     write_i64(obj, OFF_OB_META, kind & 65535)
+    if gc_kind_is_tracked(kind) { gc_track(obj) }
     obj
 }
 
@@ -910,26 +1133,7 @@ pub fn py_incref_tid(v Int, tid Int) {
 
 pub fn py_decref_tid(v Int, tid Int) {
     if !val_is_ptr(v) { return }
-    let obj = val_as_ptr(v)
-    if (obj_gc_bits(obj) & GC_IMMORTAL) != 0 { return }
-    if read_i64(obj, OFF_OB_TID) == tid {
-        let lc = read_u32(obj, OFF_OB_REF_LOCAL)
-        if lc > 1 {
-            write_u32(obj, OFF_OB_REF_LOCAL, lc - 1)
-            return
-        }
-        write_u32(obj, OFF_OB_REF_LOCAL, 0)
-        if atomic_load64(obj, OFF_OB_REF_SHARED) == 0 {
-            obj_destroy_payload(obj)
-            return
-        }
-        let prev_sh = atomic_add64(obj, OFF_OB_REF_SHARED, REF_SHARED_MERGED)
-        if (prev_sh >> REF_SHARED_SHIFT) <= 0 { qsbr_retire_or_free(obj) }
-    } else {
-        let prev = atomic_add64(obj, OFF_OB_REF_SHARED, -(1 << REF_SHARED_SHIFT))
-        let nv = wrapping { prev - (1 << REF_SHARED_SHIFT) }
-        if (nv & REF_SHARED_MERGED) != 0 && (nv >> REF_SHARED_SHIFT) <= 0 { qsbr_retire_or_free(obj) }
-    }
+    py_decref_ptr_tid(val_as_ptr(v), tid)
 }
 
 // PEP 703 Biased Reference Counting:
@@ -971,11 +1175,13 @@ pub fn py_refcount_ptr(obj Int) Int {
 //      and transitions ownership into `@linear QsbrDetachedList`.
 //   3. `QsbrDetachedList.destroy_all()` executes `obj_destroy_payload` strictly OUTSIDE the lock,
 //      making recursive re-entrant deadlock (`py_decref -> qsbr_retire_or_free`) statically impossible.
-@linear pub record QsbrLockGuard {
+@linear
+pub record QsbrLockGuard {
     ctrl Int
 }
 
-@linear pub record QsbrDetachedList {
+@linear
+pub record QsbrDetachedList {
     head Int
 }
 
@@ -1016,7 +1222,7 @@ impl QsbrDetachedList {
         while to_free != 0 {
             let nxt = read_i64(to_free, 16)
             let fobj = read_i64(to_free, 0)
-            obj_destroy_payload(fobj)
+            destroy_py_obj_safe(fobj)
             mem_free(to_free)
             to_free = nxt
         }
@@ -1029,7 +1235,7 @@ fn qsbr_retire_or_free(obj Int) {
     let n_threads = atomic_load64(ctrl, CTRL_ACTIVE_THREADS)
     if n_threads <= 1 {
         // Single-threaded fast path: immediate deterministic Perceus-style free!
-        obj_destroy_payload(obj)
+        destroy_py_obj_safe(obj)
         return
     }
     // Multi-threaded QSBR path: `@linear` detach-before-unlock enforces non-reentrant teardown
@@ -1039,29 +1245,32 @@ fn qsbr_retire_or_free(obj Int) {
 }
 
 fn qsbr_drain_locked(ctrl Int) Int {
-    let epochs = read_i64(ctrl, CTRL_THREAD_EPOCHS)
     let global_ep = atomic_load64(ctrl, CTRL_QSBR_EPOCH)
     var min_ep = global_ep
-    var snap = List.filled(abi.QSBR_SLOTS, 0)
-    var i = 0
-    while i < abi.QSBR_SLOTS
-        invariant 0 <= i && i <= abi.QSBR_SLOTS
-        invariant len(snap) == abi.QSBR_SLOTS
-    {
-        let tep = atomic_load64(epochs, i * abi.QSBR_EPOCH_STRIDE)
-        snap[i] = tep
-        if min_ep >= 0 && min_ep <= 1073741823 && tep >= 0 && tep <= 1073741823 {
-            min_ep = abi.abi_qsbr_min_epoch_step(min_ep, tep)
-        } else if tep > 0 && tep < min_ep {
-            min_ep = tep
+    var seg = read_i64(ctrl, CTRL_THREAD_SLOTS)
+    while seg != 0 {
+        var snap = List.filled(abi.QSBR_SLOTS, 0)
+        var i = 0
+        while i < abi.QSBR_SLOTS
+            invariant 0 <= i && i <= abi.QSBR_SLOTS
+            invariant len(snap) == abi.QSBR_SLOTS
+        {
+            let tep = atomic_load64(seg, TSEG_HDR_SIZE + i * TSLOT_STRIDE + 32)
+            snap[i] = tep
+            if min_ep >= 0 && min_ep <= 1073741823 && tep >= 0 && tep <= 1073741823 {
+                min_ep = abi.abi_qsbr_min_epoch_step(min_ep, tep)
+            } else if tep > 0 && tep < min_ep {
+                min_ep = tep
+            }
+            i += 1
         }
-        i += 1
-    }
-    if abi.abi_qsbr_scan_complete(i) != 1 {
-        return 0
-    }
-    if global_ep >= 0 && global_ep <= 1073741823 {
-        min_ep = abi.abi_qsbr_min_active_epoch(snap, global_ep)
+        if abi.abi_qsbr_scan_complete(i) != 1 {
+            return 0
+        }
+        if min_ep >= 0 && min_ep <= 1073741823 {
+            min_ep = abi.abi_qsbr_min_active_epoch(snap, min_ep)
+        }
+        seg = atomic_load64(seg, 0)
     }
     var cur = read_i64(ctrl, CTRL_RETIRE_HEAD)
     var kept_head = 0
@@ -1090,10 +1299,9 @@ fn qsbr_drain_locked(ctrl Int) Int {
     free_head
 }
 
-pub fn py_decref_ptr(obj Int) {
+pub fn py_decref_ptr_tid(obj Int, tid Int) {
     if obj == 0 { return }
     if (obj_gc_bits(obj) & GC_IMMORTAL) != 0 { return }
-    let tid = current_tid()
     let owner = read_i64(obj, OFF_OB_TID)
     if owner == tid {
         let lc = read_u32(obj, OFF_OB_REF_LOCAL)
@@ -1101,27 +1309,66 @@ pub fn py_decref_ptr(obj Int) {
             write_u32(obj, OFF_OB_REF_LOCAL, lc - 1)
             return
         }
-        // Local count reached 0 -> merge with ob_ref_shared!
+        // Local count reached 0 -> clear owner and merge into ob_ref_shared!
         write_u32(obj, OFF_OB_REF_LOCAL, 0)
-        // Fast thread-local reclaim: if ob_ref_shared was never touched by another thread (== 0), free directly!
+        atomic_store64(obj, OFF_OB_TID, 0)
         if atomic_load64(obj, OFF_OB_REF_SHARED) == 0 {
-            obj_destroy_payload(obj)
+            destroy_py_obj_safe(obj)
             return
         }
-        let prev_sh = atomic_add64(obj, OFF_OB_REF_SHARED, REF_SHARED_MERGED)
-        let sh_cnt = prev_sh >> REF_SHARED_SHIFT
-        if sh_cnt <= 0 {
-            qsbr_retire_or_free(obj)
+        var done_m = false
+        while !done_m {
+            let cur = atomic_load64(obj, OFF_OB_REF_SHARED)
+            if (cur & REF_SHARED_MERGED) != 0 {
+                // Already merged concurrently after `ob_tid = 0` became visible
+                return
+            }
+            let desired = cur | REF_SHARED_MERGED
+            if atomic_cas64(obj, OFF_OB_REF_SHARED, cur, desired) {
+                done_m = true
+                if (cur & REF_SHARED_QUEUED) == 0 && (cur >> REF_SHARED_SHIFT) <= 0 {
+                    qsbr_retire_or_free(obj)
+                }
+            }
         }
     } else {
-        let prev = atomic_add64(obj, OFF_OB_REF_SHARED, -(1 << REF_SHARED_SHIFT))
-        let new_val = wrapping { prev - (1 << REF_SHARED_SHIFT) }
-        let new_cnt = new_val >> REF_SHARED_SHIFT
-        let is_merged = (new_val & REF_SHARED_MERGED) != 0
-        if is_merged && new_cnt <= 0 {
-            qsbr_retire_or_free(obj)
+        // Non-owner decrement: CAS loop atomically sets `REF_SHARED_QUEUED` whenever an unmerged
+        // object crosses below 0, guaranteeing zero leaks AND zero UAF across cross-thread transfers!
+        var done_s = false
+        while !done_s {
+            let cur = atomic_load64(obj, OFF_OB_REF_SHARED)
+            let cur_cnt = cur >> REF_SHARED_SHIFT
+            let next_cnt = wrapping { cur_cnt - 1 }
+            let is_merged = (cur & REF_SHARED_MERGED) != 0
+            let is_queued = (cur & REF_SHARED_QUEUED) != 0
+            if is_merged {
+                let desired = (wrapping { next_cnt << REF_SHARED_SHIFT }) | (cur & 3)
+                if atomic_cas64(obj, OFF_OB_REF_SHARED, cur, desired) {
+                    done_s = true
+                    if !is_queued && next_cnt <= 0 {
+                        qsbr_retire_or_free(obj)
+                    }
+                }
+            } else if next_cnt >= 0 || is_queued {
+                let desired = (wrapping { next_cnt << REF_SHARED_SHIFT }) | (cur & 3)
+                if atomic_cas64(obj, OFF_OB_REF_SHARED, cur, desired) {
+                    done_s = true
+                }
+            } else {
+                // First transition below 0 while unmerged -> atomically claim QUEUED bit!
+                let desired = (wrapping { next_cnt << REF_SHARED_SHIFT }) | REF_SHARED_QUEUED
+                if atomic_cas64(obj, OFF_OB_REF_SHARED, cur, desired) {
+                    done_s = true
+                    brc_enqueue_or_merge(obj)
+                }
+            }
         }
     }
+}
+
+pub fn py_decref_ptr(obj Int) {
+    if obj == 0 { return }
+    py_decref_ptr_tid(obj, current_tid())
 }
 
 pub fn py_decref(v Int) {

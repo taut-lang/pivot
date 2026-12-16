@@ -1224,7 +1224,695 @@ theorem qsbrTeardownOutsideLock_rejects_held :
   decide
 
 -- =========================================================================
--- 20. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
+-- 20. M11 Verifier-First Soundness: Interprocedural Deopt-After-Mutation,
+--     SmallInt48 Store, Segmented Thread Table, Handler Balance, Dict Probe
+--     Sentinel/Capacity, & Mersenne-61 Integer/Float Dyadic Hash Agreement
+-- =========================================================================
+
+/-- Instruction-level IR matching `jit/verify_ir.taut`:
+    - `pureOp`            : side-effect-free arithmetic/stack op
+    - `mutExt`            : observable external heap/container store (`PTR_EXTERNAL`)
+    - `storeEnv off val`  : store to `PTR_ENV + off` (`off = 0 ∧ val ≠ 0` is a deopt bail;
+                            `off < 8 ∧ off ≠ 0` overlaps the 8-byte deopt flag `[0, 8)`!)
+    - `callHelper`        : direct intra-module `K_OP_CALL` to sibling helper function
+                            (sets `deoptFlag := deoptFlag || hDeopt` WITHOUT magically aborting!)
+    - `checkDeopt`        : explicit post-call `emit_propagate_call_deopt` branch (`env[0] == 0`). -/
+inductive IrOp where
+  | pureOp
+  | mutExt
+  | storeEnv (off : Int) (val : Nat)
+  | callHelper
+  | checkDeopt
+deriving DecidableEq
+
+def isOverlapEnvOff (off : Int) : Bool :=
+  decide (off < 8) && (off != 0)
+
+def isDirectDeopt (off : Int) (val : Nat) : Bool :=
+  (off == 0) && (val != 0)
+
+def opIsDeopt (helperDeopt : Bool) : IrOp → Bool
+  | .storeEnv off val => isOverlapEnvOff off || isDirectDeopt off val
+  | .callHelper       => helperDeopt
+  | _                 => false
+
+def opIsMut (helperMut : Bool) : IrOp → Bool
+  | .mutExt     => true
+  | .callHelper => helperMut
+  | _           => false
+
+/-- Static direct-effect summary matching `summarize_fn_direct_effects`. -/
+def fnSummary : List IrOp → Bool × Bool
+  | [] => (false, false)
+  | op :: rest =>
+    let (rd, rm) := fnSummary rest
+    (opIsDeopt false op || rd, opIsMut false op || rm)
+
+/-- Static forward verifier matching `verify_kbc_fn_with_summaries`:
+    - rejects overlapping/negative `PTR_ENV` stores (`off < 8 ∧ off ≠ 0`) fail-closed,
+    - rejects clearing `env[0] := 0` (`storeEnv 0 0`) fail-closed (blocks caller-erased deopt flags!),
+    - rejects any deopt bail or deopting helper call reachable after `mutSeen = true`,
+    - tracks `pendingDeopt` after `callHelper` and rejects any observable mutation until
+      an explicit `checkDeopt` (`emit_propagate_call_deopt`) clears `pendingDeopt`! -/
+def verifyIrSeq (helperDeopt helperMut mutSeen pendingDeopt : Bool) : List IrOp → Bool
+  | [] => true
+  | .pureOp :: rest =>
+    verifyIrSeq helperDeopt helperMut mutSeen pendingDeopt rest
+  | .mutExt :: rest =>
+    if pendingDeopt then false
+    else verifyIrSeq helperDeopt helperMut true false rest
+  | .storeEnv off val :: rest =>
+    if isOverlapEnvOff off then false
+    else if off == 0 && val == 0 then false
+    else if isDirectDeopt off val then
+      if mutSeen then false
+      else verifyIrSeq helperDeopt helperMut mutSeen true rest
+    else
+      verifyIrSeq helperDeopt helperMut mutSeen pendingDeopt rest
+  | .callHelper :: rest =>
+    if (mutSeen && helperDeopt) || (pendingDeopt && helperMut) then false
+    else verifyIrSeq helperDeopt helperMut (mutSeen || helperMut) (pendingDeopt || helperDeopt) rest
+  | .checkDeopt :: rest =>
+    verifyIrSeq helperDeopt helperMut mutSeen false rest
+
+def verifyIrModule (caller helper : List IrOp) : Bool :=
+  let (hd, hm) := fnSummary helper
+  verifyIrSeq false false false false helper && verifyIrSeq hd hm false false caller
+
+/-- Operational invariant enforced by `verifyIrSeq`: no instruction overwrites `env[0]` with `0`. -/
+def noClearZero : List IrOp → Bool
+  | [] => true
+  | .storeEnv off val :: rest => !(off == 0 && val == 0) && noClearZero rest
+  | _ :: rest => noClearZero rest
+
+/-- Independent operational interpreter returning `(committedMutations, deoptFlag)`.
+    Critically:
+    - `callHelper` merges `deoptFlag || hDeopt` and CONTINUES executing subsequent
+      instructions unless an explicit `checkDeopt` branches out,
+    - `storeEnv 0 0` GENUINELY ERASES `deoptFlag := false`,
+    - an overlapping `storeEnv` at `off ∈ (-∞, 8) \ {0}` corrupts `deoptFlag := true` while continuing! -/
+def execIrSeq (helperRes : Nat × Bool) (muts : Nat) (deoptFlag : Bool) : List IrOp → Nat × Bool
+  | [] => (muts, deoptFlag)
+  | .pureOp :: rest => execIrSeq helperRes muts deoptFlag rest
+  | .mutExt :: rest => execIrSeq helperRes (muts + 1) deoptFlag rest
+  | .storeEnv off val :: rest =>
+    if isDirectDeopt off val then (muts, true)
+    else if off == 0 && val == 0 then execIrSeq helperRes muts false rest
+    else if isOverlapEnvOff off then execIrSeq helperRes muts true rest
+    else execIrSeq helperRes muts deoptFlag rest
+  | .callHelper :: rest =>
+    let (hMuts, hDeopt) := helperRes
+    execIrSeq helperRes (muts + hMuts) (deoptFlag || hDeopt) rest
+  | .checkDeopt :: rest =>
+    if deoptFlag then (muts, true) else execIrSeq helperRes muts false rest
+
+/-- Pure VM mutation count (no JIT deopt replay). -/
+def execVmSeq (helperMuts : Nat) : List IrOp → Nat
+  | [] => 0
+  | .pureOp :: rest => execVmSeq helperMuts rest
+  | .mutExt :: rest => 1 + execVmSeq helperMuts rest
+  | .storeEnv _ _ :: rest => execVmSeq helperMuts rest
+  | .callHelper :: rest => helperMuts + execVmSeq helperMuts rest
+  | .checkDeopt :: rest => execVmSeq helperMuts rest
+
+def execVmOnly (caller helper : List IrOp) : Nat :=
+  execVmSeq (execVmSeq 0 helper) caller
+
+/-- Full JIT execution with deopt-to-entry VM replay:
+    if JIT returns with `deoptFlag = true` after committing `jitMuts`, VM replays `caller` from entry! -/
+def execModuleWithReplay (caller helper : List IrOp) : Nat :=
+  let hRes := execIrSeq (0, false) 0 false helper
+  let (jitMuts, deopted) := execIrSeq hRes 0 false caller
+  if deopted then jitMuts + execVmOnly caller helper else jitMuts
+
+theorem verifyIrSeq_implies_noClearZero (hd hm mutSeen pd : Bool) (ops : List IrOp)
+    (hver : verifyIrSeq hd hm mutSeen pd ops = true) :
+    noClearZero ops = true := by
+  induction ops generalizing mutSeen pd with
+  | nil => rfl
+  | cons op rest ih =>
+    cases op with
+    | pureOp => exact ih mutSeen pd hver
+    | mutExt =>
+      cases pd with
+      | true => simp [verifyIrSeq] at hver
+      | false =>
+        simp only [verifyIrSeq, Bool.false_eq_true, ↓reduceIte] at hver
+        exact ih true false hver
+    | storeEnv off val =>
+      unfold verifyIrSeq at hver
+      by_cases hov : isOverlapEnvOff off = true
+      · simp [hov] at hver
+      · have hovf : isOverlapEnvOff off = false := Bool.eq_false_iff.mpr hov
+        by_cases hz : (off == 0 && val == 0) = true
+        · simp [hovf, hz] at hver
+        · have hzf : (off == 0 && val == 0) = false := Bool.eq_false_iff.mpr hz
+          simp only [hovf, hzf, Bool.false_eq_true, ↓reduceIte] at hver
+          simp only [noClearZero, hzf, Bool.not_false, Bool.true_and]
+          by_cases hdir : isDirectDeopt off val = true
+          · simp only [hdir, ↓reduceIte] at hver
+            cases mutSeen with
+            | true => simp at hver
+            | false => exact ih false true hver
+          · have hdirf : isDirectDeopt off val = false := Bool.eq_false_iff.mpr hdir
+            simp only [hdirf, Bool.false_eq_true, ↓reduceIte] at hver
+            exact ih mutSeen pd hver
+    | callHelper =>
+      unfold verifyIrSeq at hver
+      split at hver
+      · simp at hver
+      · exact ih (mutSeen || hm) (pd || hd) hver
+    | checkDeopt =>
+      exact ih mutSeen false hver
+
+theorem execIrSeq_deopt_monotone (hRes : Nat × Bool) (ops : List IrOp) (m : Nat)
+    (hnc : noClearZero ops = true) :
+    (execIrSeq hRes m true ops).2 = true := by
+  induction ops generalizing m with
+  | nil => rfl
+  | cons op rest ih =>
+    cases op with
+    | pureOp => exact ih m hnc
+    | mutExt => exact ih (m + 1) hnc
+    | storeEnv off val =>
+      simp only [noClearZero, Bool.and_eq_true, Bool.not_eq_true'] at hnc
+      rcases hnc with ⟨hzf, hnc_r⟩
+      unfold execIrSeq
+      split
+      · rfl
+      · simp only [hzf, Bool.false_eq_true, ↓reduceIte]
+        split
+        · exact ih m hnc_r
+        · exact ih m hnc_r
+    | callHelper =>
+      simp only [execIrSeq, Bool.true_or]
+      exact ih (m + hRes.1) hnc
+    | checkDeopt =>
+      simp [execIrSeq]
+
+theorem execIrSeq_helper_summary (ops : List IrOp) (m : Nat) (df : Bool) :
+    (df = false → (execIrSeq (0, false) m df ops).2 = true → (fnSummary ops).1 = true) ∧
+    ((execIrSeq (0, false) m df ops).1 > m → (fnSummary ops).2 = true) := by
+  induction ops generalizing m df with
+  | nil =>
+    constructor
+    · intro hdf h2; simp [execIrSeq, hdf] at h2
+    · intro hlt; simp [execIrSeq] at hlt
+  | cons op rest ih =>
+    cases op with
+    | pureOp =>
+      simp only [execIrSeq, fnSummary, opIsDeopt, opIsMut, Bool.false_or]
+      exact ih m df
+    | mutExt =>
+      simp only [execIrSeq, fnSummary, opIsDeopt, opIsMut, Bool.false_or, Bool.true_or]
+      exact ⟨(ih (m + 1) df).1, fun _ => trivial⟩
+    | storeEnv off val =>
+      by_cases hdir : isDirectDeopt off val = true
+      · simp only [execIrSeq, fnSummary, opIsDeopt, opIsMut, hdir, ↓reduceIte, Bool.or_true, Bool.true_or, Bool.false_or]
+        exact ⟨fun _ _ => trivial, fun hlt => by omega⟩
+      · have hdirf : isDirectDeopt off val = false := Bool.eq_false_iff.mpr hdir
+        by_cases hz : (off == 0 && val == 0) = true
+        · simp only [execIrSeq, fnSummary, opIsDeopt, opIsMut, hdirf, hz, Bool.false_eq_true, ↓reduceIte, Bool.false_or]
+          have hrest := ih m false
+          exact ⟨fun _ h2 => Bool.or_eq_true _ _ |>.mpr (Or.inr (hrest.1 rfl h2)), hrest.2⟩
+        · have hzf : (off == 0 && val == 0) = false := Bool.eq_false_iff.mpr hz
+          by_cases hov : isOverlapEnvOff off = true
+          · simp only [execIrSeq, fnSummary, opIsDeopt, opIsMut, hdirf, hzf, hov, Bool.false_eq_true, ↓reduceIte, Bool.true_or, Bool.false_or]
+            exact ⟨fun _ _ => trivial, (ih m true).2⟩
+          · have hovf : isOverlapEnvOff off = false := Bool.eq_false_iff.mpr hov
+            simp only [execIrSeq, fnSummary, opIsDeopt, opIsMut, hdirf, hzf, hovf, Bool.false_eq_true, ↓reduceIte, Bool.false_or]
+            exact ih m df
+    | callHelper =>
+      simp only [execIrSeq, fnSummary, opIsDeopt, opIsMut, Nat.add_zero, Bool.or_false, Bool.false_or]
+      exact ih m df
+    | checkDeopt =>
+      cases df with
+      | true =>
+        simp only [execIrSeq, fnSummary, opIsDeopt, opIsMut, ↓reduceIte, Bool.false_or]
+        exact ⟨fun h _ => by contradiction, fun hlt => by omega⟩
+      | false =>
+        simp only [execIrSeq, fnSummary, opIsDeopt, opIsMut, Bool.false_eq_true, ↓reduceIte, Bool.false_or]
+        exact ⟨fun _ h2 => (ih m false).1 rfl h2, (ih m false).2⟩
+
+theorem execIrSeq_verified_deopt_zero_muts (hd hm : Bool) (hRes : Nat × Bool)
+    (hhd : hRes.2 = true → hd = true)
+    (hhm : hRes.1 > 0 → hm = true)
+    (hhz : hRes.2 = true → hRes.1 = 0)
+    (ops : List IrOp) (mutSeen pendingDeopt df : Bool) (m : Nat)
+    (hinv_m : mutSeen = false → m = 0)
+    (hinv_d : df = true → pendingDeopt = true ∧ m = 0)
+    (hver : verifyIrSeq hd hm mutSeen pendingDeopt ops = true)
+    (hdeopt : (execIrSeq hRes m df ops).2 = true) :
+    (execIrSeq hRes m df ops).1 = 0 := by
+  induction ops generalizing mutSeen pendingDeopt df m with
+  | nil =>
+    simp only [execIrSeq] at hdeopt ⊢
+    exact (hinv_d hdeopt).2
+  | cons op rest ih =>
+    cases op with
+    | pureOp =>
+      simp only [verifyIrSeq] at hver
+      simp only [execIrSeq] at hdeopt ⊢
+      exact ih mutSeen pendingDeopt df m hinv_m hinv_d hver hdeopt
+    | mutExt =>
+      cases pendingDeopt with
+      | true => simp [verifyIrSeq] at hver
+      | false =>
+        have hdf : df = false := by
+          cases df with
+          | false => rfl
+          | true => exact absurd (hinv_d rfl).1 (by decide)
+        simp only [verifyIrSeq, Bool.false_eq_true, ↓reduceIte] at hver
+        simp only [execIrSeq, hdf] at hdeopt ⊢
+        exact ih true false false (m + 1) (by intro h; contradiction) (by intro h; contradiction) hver hdeopt
+    | storeEnv off val =>
+      by_cases hov : isOverlapEnvOff off = true
+      · simp [verifyIrSeq, hov] at hver
+      · have hovf : isOverlapEnvOff off = false := Bool.eq_false_iff.mpr hov
+        by_cases hz : (off == 0 && val == 0) = true
+        · simp [verifyIrSeq, hovf, hz] at hver
+        · have hzf : (off == 0 && val == 0) = false := Bool.eq_false_iff.mpr hz
+          by_cases hdir : isDirectDeopt off val = true
+          · simp only [execIrSeq, hdir, ↓reduceIte] at hdeopt ⊢
+            simp only [verifyIrSeq, hovf, hzf, hdir, Bool.false_eq_true, ↓reduceIte] at hver
+            cases mutSeen with
+            | true => simp at hver
+            | false => exact hinv_m rfl
+          · have hdirf : isDirectDeopt off val = false := Bool.eq_false_iff.mpr hdir
+            simp only [verifyIrSeq, hovf, hzf, hdirf, Bool.false_eq_true, ↓reduceIte] at hver
+            simp only [execIrSeq, hovf, hzf, hdirf, Bool.false_eq_true, ↓reduceIte] at hdeopt ⊢
+            exact ih mutSeen pendingDeopt df m hinv_m hinv_d hver hdeopt
+    | callHelper =>
+      rcases hRes with ⟨hmN, hdB⟩
+      simp only [verifyIrSeq] at hver
+      by_cases hrej : ((mutSeen && hd) || (pendingDeopt && hm)) = true
+      · simp [hrej] at hver
+      · have hrejf : ((mutSeen && hd) || (pendingDeopt && hm)) = false := Bool.eq_false_iff.mpr hrej
+        simp only [hrejf, Bool.false_eq_true, ↓reduceIte] at hver
+        have hmhd : (mutSeen && hd) = false := by
+          cases h1 : (mutSeen && hd) with
+          | false => rfl
+          | true => simp [h1] at hrejf
+        have hphm : (pendingDeopt && hm) = false := by
+          cases h2 : (pendingDeopt && hm) with
+          | false => rfl
+          | true => simp [h2] at hrejf
+        simp only [execIrSeq] at hdeopt ⊢
+        cases hdB with
+        | true =>
+          have hhd_t : hd = true := hhd rfl
+          have hhn0 : hmN = 0 := hhz rfl
+          subst hhn0
+          have hmsf : mutSeen = false := by cases mutSeen <;> simp [hhd_t] at hmhd ⊢
+          have hm0 : m = 0 := hinv_m hmsf
+          have hver' : verifyIrSeq hd hm (false || hm) true rest = true := by
+            have htmp := hver
+            rw [hmsf] at htmp
+            have hpd_t : (pendingDeopt || hd) = true := by rw [hhd_t]; simp
+            rw [hpd_t] at htmp
+            exact htmp
+          simp only [hm0, Nat.add_zero, Bool.or_true] at hdeopt ⊢
+          exact ih (false || hm) true true 0 (fun _ => rfl) (fun _ => ⟨rfl, rfl⟩) hver' hdeopt
+        | false =>
+          simp only [Bool.or_false] at hdeopt ⊢
+          apply ih (mutSeen || hm) (pendingDeopt || hd) df (m + hmN)
+          · intro hfalse
+            have hms : mutSeen = false := by cases mutSeen <;> simp at hfalse ⊢
+            have hhmf : hm = false := by cases hm <;> simp at hfalse ⊢
+            have hm0 : m = 0 := hinv_m hms
+            have hhn0 : hmN = 0 := by
+              cases hmN with
+              | zero => rfl
+              | succ k =>
+                have := hhm (Nat.succ_pos k)
+                simp [hhmf] at this
+            omega
+          · intro hdft
+            have hpd := hinv_d hdft
+            have hhmf : hm = false := by cases hm <;> simp [hpd.1] at hphm ⊢
+            have hhn0 : hmN = 0 := by
+              cases hmN with
+              | zero => rfl
+              | succ k =>
+                have := hhm (Nat.succ_pos k)
+                simp [hhmf] at this
+            exact ⟨by simp [hpd.1], by omega⟩
+          · exact hver
+          · exact hdeopt
+    | checkDeopt =>
+      cases df with
+      | true =>
+        simp only [execIrSeq, ↓reduceIte]
+        exact (hinv_d rfl).2
+      | false =>
+        simp only [verifyIrSeq] at hver
+        simp only [execIrSeq, Bool.false_eq_true, ↓reduceIte] at hdeopt ⊢
+        exact ih mutSeen false false m hinv_m (by intro h; contradiction) hver hdeopt
+
+theorem execIrSeq_no_deopt_eq_vm (hRes : Nat × Bool) (hMuts : Nat)
+    (heq_h : hRes.2 = false → hRes.1 = hMuts)
+    (ops : List IrOp) (m : Nat)
+    (hnc : noClearZero ops = true)
+    (hnd : (execIrSeq hRes m false ops).2 = false) :
+    (execIrSeq hRes m false ops).1 = m + execVmSeq hMuts ops := by
+  induction ops generalizing m with
+  | nil => simp [execIrSeq, execVmSeq]
+  | cons op rest ih =>
+    cases op with
+    | pureOp =>
+      simp only [execIrSeq, execVmSeq] at hnd ⊢
+      exact ih m hnc hnd
+    | mutExt =>
+      simp only [execIrSeq, execVmSeq] at hnd ⊢
+      have := ih (m + 1) hnc hnd
+      omega
+    | storeEnv off val =>
+      simp only [noClearZero, Bool.and_eq_true, Bool.not_eq_true'] at hnc
+      rcases hnc with ⟨hzf, hnc_r⟩
+      by_cases hdir : isDirectDeopt off val = true
+      · simp [execIrSeq, hdir] at hnd
+      · have hdirf : isDirectDeopt off val = false := Bool.eq_false_iff.mpr hdir
+        by_cases hov : isOverlapEnvOff off = true
+        · simp only [execIrSeq, hdirf, hzf, hov, Bool.false_eq_true, ↓reduceIte] at hnd
+          have := execIrSeq_deopt_monotone hRes rest m hnc_r
+          rw [this] at hnd
+          contradiction
+        · have hovf : isOverlapEnvOff off = false := Bool.eq_false_iff.mpr hov
+          simp only [execIrSeq, execVmSeq, hdirf, hzf, hovf, Bool.false_eq_true, ↓reduceIte] at hnd ⊢
+          exact ih m hnc_r hnd
+    | callHelper =>
+      rcases hRes with ⟨hmN, hdB⟩
+      cases hdB with
+      | true =>
+        simp only [execIrSeq, Bool.false_or] at hnd
+        have := execIrSeq_deopt_monotone (hmN, true) rest (m + hmN) hnc
+        rw [this] at hnd
+        contradiction
+      | false =>
+        have hhm : hmN = hMuts := heq_h rfl
+        simp only [execIrSeq, execVmSeq, Bool.false_or] at hnd ⊢
+        have := ih (m + hmN) hnc hnd
+        omega
+    | checkDeopt =>
+      simp only [execIrSeq, execVmSeq, Bool.false_eq_true, ↓reduceIte] at hnd ⊢
+      exact ih m hnc hnd
+
+/-- Non-tautological interprocedural JIT soundness theorem over arbitrary instruction lists:
+    for ANY verified `(caller, helper)` module (including explicit `checkDeopt` propagation,
+    byte-range disjointness from `[0, 8)`, and no-erase of `env[0]`), JIT execution + deopt-to-entry
+    VM replay commits the EXACT same number of observable external mutations as pure VM execution! -/
+theorem jitDeoptBeforeMut_forbids_repeat (caller helper : List IrOp)
+    (hok : verifyIrModule caller helper = true) :
+    execModuleWithReplay caller helper = execVmOnly caller helper := by
+  unfold verifyIrModule at hok
+  simp only [Bool.and_eq_true] at hok
+  rcases hok with ⟨hver_h, hver_c⟩
+  have hnc_h := verifyIrSeq_implies_noClearZero false false false false helper hver_h
+  have hnc_c := verifyIrSeq_implies_noClearZero (fnSummary helper).1 (fnSummary helper).2 false false caller hver_c
+  have hsum := execIrSeq_helper_summary helper 0 false
+  have hhz : (execIrSeq (0, false) 0 false helper).2 = true → (execIrSeq (0, false) 0 false helper).1 = 0 := fun hhd =>
+    execIrSeq_verified_deopt_zero_muts false false (0, false)
+      (fun h => by simp at h) (fun h => by omega) (fun h => by simp at h)
+      helper false false false 0 (fun _ => rfl) (by intro h; contradiction) hver_h hhd
+  have hheq : (execIrSeq (0, false) 0 false helper).2 = false → (execIrSeq (0, false) 0 false helper).1 = execVmSeq 0 helper := fun hnd => by
+    have := execIrSeq_no_deopt_eq_vm (0, false) 0 (fun _ => rfl) helper 0 hnc_h hnd
+    omega
+  unfold execModuleWithReplay execVmOnly
+  generalize hres_eq : execIrSeq (0, false) 0 false helper = hRes at hsum hhz hheq ⊢
+  generalize hc_eq : execIrSeq hRes 0 false caller = cRes
+  rcases cRes with ⟨jitMuts, deopted⟩
+  cases deopted with
+  | true =>
+    have hjm0 : jitMuts = 0 := by
+      have h0 := execIrSeq_verified_deopt_zero_muts (fnSummary helper).1 (fnSummary helper).2 hRes
+        (hsum.1 rfl) hsum.2 hhz caller false false false 0 (fun _ => rfl) (by intro h; contradiction) hver_c (by rw [hc_eq])
+      rw [hc_eq] at h0
+      exact h0
+    dsimp only
+    rw [hc_eq]
+    simp [hjm0]
+  | false =>
+    have hjm := execIrSeq_no_deopt_eq_vm hRes (execVmSeq 0 helper) hheq caller 0 hnc_c (by rw [hc_eq])
+    rw [hc_eq] at hjm
+    dsimp only
+    rw [hc_eq]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    simpa using hjm
+
+theorem jitDeoptBeforeMut_clean_prefix_ok :
+    verifyIrModule [.pureOp, .callHelper, .checkDeopt, .mutExt] [.storeEnv 0 1] = true ∧
+    execModuleWithReplay [.pureOp, .callHelper, .checkDeopt, .mutExt] [.storeEnv 0 1] =
+      execVmOnly [.pureOp, .callHelper, .checkDeopt, .mutExt] [.storeEnv 0 1] := by
+  decide
+
+/-- Concrete P0-05 counterexample witness #1: caller commits `mutExt` then calls deopting helper ->
+    verifier rejects (`false`), and unverified replay commits `2` mutations vs VM-only `1`! -/
+theorem jitInterproc_rejects_p0_05_witness :
+    verifyIrModule [.mutExt, .callHelper] [.storeEnv 0 1] = false ∧
+    execModuleWithReplay [.mutExt, .callHelper] [.storeEnv 0 1] = 2 ∧
+    execVmOnly [.mutExt, .callHelper] [.storeEnv 0 1] = 1 := by
+  decide
+
+/-- Concrete P0-05 counterexample witness #2 (R3 Finding #4): caller calls deopting helper then
+    executes `mutExt` WITHOUT `checkDeopt` -> verifier rejects (`false`), and unverified replay
+    commits `2` mutations vs VM-only `1`! -/
+theorem jitUncheckedCallDeopt_counterexample :
+    verifyIrModule [.callHelper, .mutExt] [.storeEnv 0 1] = false ∧
+    execModuleWithReplay [.callHelper, .mutExt] [.storeEnv 0 1] = 2 ∧
+    execVmOnly [.callHelper, .mutExt] [.storeEnv 0 1] = 1 := by
+  decide
+
+/-- Concrete P0-05 counterexample witness #3 (R3 Finding #1): overlapping store at `env + 1`
+    after `mutExt` corrupts the 8-byte deopt flag `[0, 8)` -> verifier rejects (`false`), and
+    unverified replay commits `2` mutations vs VM-only `1`! -/
+theorem jitOverlapEnvStore_counterexample :
+    verifyIrModule [.mutExt, .storeEnv 1 1] [] = false ∧
+    execModuleWithReplay [.mutExt, .storeEnv 1 1] [] = 2 ∧
+    execVmOnly [.mutExt, .storeEnv 1 1] [] = 1 := by
+  decide
+
+/-- Concrete P0-05 counterexample witness #4 (R4 Finding #4): caller calls deopting helper,
+    erases `env[0] := 0`, checks `checkDeopt` (passes!), then commits `mutExt` and returns
+    normally (`deoptFlag = false`) silently dropping the helper's deopt -> verifier rejects (`false`)! -/
+theorem jitEraseDeoptFlag_counterexample :
+    verifyIrModule [.callHelper, .storeEnv 0 0, .checkDeopt, .mutExt] [.storeEnv 0 1] = false ∧
+    execIrSeq (execIrSeq (0, false) 0 false [.storeEnv 0 1]) 0 false
+      [.callHelper, .storeEnv 0 0, .checkDeopt, .mutExt] = (1, false) := by
+  decide
+
+def smallInt48StoreGuarded (v : Int) : Bool :=
+  decide (SMALL_INT_MIN ≤ v) && decide (v ≤ SMALL_INT_MAX)
+
+theorem smallInt48StoreGuarded_no_trunc (v : Int)
+    (hok : smallInt48StoreGuarded v = true) :
+    decodeSmallIntLo (encodeSmallIntLo v) = v := by
+  unfold smallInt48StoreGuarded at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  exact smallInt_roundtrip v hok.1 hok.2
+
+theorem qsbrSegmentedTable_injective (segA slotA segB slotB : Nat)
+    (ha : slotA < qsbrSlots) (hb : slotB < qsbrSlots)
+    (heq : segA * qsbrSlots + slotA = segB * qsbrSlots + slotB) :
+    segA = segB ∧ slotA = slotB := by
+  unfold qsbrSlots at *
+  constructor <;> omega
+
+def bcHandlerBalanceAtReturn (tryDepth withDepth : Nat) : Bool :=
+  decide (tryDepth = 0) && decide (withDepth = 0)
+
+theorem bcHandlerBalance_return_clean (tryDepth withDepth : Nat)
+    (hok : bcHandlerBalanceAtReturn tryDepth withDepth = true) :
+    tryDepth = 0 ∧ withDepth = 0 := by
+  unfold bcHandlerBalanceAtReturn at hok
+  simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+  exact hok
+
+/-- Concrete dictionary memory state modeling bucket 0 preservation & entry array capacity bounds
+    (`runtime/containers.taut:py_dict_set` & `py_dict_set_move_st_tid`). -/
+structure DictMemState where
+  b0Live : Bool
+  bucket0 : Int
+  used : Nat
+  ecap : Nat
+  bcap : Nat
+  entriesOob : Bool
+
+inductive DictProbeRes where
+  | found (entryIdx : Nat)
+  | emptySlot (slot : Nat)
+  | errSentinel
+
+/-- Concrete entry-array memory write: attempting to store into `entries[idx]`
+    sets `entriesOob := true` whenever `idx ≥ st.ecap`! -/
+def writeEntryMem (st : DictMemState) (idx : Nat) (slot : Nat) : DictMemState :=
+  let oob := decide (idx ≥ st.ecap)
+  { st with
+    used := if oob then st.used else idx + 1,
+    bucket0 := if !oob && slot == 0 && !st.b0Live then (idx : Int) else st.bucket0,
+    b0Live := if oob then st.b0Live else (st.b0Live || (slot == 0)),
+    entriesOob := st.entriesOob || oob }
+
+/-- Safe guarded insert matching `runtime/containers.taut:py_dict_set` & `py_dict_set_move_st_tid`:
+    re-checks `slot < st.bcap && st.used < st.ecap` BEFORE writing `entries[st.used]`! -/
+def applyDictInsert (st : DictMemState) (pr : DictProbeRes) : DictMemState :=
+  match pr with
+  | .errSentinel => st
+  | .found _ => st
+  | .emptySlot slot =>
+    if slot < st.bcap && st.used < st.ecap then
+      writeEntryMem st st.used slot
+    else
+      st
+
+/-- Unchecked insert (without post-probe `used < ecap` revalidation) — drives `entriesOob = true`! -/
+def applyDictInsertUnchecked (st : DictMemState) (pr : DictProbeRes) : DictMemState :=
+  match pr with
+  | .errSentinel => st
+  | .found _ => st
+  | .emptySlot slot =>
+    writeEntryMem st st.used slot
+
+theorem dictProbeWrite_safe (st : DictMemState) (pr : DictProbeRes)
+    (hcap : st.used ≤ st.ecap) (hoob : st.entriesOob = false) :
+    let st' := applyDictInsert st pr
+    st'.used ≤ st'.ecap ∧
+    st'.entriesOob = false ∧
+    (st.b0Live = true → st'.bucket0 = st.bucket0) ∧
+    (pr = .errSentinel → st' = st) := by
+  cases pr with
+  | errSentinel =>
+    simp [applyDictInsert, hcap, hoob]
+  | found idx =>
+    simp [applyDictInsert, hcap, hoob]
+  | emptySlot slot =>
+    unfold applyDictInsert
+    by_cases hok : (slot < st.bcap && st.used < st.ecap) = true
+    · simp only [hok, ↓reduceIte, writeEntryMem]
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hok
+      have hnoob : decide (st.used ≥ st.ecap) = false := decide_eq_false (by omega)
+      simp only [hnoob, Bool.or_false, Bool.not_false, Bool.true_and, Bool.false_eq_true, ↓reduceIte, hoob]
+      refine ⟨by omega, trivial, ?_, fun h => by cases h⟩
+      intro hb0
+      simp [hb0]
+    · simp only [hok, Bool.false_eq_true, ↓reduceIte]
+      exact ⟨hcap, hoob, fun _ => trivial, fun h => by cases h⟩
+
+/-- Concrete OOB witness: writing at `used = ecap` without post-probe capacity revalidation sets
+    `entriesOob = true`, whereas guarded `applyDictInsert` keeps `entriesOob = false`! -/
+theorem dictProbeWrite_unchecked_oob_witness :
+    let st : DictMemState := { b0Live := true, bucket0 := 7, used := 4, ecap := 4, bcap := 8, entriesOob := false }
+    (applyDictInsertUnchecked st (.emptySlot 1)).entriesOob = true ∧
+    (applyDictInsert st (.emptySlot 1)).entriesOob = false := by
+  decide
+
+def pyHashModulus : Int := 2 ^ 61 - 1
+
+def pyHashNormalize (s : Int) : Int :=
+  if s == -1 then -2 else s
+
+/-- Exact CPython 3.14 signed integer hash matching `runtime/num_ops.taut:py_hash_i64`! -/
+def pyHashIntSigned (n : Int) : Int :=
+  let r : Int := (n.natAbs : Int) % pyHashModulus
+  let signed : Int := if n < 0 then -r else r
+  pyHashNormalize signed
+
+/-- Exact CPython 3.14 signed dyadic float hash matching `runtime/num_ops.taut:py_hash_f64`
+    for `±(m * 2^e)` (including negative values and `-1.0 → -2` sentinel normalization!). -/
+def pyHashFloatSigned (neg : Bool) (m e : Nat) : Int :=
+  let r : Int := (((m : Int) % pyHashModulus) * ((2 : Int) ^ (e % 61))) % pyHashModulus
+  let signed : Int := if neg then -r else r
+  pyHashNormalize signed
+
+theorem mersenne61_pow2_mod : ((2 : Int) ^ 61) % pyHashModulus = 1 := by
+  decide
+
+theorem mersenne61_pow2_mul61 (q : Nat) :
+    ((2 : Int) ^ (61 * q)) % pyHashModulus = 1 := by
+  induction q with
+  | zero => decide
+  | succ k ih =>
+    have h1 : 61 * (k + 1) = 61 * k + 61 := by omega
+    rw [h1, Int.pow_add, Int.mul_emod, ih, mersenne61_pow2_mod]
+    decide
+
+theorem mersenne61_pow2_period (e : Nat) :
+    ((2 : Int) ^ e) % pyHashModulus = ((2 : Int) ^ (e % 61)) % pyHashModulus := by
+  have he : e = 61 * (e / 61) + e % 61 := (Nat.div_add_mod e 61).symm
+  conv => lhs; rw [he]
+  rw [Int.pow_add, Int.mul_emod, mersenne61_pow2_mul61, Int.one_mul, Int.emod_emod]
+
+theorem pyHashNormalize_never_neg_one (s : Int) : pyHashNormalize s ≠ -1 := by
+  unfold pyHashNormalize
+  by_cases h : (s == -1) = true
+  · simp [h]
+  · have hne : s ≠ -1 := by
+      intro heq
+      apply h
+      simp [heq]
+    have hf : (s == -1) = false := Bool.eq_false_iff.mpr h
+    simp [hf, hne]
+
+theorem pyHashIntSigned_never_neg_one (n : Int) : pyHashIntSigned n ≠ -1 :=
+  pyHashNormalize_never_neg_one _
+
+theorem pow2_pos_int (e : Nat) : (0 : Int) < (2 : Int) ^ e := by
+  induction e with
+  | zero => decide
+  | succ k ih =>
+    rw [Int.pow_succ]
+    omega
+
+/-- Signed integer-vs-float hash agreement over `M61 = 2^61 - 1` for BOTH positive and negative
+    dyadic values `±(m * 2^e)`, including `-0.0 == 0` and `-1 == -1.0 → -2`! -/
+theorem pyHashIntFloat_signed_agree (neg : Bool) (m e : Nat) :
+    let val : Int := if neg then -((m : Int) * (2 : Int) ^ e) else (m : Int) * (2 : Int) ^ e
+    pyHashFloatSigned neg m e = pyHashIntSigned val ∧
+    pyHashFloatSigned neg m e ≠ -1 := by
+  have hmod : ((m : Int) * (2 : Int) ^ e) % pyHashModulus =
+      (((m : Int) % pyHashModulus) * (2 : Int) ^ (e % 61)) % pyHashModulus := by
+    calc ((m : Int) * (2 : Int) ^ e) % pyHashModulus
+        = (((m : Int) % pyHashModulus) * (((2 : Int) ^ e) % pyHashModulus)) % pyHashModulus := Int.mul_emod ..
+      _ = (((m : Int) % pyHashModulus) * (((2 : Int) ^ (e % 61)) % pyHashModulus)) % pyHashModulus := by
+          rw [mersenne61_pow2_period e]
+      _ = ((((m : Int) % pyHashModulus) % pyHashModulus) * (((2 : Int) ^ (e % 61)) % pyHashModulus)) % pyHashModulus := by
+          rw [Int.emod_emod]
+      _ = (((m : Int) % pyHashModulus) * (2 : Int) ^ (e % 61)) % pyHashModulus := (Int.mul_emod ..).symm
+  have hpow_pos : (0 : Int) < (2 : Int) ^ e := pow2_pos_int e
+  have hprod_nonneg : (0 : Int) ≤ (m : Int) * (2 : Int) ^ e :=
+    Int.mul_nonneg (Int.natCast_nonneg m) (Int.le_of_lt hpow_pos)
+  refine ⟨?_, pyHashNormalize_never_neg_one _⟩
+  unfold pyHashFloatSigned pyHashIntSigned
+  cases neg with
+  | false =>
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    have hnotlt : ¬ ((m : Int) * (2 : Int) ^ e < 0) := by omega
+    have habs : (((m : Int) * (2 : Int) ^ e).natAbs : Int) = (m : Int) * (2 : Int) ^ e :=
+      Int.natAbs_of_nonneg hprod_nonneg
+    simp only [hnotlt, ↓reduceIte, habs, hmod]
+  | true =>
+    simp only [↓reduceIte]
+    by_cases hm0 : m = 0
+    · subst hm0
+      simp [pyHashNormalize]
+    · have hm_pos : (0 : Int) < (m : Int) := by omega
+      have hprod_pos : (0 : Int) < (m : Int) * (2 : Int) ^ e := Int.mul_pos hm_pos hpow_pos
+      have hlt : -((m : Int) * (2 : Int) ^ e) < 0 := by omega
+      have habs : ((-((m : Int) * (2 : Int) ^ e)).natAbs : Int) = (m : Int) * (2 : Int) ^ e := by
+        rw [Int.natAbs_neg]
+        exact Int.natAbs_of_nonneg hprod_nonneg
+      simp only [hlt, ↓reduceIte, habs, hmod]
+
+theorem pyHash_neg_one_normalized :
+    pyHashIntSigned (-1) = -2 ∧ pyHashFloatSigned true 1 0 = -2 := by
+  decide
+
+theorem pyHashIntFloat_agree (m e : Nat) :
+    pyHashFloatSigned false m e = pyHashIntSigned ((m : Int) * (2 : Int) ^ e) ∧
+    pyHashFloatSigned false m e ≠ -1 :=
+  pyHashIntFloat_signed_agree false m e
+
+-- =========================================================================
+-- 21. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
 
 #print axioms tag_class_bounded
@@ -1341,5 +2029,29 @@ theorem qsbrTeardownOutsideLock_rejects_held :
 #print axioms qsbrMinScan_reclaim_safe
 #print axioms qsbrTeardownOutsideLock_safe
 #print axioms qsbrTeardownOutsideLock_rejects_held
+#print axioms verifyIrSeq_implies_noClearZero
+#print axioms execIrSeq_deopt_monotone
+#print axioms execIrSeq_helper_summary
+#print axioms execIrSeq_verified_deopt_zero_muts
+#print axioms execIrSeq_no_deopt_eq_vm
+#print axioms jitDeoptBeforeMut_forbids_repeat
+#print axioms jitDeoptBeforeMut_clean_prefix_ok
+#print axioms jitInterproc_rejects_p0_05_witness
+#print axioms jitUncheckedCallDeopt_counterexample
+#print axioms jitOverlapEnvStore_counterexample
+#print axioms jitEraseDeoptFlag_counterexample
+#print axioms smallInt48StoreGuarded_no_trunc
+#print axioms qsbrSegmentedTable_injective
+#print axioms bcHandlerBalance_return_clean
+#print axioms dictProbeWrite_safe
+#print axioms dictProbeWrite_unchecked_oob_witness
+#print axioms mersenne61_pow2_mod
+#print axioms mersenne61_pow2_mul61
+#print axioms mersenne61_pow2_period
+#print axioms pyHashNormalize_never_neg_one
+#print axioms pyHashIntSigned_never_neg_one
+#print axioms pyHashIntFloat_signed_agree
+#print axioms pyHash_neg_one_normalized
+#print axioms pyHashIntFloat_agree
 
 end PivotMetatheory

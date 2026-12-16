@@ -27,6 +27,7 @@ pub fn vm_exec_code_raw(
     let cell_meta = runtime.read_i64(co, compiler.CODE_OFF_CELL_META)
     let n_own_cells = (cell_meta >> 32) & 65535
     let cmask = cell_meta & 0xFFFFFFFF
+    let cell_map_ptr = runtime.read_i64(co, compiler.CODE_OFF_CELL_MAP_PTR)
 
     let own_lbuf = lbuf_in == 0
     let nlocals = if own_lbuf { runtime.read_i64(co, compiler.CODE_OFF_NLOCALS) } else { nlocals_in }
@@ -48,10 +49,11 @@ pub fn vm_exec_code_raw(
     var cells_buf = if gen_ptr != 0 { runtime.read_i64(gen_ptr, 144) } else { 0 }
     var cells_len = if gen_ptr != 0 { runtime.read_i64(gen_ptr, 152) } else { 0 }
     if ncells > 0 && cells_buf == 0 {
-        let (cb, cl) = vm_init_cells(n_own_cells, cmask, nlocals, lbuf, closure_tup, gen_ptr)
+        let (cb, cl) = vm_init_cells(n_own_cells, cmask, cell_map_ptr, nlocals, lbuf, closure_tup, gen_ptr)
         cells_buf = cb; cells_len = cl
     }
 
+    let frame_node = runtime.vm_frame_push(co, lbuf, nlocals, gdict, cells_buf, cells_len)
     let prev_gdict = runtime.read_i64(ctrl, runtime.CTRL_CUR_GDICT)
     if gdict != 0 { runtime.write_i64(ctrl, runtime.CTRL_CUR_GDICT, gdict) }
     let is_coro = gen_ptr != 0 && runtime.obj_kind(gen_ptr) == runtime.KIND_COROUTINE
@@ -63,9 +65,9 @@ pub fn vm_exec_code_raw(
     var try_buf = if gen_ptr != 0 { runtime.read_i64(gen_ptr, 104) } else { 0 }
     var try_sp = if gen_ptr != 0 { runtime.read_i64(gen_ptr, 112) } else { 0 }
     var try_cap = if gen_ptr != 0 { runtime.read_i64(gen_ptr, 120) } else { 0 }
-    var with_buf = 0
-    var with_sp = 0
-    var with_cap = 0
+    var with_buf = if gen_ptr != 0 { runtime.read_i64(gen_ptr, 160) } else { 0 }
+    var with_sp = if gen_ptr != 0 { runtime.read_i64(gen_ptr, 168) } else { 0 }
+    var with_cap = if gen_ptr != 0 { runtime.read_i64(gen_ptr, 176) } else { 0 }
     var result_val = runtime.VAL_NONE
     var has_err = gen_ptr != 0 && runtime.exc_occurred_c(ctrl)
     var yielded = false
@@ -157,11 +159,7 @@ pub fn vm_exec_code_raw(
                 let a = runtime.read_i64(stk, (sp - 2) * 8)
                 if runtime.val_is_small_int(a) && runtime.val_is_small_int(b) {
                     sp -= 1
-                    runtime.write_i64(
-                        stk,
-                        (sp - 1) * 8,
-                        runtime.py_int_val(runtime.val_as_small_int(a) * runtime.val_as_small_int(b))
-                    )
+                    runtime.write_i64(stk, (sp - 1) * 8, runtime.py_int_mul_safe(a, b))
                 } else {
                     quicken_opcode(ins_ptr, pc - 1, compiler.OP_BIN_MUL)
                     pc -= 1
@@ -230,37 +228,43 @@ pub fn vm_exec_code_raw(
                 let tgt = runtime.read_i64(ip, 40)
                 let tp = runtime.val_as_ptr(tgt)
                 if runtime.obj_kind(tp) == runtime.KIND_LIST {
-                    let idx = runtime.read_i64(ip, 48)
-                    let n = runtime.read_i64(tp, runtime.OFF_OB_SIZE)
-                    if idx < n {
-                        if jit_on {
-                            let hdr = pc - 1
-                            if hdr != osr_last_hdr {
-                                osr_last_hdr = hdr
-                                osr_backedges = 0
-                                osr_tier = 0
+                    if runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) > 1 {
+                        match runtime.py_list_iter_step_locked(tgt, ip) {
+                            Some(ev) => {
+                                runtime.write_i64(stk, sp * 8, ev)
+                                sp += 1
                             }
-                            if osr_tier < 2 && vm_osr_should_promote(osr_tier, osr_backedges + 1) {
-                                osr_backedges += 1
-                                osr_tier = 2
-                                let (ok, new_pc) = jit.try_osr_loop(co, hdr, arg, jit.OSR_LOOP_LIST, gdict, lbuf, nlocals, it, ctrl)
-                                if ok {
-                                    sp -= 1
-                                    runtime.py_decref_tid(it, cur_tid)
-                                    pc = new_pc
-                                    continue
-                                }
-                            } else if osr_tier < 2 { osr_backedges += 1 }
+                            None => {
+                                sp -= 1
+                                runtime.py_decref_tid(it, cur_tid)
+                                pc = arg
+                            }
                         }
-                        runtime.write_i64(ip, 48, idx + 1)
-                        let ev = runtime.read_i64(runtime.read_i64(tp, 48), idx * 8)
-                        runtime.py_incref_tid(ev, cur_tid)
-                        runtime.write_i64(stk, sp * 8, ev)
-                        sp += 1
                     } else {
-                        sp -= 1
-                        runtime.py_decref_tid(it, cur_tid)
-                        pc = arg
+                        let idx = runtime.read_i64(ip, 48)
+                        let n = runtime.read_i64(tp, runtime.OFF_OB_SIZE)
+                        if idx < n {
+                            if jit_on {
+                                let hdr = pc - 1
+                                if hdr != osr_last_hdr {
+                                    osr_last_hdr = hdr; osr_backedges = 0; osr_tier = 0
+                                }
+                                if osr_tier < 2 && vm_osr_should_promote(osr_tier, osr_backedges + 1) {
+                                    osr_backedges += 1; osr_tier = 2
+                                    let (ok, new_pc) = jit.try_osr_loop(co, hdr, arg, jit.OSR_LOOP_LIST, gdict, lbuf, nlocals, it, ctrl)
+                                    if ok {
+                                        sp -= 1; runtime.py_decref_tid(it, cur_tid); pc = new_pc; continue
+                                    }
+                                } else if osr_tier < 2 { osr_backedges += 1 }
+                            }
+                            runtime.write_i64(ip, 48, idx + 1)
+                            let ev = runtime.read_i64(runtime.read_i64(tp, 48), idx * 8)
+                            runtime.py_incref_tid(ev, cur_tid)
+                            runtime.write_i64(stk, sp * 8, ev)
+                            sp += 1
+                        } else {
+                            sp -= 1; runtime.py_decref_tid(it, cur_tid); pc = arg
+                        }
                     }
                 } else {
                     quicken_opcode(ins_ptr, pc - 1, compiler.OP_FOR_ITER)
@@ -269,18 +273,20 @@ pub fn vm_exec_code_raw(
             }
             compiler.OP_LOAD_ATTR_CACHED => {
                 let obj = runtime.read_i64(stk, (sp - 1) * 8)
-                if ic_ptr != 0 && aux < ic_len && runtime.val_is_ptr(obj) {
+                let st_ok = runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1
+                if st_ok && ic_ptr != 0 && aux < ic_len && runtime.read_i64(ic_ptr, aux * 32) == obj {
                     let p = runtime.val_as_ptr(obj)
-                    if runtime.obj_kind(p) == runtime.KIND_MODULE && runtime.read_i64(ic_ptr, aux * 32) == p {
+                    if runtime.py_dict_ver(runtime.read_i64(p, 48)) == runtime.read_i64(ic_ptr, aux * 32 + 16) {
                         let cv = runtime.read_i64(ic_ptr, aux * 32 + 8)
-                        runtime.py_incref(cv)
-                        runtime.py_decref(obj)
+                        runtime.py_incref(cv); runtime.py_decref(obj)
                         runtime.write_i64(stk, (sp - 1) * 8, cv)
                     } else {
+                        vm_ic_clear_slot(ic_ptr, aux)
                         quicken_opcode(ins_ptr, pc - 1, compiler.OP_LOAD_ATTR)
                         pc -= 1
                     }
                 } else {
+                    if st_ok && ic_ptr != 0 && aux < ic_len { vm_ic_clear_slot(ic_ptr, aux) }
                     quicken_opcode(ins_ptr, pc - 1, compiler.OP_LOAD_ATTR)
                     pc -= 1
                 }
@@ -313,8 +319,13 @@ pub fn vm_exec_code_raw(
             }
             compiler.OP_DELETE_FAST => {
                 let old = runtime.read_i64(lbuf, arg * 8)
-                runtime.write_i64(lbuf, arg * 8, runtime.VAL_UNBOUND)
-                if old != runtime.VAL_UNBOUND && old != 0 { runtime.py_decref(old) }
+                if old == runtime.VAL_UNBOUND || old == 0 {
+                    vm_set_err("UnboundLocalError: cannot access local variable where it is not associated with a value")
+                    has_err = true
+                } else {
+                    runtime.write_i64(lbuf, arg * 8, runtime.VAL_UNBOUND)
+                    runtime.py_decref(old)
+                }
             }
             compiler.OP_LOAD_GLOBAL => {
                 let nval = runtime.read_i64(names_ptr, arg * 8)
@@ -373,18 +384,41 @@ pub fn vm_exec_code_raw(
             }
             compiler.OP_LOAD_DEREF => {
                 if arg >= 0 && arg < cells_len {
-                    runtime.write_i64(stk, sp * 8, runtime.py_cell_get(runtime.read_i64(cells_buf, arg * 8)))
-                    sp += 1
+                    let cv = runtime.py_cell_get(runtime.read_i64(cells_buf, arg * 8))
+                    if cv == runtime.VAL_UNBOUND {
+                        vm_set_unbound_deref_err(arg, n_own_cells)
+                        has_err = true
+                    } else {
+                        runtime.write_i64(stk, sp * 8, cv)
+                        sp += 1
+                    }
                 } else {
                     vm_set_err("NameError: unbound free variable")
                     has_err = true
                 }
             }
             compiler.OP_STORE_DEREF => {
-                sp -= 1
-                let v = runtime.read_i64(stk, sp * 8)
-                if arg >= 0 && arg < cells_len { runtime.py_cell_set(runtime.read_i64(cells_buf, arg * 8), v) }
-                runtime.py_decref(v)
+                if aux == 1 {
+                    if arg >= 0 && arg < cells_len {
+                        let cell = runtime.read_i64(cells_buf, arg * 8)
+                        let old = runtime.py_cell_get(cell)
+                        if old == runtime.VAL_UNBOUND {
+                            vm_set_unbound_deref_err(arg, n_own_cells)
+                            has_err = true
+                        } else {
+                            runtime.py_decref(old)
+                            runtime.py_cell_set(cell, runtime.VAL_UNBOUND)
+                        }
+                    } else {
+                        vm_set_err("NameError: unbound free variable")
+                        has_err = true
+                    }
+                } else {
+                    sp -= 1
+                    let v = runtime.read_i64(stk, sp * 8)
+                    if arg >= 0 && arg < cells_len { runtime.py_cell_set(runtime.read_i64(cells_buf, arg * 8), v) }
+                    runtime.py_decref(v)
+                }
             }
             compiler.OP_LOAD_CLOSURE => {
                 if arg >= 0 && arg < cells_len {
@@ -552,24 +586,36 @@ pub fn vm_exec_code_raw(
             compiler.OP_POP_JUMP_IF_FALSE => {
                 sp -= 1
                 let v = runtime.read_i64(stk, sp * 8)
-                let tr = runtime.py_val_truthy(v)
+                let (tr, er) = vm_eval_truthy(v)
                 runtime.py_decref(v)
-                if !tr { pc = arg }
+                if er { has_err = true } else if !tr { pc = arg }
             }
             compiler.OP_POP_JUMP_IF_TRUE => {
                 sp -= 1
                 let v = runtime.read_i64(stk, sp * 8)
-                let tr = runtime.py_val_truthy(v)
+                let (tr, er) = vm_eval_truthy(v)
                 runtime.py_decref(v)
-                if tr { pc = arg }
+                if er { has_err = true } else if tr { pc = arg }
             }
             compiler.OP_JUMP_IF_FALSE_POP => {
                 let v = runtime.read_i64(stk, (sp - 1) * 8)
-                if !runtime.py_val_truthy(v) { pc = arg } else { sp -= 1; runtime.py_decref(v) }
+                let (tr, er) = vm_eval_truthy(v)
+                if er {
+                    sp -= 1
+                    runtime.py_decref(v)
+                    has_err = true
+                }
+                else if !tr { pc = arg } else { sp -= 1; runtime.py_decref(v) }
             }
             compiler.OP_JUMP_IF_TRUE_POP => {
                 let v = runtime.read_i64(stk, (sp - 1) * 8)
-                if runtime.py_val_truthy(v) { pc = arg } else { sp -= 1; runtime.py_decref(v) }
+                let (tr, er) = vm_eval_truthy(v)
+                if er {
+                    sp -= 1
+                    runtime.py_decref(v)
+                    has_err = true
+                }
+                else if tr { pc = arg } else { sp -= 1; runtime.py_decref(v) }
             }
             compiler.OP_GET_ITER => {
                 let v = runtime.read_i64(stk, (sp - 1) * 8)
@@ -603,7 +649,8 @@ pub fn vm_exec_code_raw(
                         }
                     }
                 } else {
-                    if runtime.obj_kind(runtime.val_as_ptr(it)) == runtime.KIND_ITER {
+                    if runtime.obj_kind(runtime.val_as_ptr(it)) == runtime.KIND_ITER
+                        && runtime.read_i64(runtime.val_as_ptr(it), 64) == 0 {
                         let tgt = runtime.read_i64(runtime.val_as_ptr(it), 40)
                         if runtime.val_is_ptr(tgt) {
                             let tk = runtime.obj_kind(runtime.val_as_ptr(tgt))
@@ -614,15 +661,19 @@ pub fn vm_exec_code_raw(
                             }
                         }
                     }
-                    match runtime.py_iter_next_builtin(it) {
-                        Some(v) => {
+                    match runtime.py_iter_next_fallible(it) {
+                        Ok(Some(v)) => {
                             runtime.write_i64(stk, sp * 8, v)
                             sp += 1
                         }
-                        None => {
+                        Ok(None) => {
                             sp -= 1
                             runtime.py_decref(it)
                             pc = arg
+                        }
+                        Err(e) => {
+                            if !runtime.exc_occurred() { vm_set_err(e) }
+                            has_err = true
                         }
                     }
                 }
@@ -663,48 +714,17 @@ pub fn vm_exec_code_raw(
                     runtime.write_i64(gen_ptr, 104, try_buf)
                     runtime.write_i64(gen_ptr, 112, try_sp)
                     runtime.write_i64(gen_ptr, 120, try_cap)
+                    runtime.write_i64(gen_ptr, 160, with_buf)
+                    runtime.write_i64(gen_ptr, 168, with_sp)
+                    runtime.write_i64(gen_ptr, 176, with_cap)
                     yielded = true
                 }
                 done = true
             }
             compiler.OP_YIELD_FROM_STEP => {
-                sp -= 1
-                let send_v = runtime.read_i64(stk, sp * 8)
-                let sub_it = runtime.read_i64(stk, (sp - 1) * 8)
-                if runtime.val_is_ptr(sub_it)
-                    && runtime.obj_kind(runtime.val_as_ptr(sub_it)) == runtime.KIND_GENERATOR {
-                    match vm_gen_step_full(sub_it, send_v, 0) {
-                        Ok((is_y, yv)) => {
-                            runtime.py_decref(send_v)
-                            if is_y {
-                                runtime.write_i64(stk, sp * 8, yv)
-                                sp += 1
-                            } else {
-                                runtime.py_decref(sub_it)
-                                runtime.write_i64(stk, (sp - 1) * 8, yv)
-                                pc = arg
-                            }
-                        }
-                        Err(e) => {
-                            runtime.py_decref(send_v)
-                            vm_set_err(e)
-                            has_err = true
-                        }
-                    }
-                } else {
-                    runtime.py_decref(send_v)
-                    match runtime.py_iter_next_builtin(sub_it) {
-                        Some(yv) => {
-                            runtime.write_i64(stk, sp * 8, yv)
-                            sp += 1
-                        }
-                        None => {
-                            runtime.py_decref(sub_it)
-                            runtime.write_i64(stk, (sp - 1) * 8, runtime.VAL_NONE)
-                            pc = arg
-                        }
-                    }
-                }
+                let (nsp, npc, err_f) = vm_exec_yield_from_step(stk, sp, pc, arg, gen_ptr)
+                sp = nsp; pc = npc
+                if err_f { has_err = true }
             }
             compiler.OP_AWAIT => {
                 sp -= 1
@@ -713,11 +733,12 @@ pub fn vm_exec_code_raw(
                     runtime.write_i64(gen_ptr, 48, pc)
                     runtime.write_i64(gen_ptr, 80, sp)
                     runtime.write_i64(gen_ptr, 88, 1)
-                    if is_coro {
-                        runtime.write_i64(gen_ptr, 104, try_buf)
-                        runtime.write_i64(gen_ptr, 112, try_sp)
-                        runtime.write_i64(gen_ptr, 120, try_cap)
-                    }
+                    runtime.write_i64(gen_ptr, 104, try_buf)
+                    runtime.write_i64(gen_ptr, 112, try_sp)
+                    runtime.write_i64(gen_ptr, 120, try_cap)
+                    runtime.write_i64(gen_ptr, 160, with_buf)
+                    runtime.write_i64(gen_ptr, 168, with_sp)
+                    runtime.write_i64(gen_ptr, 176, with_cap)
                     yielded = true
                 }
                 done = true
@@ -784,7 +805,14 @@ pub fn vm_exec_code_raw(
                 sp -= 2
                 let kv = runtime.read_i64(stk, sp * 8)
                 let vv = runtime.read_i64(stk, (sp + 1) * 8)
-                runtime.py_dict_set(runtime.read_i64(stk, (sp - arg) * 8), kv, vv)
+                let md = runtime.read_i64(stk, (sp - arg) * 8)
+                if aux == 1 && runtime.py_dict_contains(md, kv) {
+                    vm_set_err(f"TypeError: got multiple values for keyword argument '{runtime.py_val_to_str(kv)}'")
+                    has_err = true
+                } else {
+                    runtime.py_dict_set(md, kv, vv)
+                    if runtime.exc_occurred() { has_err = true }
+                }
                 runtime.py_decref(kv); runtime.py_decref(vv)
             }
             compiler.OP_UNPACK_SEQ => {
@@ -809,21 +837,16 @@ pub fn vm_exec_code_raw(
             }
             compiler.OP_LOAD_ATTR => {
                 let obj = runtime.read_i64(stk, (sp - 1) * 8)
-                let aname = runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8))
-                match runtime.py_getattr_opt(obj, aname) {
+                let name_val = runtime.read_i64(names_ptr, arg * 8)
+                match vm_load_attr_with_ic(obj, name_val, ic_ptr, ic_len, aux, ctrl, ins_ptr, pc - 1) {
                     Some(v) => {
-                        if ic_ptr != 0 && aux < ic_len && runtime.val_is_ptr(obj) {
-                            let p = runtime.val_as_ptr(obj)
-                            if runtime.obj_kind(p) == runtime.KIND_MODULE {
-                                runtime.write_i64(ic_ptr, aux * 32, p)
-                                runtime.write_i64(ic_ptr, aux * 32 + 8, v)
-                                quicken_opcode(ins_ptr, pc - 1, compiler.OP_LOAD_ATTR_CACHED)
-                            }
-                        }
                         runtime.py_decref(obj); runtime.write_i64(stk, (sp - 1) * 8, v)
                     }
                     None => {
-                        vm_set_err(f"AttributeError: '{runtime.py_type_name(obj)}' object has no attribute '{aname}'")
+                        if !runtime.exc_occurred() {
+                            let aname = runtime.py_str_to_text(name_val)
+                            vm_set_err(f"AttributeError: '{runtime.py_type_name(obj)}' object has no attribute '{aname}'")
+                        }
                         has_err = true
                     }
                 }
@@ -867,7 +890,7 @@ pub fn vm_exec_code_raw(
                     let op_p = runtime.val_as_ptr(obj)
                     let ok_k = runtime.obj_kind(op_p)
                     if ok_k == runtime.KIND_DICT {
-                        let dv = if runtime.read_i64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1 {
+                        let dv = if runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1 {
                             runtime.py_dict_get_st(obj, idx)
                         } else {
                             runtime.py_dict_get_raw(obj, idx)
@@ -875,8 +898,11 @@ pub fn vm_exec_code_raw(
                         if dv != runtime.VAL_UNBOUND {
                             runtime.py_decref(obj); runtime.py_decref(idx)
                             sp -= 1; runtime.write_i64(stk, (sp - 1) * 8, dv); fast_done = true
+                        } else if runtime.exc_occurred_c(ctrl) {
+                            has_err = true; fast_done = true
                         }
-                    } else if ok_k == runtime.KIND_LIST && runtime.val_is_small_int(idx) {
+                    } else if ok_k == runtime.KIND_LIST && runtime.val_is_small_int(idx)
+                        && runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1 {
                         let ln = runtime.read_i64(op_p, runtime.OFF_OB_SIZE)
                         let raw_i = runtime.val_as_small_int(idx)
                         let ii = if raw_i < 0 { ln + raw_i } else { raw_i }
@@ -910,14 +936,16 @@ pub fn vm_exec_code_raw(
                     let op_p = runtime.val_as_ptr(obj)
                     let ok_k = runtime.obj_kind(op_p)
                     if ok_k == runtime.KIND_DICT {
-                        if runtime.read_i64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1 {
+                        if runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1 {
                             runtime.py_dict_set_st(obj, idx, val)
                         } else {
                             runtime.py_dict_set(obj, idx, val)
                         }
                         runtime.py_decref(val); runtime.py_decref(obj); runtime.py_decref(idx)
+                        if runtime.exc_occurred_c(ctrl) { has_err = true }
                         fast_done = true
-                    } else if ok_k == runtime.KIND_LIST && runtime.val_is_small_int(idx) {
+                    } else if ok_k == runtime.KIND_LIST && runtime.val_is_small_int(idx)
+                        && runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1 {
                         let ln = runtime.read_i64(op_p, runtime.OFF_OB_SIZE)
                         let raw_i = runtime.val_as_small_int(idx)
                         let ii = if raw_i < 0 { ln + raw_i } else { raw_i }
@@ -925,6 +953,7 @@ pub fn vm_exec_code_raw(
                             let items = runtime.read_i64(op_p, 48)
                             let old_v = runtime.read_i64(items, ii * 8)
                             runtime.write_i64(items, ii * 8, val)
+                            runtime.atomic_add64(op_p, runtime.OFF_OB_META, 4294967296)
                             runtime.py_decref(old_v); runtime.py_decref(obj); fast_done = true
                         }
                     }
@@ -951,8 +980,10 @@ pub fn vm_exec_code_raw(
                     let k = runtime.obj_kind(runtime.val_as_ptr(obj))
                     if k == runtime.KIND_DICT {
                         match runtime.py_dict_del(obj, idx) { Some(v) => runtime.py_decref(v), None => {} }
+                        if runtime.exc_occurred_c(ctrl) { has_err = true }
                     } else if k == runtime.KIND_ORDERED_DICT {
                         match runtime.py_dict_del(runtime.read_i64(runtime.val_as_ptr(obj), 40), idx) { Some(v) => runtime.py_decref(v), None => {} }
+                        if runtime.exc_occurred_c(ctrl) { has_err = true }
                     } else if k == runtime.KIND_LIST {
                         match runtime.py_list_pop(obj, runtime.py_as_int(idx), true) { Ok(v) => runtime.py_decref(v), Err(_) => {} }
                     }
@@ -1107,35 +1138,7 @@ pub fn vm_exec_code_raw(
                 }
             }
             compiler.OP_MAKE_FUNCTION => {
-                sp -= 1
-                let co_val = runtime.read_i64(stk, sp * 8)
-                let child_co = runtime.py_as_int(co_val)
-                runtime.py_decref(co_val)
-                var clos = 0
-                var defs = 0
-                if (arg & 2) != 0 {
-                    sp -= 1
-                    clos = runtime.read_i64(stk, sp * 8)
-                }
-                if (arg & 1) != 0 {
-                    sp -= 1
-                    defs = runtime.read_i64(stk, sp * 8)
-                }
-                let fname = runtime.py_str_to_text(runtime.read_i64(child_co, compiler.CODE_OFF_NAME))
-                let fn_gdict = if active_cls != 0 && runtime.val_is_ptr(active_cls)
-                    && runtime.obj_kind(runtime.val_as_ptr(active_cls)) == runtime.KIND_DICT {
-                    active_cls
-                } else {
-                    gdict
-                }
-                let fnv = runtime.py_func_new(child_co, fn_gdict, defs, clos, fname)
-                if active_cls != 0 && runtime.val_is_ptr(active_cls)
-                    && runtime.obj_kind(runtime.val_as_ptr(active_cls)) == runtime.KIND_CLASS {
-                    runtime.write_i64(runtime.val_as_ptr(fnv), 96, active_cls)
-                }
-                if clos != 0 { runtime.py_decref(clos) }
-                if defs != 0 { runtime.py_decref(defs) }
-                runtime.write_i64(stk, sp * 8, fnv); sp += 1
+                sp = vm_exec_make_function_stk(stk, sp, arg, active_cls, gdict)
             }
             compiler.OP_BUILD_CLASS => {
                 let base = sp - aux * 2 - arg - 2
@@ -1248,12 +1251,26 @@ pub fn vm_exec_code_raw(
                 if err_f { has_err = true }
             }
             compiler.OP_DICT_UPDATE => {
-                let (nsp, err_f) = vm_exec_dict_update(stk, sp)
+                let (nsp, err_f) = vm_exec_dict_update(stk, sp, aux)
                 sp = nsp
                 if err_f { has_err = true }
             }
             compiler.OP_LIST_TO_TUPLE => {
                 vm_exec_list_to_tuple(stk, sp)
+            }
+            compiler.OP_INPLACE_OP => {
+                let b = runtime.read_i64(stk, (sp - 1) * 8)
+                let a = runtime.read_i64(stk, (sp - 2) * 8)
+                match vm_inplace_binop(arg, a, b) {
+                    Ok(res) => {
+                        runtime.py_decref(a); runtime.py_decref(b)
+                        sp -= 1; runtime.write_i64(stk, (sp - 1) * 8, res)
+                    }
+                    Err(e) => {
+                        vm_set_err(e)
+                        has_err = true
+                    }
+                }
             }
             compiler.OP_SETUP_TRY => {
                 if try_sp >= try_cap {
@@ -1273,7 +1290,11 @@ pub fn vm_exec_code_raw(
                 if try_sp > 0 { try_sp -= 1 }
             }
             compiler.OP_RAISE_VARARGS => {
-                if arg == 1 {
+                if arg == 2 {
+                    sp -= 2
+                    vm_exec_raise_from(runtime.read_i64(stk, sp * 8), runtime.read_i64(stk, (sp + 1) * 8))
+                    has_err = true
+                } else if arg == 1 {
                     sp -= 1
                     vm_exec_raise_one(runtime.read_i64(stk, sp * 8))
                     has_err = true
@@ -1308,19 +1329,19 @@ pub fn vm_exec_code_raw(
             }
             compiler.OP_SETUP_WITH => {
                 let ctx = runtime.read_i64(stk, (sp - 1) * 8)
-                if with_sp >= with_cap {
-                    let ncap = if with_cap == 0 { 8 } else { with_cap * 2 }
-                    let nbuf = runtime.mem_alloc(ncap * 8)
-                    if with_buf != 0 {
-                        runtime.mem_copy(nbuf, with_buf, with_sp * 8)
-                        runtime.mem_free(with_buf)
-                    }
-                    with_buf = nbuf; with_cap = ncap
-                }
-                runtime.write_i64(with_buf, with_sp * 8, ctx)
-                with_sp += 1
                 let entered = vm_enter_with(ctx, ctrl, bdict)
                 if entered != runtime.VAL_UNBOUND {
+                    if with_sp >= with_cap {
+                        let ncap = if with_cap == 0 { 8 } else { with_cap * 2 }
+                        let nbuf = runtime.mem_alloc(ncap * 8)
+                        if with_buf != 0 {
+                            runtime.mem_copy(nbuf, with_buf, with_sp * 8)
+                            runtime.mem_free(with_buf)
+                        }
+                        with_buf = nbuf; with_cap = ncap
+                    }
+                    runtime.write_i64(with_buf, with_sp * 8, ctx)
+                    with_sp += 1
                     runtime.write_i64(stk, (sp - 1) * 8, entered)
                 } else {
                     has_err = true
@@ -1390,9 +1411,27 @@ pub fn vm_exec_code_raw(
         }
         runtime.mem_free(cells_buf)
     }
-    if try_buf != 0 && !(yielded && gen_ptr != 0) { runtime.mem_free(try_buf) }
-    if with_buf != 0 { runtime.mem_free(with_buf) }
-
+    if try_buf != 0 && !(yielded && gen_ptr != 0) {
+        runtime.mem_free(try_buf)
+        if gen_ptr != 0 {
+            runtime.write_i64(gen_ptr, 104, 0)
+            runtime.write_i64(gen_ptr, 112, 0)
+            runtime.write_i64(gen_ptr, 120, 0)
+        }
+    }
+    if with_buf != 0 && !(yielded && gen_ptr != 0) {
+        while with_sp > 0 {
+            with_sp -= 1
+            runtime.py_decref(runtime.read_i64(with_buf, with_sp * 8))
+        }
+        runtime.mem_free(with_buf)
+        if gen_ptr != 0 {
+            runtime.write_i64(gen_ptr, 160, 0)
+            runtime.write_i64(gen_ptr, 168, 0)
+            runtime.write_i64(gen_ptr, 176, 0)
+        }
+    }
+    runtime.vm_frame_pop(frame_node)
     if gdict != 0 { runtime.write_i64(ctrl, runtime.CTRL_CUR_GDICT, prev_gdict) }
     if has_err {
         if !runtime.exc_occurred() {

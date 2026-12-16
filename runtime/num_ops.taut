@@ -1,0 +1,372 @@
+// runtime/num_ops.taut — Exact Numeric Hashing (P0-09), Float DivMod (P1-09/P1-10),
+// Exact Int-vs-Float Comparison (P1-11), and Ties-to-Even `round()` (P2-03).
+
+import std.ffi
+import std.text
+
+extern "C" fn strtod(nptr Ptr[UInt8], endptr MutPtr[Ptr[UInt8]]) Float64
+
+pub const PY_HASH_MODULUS     Int    = 2305843009213693951 // 2^61 - 1
+pub const PY_HASH_MODULUS_U64 UInt64 = 2305843009213693951u64
+pub const PY_HASH_INF         Int    = 314159
+
+// =========================================================================
+// Unified CPython 3.14 Numeric Hashing (P0-09): `a == b => hash(a) == hash(b)`
+// =========================================================================
+
+pub pure fn py_hash_i64(n Int) Int {
+    if n == 0 { return 0 }
+    if n == -9223372036854775807 - 1 {
+        // -2^63 mod (2^61 - 1) = -4
+        return -4
+    }
+    let neg = n < 0
+    let mag = (if neg { -n } else { n }) as UInt64
+    let r = (mag % PY_HASH_MODULUS_U64) as Int
+    let signed = if neg { -r } else { r }
+    if signed == -1 { -2 } else { signed }
+}
+
+pub pure fn py_hash_bigint_limbs(sign Int, limbs List[Int]) Int {
+    // Base is 2^30; reduce big-endian mod M61 = 2^61 - 1 using exact 61-bit circular folding:
+    //   (acc * 2^30 + limb) mod (2^61 - 1)
+    // Since `acc < 2^61`, `acc = hi31 * 2^31 + lo31`:
+    //   `acc * 2^30 = hi31 * 2^61 + lo31 * 2^30 ≡ hi31 + lo31 * 2^30 (mod 2^61 - 1)`!
+    var acc UInt64 = 0u64
+    var i = len(limbs) - 1
+    while i >= 0 {
+        let hi30 = acc >> 31u64
+        let lo31 = acc & 0x7FFFFFFFu64
+        let shifted = (lo31 << 30u64) + hi30
+        let limb = (limbs[i] & BI_MASK) as UInt64
+        var sum = shifted + limb
+        if sum >= PY_HASH_MODULUS_U64 { sum -= PY_HASH_MODULUS_U64 }
+        if sum >= PY_HASH_MODULUS_U64 { sum -= PY_HASH_MODULUS_U64 }
+        acc = sum
+        i -= 1
+    }
+    let r = acc as Int
+    let signed = if sign != 0 { -r } else { r }
+    if signed == -1 { -2 } else { signed }
+}
+
+pub pure fn py_hash_f64(f Float64) Int {
+    if f != f { return 0 }
+    if f == 0.0 { return 0 }
+    let bits = wrapping { f.to_bits() as UInt64 }
+    let neg = (bits >> 63u64) != 0u64
+    let e_raw = ((bits >> 52u64) & 0x7FFu64) as Int
+    if e_raw == 2047 {
+        return if neg { -PY_HASH_INF } else { PY_HASH_INF }
+    }
+    let frac = bits & 0xFFFFFFFFFFFFFu64
+    let m UInt64 = if e_raw == 0 { frac } else { (1u64 << 52u64) | frac }
+    let exp = if e_raw == 0 { -1074 } else { e_raw - 1075 }
+    // Compute (m * 2^exp) mod (2^61 - 1) via exact 61-bit circular bit-shift (`2^61 ≡ 1 mod M61`)!
+    var k = 0
+    if exp >= 0 {
+        k = exp % 61
+    } else {
+        let rem = (-exp) % 61
+        k = if rem == 0 { 0 } else { 61 - rem }
+    }
+    var h UInt64 = m
+    if k > 0 && k < 61 {
+        let lo_bits = (61 - k) as UInt64
+        let ku = k as UInt64
+        let lo_mask = wrapping { (1u64 << lo_bits) - 1u64 }
+        let part1 = (m & lo_mask) << ku
+        let part2 = m >> lo_bits
+        h = part1 | part2
+    }
+    if h >= PY_HASH_MODULUS_U64 { h -= PY_HASH_MODULUS_U64 }
+    let r = h as Int
+    let signed = if neg { -r } else { r }
+    if signed == -1 { -2 } else { signed }
+}
+
+// =========================================================================
+// Exact IEEE-754 Float DivMod (`//`, `%`, `divmod()`) (P1-09 & P1-10)
+// =========================================================================
+pub fn py_float_divmod(a Float64, b Float64) Result[(Float64, Float64), Text] {
+    if b == 0.0 {
+        return Err("ZeroDivisionError: float division by zero")
+    }
+    var mod = unsafe { fmod(a, b) }
+    var div = (a - mod) / b
+    if mod != 0.0 {
+        if (b < 0.0) != (mod < 0.0) {
+            mod = mod + b
+            div = div - 1.0
+        }
+    } else {
+        mod = if b < 0.0 { -0.0 } else { 0.0 }
+    }
+    var floordiv = 0.0
+    if div != 0.0 {
+        floordiv = c_floor(div)
+        if div - floordiv > 0.5 {
+            floordiv = floordiv + 1.0
+        }
+    } else {
+        floordiv = if (a < 0.0) != (b < 0.0) { -0.0 } else { 0.0 }
+    }
+    Ok((floordiv, mod))
+}
+
+// =========================================================================
+// Exact Int (SmallInt / Int64 / BigInt) vs Float64 Comparison (P1-11)
+// Returns -1 (int < f), 0 (int == f), 1 (int > f), or -2 (unordered / NaN).
+// =========================================================================
+pub fn py_cmp_int_float(iv Int, f Float64) Int {
+    if f != f { return -2 }
+    let bits = wrapping { f.to_bits() as UInt64 }
+    let f_neg = (bits >> 63u64) != 0u64
+    let e_raw = ((bits >> 52u64) & 0x7FFu64) as Int
+    if e_raw == 2047 {
+        return if f_neg { 1 } else { -1 }
+    }
+    let (i_neg_i, limbs) = bi_to_parts(iv)
+    let i_zero = len(limbs) == 0
+    if f == 0.0 {
+        if i_zero { return 0 }
+        return if i_neg_i != 0 { -1 } else { 1 }
+    }
+    if i_zero {
+        return if f_neg { 1 } else { -1 }
+    }
+    let i_neg = i_neg_i != 0
+    if i_neg != f_neg {
+        return if i_neg { -1 } else { 1 }
+    }
+    // Same sign, both non-zero finite: compare magnitudes |iv| vs |f|
+    var mag_cmp = 0
+    if e_raw < 1023 {
+        // |f| < 1.0 while |iv| >= 1 -> |iv| > |f|
+        mag_cmp = 1
+    } else {
+        let exp = e_raw - 1023
+        let mant = (1 << 52) | ((bits & 0xFFFFFFFFFFFFFu64) as Int)
+        let i_bits = bi_bit_length_mag(limbs)
+        if i_bits != exp + 1 {
+            mag_cmp = if i_bits < exp + 1 { -1 } else { 1 }
+        } else if exp >= 0 && exp < 52 {
+            let shift = 52 - exp
+            let f_int = mant >> shift
+            let frac_mask = wrapping { (1 << shift) - 1 }
+            let has_frac = (mant & frac_mask) != 0
+            // |iv| has bit_length <= 52, fits cleanly in native Int
+            var i_mag = 0
+            var k = len(limbs) - 1
+            while k >= 0 {
+                i_mag = (i_mag << BI_BASE_BITS) | (limbs[k] & BI_MASK)
+                k -= 1
+            }
+            if i_mag < f_int {
+                mag_cmp = -1
+            } else if i_mag > f_int {
+                mag_cmp = 1
+            } else {
+                mag_cmp = if has_frac { -1 } else { 0 }
+            }
+        } else {
+            // exp >= 52: |f| = mant * 2^(exp - 52) is an exact integer!
+            let f_val_bi = bi_from_u64_shifted(mant, exp - 52)
+            let (_, flimbs) = bi_to_parts(f_val_bi)
+            py_decref(f_val_bi)
+            mag_cmp = bi_cmp_mag(limbs, flimbs)
+        }
+    }
+    if i_neg { -mag_cmp } else { mag_cmp }
+}
+
+fn bi_from_u64_shifted(mant Int, shift_bits_in Int) Int {
+    let shift_bits = if shift_bits_in < 0 { 0 } else if shift_bits_in > 4096 { 4096 } else { shift_bits_in }
+    var m_limbs List[Int] = []
+    var m = mant
+    while m > 0 {
+        m_limbs.push(m & BI_MASK)
+        m = m >> BI_BASE_BITS
+    }
+    let word_shift = shift_bits / BI_BASE_BITS
+    let bit_shift = shift_bits % BI_BASE_BITS
+    var out List[Int] = []
+    var i = 0
+    while i < word_shift {
+        out.push(0)
+        i += 1
+    }
+    var carry = 0
+    i = 0
+    while i < len(m_limbs) {
+        let shifted = (m_limbs[i] << bit_shift) | carry
+        out.push(shifted & BI_MASK)
+        carry = shifted >> BI_BASE_BITS
+        i += 1
+    }
+    if carry > 0 { out.push(carry) }
+    bi_make(0, out)
+}
+
+// =========================================================================
+// Ties-to-Even Banker's `round()` (P2-03)
+// =========================================================================
+fn round_f64_to_int_even(f Float64) Result[Int, Text] {
+    if f != f { return Err("ValueError: cannot convert float NaN to integer") }
+    if f == 1.0 / 0.0 || f == -1.0 / 0.0 { return Err("OverflowError: cannot convert float infinity to integer") }
+    let fl = c_floor(f)
+    let diff = f - fl
+    var target = fl
+    if diff > 0.5 {
+        target = fl + 1.0
+    } else if diff == 0.5 {
+        let half_fl = fl * 0.5
+        if c_floor(half_fl) != half_fl {
+            target = fl + 1.0
+        }
+    }
+    // Fits in signed 63-bit integer?
+    if target >= -4.5e18 && target <= 4.5e18 {
+        return Ok(py_int_val(target as Int))
+    }
+    // Large float integer: exact bit conversion via `bi_from_u64_shifted`
+    let bits = wrapping { target.to_bits() as UInt64 }
+    let neg = if (bits >> 63u64) != 0u64 { 1 } else { 0 }
+    let e_raw = ((bits >> 52u64) & 0x7FFu64) as Int
+    let exp = e_raw - 1023
+    let mant = (1 << 52) | ((bits & 0xFFFFFFFFFFFFFu64) as Int)
+    let mag_v = bi_from_u64_shifted(mant, if exp >= 52 { exp - 52 } else { 0 })
+    if neg != 0 {
+        let nv = py_bigint_neg(mag_v)
+        py_decref(mag_v)
+        return Ok(nv)
+    }
+    Ok(mag_v)
+}
+
+fn round_int_neg_ndigits(v Int, neg_nd Int) Int {
+    // Round arbitrary-precision integer `v` to nearest multiple of `10^neg_nd` with ties-to-even!
+    if neg_nd <= 0 {
+        py_incref(v)
+        return v
+    }
+    let (s_v, l_v) = bi_to_parts(v)
+    let nl = len(l_v)
+    if nl == 0 { return py_int_val(0) }
+    // Each 30-bit limb holds < 10^9.031, so `|v| < 10^(nl * 10)`.
+    // If `neg_nd > nl * 10 + 1`, then `|v| < 0.1 * 10^neg_nd`, so round() is identically 0!
+    if nl <= 134217728 && neg_nd > nl * 10 + 1 {
+        return py_int_val(0)
+    }
+    let l_p = bi_pow10_mag(neg_nd)
+    let (q_mag, r_mag) = bi_divmod_mag(l_v, l_p)
+    let r2 = bi_add_mag(r_mag, r_mag)
+    let cmp = bi_cmp_mag(r2, l_p)
+    var q_fin = q_mag
+    if cmp > 0 {
+        q_fin = bi_add_small(q_mag, 1)
+    } else if cmp == 0 {
+        // Exact tie -> round to even!
+        let is_odd = len(q_mag) > 0 && (q_mag[0] & 1) != 0
+        if is_odd {
+            q_fin = bi_add_small(q_mag, 1)
+        }
+    }
+    if len(q_fin) == 0 { return py_int_val(0) }
+    let res_mag = bi_mul_mag(q_fin, l_p)
+    bi_make(s_v, res_mag)
+}
+
+fn bi_pow10_mag(k_in Int) List[Int] {
+    var k = k_in
+    if k <= 0 { return [1] }
+    var res List[Int] = [1]
+    var base List[Int] = [10]
+    while k > 0 {
+        if (k & 1) != 0 {
+            res = bi_mul_mag(res, base)
+        }
+        k = k >> 1
+        if k > 0 {
+            base = bi_mul_mag(base, base)
+        }
+    }
+    res
+}
+
+fn bi_from_53bit_mag(m Int) List[Int] {
+    if m <= 0 { return [] }
+    let lo = m & BI_MASK
+    let hi = m >> BI_BASE_BITS
+    if hi > 0 { return [lo, hi] }
+    [lo]
+}
+
+fn round_f64_decimal_even(f Float64, nd Int) Float64 {
+    if f != f || f == 0.0 || f == 1.0 / 0.0 || f == -1.0 / 0.0 { return f }
+    let neg = f < 0.0
+    let af = if neg { -f } else { f }
+    if nd >= 330 { return f }
+    if nd <= -310 { return if neg { -0.0 } else { 0.0 } }
+    // Exact IEEE-754 decomposition: af = mant * 2^p2
+    let bits = wrapping { af.to_bits() as UInt64 }
+    let e_raw = ((bits >> 52u64) & 0x7FFu64) as Int
+    let frac = (bits & 0xFFFFFFFFFFFFFu64) as Int
+    let mant = if e_raw == 0 { frac } else { (1 << 52) | frac }
+    let p2 = if e_raw == 0 { -1074 } else { e_raw - 1075 }
+    // Compute exact rational `af * 10^nd = num / den` and round ties-to-even!
+    var num = bi_from_53bit_mag(mant)
+    var den List[Int] = [1]
+    if p2 > 0 {
+        num = bi_shl_mag(num, p2)
+    } else if p2 < 0 {
+        den = bi_shl_mag(den, -p2)
+    }
+    if nd > 0 {
+        num = bi_mul_mag(num, bi_pow10_mag(nd))
+    } else if nd < 0 {
+        den = bi_mul_mag(den, bi_pow10_mag(-nd))
+    }
+    let (q_mag, r_mag) = bi_divmod_mag(num, den)
+    let r2 = bi_add_mag(r_mag, r_mag)
+    let cmp = bi_cmp_mag(r2, den)
+    var q_fin = q_mag
+    if cmp > 0 {
+        q_fin = bi_add_small(q_mag, 1)
+    } else if cmp == 0 {
+        if len(q_mag) > 0 && (q_mag[0] & 1) != 0 {
+            q_fin = bi_add_small(q_mag, 1)
+        }
+    }
+    if len(q_fin) == 0 {
+        return if neg { -0.0 } else { 0.0 }
+    }
+    let q_val = bi_make(0, q_fin)
+    let q_dec = py_bigint_to_dec(q_val)
+    py_decref(q_val)
+    let neg_e = 0 - nd
+    let ds = if neg { f"-{q_dec}e{neg_e}" } else { f"{q_dec}e{neg_e}" }
+    unsafe { strtod(ds.as_cstr_ptr(), 0 as MutPtr[Ptr[UInt8]]) }
+}
+
+pub fn py_strtod_text(s Text) Float64 {
+    unsafe { strtod(s.as_cstr_ptr(), 0 as MutPtr[Ptr[UInt8]]) }
+}
+
+pub fn py_round_val(val Int, has_nd Bool, nd Int) Result[Int, Text] {
+    if py_is_int(val) {
+        if !has_nd || nd >= 0 {
+            if val_is_bool(val) { return Ok(py_int_val(if val == VAL_TRUE { 1 } else { 0 })) }
+            py_incref(val)
+            return Ok(val)
+        }
+        // Exact unbounded negative ndigits without arbitrary 300-digit clamp (P2-03)!
+        let neg_nd = if nd <= -2000000000 { 2000000000 } else { 0 - nd }
+        return Ok(round_int_neg_ndigits(val, neg_nd))
+    }
+    let f = py_as_float(val)
+    if !has_nd {
+        return round_f64_to_int_even(f)
+    }
+    Ok(val_float(round_f64_decimal_even(f, nd)))
+}

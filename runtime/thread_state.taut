@@ -1,0 +1,265 @@
+// runtime/thread_state.taut — Segmented QSBR Thread-Table Expansion (P0-04), PEP 703 BRC
+// Cross-Thread Ownership Reconciliation (P0-03), Nested Exception Stack Cleanup (P1-21),
+// and Thread-Local Execution Frame Stack for `locals()`/`vars()`/`globals()` (P1-28).
+
+import std.sync
+import pivot.abi
+
+fn brc_lock(ctrl Int) {
+    var spins = 0
+    while !atomic_cas32(ctrl, CTRL_RC_QUEUE_LOCK, 0, 1) {
+        if spins >= 64 {
+            sync.sleep_ms(0)
+            spins = 0
+        } else {
+            spins += 1
+        }
+    }
+}
+
+fn brc_unlock(ctrl Int) {
+    atomic_store32(ctrl, CTRL_RC_QUEUE_LOCK, 0)
+}
+
+// Read-only lock-free lookup of an active thread slot across all 256-slot segments.
+// Returns the raw 64-byte slot address, or `0` if `tid` is not currently active.
+fn tid_slot_find_active(ctrl Int, tid Int) Int {
+    if tid == 0 { return 0 }
+    let st_active = abi.ThreadSlotState.Active.tag() as Int
+    let raw_h = ((wrapping { (tid as UInt64) * 11400714819323198485u64 } >> 56u64) & (abi.QSBR_SLOT_MASK as UInt64)) as Int
+    let h = if raw_h >= 0 && raw_h < abi.QSBR_SLOTS { raw_h } else { 0 }
+    var seg = read_i64(ctrl, CTRL_THREAD_SLOTS)
+    while seg != 0 {
+        let h_off = TSEG_HDR_SIZE + h * TSLOT_STRIDE
+        if atomic_load32(seg, h_off + 8) == st_active && atomic_load64(seg, h_off) == tid {
+            return addr_add(seg, h_off)
+        }
+        var step = 0
+        while step < abi.QSBR_SLOTS
+            invariant 0 <= step && step <= abi.QSBR_SLOTS
+        {
+            let idx = abi.abi_qsbr_slot_idx(h, step)
+            let base_off = TSEG_HDR_SIZE + idx * TSLOT_STRIDE
+            if atomic_load32(seg, base_off + 8) == st_active && atomic_load64(seg, base_off) == tid {
+                return addr_add(seg, base_off)
+            }
+            step += 1
+        }
+        seg = atomic_load64(seg, 0)
+    }
+    0
+}
+
+// Find or allocate a unique 64-byte thread slot for `tid` across the segmented QSBR table.
+// Expands dynamically with a fresh 256-slot segment whenever all existing segments are full,
+// guaranteeing ZERO silent aliasing even beyond 256 simultaneous threads (P0-04).
+fn tid_slot_addr_c(ctrl Int, tid Int) Int {
+    let existing = tid_slot_find_active(ctrl, tid)
+    if existing != 0 { return existing }
+
+    // Try claiming an empty slot in any existing segment
+    var seg = read_i64(ctrl, CTRL_THREAD_SLOTS)
+    while seg != 0 {
+        let idx = tid_slot_idx_c(seg, tid)
+        if idx >= 0 {
+            return addr_add(seg, TSEG_HDR_SIZE + idx * TSLOT_STRIDE)
+        }
+        seg = atomic_load64(seg, 0)
+    }
+
+    // All existing segments are full -> expand under `CTRL_RC_QUEUE_LOCK`!
+    brc_lock(ctrl)
+    let again = tid_slot_find_active(ctrl, tid)
+    if again != 0 {
+        brc_unlock(ctrl)
+        return again
+    }
+    var cur = read_i64(ctrl, CTRL_THREAD_SLOTS)
+    var tail = cur
+    while cur != 0 {
+        let idx = tid_slot_idx_c(cur, tid)
+        if idx >= 0 {
+            brc_unlock(ctrl)
+            return addr_add(cur, TSEG_HDR_SIZE + idx * TSLOT_STRIDE)
+        }
+        tail = cur
+        cur = atomic_load64(cur, 0)
+    }
+    let new_seg = mem_alloc(TSEG_BYTES)
+    if new_seg == 0 {
+        brc_unlock(ctrl)
+        return 0
+    }
+    let idx = tid_slot_idx_c(new_seg, tid)
+    if tail != 0 {
+        atomic_store64(tail, 0, new_seg)
+    } else {
+        atomic_store64(ctrl, CTRL_THREAD_SLOTS, new_seg)
+    }
+    brc_unlock(ctrl)
+    if idx >= 0 { addr_add(new_seg, TSEG_HDR_SIZE + idx * TSLOT_STRIDE) } else { 0 }
+}
+
+// Unit-test helpers for deterministic >256 simultaneous thread-slot stress tests (P0-04).
+pub fn tid_slot_test_register(tid Int) Int {
+    tid_slot_addr_c(rt_ctrl(), tid)
+}
+
+pub fn tid_slot_test_unregister(tid Int) {
+    let ctrl = rt_ctrl()
+    let st_empty = abi.ThreadSlotState.Empty.tag() as Int
+    let st_active = abi.ThreadSlotState.Active.tag() as Int
+    brc_lock(ctrl)
+    let s_addr = tid_slot_find_active(ctrl, tid)
+    if s_addr != 0 && atomic_load32(s_addr, 8) == st_active && atomic_load64(s_addr, 0) == tid {
+        atomic_store64(s_addr, 32, 0)
+        atomic_store64(s_addr, 0, 0)
+        atomic_store32(s_addr, 8, st_empty)
+    }
+    brc_unlock(ctrl)
+}
+
+// =========================================================================
+// PEP 703 Biased Reference Counting Cross-Thread Reconciliation (P0-03)
+// =========================================================================
+
+// Merge a queued object whose `REF_SHARED_QUEUED` bit is exclusively held by this reconciler.
+// Called ONLY on the owning thread (when draining its merge queue) OR after the owning thread
+// has exited / cleared `ob_tid = 0`.
+fn brc_merge_queued_obj(obj Int) {
+    if obj == 0 { return }
+    let lc = read_u32(obj, OFF_OB_REF_LOCAL)
+    write_u32(obj, OFF_OB_REF_LOCAL, 0)
+    atomic_store64(obj, OFF_OB_TID, 0)
+    var done_m = false
+    while !done_m {
+        let cur = atomic_load64(obj, OFF_OB_REF_SHARED)
+        let cur_cnt = cur >> REF_SHARED_SHIFT
+        let add_lc = if (cur & REF_SHARED_MERGED) != 0 { 0 } else { lc }
+        let next_cnt = wrapping { cur_cnt + add_lc }
+        let desired = (wrapping { next_cnt << REF_SHARED_SHIFT }) | REF_SHARED_MERGED
+        if atomic_cas64(obj, OFF_OB_REF_SHARED, cur, desired) {
+            done_m = true
+            if next_cnt <= 0 {
+                qsbr_retire_or_free(obj)
+            }
+        }
+    }
+}
+
+fn brc_merge_list(head_in Int) {
+    var cur = head_in
+    while cur != 0 {
+        let obj = read_i64(cur, 0)
+        let nxt = read_i64(cur, 8)
+        mem_free(cur)
+        brc_merge_queued_obj(obj)
+        cur = nxt
+    }
+}
+
+// Called by a non-owner thread right after atomically claiming `REF_SHARED_QUEUED` on `obj`.
+fn brc_enqueue_or_merge(obj Int) {
+    let ctrl = rt_ctrl()
+    brc_lock(ctrl)
+    let owner = atomic_load64(obj, OFF_OB_TID)
+    let owner_slot = tid_slot_find_active(ctrl, owner)
+    if owner_slot != 0 {
+        let node = mem_alloc(16)
+        let prev_h = atomic_load64(owner_slot, 40)
+        write_i64(node, 0, obj)
+        write_i64(node, 8, prev_h)
+        atomic_store64(owner_slot, 40, node)
+        brc_unlock(ctrl)
+        return
+    }
+    brc_unlock(ctrl)
+    // Owner already merged (`owner == 0`) or exited (`owner_slot == 0`) -> safe to merge directly!
+    brc_merge_queued_obj(obj)
+}
+
+fn brc_drain_slot(ctrl Int, s_addr Int) {
+    if s_addr == 0 { return }
+    if atomic_load64(s_addr, 40) == 0 { return }
+    brc_lock(ctrl)
+    let head = atomic_load64(s_addr, 40)
+    atomic_store64(s_addr, 40, 0)
+    brc_unlock(ctrl)
+    brc_merge_list(head)
+}
+
+/// Drain all cross-thread decremented objects queued for the current thread and reconcile them.
+pub fn brc_drain_current_thread() {
+    let ctrl = rt_ctrl()
+    let s_addr = tid_slot_find_active(ctrl, current_tid())
+    if s_addr != 0 {
+        brc_drain_slot(ctrl, s_addr)
+    }
+}
+
+// Drain abandoned nested handled-exception nodes when a thread exits cleanly.
+fn exc_free_handled_stack(head_in Int) {
+    var cur = head_in
+    while cur != 0 {
+        let ev = read_i64(cur, 0)
+        let nxt = read_i64(cur, 8)
+        mem_free(cur)
+        if ev != 0 { py_decref(ev) }
+        cur = nxt
+    }
+}
+
+// =========================================================================
+// Thread-Local Execution Frame Stack for `locals()` / `vars()` / `globals()` (P1-28)
+// Frame node layout (56B):
+//   +0  prev_frame
+//   +8  co (CodeObj pointer)
+//   +16 lbuf (fast locals buffer)
+//   +24 nlocals
+//   +32 gdict
+//   +40 cells_buf
+//   +48 cells_len
+// =========================================================================
+pub fn vm_frame_push(co Int, lbuf Int, nlocals Int, gdict Int, cells_buf Int, cells_len Int) Int {
+    let ctrl = rt_ctrl()
+    let s_addr = tid_slot_addr_c(ctrl, current_tid())
+    if s_addr == 0 { return 0 }
+    let prev = atomic_load64(s_addr, 48)
+    let node = mem_alloc(56)
+    write_i64(node, 0, prev)
+    write_i64(node, 8, co)
+    write_i64(node, 16, lbuf)
+    write_i64(node, 24, nlocals)
+    write_i64(node, 32, gdict)
+    write_i64(node, 40, cells_buf)
+    write_i64(node, 48, cells_len)
+    atomic_store64(s_addr, 48, node)
+    node
+}
+
+pub fn vm_frame_pop(node Int) {
+    if node == 0 { return }
+    let ctrl = rt_ctrl()
+    let s_addr = tid_slot_addr_c(ctrl, current_tid())
+    let prev = read_i64(node, 0)
+    if s_addr != 0 {
+        atomic_store64(s_addr, 48, prev)
+    }
+    mem_free(node)
+}
+
+pub fn vm_frame_top() Int {
+    let ctrl = rt_ctrl()
+    let s_addr = tid_slot_find_active(ctrl, current_tid())
+    if s_addr == 0 { return 0 }
+    atomic_load64(s_addr, 48)
+}
+
+pub fn vm_current_gdict() Int {
+    let top = vm_frame_top()
+    if top != 0 {
+        let g = read_i64(top, 32)
+        if g != 0 { return g }
+    }
+    read_i64(rt_ctrl(), CTRL_CUR_GDICT)
+}

@@ -1,0 +1,428 @@
+// compiler/compile_comp.taut — Isolated-Scope Comprehensions, Lazy Generator Expressions (P1-13)
+// and Structured Loop/Return Cleanup Unwinding (P1-19).
+
+import std.collections
+import pivot.abi
+import pivot.front
+import pivot.runtime
+
+impl FnCompiler {
+    // Unwind all active `finally`, `with`, and `except` frames from TOS down to `target_depth`
+    // before emitting a `return`, `break`, or `continue` transfer (P1-19).
+    fn unwind_finals_to(inout self, target_depth Int) Result[Int, Text] {
+        let cur_len = len(self.finals)
+        if cur_len <= target_depth {
+            return Ok(0)
+        }
+        let saved = self.finals
+        var i = cur_len - 1
+        while i >= target_depth {
+            let fctx = saved[i]
+            if fctx.kind == 1 {
+                // Active `with` block: pop try handler and invoke `__exit__(None, None, None)`
+                if fctx.has_try {
+                    discard self.emit(OP_POP_TRY, 0, 0)
+                }
+                discard self.emit(OP_END_WITH, 0, 0)
+            } else if fctx.kind == 2 {
+                // Active `except` block: pop handled-exception stack entry
+                discard self.emit(OP_CLEAR_EXC, 0, 2)
+            } else if fctx.kind == 3 {
+                // Active `async with` block (P1-19): pop try handler and `await pre_resolved_aexit(None, None, None)`!
+                if fctx.has_try {
+                    discard self.emit(OP_POP_TRY, 0, 0)
+                }
+                if fctx.cm_slot >= 0 {
+                    let c_none = self.add_const(runtime.VAL_NONE)
+                    discard self.emit(OP_LOAD_FAST, 0, fctx.cm_slot)
+                    discard self.emit(OP_LOAD_CONST, 0, c_none)
+                    discard self.emit(OP_LOAD_CONST, 0, c_none)
+                    discard self.emit(OP_LOAD_CONST, 0, c_none)
+                    discard self.emit(OP_CALL, 0, 3)
+                    discard self.emit(OP_AWAIT, 0, 0)
+                    discard self.emit(OP_POP_TOP, 0, 0)
+                }
+            } else {
+                // Active `try` / `finally` block
+                if fctx.has_try {
+                    discard self.emit(OP_POP_TRY, 0, 0)
+                }
+                if len(fctx.body) > 0 {
+                    var sub List[FinallyCtx] = []
+                    var j = 0
+                    while j < i {
+                        sub.push(saved[j])
+                        j += 1
+                    }
+                    self.finals = sub
+                    discard self.compile_stmts(fctx.body)?
+                }
+            }
+            i -= 1
+        }
+        self.finals = saved
+        Ok(0)
+    }
+
+    fn collect_target_names(self, ex_id Int, inout out collections.Set[Text]) {
+        if ex_id < 0 || ex_id >= len(self.ast.exprs) { return }
+        let e = self.ast.exprs[ex_id]
+        if e.kind == front.EX_NAME {
+            out.insert(e.sval)
+        } else if e.kind == front.EX_TUPLE || e.kind == front.EX_LIST {
+            var i = 0
+            while i < len(e.args) {
+                self.collect_target_names(e.args[i], out)
+                i += 1
+            }
+        } else if e.kind == front.EX_STARRED {
+            self.collect_target_names(e.a, out)
+        }
+    }
+
+    fn collect_walrus_in_expr(self, ex_id Int, inout out collections.Set[Text]) {
+        if ex_id < 0 || ex_id >= len(self.ast.exprs) { return }
+        let e = self.ast.exprs[ex_id]
+        if e.kind == front.EX_LAMBDA { return }
+        if e.kind == front.EX_NAMED {
+            out.insert(e.sval)
+        }
+        if e.a >= 0 { self.collect_walrus_in_expr(e.a, out) }
+        if e.b >= 0 { self.collect_walrus_in_expr(e.b, out) }
+        if e.c >= 0 { self.collect_walrus_in_expr(e.c, out) }
+        var i = 0
+        while i < len(e.args) {
+            self.collect_walrus_in_expr(e.args[i], out)
+            i += 1
+        }
+        i = 0
+        while i < len(e.kw_vals) {
+            self.collect_walrus_in_expr(e.kw_vals[i], out)
+            i += 1
+        }
+        i = 0
+        while i < len(e.comps) {
+            self.collect_walrus_in_expr(e.comps[i].iter_ex, out)
+            var fi = 0
+            while fi < len(e.comps[i].ifs) {
+                self.collect_walrus_in_expr(e.comps[i].ifs[fi], out)
+                fi += 1
+            }
+            i += 1
+        }
+    }
+
+    fn collect_comp_walrus_names(self, e front.Expr, inout out collections.Set[Text]) {
+        if e.a >= 0 { self.collect_walrus_in_expr(e.a, out) }
+        if e.b >= 0 { self.collect_walrus_in_expr(e.b, out) }
+        var ci = 0
+        while ci < len(e.comps) {
+            if ci > 0 { self.collect_walrus_in_expr(e.comps[ci].iter_ex, out) }
+            var fi = 0
+            while fi < len(e.comps[ci].ifs) {
+                self.collect_walrus_in_expr(e.comps[ci].ifs[fi], out)
+                fi += 1
+            }
+            ci += 1
+        }
+    }
+
+    fn collect_comp_free_names(self, e front.Expr, inout out collections.Set[Text]) {
+        var bound = collections.Set[Text].new()
+        var ci = 0
+        while ci < len(e.comps) {
+            self.collect_target_names(e.comps[ci].target_ex, bound)
+            ci += 1
+        }
+        var raw = collections.Set[Text].new()
+        if e.a >= 0 { self.collect_expr_names(e.a, raw) }
+        if e.b >= 0 { self.collect_expr_names(e.b, raw) }
+        ci = 0
+        while ci < len(e.comps) {
+            if ci > 0 { self.collect_expr_names(e.comps[ci].iter_ex, raw) }
+            var fi = 0
+            while fi < len(e.comps[ci].ifs) {
+                self.collect_expr_names(e.comps[ci].ifs[fi], raw)
+                fi += 1
+            }
+            ci += 1
+        }
+        let items = raw.items()
+        var i = 0
+        while i < len(items) {
+            if !bound.contains(items[i]) {
+                out.insert(items[i])
+            }
+            i += 1
+        }
+    }
+
+    // Compile `[...]`, `{...}`, `{k: v ...}`, and lazy `(...)` generator expressions in an
+    // isolated anonymous function scope (PEP 289 / Python 3 comprehension semantics — P1-13).
+    fn compile_comp(inout self, e front.Expr) Result[Int, Text] {
+        let is_gen = e.kind == front.EX_GENEXP
+        let cname = if is_gen { "<genexpr>" }
+        else if e.kind == front.EX_DICTCOMP { "<dictcomp>" }
+        else if e.kind == front.EX_SETCOMP { "<setcomp>" }
+        else { "<listcomp>" }
+
+        var fc = FnCompiler.new(self.ast, cname, false, false, self.make_outer_set())
+        fc.is_gen = is_gen
+        fc.future_flags = self.future_flags
+        discard fc.add_local(".0")
+        fc.argcount = 1
+
+        // PEP 572: walrus targets (`:=`) inside comprehensions bind in the enclosing scope!
+        var walrus = collections.Set[Text].new()
+        self.collect_comp_walrus_names(e, walrus)
+        let witems = walrus.items()
+        var wi = 0
+        while wi < len(witems) {
+            let wn = witems[wi]
+            if self.is_module || self.is_class || self.globals.contains(wn) {
+                fc.globals.insert(wn)
+            } else {
+                fc.nonlocals.insert(wn)
+                discard fc.add_freevar(wn)
+            }
+            wi += 1
+        }
+
+        // Pre-declare all loop targets as private locals of `fc` so they never leak!
+        var ci = 0
+        while ci < len(e.comps) {
+            fc.prescan_target(e.comps[ci].target_ex)
+            ci += 1
+        }
+        // Discover any nested lambdas / nested comprehensions inside `e` that capture `fc` locals!
+        var comp_nested = collections.Set[Text].new()
+        if e.a >= 0 {
+            fc.prescan_expr(e.a)
+            fc.collect_nested_captures_expr(e.a, comp_nested)
+        }
+        if e.b >= 0 {
+            fc.prescan_expr(e.b)
+            fc.collect_nested_captures_expr(e.b, comp_nested)
+        }
+        ci = 0
+        while ci < len(e.comps) {
+            if ci > 0 {
+                fc.prescan_expr(e.comps[ci].iter_ex)
+                fc.collect_nested_captures_expr(e.comps[ci].iter_ex, comp_nested)
+            }
+            var fi = 0
+            while fi < len(e.comps[ci].ifs) {
+                fc.prescan_expr(e.comps[ci].ifs[fi])
+                fc.collect_nested_captures_expr(e.comps[ci].ifs[fi], comp_nested)
+                fi += 1
+            }
+            ci += 1
+        }
+        var cvi = 0
+        while cvi < len(fc.varnames) {
+            let vn = fc.varnames[cvi]
+            if comp_nested.contains(vn) { discard fc.add_cellvar(vn) }
+            cvi += 1
+        }
+        fc.cells_frozen = true
+
+        if is_gen {
+            fc.compile_comp_clause_fn(e, 0, 0)?
+            let c_none = fc.add_const(runtime.VAL_NONE)
+            discard fc.emit(OP_LOAD_CONST, 0, c_none)
+            discard fc.emit(OP_RETURN_VALUE, 0, 0)
+        } else {
+            if e.kind == front.EX_DICTCOMP {
+                discard fc.emit(OP_BUILD_MAP, 0, 0)
+            } else if e.kind == front.EX_SETCOMP {
+                discard fc.emit(OP_BUILD_SET, 0, 0)
+            } else {
+                discard fc.emit(OP_BUILD_LIST, 0, 0)
+            }
+            fc.compile_comp_clause_fn(e, 0, 1)?
+            discard fc.emit(OP_RETURN_VALUE, 0, 0)
+        }
+
+        let child_co = fc.finalize_code()?
+        var flags = 0
+        if len(fc.freevars) > 0 {
+            flags = flags | 2
+            var fi = 0
+            while fi < len(fc.freevars) {
+                let cs = self.resolve_closure_slot_m11(fc.freevars[fi])?
+                discard self.emit(OP_LOAD_CLOSURE, 0, cs)
+                fi += 1
+            }
+            discard self.emit(OP_BUILD_TUPLE, 0, len(fc.freevars))
+        }
+        let ci_co = self.add_const(runtime.py_int_val(child_co))
+        discard self.emit(OP_LOAD_CONST, 0, ci_co)
+        discard self.emit(OP_MAKE_FUNCTION, 0, flags)
+        // Outermost iterable is evaluated eagerly in the ENCLOSING scope (PEP 289)!
+        self.compile_expr(e.comps[0].iter_ex)?
+        discard self.emit(OP_GET_ITER, 0, 0)
+        discard self.emit(OP_CALL, 0, 1)
+        Ok(0)
+    }
+
+    fn compile_comp_clause_fn(inout self, e front.Expr, idx Int, depth Int) Result[Int, Text] {
+        if idx >= len(e.comps) {
+            if e.kind == front.EX_GENEXP {
+                self.compile_expr(e.a)?
+                discard self.emit(OP_YIELD_VALUE, 0, 0)
+                discard self.emit(OP_POP_TOP, 0, 0)
+            } else if e.kind == front.EX_DICTCOMP {
+                self.compile_expr(e.a)?
+                self.compile_expr(e.b)?
+                discard self.emit(OP_MAP_ADD, 0, depth)
+            } else if e.kind == front.EX_SETCOMP {
+                self.compile_expr(e.a)?
+                discard self.emit(OP_SET_ADD, 0, depth)
+            } else {
+                self.compile_expr(e.a)?
+                discard self.emit(OP_LIST_APPEND, 0, depth)
+            }
+            return Ok(0)
+        }
+        let cl = e.comps[idx]
+        if idx == 0 {
+            discard self.emit(OP_LOAD_FAST, 0, 0)
+        } else {
+            self.compile_expr(cl.iter_ex)?
+            discard self.emit(OP_GET_ITER, 0, 0)
+        }
+        let loop_top = len(self.ins)
+        let j_end = self.emit(OP_FOR_ITER, 0, 0)
+        discard self.emit_store_target(cl.target_ex)?
+        var skip_js List[Int] = []
+        var fi = 0
+        while fi < len(cl.ifs) {
+            self.compile_expr(cl.ifs[fi])?
+            skip_js.push(self.emit(OP_POP_JUMP_IF_FALSE, 0, 0))
+            fi += 1
+        }
+        self.compile_comp_clause_fn(e, idx + 1, depth + 1)?
+        let cont_pc = len(self.ins)
+        var si = 0
+        while si < len(skip_js) {
+            self.patch_jump(skip_js[si], cont_pc)
+            si += 1
+        }
+        discard self.emit(OP_JUMP, 0, loop_top)
+        self.patch_jump(j_end, len(self.ins))
+        Ok(0)
+    }
+
+    fn compile_func_obj(
+        inout self,
+        name Text,
+        params List[front.Param],
+        body List[Int],
+        lambda_ex Int,
+        is_coro Bool,
+    ) Result[Int, Text] {
+        var fc = FnCompiler.new(self.ast, name, false, false, self.make_outer_set())
+        fc.is_coro = is_coro
+        fc.optimize = self.optimize
+        fc.future_flags = self.future_flags
+        var def_exes List[Int] = []
+        var va_name = ""
+        var kw_name = ""
+        // Pass 1: positional parameters (posonly + normal positional, before `*` / `*args`)
+        var pi = 0
+        while pi < len(params) {
+            let p = params[pi]
+            if p.is_vararg {
+                va_name = p.name
+            } else if p.is_kwarg {
+                kw_name = p.name
+            } else if !p.is_kwonly {
+                discard fc.add_local(p.name)
+                fc.argcount += 1
+                if p.is_posonly { fc.posonly_count += 1 }
+                if p.default_ex >= 0 {
+                    def_exes.push(p.default_ex)
+                } else if len(def_exes) > 0 {
+                    def_exes.push(-2)
+                }
+            }
+            pi += 1
+        }
+        // Pass 2: keyword-only parameters (after `*` or `*args`)
+        pi = 0
+        while pi < len(params) {
+            let p = params[pi]
+            if !p.is_vararg && !p.is_kwarg && p.is_kwonly {
+                discard fc.add_local(p.name)
+                fc.argcount += 1
+                fc.kwonly_count += 1
+                if p.default_ex >= 0 {
+                    def_exes.push(p.default_ex)
+                } else if len(def_exes) > 0 {
+                    def_exes.push(-2)
+                }
+            }
+            pi += 1
+        }
+        // Pass 3: `*args` and `**kwargs` slots placed after all positional + kwonly params
+        if !va_name.is_empty() { fc.vararg_slot = fc.add_local(va_name) }
+        if !kw_name.is_empty() { fc.kwarg_slot = fc.add_local(kw_name) }
+        if lambda_ex >= 0 {
+            fc.prescan_expr(lambda_ex)
+            fc.prescan_expr_captures_m11(lambda_ex)
+            fc.compile_expr(lambda_ex)?
+            discard fc.emit(OP_RETURN_VALUE, 0, 0)
+        } else {
+            fc.prescan_stmts(body, false)
+            fc.prescan_captures_unified_m10(body)
+            fc.prescan_stmts(body, true)
+            discard fc.compile_stmts(body)?
+            let c_none = fc.add_const(runtime.VAL_NONE)
+            discard fc.emit(OP_LOAD_CONST, 0, c_none)
+            discard fc.emit(OP_RETURN_VALUE, 0, 0)
+        }
+        if !self.is_module && !self.is_class && len(self.varnames) > 0 {
+            var ni = 0
+            while ni < len(fc.names) {
+                if fc.names[ni] == "super" {
+                    discard fc.add_freevar(self.varnames[0])
+                    break
+                }
+                ni += 1
+            }
+        }
+        let child_co = fc.finalize_code()?
+
+        // Emit default args tuple if any
+        var flags = 0
+        if len(def_exes) > 0 {
+            flags = flags | 1
+            var di = 0
+            while di < len(def_exes) {
+                if def_exes[di] == -2 {
+                    let ci_u = self.add_const(runtime.VAL_UNBOUND)
+                    discard self.emit(OP_LOAD_CONST, 0, ci_u)
+                } else {
+                    self.compile_expr(def_exes[di])?
+                }
+                di += 1
+            }
+            discard self.emit(OP_BUILD_TUPLE, 0, len(def_exes))
+        }
+        // Emit closure cells tuple if child captures any freevars
+        if len(fc.freevars) > 0 {
+            flags = flags | 2
+            var fi = 0
+            while fi < len(fc.freevars) {
+                let cs = self.resolve_closure_slot_m11(fc.freevars[fi])?
+                discard self.emit(OP_LOAD_CLOSURE, 0, cs)
+                fi += 1
+            }
+            discard self.emit(OP_BUILD_TUPLE, 0, len(fc.freevars))
+        }
+        let ci = self.add_const(runtime.py_int_val(child_co))
+        discard self.emit(OP_LOAD_CONST, 0, ci)
+        discard self.emit(OP_MAKE_FUNCTION, 0, flags)
+        Ok(0)
+    }
+}

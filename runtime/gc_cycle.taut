@@ -1,0 +1,515 @@
+// runtime/gc_cycle.taut — Cyclic Garbage Collector (`gc` module, P1-25)
+//
+// Implements CPython-style trial-deletion cycle collection over tracked mutable containers
+// (`list`, `dict`, `set`, `tuple`, `instance`, `cell`, `func`, `bound_method`, `deque`,
+// `defaultdict`, `ordered_dict`) plus genuine `gc.enable()` / `gc.disable()` / `gc.isenabled()`
+// / `gc.is_tracked()` / `gc.collect()` state.
+
+import std.sync
+
+// GC state block (allocated lazily on `CTRL_GC_STATE`, 48B):
+//   +0  lock (u32 spinlock)
+//   +8  enabled (i64: 1=enabled, 0=disabled)
+//   +16 table_ptr (open-addressing hash set of raw PyObject* ptrs: 0=empty, 1=tombstone)
+//   +24 table_cap (power of 2)
+//   +32 live_count
+//   +40 used_slots (live + tombstones)
+const GC_STATE_SIZE Int = 48
+const GC_INIT_CAP   Int = 1024
+
+pub pure fn gc_kind_is_tracked(kind Int) Bool {
+    kind == KIND_LIST
+        || kind == KIND_DICT
+        || kind == KIND_SET
+        || kind == KIND_TUPLE
+        || kind == KIND_INSTANCE
+        || kind == KIND_CELL
+        || kind == KIND_FUNC
+        || kind == KIND_BOUND_METHOD
+        || kind == KIND_DEQUE
+        || kind == KIND_DEFAULTDICT
+        || kind == KIND_ORDERED_DICT
+}
+
+fn gc_ensure_state(ctrl Int) Int {
+    let cur = atomic_load64(ctrl, CTRL_GC_STATE)
+    if cur != 0 { return cur }
+    brc_lock(ctrl)
+    let again = atomic_load64(ctrl, CTRL_GC_STATE)
+    if again != 0 {
+        brc_unlock(ctrl)
+        return again
+    }
+    let st = mem_alloc(GC_STATE_SIZE)
+    let tbl = mem_alloc(GC_INIT_CAP * 8)
+    write_u32(st, 0, 0)
+    write_i64(st, 8, 1) // enabled by default
+    write_i64(st, 16, tbl)
+    write_i64(st, 24, GC_INIT_CAP)
+    write_i64(st, 32, 0)
+    write_i64(st, 40, 0)
+    atomic_store64(ctrl, CTRL_GC_STATE, st)
+    brc_unlock(ctrl)
+    st
+}
+
+fn gc_lock(st Int) {
+    var spins = 0
+    while !atomic_cas32(st, 0, 0, 1) {
+        if spins >= 64 {
+            sync.sleep_ms(0)
+            spins = 0
+        } else {
+            spins += 1
+        }
+    }
+}
+
+fn gc_unlock(st Int) {
+    atomic_store32(st, 0, 0)
+}
+
+pure fn gc_hash_ptr(p Int, mask Int) Int {
+    let u = wrapping { ((p as UInt64) >> 4u64) * 11400714819323198485u64 }
+    let idx = ((u >> 32u64) as Int) & mask
+    if idx < 0 { 0 } else { idx }
+}
+
+fn gc_rehash_locked(st Int, new_cap_in Int) {
+    let new_cap = if new_cap_in < GC_INIT_CAP { GC_INIT_CAP } else if new_cap_in > 16777216 { 16777216 } else { new_cap_in }
+    let old_tbl = read_i64(st, 16)
+    let old_cap = read_len(st, 24)
+    let new_tbl = mem_alloc(new_cap * 8)
+    let mask = new_cap - 1
+    var n_live = 0
+    var i = 0
+    while i < old_cap {
+        let p = read_i64(old_tbl, i * 8)
+        if p > 1 {
+            var slot = gc_hash_ptr(p, mask)
+            var probes = 0
+            while probes < new_cap && slot >= 0 && slot < new_cap && read_i64(new_tbl, slot * 8) != 0 {
+                slot = clamp_nonneg_len(wrapping { slot + 1 } & mask)
+                probes += 1
+            }
+            if slot >= 0 && slot < new_cap {
+                write_i64(new_tbl, slot * 8, p)
+                if n_live < 134217728 { n_live += 1 }
+            }
+        }
+        i += 1
+    }
+    mem_free(old_tbl)
+    write_i64(st, 16, new_tbl)
+    write_i64(st, 24, new_cap)
+    write_i64(st, 32, n_live)
+    write_i64(st, 40, n_live)
+}
+
+pub fn gc_track(obj Int) {
+    if obj <= 1 { return }
+    let ctrl = rt_ctrl()
+    let st = gc_ensure_state(ctrl)
+    gc_lock(st)
+    var cap = read_len(st, 24)
+    let used = read_len(st, 40)
+    let live = read_len(st, 32)
+    if used * 3 >= cap * 2 {
+        let next_cap = if live * 2 >= cap { cap * 2 } else { cap }
+        gc_rehash_locked(st, next_cap)
+        cap = read_len(st, 24)
+    }
+    let tbl = read_i64(st, 16)
+    let mask = if cap > 0 { cap - 1 } else { 0 }
+    var slot = gc_hash_ptr(obj, mask)
+    var first_tomb = -1
+    var probes = 0
+    while probes < cap && slot >= 0 && slot < cap {
+        let cur = read_i64(tbl, slot * 8)
+        if cur == obj {
+            gc_unlock(st)
+            return
+        }
+        if cur == 0 {
+            let dst = if first_tomb >= 0 && first_tomb < cap { first_tomb } else { slot }
+            write_i64(tbl, dst * 8, obj)
+            let nl = read_len(st, 32)
+            write_i64(st, 32, if nl < 134217728 { nl + 1 } else { nl })
+            if first_tomb < 0 {
+                let nu = read_len(st, 40)
+                write_i64(st, 40, if nu < 134217728 { nu + 1 } else { nu })
+            }
+            gc_unlock(st)
+            return
+        }
+        if cur == 1 && first_tomb < 0 {
+            first_tomb = slot
+        }
+        slot = clamp_nonneg_len(wrapping { slot + 1 } & mask)
+        probes += 1
+    }
+    gc_unlock(st)
+}
+
+pub fn gc_untrack(obj Int) {
+    if obj <= 1 { return }
+    let ctrl = rt_ctrl()
+    let st = atomic_load64(ctrl, CTRL_GC_STATE)
+    if st == 0 { return }
+    gc_lock(st)
+    let tbl = read_i64(st, 16)
+    let cap = read_len(st, 24)
+    let mask = if cap > 0 { cap - 1 } else { 0 }
+    var slot = gc_hash_ptr(obj, mask)
+    var probes = 0
+    while probes < cap && slot >= 0 && slot < cap {
+        let cur = read_i64(tbl, slot * 8)
+        if cur == 0 { break }
+        if cur == obj {
+            write_i64(tbl, slot * 8, 1)
+            let nl = read_len(st, 32)
+            write_i64(st, 32, if nl > 0 { nl - 1 } else { 0 })
+            break
+        }
+        slot = clamp_nonneg_len(wrapping { slot + 1 } & mask)
+        probes += 1
+    }
+    gc_unlock(st)
+}
+
+pub fn gc_enable() {
+    let st = gc_ensure_state(rt_ctrl())
+    atomic_store64(st, 8, 1)
+}
+
+pub fn gc_disable() {
+    let st = gc_ensure_state(rt_ctrl())
+    atomic_store64(st, 8, 0)
+}
+
+pub fn gc_is_enabled() Bool {
+    let st = gc_ensure_state(rt_ctrl())
+    atomic_load64(st, 8) != 0
+}
+
+pub fn gc_is_tracked_val(v Int) Bool {
+    if !val_is_ptr(v) { return false }
+    let p = val_as_ptr(v)
+    if (obj_gc_bits(p) & GC_IMMORTAL) != 0 { return false }
+    gc_kind_is_tracked(obj_kind(p))
+}
+
+pub fn gc_live_count() Int {
+    let st = gc_ensure_state(rt_ctrl())
+    read_len(st, 32)
+}
+
+fn gc_map_find(keys List[Int], vals List[Int], cap Int, target Int) Int {
+    if cap <= 0 { return -1 }
+    let mask = cap - 1
+    var slot = gc_hash_ptr(target, mask)
+    var probes = 0
+    while probes < cap && slot >= 0 && slot < cap {
+        let k = keys[slot]
+        if k == 0 { return -1 }
+        if k == target { return vals[slot] }
+        slot = clamp_nonneg_len(wrapping { slot + 1 } & mask)
+        probes += 1
+    }
+    -1
+}
+
+fn gc_visit_child_val(v Int, inout out List[Int]) {
+    if v != 0 && v != VAL_UNBOUND && val_is_ptr(v) {
+        let cp = val_as_ptr(v)
+        if (obj_gc_bits(cp) & GC_IMMORTAL) == 0 && gc_kind_is_tracked(obj_kind(cp)) {
+            out.push(cp)
+        }
+    }
+}
+
+fn gc_collect_children(obj Int, inout out List[Int]) {
+    let k = obj_kind(obj)
+    if k == KIND_LIST || k == KIND_TUPLE {
+        let n = read_len(obj, OFF_OB_SIZE)
+        let items = read_i64(obj, 48)
+        if items != 0 {
+            var i = 0
+            while i < n {
+                gc_visit_child_val(read_i64(items, i * 8), out)
+                i += 1
+            }
+        }
+    } else if k == KIND_DICT || k == KIND_SET {
+        let used = read_len(obj, 56)
+        let ents = read_i64(obj, 48)
+        if ents != 0 {
+            var i = 0
+            while i < used {
+                let kv = read_i64(ents, i * 24 + 8)
+                if kv != VAL_UNBOUND {
+                    gc_visit_child_val(kv, out)
+                    gc_visit_child_val(read_i64(ents, i * 24 + 16), out)
+                }
+                i += 1
+            }
+        }
+    } else if k == KIND_INSTANCE {
+        gc_visit_child_val(read_i64(obj, 40), out)
+        gc_visit_child_val(read_i64(obj, 48), out)
+    } else if k == KIND_CELL {
+        gc_visit_child_val(read_i64(obj, 40), out)
+    } else if k == KIND_FUNC {
+        gc_visit_child_val(read_i64(obj, 48), out)
+        gc_visit_child_val(read_i64(obj, 56), out)
+        gc_visit_child_val(read_i64(obj, 64), out)
+        gc_visit_child_val(read_i64(obj, 104), out)
+        gc_visit_child_val(read_i64(obj, 112), out)
+        gc_visit_child_val(read_i64(obj, 120), out)
+        gc_visit_child_val(read_i64(obj, 128), out)
+    } else if k == KIND_BOUND_METHOD {
+        gc_visit_child_val(read_i64(obj, 40), out)
+        gc_visit_child_val(read_i64(obj, 48), out)
+    } else if k == KIND_DEQUE {
+        let buf = read_i64(obj, 48)
+        let cap = read_len(obj, 56)
+        let head = read_len(obj, 64)
+        let sz = read_len(obj, OFF_OB_SIZE)
+        if buf != 0 && cap > 0 {
+            var i = 0
+            while i < sz {
+                let idx = (head + i) % cap
+                gc_visit_child_val(read_i64(buf, idx * 8), out)
+                i += 1
+            }
+        }
+    } else if k == KIND_DEFAULTDICT {
+        gc_visit_child_val(read_i64(obj, 40), out)
+        gc_visit_child_val(read_i64(obj, 48), out)
+    } else if k == KIND_ORDERED_DICT {
+        gc_visit_child_val(read_i64(obj, 40), out)
+    }
+}
+
+fn gc_clear_unreachable_obj(obj Int) {
+    let k = obj_kind(obj)
+    if k == KIND_LIST || k == KIND_TUPLE {
+        let n = read_len(obj, OFF_OB_SIZE)
+        let items = read_i64(obj, 48)
+        write_i64(obj, OFF_OB_SIZE, 0)
+        if items != 0 {
+            var i = 0
+            while i < n {
+                let it = read_i64(items, i * 8)
+                write_i64(items, i * 8, VAL_NONE)
+                py_decref(it)
+                i += 1
+            }
+        }
+    } else if k == KIND_DICT || k == KIND_SET {
+        let used = read_len(obj, 56)
+        let ents = read_i64(obj, 48)
+        write_i64(obj, OFF_OB_SIZE, 0)
+        write_i64(obj, 56, 0)
+        if ents != 0 {
+            var i = 0
+            while i < used {
+                let kv = read_i64(ents, i * 24 + 8)
+                let vv = read_i64(ents, i * 24 + 16)
+                write_i64(ents, i * 24 + 8, VAL_UNBOUND)
+                write_i64(ents, i * 24 + 16, VAL_NONE)
+                if kv != VAL_UNBOUND {
+                    py_decref(kv)
+                    py_decref(vv)
+                }
+                i += 1
+            }
+        }
+    } else if k == KIND_INSTANCE {
+        let dp = read_i64(obj, 48)
+        write_i64(obj, 48, 0)
+        if dp != 0 { py_decref(dp) }
+    } else if k == KIND_CELL {
+        let cv = read_i64(obj, 40)
+        write_i64(obj, 40, VAL_UNBOUND)
+        if cv != VAL_UNBOUND { py_decref(cv) }
+    } else if k == KIND_FUNC {
+        let g = read_i64(obj, 48)
+        let d = read_i64(obj, 56)
+        let c = read_i64(obj, 64)
+        let tp = read_i64(obj, 104)
+        let afn = read_i64(obj, 112)
+        let ac = read_i64(obj, 120)
+        let fd = read_i64(obj, 128)
+        write_i64(obj, 48, 0)
+        write_i64(obj, 56, 0)
+        write_i64(obj, 64, 0)
+        write_i64(obj, 104, 0)
+        write_i64(obj, 112, 0)
+        write_i64(obj, 120, 0)
+        write_i64(obj, 128, 0)
+        if g != 0 { py_decref(g) }
+        if d != 0 { py_decref(d) }
+        if c != 0 { py_decref(c) }
+        if tp != 0 { py_decref(tp) }
+        if afn != 0 { py_decref(afn) }
+        if ac != 0 { py_decref(ac) }
+        if fd != 0 { py_decref(fd) }
+    } else if k == KIND_DEQUE {
+        let buf = read_i64(obj, 48)
+        let cap = read_len(obj, 56)
+        let head = read_len(obj, 64)
+        let sz = read_len(obj, OFF_OB_SIZE)
+        write_i64(obj, OFF_OB_SIZE, 0)
+        if buf != 0 && cap > 0 {
+            var i = 0
+            while i < sz {
+                let idx = (head + i) % cap
+                let ev = read_i64(buf, idx * 8)
+                write_i64(buf, idx * 8, VAL_NONE)
+                py_decref(ev)
+                i += 1
+            }
+        }
+    } else if k == KIND_DEFAULTDICT {
+        let f = read_i64(obj, 40)
+        let d = read_i64(obj, 48)
+        write_i64(obj, 40, VAL_NONE)
+        write_i64(obj, 48, VAL_NONE)
+        py_decref(f)
+        py_decref(d)
+    } else if k == KIND_ORDERED_DICT {
+        let d = read_i64(obj, 40)
+        write_i64(obj, 40, VAL_NONE)
+        py_decref(d)
+    }
+}
+
+/// Runs a full trial-deletion cycle collection pass and returns the number of unreachable
+/// cyclic objects reclaimed. First reconciles any pending cross-thread biased-RC objects.
+pub fn gc_collect() Int {
+    let ctrl = rt_ctrl()
+    brc_drain_current_thread()
+    // Avoid racing with concurrent workers mutating containers without stop-the-world pause
+    if atomic_load64(ctrl, CTRL_ACTIVE_THREADS) > 1 {
+        return 0
+    }
+    let st = gc_ensure_state(ctrl)
+    var objs List[Int] = []
+    gc_lock(st)
+    let tbl = read_i64(st, 16)
+    let cap = read_len(st, 24)
+    var i = 0
+    while i < cap {
+        let p = read_i64(tbl, i * 8)
+        if p > 1 && (obj_gc_bits(p) & GC_IMMORTAL) == 0 {
+            let rc = py_refcount_ptr(p)
+            if rc > 0 {
+                objs.push(p)
+            }
+        }
+        i += 1
+    }
+    gc_unlock(st)
+
+    let n = len(objs)
+    if n <= 0 || n > 8388608 { return 0 }
+
+    // Build pointer -> index map (power-of-2 capacity >= 2 * n)
+    var mcap = 16
+    while mcap < n * 2 && mcap < 16777216 {
+        mcap = mcap * 2
+    }
+    var mkeys = List.filled(mcap, 0)
+    var mvals = List.filled(mcap, -1)
+    let mask = mcap - 1
+    var gc_refs = List.filled(n, 0)
+
+    i = 0
+    while i < n {
+        let p = objs[i]
+        gc_refs[i] = py_refcount_ptr(p)
+        var slot = gc_hash_ptr(p, mask)
+        var probes = 0
+        while probes < mcap && slot >= 0 && slot < mcap && mkeys[slot] != 0 {
+            slot = clamp_nonneg_len(wrapping { slot + 1 } & mask)
+            probes += 1
+        }
+        if slot >= 0 && slot < mcap {
+            mkeys[slot] = p
+            mvals[slot] = i
+        }
+        i += 1
+    }
+
+    // Step 1: Trial-deletion (`subtract_refs`)
+    var children List[Int] = []
+    i = 0
+    while i < n {
+        children.clear()
+        gc_collect_children(objs[i], children)
+        var ci = 0
+        while ci < len(children) {
+            let j = gc_map_find(mkeys, mvals, mcap, children[ci])
+            if j >= 0 && j < n {
+                gc_refs[j] = wrapping { gc_refs[j] - 1 }
+            }
+            ci += 1
+        }
+        i += 1
+    }
+
+    // Step 2: External root marking + transitive BFS reachability
+    var reachable = List.filled(n, false)
+    var queue List[Int] = []
+    i = 0
+    while i < n {
+        if gc_refs[i] > 0 {
+            reachable[i] = true
+            queue.push(i)
+        }
+        i += 1
+    }
+    var qh = 0
+    while qh < len(queue) {
+        let u = queue[qh]
+        qh += 1
+        children.clear()
+        gc_collect_children(objs[u], children)
+        var ci = 0
+        while ci < len(children) {
+            let v = gc_map_find(mkeys, mvals, mcap, children[ci])
+            if v >= 0 && v < n && !reachable[v] {
+                reachable[v] = true
+                queue.push(v)
+            }
+            ci += 1
+        }
+    }
+
+    // Step 3: Collect unreachable cycle garbage (pin -> clear -> unpin)
+    var garbage List[Int] = []
+    i = 0
+    while i < n {
+        if !reachable[i] {
+            let gp = objs[i]
+            py_incref_ptr(gp)
+            garbage.push(gp)
+        }
+        i += 1
+    }
+    let ng = len(garbage)
+    if ng == 0 { return 0 }
+
+    i = 0
+    while i < ng {
+        gc_clear_unreachable_obj(garbage[i])
+        i += 1
+    }
+    i = 0
+    while i < ng {
+        py_decref_ptr(garbage[i])
+        i += 1
+    }
+    ng
+}
