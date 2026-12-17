@@ -7,10 +7,16 @@
 //   - `decompress(data)`: complete RFC 1951 decoder supporting BTYPE=0 (stored), BTYPE=1 (fixed Huffman), AND BTYPE=2 (dynamic Huffman)
 //     so Pivot natively decompresses BOTH its own AND CPython `zlib.compress(...)` output!
 
-pub const S_ZLIB_CRC32      Int = 1590
-pub const S_ZLIB_ADLER32    Int = 1591
-pub const S_ZLIB_COMPRESS   Int = 1592
-pub const S_ZLIB_DECOMPRESS Int = 1593
+pub const S_ZLIB_CRC32        Int = 1590
+pub const S_ZLIB_ADLER32      Int = 1591
+pub const S_ZLIB_COMPRESS     Int = 1592
+pub const S_ZLIB_DECOMPRESS   Int = 1593
+pub const S_ZLIB_COMP_OBJ     Int = 1594
+pub const S_ZLIB_DECOMP_OBJ   Int = 1595
+pub const M_ZLIB_CO_COMPRESS  Int = 1661
+pub const M_ZLIB_CO_FLUSH     Int = 1662
+pub const M_ZLIB_DO_DECOMP    Int = 1663
+pub const M_ZLIB_DO_FLUSH     Int = 1664
 
 fn extract_bytes_buf(v Int) Result[(Int, Int), Text] {
     if !val_is_ptr(v) { return Err("TypeError: a bytes-like object is required") }
@@ -522,17 +528,97 @@ fn build_fixed_trees() Result[(HuffTree, HuffTree), Text] {
     Ok((build_huff_tree(lit_lens, 288)?, build_huff_tree(dist_lens, 32)?))
 }
 
-fn zlib_decompress_raw(dp Int, n_in Int) Result[Int, Text] {
-    let n = clamp_nonneg_len(n_in)
-    if n < 6 { return Err("zlib.error: Error -5 while decompressing data: incomplete or truncated stream") }
-    let cmf = read_u8(dp, 0) & 255
-    let flg = read_u8(dp, 1) & 255
-    if (cmf & 15) != 8 || ((cmf * 256 + flg) % 31) != 0 {
-        return Err("zlib.error: Error -3 while decompressing data: incorrect header check")
+fn zlib_compress_wbits(dp Int, n_in Int, level Int, wbits Int) Int {
+    let z = zlib_compress_raw(dp, n_in, level)
+    if wbits >= 0 && wbits <= 15 { return z }
+    let zp = val_as_ptr(z)
+    let zn = read_len(zp, OFF_OB_SIZE)
+    let zbuf = read_i64(zp, 48)
+    if wbits < 0 {
+        // Strip 2-byte zlib header and 4-byte Adler-32 trailer -> raw RFC 1951 DEFLATE
+        let raw_n = if zn >= 6 { zn - 6 } else { 0 }
+        let out = py_bytes_new_raw(addr_add(zbuf, 2), raw_n)
+        py_decref(z)
+        return out
     }
-    var start = 2
-    if (flg & 32) != 0 { start = 6 } // FDICT
-    var br = BitReader { dp = dp, n = n - 4, pos = start, bitbuf = 0, bitcnt = 0 }
+    // Gzip framing (wbits > 15): 10-byte RFC 1952 header + raw DEFLATE + LE CRC32 + LE ISIZE
+    let raw_n = if zn >= 6 { zn - 6 } else { 0 }
+    let n = clamp_nonneg_len(n_in)
+    let crc = zlib_crc32_raw(dp, n, 0)
+    let out_buf = mem_alloc(10 + raw_n + 8)
+    write_u8(out_buf, 0, 0x1F)
+    write_u8(out_buf, 1, 0x8B)
+    write_u8(out_buf, 2, 8)
+    write_u8(out_buf, 3, 0)
+    var zi = 4
+    while zi < 10 {
+        write_u8(out_buf, zi, 0)
+        zi += 1
+    }
+    write_u8(out_buf, 9, 255)
+    var i = 0
+    while i < raw_n {
+        write_u8(out_buf, 10 + i, read_u8(zbuf, 2 + i))
+        i += 1
+    }
+    let tr = 10 + raw_n
+    write_u8(out_buf, tr, crc & 255)
+    write_u8(out_buf, tr + 1, (crc >> 8) & 255)
+    write_u8(out_buf, tr + 2, (crc >> 16) & 255)
+    write_u8(out_buf, tr + 3, (crc >> 24) & 255)
+    write_u8(out_buf, tr + 4, n & 255)
+    write_u8(out_buf, tr + 5, (n >> 8) & 255)
+    write_u8(out_buf, tr + 6, (n >> 16) & 255)
+    write_u8(out_buf, tr + 7, (n >> 24) & 255)
+    let out = py_bytes_new_raw(out_buf, tr + 8)
+    mem_free(out_buf)
+    py_decref(z)
+    out
+}
+
+fn zlib_decompress_raw(dp Int, n_in Int, wbits Int) Result[Int, Text] {
+    let n = clamp_nonneg_len(n_in)
+    var start = 0
+    var end_pos = n
+    var check_adler = false
+    var check_gzip = false
+    if wbits < 0 {
+        start = 0
+        end_pos = n
+    } else if wbits > 15 && (wbits < 32 || (n >= 2 && read_u8(dp, 0) == 0x1F && read_u8(dp, 1) == 0x8B)) {
+        if n < 18 || read_u8(dp, 0) != 0x1F || read_u8(dp, 1) != 0x8B || read_u8(dp, 2) != 8 {
+            return Err("zlib.error: Error -3 while decompressing data: incorrect header check")
+        }
+        let gflg = read_u8(dp, 3) & 255
+        start = 10
+        if (gflg & 4) != 0 && start + 2 <= n {
+            let xlen = (read_u8(dp, start) & 255) | ((read_u8(dp, start + 1) & 255) << 8)
+            start += 2 + xlen
+        }
+        if (gflg & 8) != 0 {
+            while start < n && read_u8(dp, start) != 0 { start += 1 }
+            start += 1
+        }
+        if (gflg & 16) != 0 {
+            while start < n && read_u8(dp, start) != 0 { start += 1 }
+            start += 1
+        }
+        if (gflg & 2) != 0 { start += 2 }
+        if start > n - 8 { return Err("zlib.error: truncated gzip header") }
+        end_pos = n - 8
+        check_gzip = true
+    } else {
+        if n < 6 { return Err("zlib.error: Error -5 while decompressing data: incomplete or truncated stream") }
+        let cmf = read_u8(dp, 0) & 255
+        let flg = read_u8(dp, 1) & 255
+        if (cmf & 15) != 8 || ((cmf * 256 + flg) % 31) != 0 {
+            return Err("zlib.error: Error -3 while decompressing data: incorrect header check")
+        }
+        start = if (flg & 32) != 0 { 6 } else { 2 }
+        end_pos = n - 4
+        check_adler = true
+    }
+    var br = BitReader { dp = dp, n = end_pos, pos = start, bitbuf = 0, bitcnt = 0 }
     var out List[Int] = []
     var done = false
     while !done {
@@ -599,16 +685,37 @@ fn zlib_decompress_raw(dp Int, n_in Int) Result[Int, Text] {
         write_u8(raw, i, out[i])
         i += 1
     }
-    // Verify big-endian Adler-32 trailer
-    let expect_adler = (read_u8(dp, n - 4) << 24) | (read_u8(dp, n - 3) << 16) | (read_u8(dp, n - 2) << 8) | read_u8(dp, n - 1)
-    let got_adler = zlib_adler32_raw(raw, out_n, 1)
-    if got_adler != expect_adler {
-        mem_free(raw)
-        return Err("zlib.error: Error -3 while decompressing data: incorrect data check")
+    if check_adler {
+        let a_hi = (read_u8(dp, n - 4) << 24) | (read_u8(dp, n - 3) << 16)
+        let expect_adler = a_hi | (read_u8(dp, n - 2) << 8) | read_u8(dp, n - 1)
+        let got_adler = zlib_adler32_raw(raw, out_n, 1)
+        if got_adler != expect_adler {
+            mem_free(raw)
+            return Err("zlib.error: Error -3 while decompressing data: incorrect data check")
+        }
+    } else if check_gzip {
+        let c_lo = (read_u8(dp, n - 8) & 255) | ((read_u8(dp, n - 7) & 255) << 8)
+        let expect_crc = c_lo | ((read_u8(dp, n - 6) & 255) << 16) | ((read_u8(dp, n - 5) & 255) << 24)
+        let got_crc = zlib_crc32_raw(raw, out_n, 0)
+        if got_crc != expect_crc {
+            mem_free(raw)
+            return Err("zlib.error: Error -3 while decompressing data: incorrect data check")
+        }
     }
     let res = py_bytes_new_raw(raw, out_n)
     mem_free(raw)
     Ok(res)
+}
+
+fn zlib_make_stream_class(cname Text, feed_name Text, feed_sid Int, flush_sid Int) Int {
+    let ns = py_dict_new()
+    let f1 = py_builtin_new(feed_sid, feed_name, 0)
+    py_dict_set_str(ns, feed_name, f1); py_decref(f1)
+    let f2 = py_builtin_new(flush_sid, "flush", 0)
+    py_dict_set_str(ns, "flush", f2); py_decref(f2)
+    let cls = py_class_new(cname, py_tuple_new(0), ns)
+    py_decref(ns)
+    cls
 }
 
 pub fn register_m9_zlib_module(mods Int) {
@@ -616,10 +723,40 @@ pub fn register_m9_zlib_module(mods Int) {
     let dz = py_module_dict(m_z)
     let err_cls = py_builtin_new(B_EXC_BASE + EXC_RUNTIME_ERROR, "zlib.error", 0)
     py_dict_set_str(dz, "error", err_cls); py_decref(err_cls)
+    py_dict_set_str(dz, "Z_NO_FLUSH", py_int_val(0))
+    py_dict_set_str(dz, "Z_PARTIAL_FLUSH", py_int_val(1))
+    py_dict_set_str(dz, "Z_SYNC_FLUSH", py_int_val(2))
+    py_dict_set_str(dz, "Z_FULL_FLUSH", py_int_val(3))
+    py_dict_set_str(dz, "Z_FINISH", py_int_val(4))
+    py_dict_set_str(dz, "Z_BLOCK", py_int_val(5))
+    py_dict_set_str(dz, "Z_TREES", py_int_val(6))
+    py_dict_set_str(dz, "Z_NO_COMPRESSION", py_int_val(0))
+    py_dict_set_str(dz, "Z_BEST_SPEED", py_int_val(1))
+    py_dict_set_str(dz, "Z_BEST_COMPRESSION", py_int_val(9))
+    py_dict_set_str(dz, "Z_DEFAULT_COMPRESSION", py_int_val(-1))
+    py_dict_set_str(dz, "DEFLATED", py_int_val(8))
+    py_dict_set_str(dz, "MAX_WBITS", py_int_val(15))
+    py_dict_set_str(dz, "DEF_MEM_LEVEL", py_int_val(8))
+    py_dict_set_str(dz, "DEF_BUF_SIZE", py_int_val(16384))
+    py_dict_set_str(dz, "Z_DEFAULT_STRATEGY", py_int_val(0))
+    py_dict_set_str(dz, "Z_FILTERED", py_int_val(1))
+    py_dict_set_str(dz, "Z_HUFFMAN_ONLY", py_int_val(2))
+    py_dict_set_str(dz, "Z_RLE", py_int_val(3))
+    py_dict_set_str(dz, "Z_FIXED", py_int_val(4))
+    let ver = py_str_new("1.3.1")
+    py_dict_set_str(dz, "ZLIB_VERSION", ver)
+    py_dict_set_str(dz, "ZLIB_RUNTIME_VERSION", ver)
+    py_decref(ver)
+    let co_cls = zlib_make_stream_class("Compress", "compress", M_ZLIB_CO_COMPRESS, M_ZLIB_CO_FLUSH)
+    py_dict_set_str(dz, "_Compress", co_cls); py_decref(co_cls)
+    let do_cls = zlib_make_stream_class("Decompress", "decompress", M_ZLIB_DO_DECOMP, M_ZLIB_DO_FLUSH)
+    py_dict_set_str(dz, "_Decompress", do_cls); py_decref(do_cls)
     add_sfn(m_z, "crc32", S_ZLIB_CRC32)
     add_sfn(m_z, "adler32", S_ZLIB_ADLER32)
     add_sfn(m_z, "compress", S_ZLIB_COMPRESS)
     add_sfn(m_z, "decompress", S_ZLIB_DECOMPRESS)
+    add_sfn(m_z, "compressobj", S_ZLIB_COMP_OBJ)
+    add_sfn(m_z, "decompressobj", S_ZLIB_DECOMP_OBJ)
     py_dict_set_str(mods, "zlib", m_z)
 }
 
@@ -639,19 +776,116 @@ pub fn call_m9_zlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals Lis
     if sid == S_ZLIB_COMPRESS {
         if len(args) < 1 { return Err("TypeError: compress() expects bytes-like object") }
         let (dp, n) = extract_bytes_buf(args[0])?
-        var level = -1
-        if len(args) >= 2 { level = py_as_int(args[1]) }
+        var level = if len(args) >= 2 { py_as_int(args[1]) } else { -1 }
+        var wbits = if len(args) >= 3 { py_as_int(args[2]) } else { 15 }
         var ki = 0
         while ki < len(kw_names) {
             if kw_names[ki] == "level" { level = py_as_int(kw_vals[ki]) }
+            if kw_names[ki] == "wbits" { wbits = py_as_int(kw_vals[ki]) }
             ki += 1
         }
-        return Ok(zlib_compress_raw(dp, n, level))
+        return Ok(zlib_compress_wbits(dp, n, level, wbits))
     }
     if sid == S_ZLIB_DECOMPRESS {
         if len(args) < 1 { return Err("TypeError: decompress() expects bytes-like object") }
         let (dp, n) = extract_bytes_buf(args[0])?
-        return zlib_decompress_raw(dp, n)
+        var wbits = if len(args) >= 2 { py_as_int(args[1]) } else { 15 }
+        var ki = 0
+        while ki < len(kw_names) {
+            if kw_names[ki] == "wbits" { wbits = py_as_int(kw_vals[ki]) }
+            ki += 1
+        }
+        return zlib_decompress_raw(dp, n, wbits)
+    }
+    if sid == S_ZLIB_COMP_OBJ || sid == S_ZLIB_DECOMP_OBJ {
+        let is_c = sid == S_ZLIB_COMP_OBJ
+        var level = if is_c && len(args) >= 1 { py_as_int(args[0]) } else { -1 }
+        var wbits = if is_c {
+            if len(args) >= 3 { py_as_int(args[2]) } else { 15 }
+        } else {
+            if len(args) >= 1 { py_as_int(args[0]) } else { 15 }
+        }
+        var ki = 0
+        while ki < len(kw_names) {
+            if kw_names[ki] == "level" { level = py_as_int(kw_vals[ki]) }
+            if kw_names[ki] == "wbits" { wbits = py_as_int(kw_vals[ki]) }
+            ki += 1
+        }
+        let mods = read_i64(rt_ctrl(), CTRL_MODULES_DICT)
+        let zm = py_dict_get_str(mods, "zlib") ?? VAL_NONE
+        let cls_nm = if is_c { "_Compress" } else { "_Decompress" }
+        let cls = py_dict_get_str(py_module_dict(zm), cls_nm) ?? VAL_NONE
+        py_decref(zm)
+        let inst = py_instance_new(cls)
+        py_decref(cls)
+        let id = read_i64(val_as_ptr(inst), 48)
+        let buf = py_bytearray_new(0)
+        py_dict_set_str(id, "_buf", buf); py_decref(buf)
+        py_dict_set_str(id, "_level", py_int_val(level))
+        py_dict_set_str(id, "_wbits", py_int_val(wbits))
+        py_dict_set_str(id, "eof", VAL_FALSE)
+        let eb = py_bytes_new_raw(0, 0)
+        py_dict_set_str(id, "unused_data", eb)
+        py_dict_set_str(id, "unconsumed_tail", eb)
+        py_decref(eb)
+        return Ok(inst)
     }
     Err(f"RuntimeError: unknown M9 zlib fn {sid}")
+}
+
+pub fn call_m9_zlib_method(mid Int, self_val Int, args List[Int]) Result[Int, Text] {
+    if !val_is_ptr(self_val) || obj_kind(val_as_ptr(self_val)) != KIND_INSTANCE {
+        return Err("TypeError: expected zlib stream object")
+    }
+    let id = read_i64(val_as_ptr(self_val), 48)
+    if mid == M_ZLIB_CO_COMPRESS || mid == M_ZLIB_DO_DECOMP {
+        if len(args) < 1 { return Err("TypeError: expected bytes-like data") }
+        let (dp, n) = extract_bytes_buf(args[0])?
+        let buf = py_dict_get_str(id, "_buf") ?? VAL_NONE
+        if buf != VAL_NONE {
+            var i = 0
+            while i < n {
+                py_bytearray_append(buf, read_u8(dp, i))
+                i += 1
+            }
+            if mid == M_ZLIB_DO_DECOMP {
+                let wb = py_as_int(py_dict_get_str(id, "_wbits") ?? py_int_val(15))
+                let bp = val_as_ptr(buf)
+                let res = zlib_decompress_raw(read_i64(bp, 48), read_len(bp, OFF_OB_SIZE), wb)
+                py_decref(buf)
+                match res {
+                    Ok(out) => {
+                        let nb = py_bytearray_new(0)
+                        py_dict_set_str(id, "_buf", nb); py_decref(nb)
+                        py_dict_set_str(id, "eof", VAL_TRUE)
+                        return Ok(out)
+                    }
+                    Err(_) => { return Ok(py_bytes_new_raw(0, 0)) }
+                }
+            }
+            py_decref(buf)
+        }
+        return Ok(py_bytes_new_raw(0, 0))
+    }
+    if mid == M_ZLIB_CO_FLUSH || mid == M_ZLIB_DO_FLUSH {
+        let buf = py_dict_get_str(id, "_buf") ?? VAL_NONE
+        if buf == VAL_NONE { return Ok(py_bytes_new_raw(0, 0)) }
+        let bp = val_as_ptr(buf)
+        let dp = read_i64(bp, 48)
+        let n = read_len(bp, OFF_OB_SIZE)
+        let wb = py_as_int(py_dict_get_str(id, "_wbits") ?? py_int_val(15))
+        let out = if mid == M_ZLIB_CO_FLUSH {
+            let lv = py_as_int(py_dict_get_str(id, "_level") ?? py_int_val(-1))
+            Ok(zlib_compress_wbits(dp, n, lv, wb))
+        } else if n > 0 {
+            zlib_decompress_raw(dp, n, wb)
+        } else {
+            Ok(py_bytes_new_raw(0, 0))
+        }
+        py_decref(buf)
+        let nb = py_bytearray_new(0)
+        py_dict_set_str(id, "_buf", nb); py_decref(nb)
+        return out
+    }
+    Err(f"RuntimeError: unknown M9 zlib method {mid}")
 }

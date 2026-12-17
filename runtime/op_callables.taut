@@ -99,8 +99,24 @@ pub fn py_call_op_callable(
                     None => {}
                 }
             } else if base_bid == B_INT {
-                match py_int_enum_value(self_arg) {
-                    Some(iv) => { self_arg = py_int_val(iv) }
+                match py_dict_get_str(read_i64(val_as_ptr(self_arg), 48), "__int_val__") {
+                    Some(iv) => {
+                        self_arg = iv
+                        owned_self = true
+                    }
+                    None => {
+                        match py_int_enum_value(self_arg) {
+                            Some(iv) => { self_arg = py_int_val(iv) }
+                            None => {}
+                        }
+                    }
+                }
+            } else if base_bid == B_FLOAT {
+                match py_dict_get_str(read_i64(val_as_ptr(self_arg), 48), "__float_val__") {
+                    Some(fv) => {
+                        self_arg = fv
+                        owned_self = true
+                    }
                     None => {}
                 }
             } else if base_bid == B_LIST {
@@ -126,6 +142,41 @@ pub fn py_call_op_callable(
         while i < len(args) {
             rest.push(args[i])
             i += 1
+        }
+        if nm.match("__lt__" | "__le__" | "__gt__" | "__ge__" | "__eq__" | "__ne__") && len(rest) == 1 {
+            let (ur, own_r) = py_unwrap_num_sub(rest[0])
+            let rhs = if own_r { ur } else { rest[0] }
+            let out = if nm == "__eq__" {
+                Ok(val_bool(py_val_eq(self_arg, rhs)))
+            } else if nm == "__ne__" {
+                Ok(val_bool(!py_val_eq(self_arg, rhs)))
+            } else {
+                let c = py_val_cmp_core(self_arg, rhs, false)
+                if c == -2 { Ok(py_notimpl_val()) }
+                else if c == -3 { Ok(VAL_FALSE) }
+                else if nm == "__lt__" { Ok(val_bool(c < 0)) }
+                else if nm == "__le__" { Ok(val_bool(c <= 0)) }
+                else if nm == "__gt__" { Ok(val_bool(c > 0)) }
+                else { Ok(val_bool(c >= 0)) }
+            }
+            if own_r { py_decref(ur) }
+            if owned_self { py_decref(self_arg) }
+            return out
+        }
+        if nm == "__add__" && len(rest) == 1 {
+            let rhs = rest[0]
+            let out = if py_is_int(self_arg) && py_is_int(rhs) {
+                Ok(py_int_val(wrapping { py_as_int(self_arg) + py_as_int(rhs) }))
+            } else if (py_is_int(self_arg) || py_is_float(self_arg)) && (py_is_int(rhs) || py_is_float(rhs)) {
+                Ok(val_float(py_as_float(self_arg) + py_as_float(rhs)))
+            } else if val_is_ptr(self_arg) && val_is_ptr(rhs)
+                && obj_kind(val_as_ptr(self_arg)) == KIND_STR && obj_kind(val_as_ptr(rhs)) == KIND_STR {
+                Ok(py_str_new(f"{py_str_to_text(self_arg)}{py_str_to_text(rhs)}"))
+            } else {
+                Ok(py_notimpl_val())
+            }
+            if owned_self { py_decref(self_arg) }
+            return out
         }
         match py_getattr_opt(self_arg, nm) {
             Some(bound_m) => {
@@ -441,9 +492,38 @@ pub fn py_call_op_callable(
     }
     if tag == OPCALL_FLOAT_RATIO {
         let f = py_as_float(arg1)
+        let bits = f.to_bits().wrapping_as(UInt64)
+        let exp_raw = ((bits >> 52u64) & 0x7FFu64).as(Int)
+        let frac = bits & 0x000FFFFFFFFFFFFFu64
+        if exp_raw == 0x7FF {
+            if frac != 0u64 { return Err("ValueError: cannot convert NaN to integer ratio") }
+            return Err("OverflowError: cannot convert Infinity to integer ratio")
+        }
+        let neg = (bits >> 63u64) != 0u64
+        if exp_raw == 0 && frac == 0u64 {
+            let t = py_tuple_new(2)
+            py_tuple_set_init(t, 0, py_int_val(0)); py_tuple_set_init(t, 1, py_int_val(1))
+            return Ok(t)
+        }
+        var mant = if exp_raw == 0 { frac.as(Int) } else { (frac | 0x0010000000000000u64).as(Int) }
+        var exp = if exp_raw == 0 { -1074 } else { exp_raw - 1075 }
+        while (mant & 1) == 0 {
+            mant = mant >> 1
+            exp += 1
+        }
+        let signed_m = if neg { -mant } else { mant }
+        var num = py_int_val(signed_m)
+        var den = py_int_val(1)
+        if exp > 0 {
+            let ns = py_bigint_lshift(num, py_int_val(exp))?
+            py_decref(num); num = ns
+        } else if exp < 0 {
+            let ds = py_bigint_lshift(den, py_int_val(-exp))?
+            py_decref(den); den = ds
+        }
         let t = py_tuple_new(2)
-        py_tuple_set_init(t, 0, py_int_val(f.trunc_as_int().unwrap_or(0)))
-        py_tuple_set_init(t, 1, py_int_val(1))
+        py_tuple_set_init(t, 0, num); py_tuple_set_init(t, 1, den)
+        py_decref(num); py_decref(den)
         return Ok(t)
     }
     if tag == OPCALL_COMPLEX_CONJ {
@@ -492,6 +572,43 @@ pub fn py_call_op_callable(
     if tag == OPCALL_OBJ_REPR {
         let v = if arg2 == 1 { arg1 } else if len(args) >= 1 { args[0] } else { VAL_NONE }
         if val_is_ptr(v) && obj_kind(val_as_ptr(v)) == KIND_INSTANCE {
+            if arg2 == -B_INT || arg2 == -B_FLOAT || arg2 == -B_STR {
+                let idict = read_i64(val_as_ptr(v), 48)
+                if arg2 == -B_INT {
+                    match py_dict_get_str(idict, "__int_val__") {
+                        Some(iv) => {
+                            let s = py_val_to_repr(iv)
+                            py_decref(iv)
+                            return Ok(py_str_new(s))
+                        }
+                        None => {}
+                    }
+                    match py_int_enum_value(v) {
+                        Some(iv) => { return Ok(py_str_new(f"{iv}")) }
+                        None => {}
+                    }
+                }
+                if arg2 == -B_FLOAT {
+                    match py_dict_get_str(idict, "__float_val__") {
+                        Some(fv) => {
+                            let s = py_val_to_repr(fv)
+                            py_decref(fv)
+                            return Ok(py_str_new(s))
+                        }
+                        None => {}
+                    }
+                }
+                if arg2 == -B_STR {
+                    match py_dict_get_str(idict, "__str_val__") {
+                        Some(sv) => {
+                            let s = py_val_to_repr(sv)
+                            py_decref(sv)
+                            return Ok(py_str_new(s))
+                        }
+                        None => {}
+                    }
+                }
+            }
             let cls = read_i64(val_as_ptr(v), 40)
             let cname = if val_is_ptr(cls) && obj_kind(val_as_ptr(cls)) == KIND_CLASS {
                 py_str_to_text(read_i64(val_as_ptr(cls), 40))
@@ -503,11 +620,19 @@ pub fn py_call_op_callable(
     if tag == OPCALL_OBJ_STR {
         let v = if arg2 == 1 { arg1 } else if len(args) >= 1 { args[0] } else { VAL_NONE }
         if val_is_ptr(v) && obj_kind(val_as_ptr(v)) == KIND_INSTANCE {
+            let idict = read_i64(val_as_ptr(v), 48)
+            match py_dict_get_str(idict, "__int_val__") {
+                Some(iv) => {
+                    let s = py_val_to_str(iv)
+                    py_decref(iv)
+                    return Ok(py_str_new(s))
+                }
+                None => {}
+            }
             match py_int_enum_value(v) {
                 Some(iv) => { return Ok(py_str_new(f"{iv}")) }
                 None => {}
             }
-            let idict = read_i64(val_as_ptr(v), 48)
             match py_dict_get_str(idict, "__str_val__") {
                 Some(sv) => { return Ok(sv) }
                 None => {}
@@ -529,6 +654,12 @@ pub fn py_call_op_callable(
         let rhs = if arg2 != 0 {
             if len(args) >= 1 { args[0] } else { VAL_NONE }
         } else if len(args) >= 2 { args[1] } else { VAL_NONE }
+        let (ul, un_l) = py_unwrap_num_sub(lhs)
+        if un_l {
+            let eq = py_val_eq(ul, rhs)
+            py_decref(ul)
+            return Ok(val_bool(eq))
+        }
         return Ok(if lhs == rhs { VAL_TRUE } else { py_notimpl_val() })
     }
     if tag == OPCALL_OBJ_NE {
@@ -536,6 +667,12 @@ pub fn py_call_op_callable(
         let rhs = if arg2 != 0 {
             if len(args) >= 1 { args[0] } else { VAL_NONE }
         } else if len(args) >= 2 { args[1] } else { VAL_NONE }
+        let (ul, un_l) = py_unwrap_num_sub(lhs)
+        if un_l {
+            let eq = py_val_eq(ul, rhs)
+            py_decref(ul)
+            return Ok(val_bool(!eq))
+        }
         return Ok(if lhs == rhs { VAL_FALSE } else { py_notimpl_val() })
     }
     if tag == OPCALL_OBJ_HASH {
@@ -546,7 +683,29 @@ pub fn py_call_op_callable(
         }
         return Ok(py_int_val(py_val_hash(v)))
     }
-    if tag == OPCALL_OBJ_INIT { return Ok(VAL_NONE) }
+    if tag == OPCALL_OBJ_INIT {
+        if nm == "__init_subclass__" && len(kw_names) > 0 {
+            return Err("TypeError: __init_subclass__() takes no keyword arguments")
+        }
+        if len(args) >= 1 && val_is_ptr(args[0]) && obj_kind(val_as_ptr(args[0])) == KIND_EXCEPTION {
+            let ep = val_as_ptr(args[0])
+            let msg_s = if len(args) >= 2 { py_val_to_str(args[1]) } else { "" }
+            let old_m = read_i64(ep, 56)
+            let nm_v = py_str_new(msg_s)
+            write_i64(ep, 56, nm_v)
+            if old_m != 0 { py_decref(old_m) }
+            let tup = py_tuple_new(len(args) - 1)
+            var ai = 1
+            while ai < len(args) {
+                py_tuple_set_init(tup, ai - 1, args[ai])
+                ai += 1
+            }
+            let ed = py_exc_get_dict(args[0], true)
+            if ed != 0 { py_dict_set_str(ed, "__pivot_args__", tup) }
+            py_decref(tup)
+        }
+        return Ok(VAL_NONE)
+    }
     if tag == OPCALL_OBJ_DIR { return Ok(py_list_new(0)) }
     if tag == OPCALL_EXC_WITHTB {
         if len(args) != 1 { return Err("TypeError: with_traceback() takes exactly one argument") }
@@ -557,7 +716,10 @@ pub fn py_call_op_callable(
         py_incref(arg1)
         return Ok(arg1)
     }
-    if tag == OPCALL_EXC_ADDNOTE { return Ok(VAL_NONE) }
+    if tag == OPCALL_EXC_ADDNOTE {
+        if len(args) != 1 { return Err("TypeError: add_note() takes exactly one argument") }
+        return py_exc_add_note(arg1, args[0])
+    }
     if tag == OPCALL_CTXVAR_GET {
         let cp = val_as_ptr(arg1)
         if read_i64(cp, 56) != 0 {
@@ -645,7 +807,12 @@ pub fn py_call_op_callable(
         let sn = read_i64(sp, OFF_OB_SIZE)
         let sdp = read_i64(sp, 48)
         let tbl = if len(args) >= 1 && args[0] != VAL_NONE { args[0] } else { 0 }
-        let del_b = if len(args) >= 2 && args[1] != VAL_NONE { args[1] } else { 0 }
+        var del_b = if len(args) >= 2 && args[1] != VAL_NONE { args[1] } else { 0 }
+        var ki = 0
+        while ki < len(kw_names) && ki < len(kw_vals) {
+            if kw_names[ki] == "delete" && kw_vals[ki] != VAL_NONE { del_b = kw_vals[ki] }
+            ki += 1
+        }
         let raw = mem_alloc(if sn > 0 { sn } else { 1 })
         var out_n = 0
         var i = 0
@@ -830,8 +997,21 @@ pub fn py_call_op_callable(
         return Ok(py_notimpl_val())
     }
     if tag == OPCALL_OBJ_REDUCE {
-        let t = py_tuple_new(0)
-        return Ok(t)
+        return py_object_reduce_ex(arg1, args, nm == "__reduce_ex__")
+    }
+    if tag == OPCALL_OBJ_GETSTATE {
+        let v = if arg2 != 0 { arg1 } else if len(args) >= 1 { args[0] } else { VAL_NONE }
+        if val_is_ptr(v) && obj_kind(val_as_ptr(v)) == KIND_INSTANCE {
+            let id = read_i64(val_as_ptr(v), 48)
+            if id != 0 && py_dict_len(id) > 0 { return Ok(py_dict_copy(id)) }
+        }
+        return Ok(VAL_NONE)
+    }
+    if tag == OPCALL_RANGE_INDEX {
+        return py_range_index_count(arg1, false, args)
+    }
+    if tag == OPCALL_RANGE_COUNT {
+        return py_range_index_count(arg1, true, args)
     }
     if tag == OPCALL_ITER_NEXT {
         match py_iter_next_builtin(arg1) {
@@ -847,28 +1027,99 @@ pub fn py_call_op_callable(
         return Ok(py_str_new("IEEE, little-endian"))
     }
     if tag == OPCALL_JSON_ENC {
-        if len(args) < 1 { return Err("TypeError: _json.Encoder expects object") }
-        var sort_keys = false
-        var indent = -1
-        if val_is_ptr(arg1) && obj_kind(val_as_ptr(arg1)) == KIND_TUPLE && py_tuple_len(arg1) >= 2 {
-            let iv = py_tuple_get_borrowed(arg1, 0)
-            let sk = py_tuple_get_borrowed(arg1, 1)
-            sort_keys = py_val_truthy(sk)
-            if py_is_int(iv) {
-                indent = py_as_int(iv)
-            } else if val_is_ptr(iv) && obj_kind(val_as_ptr(iv)) == KIND_STR {
-                indent = read_i64(val_as_ptr(iv), OFF_OB_SIZE)
-            }
-        }
-        let s = json_dumps_pyval(args[0], sort_keys, indent)
-        let out = py_list_new(1)
-        py_list_append(out, s)
-        py_decref(s)
-        return Ok(out)
+        return json_encoder_call_pyval(arg1, args)
     }
     if tag == OPCALL_JSON_SCAN {
-        if len(args) < 2 { return Err("TypeError: _json.Scanner expects (s, idx)") }
-        return json_scan_once_pyval(args[0], py_as_int(args[1]))
+        return json_scanner_call_pyval(arg1, args)
+    }
+    if tag == OPCALL_PROP_GET {
+        if len(args) < 1 { return Err("TypeError: property.__get__() requires at least 1 argument") }
+        let inst = args[0]
+        if inst == VAL_NONE {
+            py_incref(arg1)
+            return Ok(arg1)
+        }
+        let fget = read_i64(val_as_ptr(arg1), 40)
+        if fget == 0 || fget == VAL_NONE {
+            return Err("AttributeError: property has no getter")
+        }
+        return py_call_reentrant(fget, [inst], 0)
+    }
+    if tag == OPCALL_PROP_SET {
+        if len(args) < 2 { return Err("TypeError: property.__set__() requires 2 arguments") }
+        let fset = read_i64(val_as_ptr(arg1), 48)
+        if fset == 0 || fset == VAL_NONE {
+            return Err("AttributeError: property has no setter")
+        }
+        return py_call_reentrant(fset, [args[0], args[1]], 0)
+    }
+    if tag == OPCALL_PROP_DEL {
+        if len(args) < 1 { return Err("TypeError: property.__delete__() requires 1 argument") }
+        let fdel = read_i64(val_as_ptr(arg1), 56)
+        if fdel == 0 || fdel == VAL_NONE {
+            return Err("AttributeError: property has no deleter")
+        }
+        return py_call_reentrant(fdel, [args[0]], 0)
+    }
+    if tag == OPCALL_CLSM_GET {
+        if len(args) < 1 { return Err("TypeError: classmethod.__get__() requires at least 1 argument") }
+        let fn_v = read_i64(val_as_ptr(arg1), 40)
+        var owner = if len(args) >= 2 && args[1] != VAL_NONE { args[1] } else { VAL_NONE }
+        if owner == VAL_NONE {
+            if args[0] == VAL_NONE { return Err("TypeError: __get__(None, None) is invalid") }
+            owner = call_core_builtin(B_TYPE, [args[0]], [], [])?
+            let bm = py_bound_method_new(fn_v, owner)
+            py_decref(owner)
+            return Ok(bm)
+        }
+        return Ok(py_bound_method_new(fn_v, owner))
+    }
+    if tag == OPCALL_STAT_GET {
+        let fn_v = read_i64(val_as_ptr(arg1), 40)
+        py_incref(fn_v)
+        return Ok(fn_v)
+    }
+    if tag == OPCALL_EXC_SETSTATE {
+        if len(args) >= 1 && args[0] != VAL_NONE {
+            if !val_is_ptr(args[0]) || obj_kind(val_as_ptr(args[0])) != KIND_DICT {
+                return Err("TypeError: state is not a dictionary")
+            }
+            let ed = py_exc_get_dict(arg1, true)
+            let sp = val_as_ptr(args[0])
+            let used = read_len(sp, 56)
+            let ents = read_i64(sp, 48)
+            var i = 0
+            while i < used {
+                let ek = read_i64(ents, i * 24 + 8)
+                if ek != VAL_UNBOUND {
+                    py_dict_set(ed, ek, read_i64(ents, i * 24 + 16))
+                }
+                i += 1
+            }
+        }
+        return Ok(VAL_NONE)
+    }
+    if tag == OPCALL_NUM_METH {
+        if nm == "__index__" || nm == "__int__" {
+            if py_is_int(arg1) {
+                if val_is_bool(arg1) { return Ok(py_int_val(if arg1 == VAL_TRUE { 1 } else { 0 })) }
+                py_incref(arg1)
+                return Ok(arg1)
+            }
+            return call_m10_int_builtin([arg1])
+        }
+        if nm == "__float__" { return Ok(val_float(py_as_float(arg1))) }
+        if nm == "__complex__" {
+            if py_is_complex(arg1) {
+                py_incref(arg1)
+                return Ok(arg1)
+            }
+            return Ok(py_complex_new(py_as_float(arg1), 0.0))
+        }
+        if nm == "__ceil__" { return call_m1_stdlib_fn(S_MATH_CEIL, [arg1], [], []) }
+        if nm == "__floor__" { return call_m1_stdlib_fn(S_MATH_FLOOR, [arg1], [], []) }
+        if nm == "__trunc__" { return call_m1_stdlib_fn(S_MATH_TRUNC, [arg1], [], []) }
+        return Err(f"AttributeError: unknown numeric method '{nm}'")
     }
     if tag == OPCALL_STR_ISIDENT {
         let s = py_str_to_text(arg1)

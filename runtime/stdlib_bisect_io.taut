@@ -1,0 +1,1239 @@
+// runtime/stdlib_bisect_io.taut — Full CPython 3.14 `_bisect` (`key`/`lo`/`hi`/subclasses),
+// Real OS Pipe/FD I/O (`open(fd, ...)` + `BytesIO.readline`), `_hashlib._compare_digest`,
+// `_opcode.is_valid`, and `zlib.{compressobj,decompressobj}` Helpers.
+
+import std.os.fs
+import std.os.io
+import std.text
+
+extern "C" fn time(tloc Ptr[UInt8]) Int
+
+@target(os = "macos")
+extern "C" fn open(path Ptr[UInt8], flags Int32) Int32
+@target(os = "macos")
+extern "C" fn creat(path Ptr[UInt8], mode UInt32) Int32
+@target(os = "macos")
+extern "C" fn lseek(fd Int32, offset Int, whence Int32) Int
+@target(os = "macos")
+extern "C" fn setenv(name Ptr[UInt8], value Ptr[UInt8], overwrite Int32) Int32
+@target(os = "macos")
+extern "C" fn unsetenv(name Ptr[UInt8]) Int32
+@target(os = "macos")
+extern "C" fn system(cmd Ptr[UInt8]) Int32
+@target(os = "macos")
+extern "C" fn stat(path Ptr[UInt8], buf MutPtr[UInt8]) Int32
+@target(os = "macos")
+extern "C" fn lstat(path Ptr[UInt8], buf MutPtr[UInt8]) Int32
+@target(os = "macos")
+extern "C" fn fstat(fd Int32, buf MutPtr[UInt8]) Int32
+@target(os = "macos")
+extern "C" fn unlink(path Ptr[UInt8]) Int32
+@target(os = "macos")
+extern "C" fn rmdir(path Ptr[UInt8]) Int32
+@target(os = "macos")
+extern "C" fn setlocale(cat Int32, loc Ptr[UInt8]) Ptr[UInt8]
+@target(os = "macos")
+extern "C" fn localeconv() Ptr[UInt8]
+
+@target(os = "linux")
+extern "C" fn open(path Ptr[UInt8], flags Int32) Int32
+@target(os = "linux")
+extern "C" fn creat(path Ptr[UInt8], mode UInt32) Int32
+@target(os = "linux")
+extern "C" fn lseek(fd Int32, offset Int, whence Int32) Int
+@target(os = "linux")
+extern "C" fn setenv(name Ptr[UInt8], value Ptr[UInt8], overwrite Int32) Int32
+@target(os = "linux")
+extern "C" fn unsetenv(name Ptr[UInt8]) Int32
+@target(os = "linux")
+extern "C" fn system(cmd Ptr[UInt8]) Int32
+@target(os = "linux")
+extern "C" fn unlink(path Ptr[UInt8]) Int32
+@target(os = "linux")
+extern "C" fn rmdir(path Ptr[UInt8]) Int32
+@target(os = "linux")
+extern "C" fn setlocale(cat Int32, loc Ptr[UInt8]) Ptr[UInt8]
+@target(os = "linux")
+extern "C" fn localeconv() Ptr[UInt8]
+
+@target(os = "windows")
+extern "C" fn system(cmd Ptr[UInt8]) Int32
+
+@target(os = "macos")
+pub fn os_open_raw(path Text, py_flags Int, mode Int) Result[Int, Text] {
+    let do_creat = (py_flags & 0x200) != 0
+    let do_excl = (py_flags & 0x800) != 0
+    if do_creat && do_excl && fs.exists(path) {
+        return Err(f"FileExistsError: [Errno 17] File exists: '{path}'")
+    }
+    if !do_creat && !fs.exists(path) {
+        return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path}'")
+    }
+    if do_creat && !fs.exists(path) {
+        let cfd = unsafe { creat(path.as_cstr_ptr(), mode.wrapping_as(UInt32)).as(Int) }
+        if cfd < 0 { return Err(f"OSError: [Errno 13] cannot create '{path}'") }
+        if (py_flags & 3) == 1 && (py_flags & 0x008) == 0 {
+            return Ok(cfd)
+        }
+        discard os_close_fd_raw(cfd)
+    }
+    let clean_flags = py_flags & (~(0x200 | 0x800))
+    let fd = unsafe { open(path.as_cstr_ptr(), clean_flags.wrapping_as(Int32)).as(Int) }
+    if fd < 0 {
+        if fs.is_dir(path) { return Err(f"IsADirectoryError: [Errno 21] Is a directory: '{path}'") }
+        if !fs.exists(path) { return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path}'") }
+        return Err(f"OSError: cannot open '{path}'")
+    }
+    Ok(fd)
+}
+
+@target(os = "linux")
+pub fn os_open_raw(path Text, py_flags Int, mode Int) Result[Int, Text] {
+    let do_creat = (py_flags & 0x200) != 0
+    let do_excl = (py_flags & 0x800) != 0
+    if do_creat && do_excl && fs.exists(path) {
+        return Err(f"FileExistsError: [Errno 17] File exists: '{path}'")
+    }
+    if !do_creat && !fs.exists(path) {
+        return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path}'")
+    }
+    if do_creat && !fs.exists(path) {
+        let cfd = unsafe { creat(path.as_cstr_ptr(), mode.wrapping_as(UInt32)).as(Int) }
+        if cfd < 0 { return Err(f"OSError: [Errno 13] cannot create '{path}'") }
+        if (py_flags & 3) == 1 && (py_flags & 0x008) == 0 {
+            return Ok(cfd)
+        }
+        discard os_close_fd_raw(cfd)
+    }
+    var lf = py_flags & 3
+    if (py_flags & 0x400) != 0 { lf = lf | 0x200 }   // O_TRUNC
+    if (py_flags & 0x008) != 0 { lf = lf | 0x400 }   // O_APPEND
+    if (py_flags & 0x100) != 0 { lf = lf | 0x20000 } // O_NOFOLLOW
+    if (py_flags & 0x1000000) != 0 { lf = lf | 0x80000 } // O_CLOEXEC
+    let fd = unsafe { open(path.as_cstr_ptr(), lf.wrapping_as(Int32)).as(Int) }
+    if fd < 0 {
+        if fs.is_dir(path) { return Err(f"IsADirectoryError: [Errno 21] Is a directory: '{path}'") }
+        if !fs.exists(path) { return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path}'") }
+        return Err(f"OSError: cannot open '{path}'")
+    }
+    Ok(fd)
+}
+
+@target(os = "windows")
+pub fn os_open_raw(path Text, py_flags Int, mode Int) Result[Int, Text] {
+    discard mode
+    if (py_flags & 0x800) != 0 && fs.exists(path) {
+        return Err(f"FileExistsError: [Errno 17] File exists: '{path}'")
+    }
+    if (py_flags & 0x200) != 0 && !fs.exists(path) {
+        discard fs.write(path, "")
+    }
+    Ok(posix_fd_alloc(path))
+}
+
+@target(os = "macos")
+fn os_lseek_raw(fd Int, off Int, whence Int) Int {
+    unsafe { lseek(fd.wrapping_as(Int32), off, whence.wrapping_as(Int32)) }
+}
+
+@target(os = "linux")
+fn os_lseek_raw(fd Int, off Int, whence Int) Int {
+    unsafe { lseek(fd.wrapping_as(Int32), off, whence.wrapping_as(Int32)) }
+}
+
+@target(os = "windows")
+fn os_lseek_raw(fd Int, off Int, whence Int) Int {
+    discard fd; discard off; discard whence
+    -1
+}
+
+@target(os = "macos")
+pub fn os_setenv_raw(k Text, v Text) Int {
+    if k == "PIVOT_RT_CTRL" || k.is_empty() { return 0 }
+    unsafe { setenv(k.as_cstr_ptr(), v.as_cstr_ptr(), 1i32).as(Int) }
+}
+
+@target(os = "linux")
+pub fn os_setenv_raw(k Text, v Text) Int {
+    if k == "PIVOT_RT_CTRL" || k.is_empty() { return 0 }
+    unsafe { setenv(k.as_cstr_ptr(), v.as_cstr_ptr(), 1i32).as(Int) }
+}
+
+@target(os = "windows")
+pub fn os_setenv_raw(k Text, v Text) Int {
+    discard k; discard v
+    0
+}
+
+@target(os = "macos")
+pub fn os_unsetenv_raw(k Text) Int {
+    if k == "PIVOT_RT_CTRL" || k.is_empty() { return 0 }
+    unsafe { unsetenv(k.as_cstr_ptr()).as(Int) }
+}
+
+@target(os = "linux")
+pub fn os_unsetenv_raw(k Text) Int {
+    if k == "PIVOT_RT_CTRL" || k.is_empty() { return 0 }
+    unsafe { unsetenv(k.as_cstr_ptr()).as(Int) }
+}
+
+@target(os = "windows")
+pub fn os_unsetenv_raw(k Text) Int {
+    discard k
+    0
+}
+
+pub fn os_system_raw(cmd Text) Int {
+    unsafe { system(cmd.as_cstr_ptr()).as(Int) }
+}
+
+fn cstr_ptr_to_text(ptr Int) Text {
+    if ptr == 0 { return "" }
+    var tb = text.TextBuilder.new()
+    var i = 0
+    while i < 4096 {
+        let b = read_u8(ptr, i)
+        if b == 0 { break }
+        tb.push_byte(b)
+        i += 1
+    }
+    tb.finish()
+}
+
+@target(os = "macos")
+pub fn py_locale_setlocale_os(cat Int, has_loc Bool, loc Text) Result[Text, Text] {
+    let p = if has_loc {
+        unsafe { setlocale(cat.wrapping_as(Int32), loc.as_cstr_ptr()).as(Int) }
+    } else {
+        unsafe { setlocale(cat.wrapping_as(Int32), 0.as(Ptr[UInt8])).as(Int) }
+    }
+    if p == 0 { return Err("Error: unsupported locale setting") }
+    Ok(cstr_ptr_to_text(p))
+}
+
+@target(os = "linux")
+pub fn py_locale_setlocale_os(cat Int, has_loc Bool, loc Text) Result[Text, Text] {
+    let lcat = match cat {
+        0 => 6
+        1 => 3
+        2 => 0
+        3 => 4
+        4 => 1
+        5 => 2
+        6 => 5
+        _ => cat
+    }
+    let p = if has_loc {
+        unsafe { setlocale(lcat.wrapping_as(Int32), loc.as_cstr_ptr()).as(Int) }
+    } else {
+        unsafe { setlocale(lcat.wrapping_as(Int32), 0.as(Ptr[UInt8])).as(Int) }
+    }
+    if p == 0 { return Err("Error: unsupported locale setting") }
+    Ok(cstr_ptr_to_text(p))
+}
+
+@target(os = "windows")
+pub fn py_locale_setlocale_os(cat Int, has_loc Bool, loc Text) Result[Text, Text] {
+    discard cat
+    if has_loc && !loc.is_empty() && loc != "C" && loc != "POSIX" && loc != "C.UTF-8" {
+        return Err("Error: unsupported locale setting")
+    }
+    Ok("C")
+}
+
+@target(os = "macos")
+pub fn py_locale_conv_os() (Text, Text) {
+    let p = unsafe { localeconv().as(Int) }
+    if p == 0 { return (".", "") }
+    (cstr_ptr_to_text(read_i64(p, 0)), cstr_ptr_to_text(read_i64(p, 8)))
+}
+
+@target(os = "linux")
+pub fn py_locale_conv_os() (Text, Text) {
+    let p = unsafe { localeconv().as(Int) }
+    if p == 0 { return (".", "") }
+    (cstr_ptr_to_text(read_i64(p, 0)), cstr_ptr_to_text(read_i64(p, 8)))
+}
+
+@target(os = "windows")
+pub fn py_locale_conv_os() (Text, Text) { (".", "") }
+
+@target(os = "macos")
+pub fn os_unlink_raw(p Text) Result[Int, Text] {
+    let rc = unsafe { unlink(p.as_cstr_ptr()).as(Int) }
+    if rc == 0 { return Ok(VAL_NONE) }
+    if fs.is_dir(p) { return Err(f"IsADirectoryError: [Errno 21] Is a directory: '{p}'") }
+    if !fs.exists(p) { return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{p}'") }
+    Err(f"PermissionError: [Errno 1] Operation not permitted: '{p}'")
+}
+
+@target(os = "linux")
+pub fn os_unlink_raw(p Text) Result[Int, Text] {
+    let rc = unsafe { unlink(p.as_cstr_ptr()).as(Int) }
+    if rc == 0 { return Ok(VAL_NONE) }
+    if fs.is_dir(p) { return Err(f"IsADirectoryError: [Errno 21] Is a directory: '{p}'") }
+    if !fs.exists(p) { return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{p}'") }
+    Err(f"PermissionError: [Errno 1] Operation not permitted: '{p}'")
+}
+
+@target(os = "windows")
+pub fn os_unlink_raw(p Text) Result[Int, Text] {
+    if fs.is_dir(p) { return Err(f"PermissionError: [Errno 13] Access is denied: '{p}'") }
+    if !fs.exists(p) { return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{p}'") }
+    discard fs.remove_file(p)
+    Ok(VAL_NONE)
+}
+
+@target(os = "macos")
+pub fn os_rmdir_raw(p Text) Result[Int, Text] {
+    let rc = unsafe { rmdir(p.as_cstr_ptr()).as(Int) }
+    if rc == 0 { return Ok(VAL_NONE) }
+    if !fs.exists(p) { return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{p}'") }
+    if !fs.is_dir(p) { return Err(f"NotADirectoryError: [Errno 20] Not a directory: '{p}'") }
+    Err(f"OSError: [Errno 66] Directory not empty: '{p}'")
+}
+
+@target(os = "linux")
+pub fn os_rmdir_raw(p Text) Result[Int, Text] {
+    let rc = unsafe { rmdir(p.as_cstr_ptr()).as(Int) }
+    if rc == 0 { return Ok(VAL_NONE) }
+    if !fs.exists(p) { return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{p}'") }
+    if !fs.is_dir(p) { return Err(f"NotADirectoryError: [Errno 20] Not a directory: '{p}'") }
+    Err(f"OSError: [Errno 39] Directory not empty: '{p}'")
+}
+
+@target(os = "windows")
+pub fn os_rmdir_raw(p Text) Result[Int, Text] {
+    if !fs.exists(p) { return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{p}'") }
+    if !fs.is_dir(p) { return Err(f"NotADirectoryError: [Errno 20] Not a directory: '{p}'") }
+    discard fs.remove_dir_all(p)
+    Ok(VAL_NONE)
+}
+
+@target(os = "macos")
+pub fn os_stdout_write_raw(s Text) Result[Int, Text] {
+    let n = s.len()
+    if n <= 0 { return Ok(0) }
+    let buf = copy_cstr_heap(s)
+    var off = 0
+    while off < n {
+        let w = os_write_fd_raw(1, addr_add(buf, off), n - off)
+        if w < 0 {
+            mem_free(buf)
+            return Err("BrokenPipeError: [Errno 32] Broken pipe")
+        }
+        if w == 0 { break }
+        off += w
+    }
+    mem_free(buf)
+    Ok(off)
+}
+
+@target(os = "linux")
+pub fn os_stdout_write_raw(s Text) Result[Int, Text] {
+    let n = s.len()
+    if n <= 0 { return Ok(0) }
+    let buf = copy_cstr_heap(s)
+    var off = 0
+    while off < n {
+        let w = os_write_fd_raw(1, addr_add(buf, off), n - off)
+        if w < 0 {
+            mem_free(buf)
+            return Err("BrokenPipeError: [Errno 32] Broken pipe")
+        }
+        if w == 0 { break }
+        off += w
+    }
+    mem_free(buf)
+    Ok(off)
+}
+
+@target(os = "windows")
+pub fn os_stdout_write_raw(s Text) Result[Int, Text] {
+    io.print(s)
+    Ok(s.len())
+}
+
+pub fn py_make_stat_result(mode Int, sz Int, ino Int) Int {
+    py_make_stat_result_full(mode, ino, 1, 1, 501, 20, 0, sz, 0)
+}
+
+pub fn py_make_stat_result_full(
+    mode Int,
+    ino Int,
+    dev Int,
+    nlink Int,
+    uid Int,
+    gid Int,
+    rdev Int,
+    sz Int,
+    mtime Int
+) Int {
+    let st = py_module_new("os.stat_result")
+    let ds = py_module_dict(st)
+    py_dict_set_str(ds, "st_mode", py_int_val(mode))
+    py_dict_set_str(ds, "st_ino", py_int_val(ino))
+    py_dict_set_str(ds, "st_dev", py_int_val(dev))
+    py_dict_set_str(ds, "st_nlink", py_int_val(nlink))
+    py_dict_set_str(ds, "st_uid", py_int_val(uid))
+    py_dict_set_str(ds, "st_gid", py_int_val(gid))
+    py_dict_set_str(ds, "st_size", py_int_val(sz))
+    py_dict_set_str(ds, "st_blksize", py_int_val(4096))
+    let blks = if sz > 0 && sz < 9223372036854775000 { (sz + 511) / 512 } else { 0 }
+    py_dict_set_str(ds, "st_blocks", py_int_val(blks))
+    py_dict_set_str(ds, "st_rdev", py_int_val(rdev))
+    py_dict_set_str(ds, "st_atime", val_float(mtime.as(Float64)))
+    py_dict_set_str(ds, "st_mtime", val_float(mtime.as(Float64)))
+    py_dict_set_str(ds, "st_ctime", val_float(mtime.as(Float64)))
+    let mns = wrapping { mtime * 1000000000 }
+    py_dict_set_str(ds, "st_atime_ns", py_int_val(mns))
+    py_dict_set_str(ds, "st_mtime_ns", py_int_val(mns))
+    py_dict_set_str(ds, "st_ctime_ns", py_int_val(mns))
+    st
+}
+
+fn text_has_nul(s Text) Bool {
+    var i = 0
+    while i < s.len() {
+        if s.byte_at(i) == 0 { return true }
+        i += 1
+    }
+    false
+}
+
+@target(os = "macos")
+pub fn py_posix_stat_path(p Text, follow_symlinks Bool) Result[Int, Text] {
+    if text_has_nul(p) { return Err("ValueError: embedded null byte") }
+    let buf = mem_alloc(160)
+    let rc = if follow_symlinks {
+        unsafe { stat(p.as_cstr_ptr(), buf.as(MutPtr[UInt8])).as(Int) }
+    } else {
+        unsafe { lstat(p.as_cstr_ptr(), buf.as(MutPtr[UInt8])).as(Int) }
+    }
+    if rc != 0 {
+        mem_free(buf)
+        return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{p}'")
+    }
+    let dev = read_u32(buf, 0)
+    let mode = read_u8(buf, 4) | (read_u8(buf, 5) << 8)
+    let nlink = read_u8(buf, 6) | (read_u8(buf, 7) << 8)
+    let ino = read_i64(buf, 8)
+    let uid = read_u32(buf, 16)
+    let gid = read_u32(buf, 20)
+    let rdev = read_u32(buf, 24)
+    let mtime = read_i64(buf, 48)
+    let sz = read_i64(buf, 96)
+    mem_free(buf)
+    Ok(py_make_stat_result_full(mode, ino, dev, nlink, uid, gid, rdev, sz, mtime))
+}
+
+@target(os = "linux")
+pub fn py_posix_stat_path(p Text, follow_symlinks Bool) Result[Int, Text] {
+    if text_has_nul(p) { return Err("ValueError: embedded null byte") }
+    if !follow_symlinks {
+        match os_readlink_raw(p) {
+            Ok(t) => { return Ok(py_make_stat_result(0o120777, t.len(), 1)) }
+            Err(_) => {}
+        }
+    }
+    if !fs.exists(p) {
+        return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{p}'")
+    }
+    let mode = if fs.is_dir(p) { 0o040755 } else { 0o100644 }
+    var sz = 0
+    if fs.is_file(p) {
+        match fs.read_bytes(p) {
+            Ok(bs) => { sz = len(bs) }
+            Err(_) => {}
+        }
+    }
+    Ok(py_make_stat_result(mode, sz, 1))
+}
+
+@target(os = "windows")
+pub fn py_posix_stat_path(p Text, follow_symlinks Bool) Result[Int, Text] {
+    if text_has_nul(p) { return Err("ValueError: embedded null byte") }
+    discard follow_symlinks
+    if !fs.exists(p) {
+        return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{p}'")
+    }
+    let mode = if fs.is_dir(p) { 0o040755 } else { 0o100644 }
+    var sz = 0
+    if fs.is_file(p) {
+        match fs.read_bytes(p) {
+            Ok(bs) => { sz = len(bs) }
+            Err(_) => {}
+        }
+    }
+    Ok(py_make_stat_result(mode, sz, 1))
+}
+
+@target(os = "macos")
+fn py_posix_fstat_os(fd Int) Option[Int] {
+    let buf = mem_alloc(160)
+    let rc = unsafe { fstat(fd.wrapping_as(Int32), buf.as(MutPtr[UInt8])).as(Int) }
+    if rc != 0 {
+        mem_free(buf)
+        return None
+    }
+    let dev = read_u32(buf, 0)
+    let mode = read_u8(buf, 4) | (read_u8(buf, 5) << 8)
+    let nlink = read_u8(buf, 6) | (read_u8(buf, 7) << 8)
+    let ino = read_i64(buf, 8)
+    let uid = read_u32(buf, 16)
+    let gid = read_u32(buf, 20)
+    let rdev = read_u32(buf, 24)
+    let mtime = read_i64(buf, 48)
+    let sz = read_i64(buf, 96)
+    mem_free(buf)
+    Some(py_make_stat_result_full(mode, ino, dev, nlink, uid, gid, rdev, sz, mtime))
+}
+
+@target(os = "linux")
+fn py_posix_fstat_os(fd Int) Option[Int] {
+    discard fd
+    None
+}
+
+@target(os = "windows")
+fn py_posix_fstat_os(fd Int) Option[Int] {
+    discard fd
+    None
+}
+
+pub fn py_posix_fstat(args List[Int]) Result[Int, Text] {
+    if len(args) < 1 { return Err("TypeError: fstat() takes exactly 1 argument") }
+    if !py_is_int(args[0]) { return Err("TypeError: an integer is required") }
+    let fd = py_as_int(args[0])
+    if fd < 0 { return Err("OSError: [Errno 9] Bad file descriptor") }
+    match py_posix_fstat_os(fd) {
+        Some(st) => { return Ok(st) }
+        None => {}
+    }
+    match posix_fd_lookup_path(fd) {
+        Some(p) => { return py_posix_stat_path(p, true) }
+        None => {}
+    }
+    let cur = os_lseek_raw(fd, 0, 1)
+    if cur < 0 { return Err("OSError: [Errno 9] Bad file descriptor") }
+    var sz = 0
+    let end_p = os_lseek_raw(fd, 0, 2)
+    if end_p >= 0 { sz = end_p }
+    discard os_lseek_raw(fd, cur, 0)
+    Ok(py_make_stat_result(0o100644, sz, fd + 100))
+}
+
+// =========================================================================
+// 1. Full CPython 3.14 `_bisect` (positional + keyword `lo`/`hi`/`key`, arbitrary sequences)
+// =========================================================================
+fn bisect_seq_len(a Int) Result[Int, Text] {
+    if val_is_ptr(a) {
+        let p = val_as_ptr(a)
+        let k = obj_kind(p)
+        if k == KIND_LIST || k == KIND_TUPLE { return Ok(read_len(p, OFF_OB_SIZE)) }
+        if k == KIND_RANGE { return Ok(py_range_len(a)) }
+        if k == KIND_INSTANCE {
+            match py_getattr_opt(a, "__len__") {
+                Some(lm) => {
+                    let r = py_call_reentrant_exc(lm, [], 0)
+                    py_decref(lm)
+                    match r {
+                        Ok(lv) => {
+                            let n = py_as_int(lv)
+                            py_decref(lv)
+                            if n < 0 { return Err("ValueError: __len__() should return >= 0") }
+                            return Ok(n)
+                        }
+                        Err(ev) => {
+                            let msg = py_exc_format(ev)
+                            exc_set(ev)
+                            return Err(msg)
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    py_len_val(a)
+}
+
+fn bisect_seq_get(a Int, idx Int) Result[Int, Text] {
+    if val_is_ptr(a) {
+        let p = val_as_ptr(a)
+        let k = obj_kind(p)
+        if k == KIND_LIST || k == KIND_TUPLE {
+            let n = read_len(p, OFF_OB_SIZE)
+            if idx < 0 || idx >= n { return Err("IndexError: index out of range") }
+            let v = read_i64(read_i64(p, 48), idx * 8)
+            py_incref(v)
+            return Ok(v)
+        }
+        if k == KIND_RANGE {
+            let st = read_i64(p, 40)
+            let step = read_i64(p, 56)
+            return Ok(py_int_val(wrapping { st + idx * step }))
+        }
+    }
+    py_getitem_simple(a, py_int_val(idx))
+}
+
+fn bisect_lt(lhs Int, rhs Int) Result[Bool, Text] {
+    let c = py_val_cmp_core(lhs, rhs, false)
+    if exc_occurred() { return Err(py_exc_format(exc_get())) }
+    if c == -3 { return Ok(false) }
+    if c != -2 { return Ok(c < 0) }
+    if val_is_ptr(lhs) && obj_kind(val_as_ptr(lhs)) == KIND_INSTANCE {
+        match py_getattr_opt(lhs, "__lt__") {
+            Some(m) => {
+                let r = py_call_reentrant_exc(m, [rhs], 0)
+                py_decref(m)
+                match r {
+                    Ok(rv) => {
+                        if rv != py_notimpl_val() {
+                            let b = py_val_truthy_fallible(rv)
+                            py_decref(rv)
+                            return b
+                        }
+                        py_decref(rv)
+                    }
+                    Err(ev) => {
+                        let msg = py_exc_format(ev)
+                        exc_set(ev)
+                        return Err(msg)
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    if val_is_ptr(rhs) && obj_kind(val_as_ptr(rhs)) == KIND_INSTANCE {
+        match py_getattr_opt(rhs, "__gt__") {
+            Some(m) => {
+                let r = py_call_reentrant_exc(m, [lhs], 0)
+                py_decref(m)
+                match r {
+                    Ok(rv) => {
+                        if rv != py_notimpl_val() {
+                            let b = py_val_truthy_fallible(rv)
+                            py_decref(rv)
+                            return b
+                        }
+                        py_decref(rv)
+                    }
+                    Err(ev) => {
+                        let msg = py_exc_format(ev)
+                        exc_set(ev)
+                        return Err(msg)
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    Err(f"TypeError: '<' not supported between instances of '{py_type_name(lhs)}' and '{py_type_name(rhs)}'")
+}
+
+fn bisect_search_full(a Int, x Int, lo_in Int, has_hi Bool, hi_in Int, key_fn Int, is_left Bool) Result[Int, Text] {
+    if lo_in < 0 { return Err("ValueError: lo must be non-negative") }
+    var lo = lo_in
+    var hi = if has_hi { hi_in } else { bisect_seq_len(a)? }
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        let raw_mv = bisect_seq_get(a, mid)?
+        var mv = raw_mv
+        if key_fn != VAL_NONE {
+            let kr = py_call_reentrant_exc(key_fn, [raw_mv], 0)
+            py_decref(raw_mv)
+            match kr {
+                Ok(kv) => { mv = kv }
+                Err(ev) => {
+                    let msg = py_exc_format(ev)
+                    exc_set(ev)
+                    return Err(msg)
+                }
+            }
+        }
+        let cmp_res = if is_left { bisect_lt(mv, x) } else { bisect_lt(x, mv) }
+        py_decref(mv)
+        let cond = cmp_res?
+        if is_left {
+            if cond { lo = mid + 1 } else { hi = mid }
+        } else {
+            if cond { hi = mid } else { lo = mid + 1 }
+        }
+    }
+    Ok(lo)
+}
+
+pub fn py_bisect_dispatch(sid Int, args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    if len(args) > 4 { return Err("TypeError: bisect takes at most 4 positional arguments") }
+    var has_a = len(args) >= 1
+    var a = if has_a { args[0] } else { 0 }
+    var has_x = len(args) >= 2
+    var x = if has_x { args[1] } else { 0 }
+    var has_lo = len(args) >= 3
+    var lo_v = if has_lo { args[2] } else { py_int_val(0) }
+    var has_hi = len(args) >= 4
+    var hi_v = if has_hi { args[3] } else { VAL_NONE }
+    var has_key = false
+    var key_fn = VAL_NONE
+    var ki = 0
+    while ki < len(kw_names) && ki < len(kw_vals) {
+        let kn = kw_names[ki]
+        let kv = kw_vals[ki]
+        if kn == "a" {
+            if has_a { return Err("TypeError: got multiple values for argument 'a'") }
+            has_a = true; a = kv
+        } else if kn == "x" {
+            if has_x { return Err("TypeError: got multiple values for argument 'x'") }
+            has_x = true; x = kv
+        } else if kn == "lo" {
+            if has_lo { return Err("TypeError: got multiple values for argument 'lo'") }
+            has_lo = true; lo_v = kv
+        } else if kn == "hi" {
+            if has_hi { return Err("TypeError: got multiple values for argument 'hi'") }
+            has_hi = true; hi_v = kv
+        } else if kn == "key" {
+            if has_key { return Err("TypeError: got multiple values for argument 'key'") }
+            has_key = true; key_fn = kv
+        } else {
+            return Err(f"TypeError: '{kn}' is an invalid keyword argument for bisect")
+        }
+        ki += 1
+    }
+    if !has_a || !has_x { return Err("TypeError: bisect missing required arguments 'a' and 'x'") }
+    let lo = match py_try_index(lo_v) {
+        Some(iv) => iv
+        None => { return Err(f"TypeError: '{py_type_name(lo_v)}' object cannot be interpreted as an integer") }
+    }
+    var use_hi = false
+    var hi = 0
+    if hi_v != VAL_NONE {
+        use_hi = true
+        hi = match py_try_index(hi_v) {
+            Some(iv) => iv
+            None => { return Err(f"TypeError: '{py_type_name(hi_v)}' object cannot be interpreted as an integer") }
+        }
+    }
+    let is_left = sid == S_BS_LEFT || sid == S_BS_INSORT_L
+    let is_insort = sid == S_BS_INSORT_L || sid == S_BS_INSORT_R
+    var search_x = x
+    var own_sx = false
+    if is_insort && key_fn != VAL_NONE {
+        match py_call_reentrant_exc(key_fn, [x], 0) {
+            Ok(kv) => {
+                search_x = kv
+                own_sx = true
+            }
+            Err(ev) => {
+                let msg = py_exc_format(ev)
+                exc_set(ev)
+                return Err(msg)
+            }
+        }
+    }
+    let idx_r = bisect_search_full(a, search_x, lo, use_hi, hi, key_fn, is_left)
+    if own_sx { py_decref(search_x) }
+    let idx = idx_r?
+    if !is_insort {
+        return Ok(py_int_val(idx))
+    }
+    if val_is_ptr(a) && obj_kind(val_as_ptr(a)) == KIND_LIST {
+        py_list_insert(a, idx, x)
+        return Ok(VAL_NONE)
+    }
+    match py_getattr_opt(a, "insert") {
+        Some(im) => {
+            let ir = py_call_reentrant_exc(im, [py_int_val(idx), x], 0)
+            py_decref(im)
+            match ir {
+                Ok(rv) => {
+                    py_decref(rv)
+                    return Ok(VAL_NONE)
+                }
+                Err(ev) => {
+                    let msg = py_exc_format(ev)
+                    exc_set(ev)
+                    return Err(msg)
+                }
+            }
+        }
+        None => { return Err(f"AttributeError: '{py_type_name(a)}' object has no attribute 'insert'") }
+    }
+}
+
+// =========================================================================
+// 2. Real OS Pipe/File-Descriptor Streaming (`open(fd, ...)` + `BytesIO.readline`)
+// =========================================================================
+pub fn py_io_open_os_fd(fd Int, is_bytes Bool, writable Bool, closefd Bool) Int {
+    let io_v = if is_bytes { py_bytesio_new(0, 0) } else { py_stringio_new("") }
+    let p = val_as_ptr(io_v)
+    let fl = (if writable { 1 } else { 0 }) | (if closefd { 2 } else { 0 })
+    write_i64(p, 80, fl)
+    write_i64(p, 88, fd)
+    let nm = py_int_val(fd)
+    write_i64(p, 72, nm)
+    io_v
+}
+
+pub fn py_io_fd_read(p Int, req Int, is_bytes Bool) Result[Int, Text] {
+    let fd = read_i64(p, 88)
+    if fd < 0 { return Ok(if is_bytes { py_bytes_new_raw(0, 0) } else { py_str_new("") }) }
+    if req == 0 { return Ok(if is_bytes { py_bytes_new_raw(0, 0) } else { py_str_new("") }) }
+    var cap = if req > 0 && req < 65536 { req } else { 4096 }
+    var buf = mem_alloc(cap)
+    var total = 0
+    let tmp = mem_alloc(4096)
+    while true {
+        let want = if req > 0 {
+            let rem = req - total
+            if rem <= 0 { break }
+            if rem < 4096 { rem } else { 4096 }
+        } else { 4096 }
+        let got = os_read_fd_raw(fd, tmp, want)
+        if got <= 0 { break }
+        if total + got > cap {
+            var nc = cap * 2
+            while nc < total + got { nc = nc * 2 }
+            buf = mem_realloc(buf, nc)
+            cap = nc
+        }
+        mem_copy(addr_add(buf, total), tmp, got)
+        total += got
+        if req > 0 { break }
+    }
+    mem_free(tmp)
+    let out = if is_bytes { py_bytes_new_raw(buf, total) } else { py_str_from_bytes_raw(buf, total) }
+    mem_free(buf)
+    Ok(out)
+}
+
+pub fn py_io_fd_readline(p Int, is_bytes Bool) Result[Int, Text] {
+    let fd = read_i64(p, 88)
+    if fd < 0 { return Ok(if is_bytes { py_bytes_new_raw(0, 0) } else { py_str_new("") }) }
+    var cap = 256
+    var buf = mem_alloc(cap)
+    var total = 0
+    let b1 = mem_alloc(8)
+    while true {
+        let got = os_read_fd_raw(fd, b1, 1)
+        if got <= 0 { break }
+        let ch = read_u8(b1, 0)
+        if total + 1 > cap {
+            cap = cap * 2
+            buf = mem_realloc(buf, cap)
+        }
+        write_u8(buf, total, ch)
+        total += 1
+        if ch == 10 { break }
+    }
+    mem_free(b1)
+    let out = if is_bytes { py_bytes_new_raw(buf, total) } else { py_str_from_bytes_raw(buf, total) }
+    mem_free(buf)
+    Ok(out)
+}
+
+pub fn py_io_fd_write(p Int, dp Int, n Int) Result[Int, Text] {
+    let fd = read_i64(p, 88)
+    if fd < 0 { return Err("ValueError: I/O operation on closed file") }
+    let w = os_write_fd_raw(fd, dp, n)
+    if w < 0 { return Err("OSError: write to fd failed") }
+    Ok(py_int_val(w))
+}
+
+pub fn py_io_fd_close(p Int) {
+    let fd = read_i64(p, 88)
+    let fl = read_i64(p, 80)
+    if fd >= 0 {
+        if (fl & 2) != 0 {
+            discard os_close_fd_raw(fd)
+        }
+        write_i64(p, 88, -1)
+    }
+    write_i64(p, 80, fl | 4)
+}
+
+pub fn py_io_seek_any(p Int, is_bytes Bool, args List[Int]) Result[Int, Text] {
+    let off = if len(args) >= 1 { py_as_int(args[0]) } else { 0 }
+    let whence = if len(args) >= 2 { py_as_int(args[1]) } else { 0 }
+    let fd = read_i64(p, 88)
+    if fd >= 0 {
+        let np = os_lseek_raw(fd, off, whence)
+        if np < 0 { return Err("OSError: [Errno 29] Illegal seek") }
+        write_i64(p, 64, np)
+        return Ok(py_int_val(np))
+    }
+    let cur_len = read_len(p, if is_bytes { OFF_OB_SIZE } else { 48 })
+    let cur_pos = read_i64(p, 64)
+    let target = if whence == 0 { off } else if whence == 1 { cur_pos + off } else if whence == 2 { cur_len + off } else {
+        return Err(f"ValueError: invalid whence ({whence}, should be 0, 1 or 2)")
+    }
+    if target < 0 { return Err(f"ValueError: negative seek value {target}") }
+    write_i64(p, 64, target)
+    Ok(py_int_val(target))
+}
+
+pub fn py_io_tell_any(p Int) Result[Int, Text] {
+    let fd = read_i64(p, 88)
+    if fd >= 0 {
+        let pos = os_lseek_raw(fd, 0, 1)
+        if pos >= 0 { return Ok(py_int_val(pos)) }
+    }
+    Ok(py_int_val(read_i64(p, 64)))
+}
+
+// =========================================================================
+// 3. Constant-Time `_hashlib._compare_digest` & `_opcode.is_valid`
+// =========================================================================
+pub fn py_hashlib_compare_digest(args List[Int]) Result[Int, Text] {
+    if len(args) != 2 { return Err("TypeError: compare_digest() takes exactly 2 arguments") }
+    let a = args[0]
+    let b = args[1]
+    if val_is_ptr(a) && val_is_ptr(b) {
+        let pa = val_as_ptr(a)
+        let pb = val_as_ptr(b)
+        let ka = obj_kind(pa)
+        let kb = obj_kind(pb)
+        if ka == KIND_STR && kb == KIND_STR {
+            let na = read_len(pa, OFF_OB_SIZE)
+            let nb = read_len(pb, OFF_OB_SIZE)
+            let da = read_i64(pa, 48)
+            let db = read_i64(pb, 48)
+            var i = 0
+            while i < na {
+                if read_u8(da, i) >= 128 {
+                    return Err("TypeError: comparing strings with non-ASCII characters is not supported")
+                }
+                i += 1
+            }
+            i = 0
+            while i < nb {
+                if read_u8(db, i) >= 128 {
+                    return Err("TypeError: comparing strings with non-ASCII characters is not supported")
+                }
+                i += 1
+            }
+            if na != nb { return Ok(VAL_FALSE) }
+            var diff = 0
+            i = 0
+            while i < na {
+                diff = diff | (read_u8(da, i) ^ read_u8(db, i))
+                i += 1
+            }
+            return Ok(val_bool(diff == 0))
+        }
+        let (oka, da, na, _, _) = py_get_buffer_info(a)
+        let (okb, db, nb, _, _) = py_get_buffer_info(b)
+        if oka && okb {
+            if na != nb { return Ok(VAL_FALSE) }
+            var diff = 0
+            var i = 0
+            while i < na {
+                diff = diff | (read_u8(da, i) ^ read_u8(db, i))
+                i += 1
+            }
+            return Ok(val_bool(diff == 0))
+        }
+    }
+    Err("TypeError: unsupported operand types(s) or combination of types for compare_digest")
+}
+
+// =========================================================================
+// 4. Gregorian Calendar `time.{gmtime, localtime, mktime, asctime, ctime, strftime}` & `stat.filemode`
+// =========================================================================
+pure fn floor_div_i64(a Int, b Int) Int {
+    if b <= 0 { return 0 }
+    if a >= 0 { a / b } else { -((-a + b - 1) / b) }
+}
+
+pure fn tm_days_from_civil(y0 Int, m Int, d Int) Int {
+    let y = y0 - (if m <= 2 { 1 } else { 0 })
+    let era = floor_div_i64(y, 400)
+    let yoe = y - era * 400
+    let mp = m + (if m > 2 { -3 } else { 9 })
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pure fn epoch_to_tm_parts(sec Int) (Int, Int, Int, Int, Int, Int, Int, Int, Int) {
+    let days = floor_div_i64(sec, 86400)
+    let rem = sec - days * 86400
+    let hour = rem / 3600
+    let min = (rem % 3600) / 60
+    let s = rem % 60
+    let z = days + 719468
+    let era = floor_div_i64(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y0 = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let mon = mp + (if mp < 10 { 3 } else { -9 })
+    let year = y0 + (if mon <= 2 { 1 } else { 0 })
+    let wday = ((days + 3) % 7 + 7) % 7
+    let yday = days - tm_days_from_civil(year, 1, 1) + 1
+    (year, mon, day, hour, min, s, wday, yday, 0)
+}
+
+fn time_now_epoch_sec() Int {
+    unsafe { time(0.as(Ptr[UInt8])) }
+}
+
+fn time_make_struct_time(sec Int) Int {
+    let (yr, mo, dy, hr, mn, sc, wd, yd, dst) = epoch_to_tm_parts(sec)
+    let tup = py_tuple_new(9)
+    py_tuple_set_init(tup, 0, py_int_val(yr))
+    py_tuple_set_init(tup, 1, py_int_val(mo))
+    py_tuple_set_init(tup, 2, py_int_val(dy))
+    py_tuple_set_init(tup, 3, py_int_val(hr))
+    py_tuple_set_init(tup, 4, py_int_val(mn))
+    py_tuple_set_init(tup, 5, py_int_val(sc))
+    py_tuple_set_init(tup, 6, py_int_val(wd))
+    py_tuple_set_init(tup, 7, py_int_val(yd))
+    py_tuple_set_init(tup, 8, py_int_val(dst))
+    let mods = read_i64(rt_ctrl(), CTRL_MODULES_DICT)
+    if mods != 0 {
+        match py_dict_get_str(mods, "time") {
+            Some(tm) => {
+                match py_dict_get_str(py_module_dict(tm), "struct_time") {
+                    Some(st_cls) => {
+                        let inst = py_instance_new(st_cls)
+                        py_dict_set_str(read_i64(val_as_ptr(inst), 48), "__tuple_val__", tup)
+                        py_decref(tup)
+                        py_decref(st_cls)
+                        py_decref(tm)
+                        return inst
+                    }
+                    None => {}
+                }
+                py_decref(tm)
+            }
+            None => {}
+        }
+    }
+    tup
+}
+
+fn time_extract_tm9(arg Int, use_default_now Bool) Result[List[Int], Text] {
+    if arg == VAL_NONE || arg == 0 {
+        let sec = if use_default_now { time_now_epoch_sec() } else { 0 }
+        let (yr, mo, dy, hr, mn, sc, wd, yd, dst) = epoch_to_tm_parts(sec)
+        return Ok([yr, mo, dy, hr, mn, sc, wd, yd, dst])
+    }
+    var tsrc = arg
+    var owned = false
+    if val_is_ptr(tsrc) && obj_kind(val_as_ptr(tsrc)) == KIND_INSTANCE {
+        match py_dict_get_str(read_i64(val_as_ptr(tsrc), 48), "__tuple_val__") {
+            Some(tv) => {
+                tsrc = tv
+                owned = true
+            }
+            None => {}
+        }
+    }
+    var vals List[Int] = [1970, 1, 1, 0, 0, 0, 3, 1, 0]
+    if val_is_ptr(tsrc) && obj_kind(val_as_ptr(tsrc)) == KIND_TUPLE {
+        let tn = py_tuple_len(tsrc)
+        if tn != 9 {
+            if owned { py_decref(tsrc) }
+            return Err(f"TypeError: Tuple or struct_time argument required (got length {tn})")
+        }
+        var i = 0
+        while i < 9 {
+            vals[i] = py_as_int(py_tuple_get_borrowed(tsrc, i))
+            i += 1
+        }
+        if owned { py_decref(tsrc) }
+        return Ok(vals)
+    }
+    if owned { py_decref(tsrc) }
+    Err("TypeError: Tuple or struct_time argument required")
+}
+
+pub fn py_time_gmtime(args List[Int]) Result[Int, Text] {
+    let sec = if len(args) >= 1 && args[0] != VAL_NONE {
+        if py_is_float(args[0]) { py_as_float(args[0]).as?(Int) ?? time_now_epoch_sec() }
+        else if py_is_int(args[0]) { py_as_int(args[0]) }
+        else { return Err("TypeError: an integer or float is required") }
+    } else {
+        time_now_epoch_sec()
+    }
+    Ok(time_make_struct_time(sec))
+}
+
+pub fn py_time_mktime(args List[Int]) Result[Int, Text] {
+    if len(args) < 1 { return Err("TypeError: mktime() takes exactly one argument (0 given)") }
+    let v = time_extract_tm9(args[0], false)?
+    let days = tm_days_from_civil(v[0], v[1], v[2])
+    let sec = days * 86400 + v[3] * 3600 + v[4] * 60 + v[5]
+    Ok(val_float(sec.as(Float64)))
+}
+
+fn pad_space2(v Int) Text {
+    if v >= 0 && v < 10 { f" {v}" } else { f"{v}" }
+}
+
+fn format_asctime_vals(v List[Int]) Text {
+    let wdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    let mons = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let wd = if v[6] >= 0 && v[6] < 7 { wdays[v[6]] } else { "Mon" }
+    let mo = if v[1] >= 1 && v[1] <= 12 { mons[v[1]] } else { "Jan" }
+    f"{wd} {mo} {pad_space2(v[2])} {m10_pad_z(v[3], 2)}:{m10_pad_z(v[4], 2)}:{m10_pad_z(v[5], 2)} {m10_pad_z(v[0], 4)}"
+}
+
+pub fn py_time_asctime(args List[Int]) Result[Int, Text] {
+    let arg = if len(args) >= 1 { args[0] } else { VAL_NONE }
+    let v = time_extract_tm9(arg, true)?
+    Ok(py_str_new(format_asctime_vals(v)))
+}
+
+pub fn py_time_ctime(args List[Int]) Result[Int, Text] {
+    let st = py_time_gmtime(args)?
+    let v = time_extract_tm9(st, false)?
+    py_decref(st)
+    Ok(py_str_new(format_asctime_vals(v)))
+}
+
+pub fn py_time_strftime(args List[Int]) Result[Int, Text] {
+    if len(args) < 1 { return Err("TypeError: strftime() requires format") }
+    let fmt = py_str_to_text(args[0])
+    let t_arg = if len(args) >= 2 { args[1] } else { VAL_NONE }
+    let vals = time_extract_tm9(t_arg, true)?
+    let wdays = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    let wfull = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    let mons = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let mfull = ["", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    let jan1_w = ((tm_days_from_civil(vals[0], 1, 1) + 3) % 7 + 7) % 7
+    let y2 = ((vals[0] % 100) + 100) % 100
+    var tb = text.TextBuilder.new()
+    let n = clamp_nonneg_len(fmt.len())
+    var i = 0
+    while i >= 0 && i < n {
+        let c = fmt.byte_at(i)
+        if c == 37 && i + 1 < n {
+            i += 1
+            var width = 0
+            while i < n && fmt.byte_at(i) >= 48 && fmt.byte_at(i) <= 57 {
+                if width < 64 { width = width * 10 + (fmt.byte_at(i) - 48) }
+                i += 1
+            }
+            if i >= n { break }
+            let d = fmt.byte_at(i)
+            let h12_raw = vals[3] % 12
+            let h12 = if h12_raw == 0 { 12 } else { h12_raw }
+            let ampm = if vals[3] < 12 { "AM" } else { "PM" }
+            if d == 37 { tb.push_byte(37) }
+            else if d == 89 { tb.push(m10_pad_z(vals[0], if width > 0 { width } else { 4 })) }
+            else if d == 121 { tb.push(m10_pad_z(y2, if width > 0 { width } else { 2 })) }
+            else if d == 109 { tb.push(m10_pad_z(vals[1], if width > 0 { width } else { 2 })) }
+            else if d == 100 { tb.push(m10_pad_z(vals[2], if width > 0 { width } else { 2 })) }
+            else if d == 101 { tb.push(pad_space2(vals[2])) }
+            else if d == 72 { tb.push(m10_pad_z(vals[3], if width > 0 { width } else { 2 })) }
+            else if d == 107 { tb.push(pad_space2(vals[3])) }
+            else if d == 73 { tb.push(m10_pad_z(h12, if width > 0 { width } else { 2 })) }
+            else if d == 77 { tb.push(m10_pad_z(vals[4], if width > 0 { width } else { 2 })) }
+            else if d == 83 { tb.push(m10_pad_z(vals[5], if width > 0 { width } else { 2 })) }
+            else if d == 112 { tb.push(ampm) }
+            else if d == 97 { tb.push(if vals[6] >= 0 && vals[6] < 7 { wdays[vals[6]] } else { "Mon" }) }
+            else if d == 65 { tb.push(if vals[6] >= 0 && vals[6] < 7 { wfull[vals[6]] } else { "Monday" }) }
+            else if d == 98 || d == 104 { tb.push(if vals[1] >= 1 && vals[1] <= 12 { mons[vals[1]] } else { "Jan" }) }
+            else if d == 66 { tb.push(if vals[1] >= 1 && vals[1] <= 12 { mfull[vals[1]] } else { "January" }) }
+            else if d == 106 { tb.push(m10_pad_z(vals[7], 3)) }
+            else if d == 119 { tb.push(f"{if vals[6] >= 0 && vals[6] < 7 { (vals[6] + 1) % 7 } else { 0 }}") }
+            else if d == 117 { tb.push(f"{if vals[6] >= 0 && vals[6] < 7 { vals[6] + 1 } else { 1 }}") }
+            else if d == 85 { tb.push(m10_pad_z((vals[7] + jan1_w) / 7, 2)) }
+            else if d == 87 { tb.push(m10_pad_z((vals[7] + ((jan1_w + 6) % 7)) / 7, 2)) }
+            else if d == 70 { tb.push(f"{m10_pad_z(vals[0], 4)}-{m10_pad_z(vals[1], 2)}-{m10_pad_z(vals[2], 2)}") }
+            else if d == 84 || d == 88 {
+                tb.push(f"{m10_pad_z(vals[3], 2)}:{m10_pad_z(vals[4], 2)}:{m10_pad_z(vals[5], 2)}")
+            }
+            else if d == 82 { tb.push(f"{m10_pad_z(vals[3], 2)}:{m10_pad_z(vals[4], 2)}") }
+            else if d == 114 { tb.push(f"{m10_pad_z(h12, 2)}:{m10_pad_z(vals[4], 2)}:{m10_pad_z(vals[5], 2)} {ampm}") }
+            else if d == 68 || d == 120 {
+                tb.push(f"{m10_pad_z(vals[1], 2)}/{m10_pad_z(vals[2], 2)}/{m10_pad_z(y2, 2)}")
+            }
+            else if d == 99 { tb.push(format_asctime_vals(vals)) }
+            else if d == 90 { tb.push("UTC") }
+            else if d == 122 { tb.push("+0000") }
+            else if d == 110 { tb.push_byte(10) }
+            else if d == 116 { tb.push_byte(9) }
+            else if d == 115 {
+                let ep = tm_days_from_civil(vals[0], vals[1], vals[2]) * 86400 + vals[3] * 3600 + vals[4] * 60 + vals[5]
+                tb.push(f"{ep}")
+            }
+            else {
+                tb.push_byte(37)
+                tb.push_byte(d)
+            }
+        } else {
+            tb.push_byte(c)
+        }
+        if i < n { i += 1 }
+    }
+    Ok(py_str_new(tb.finish()))
+}
+
+pub pure fn py_stat_filemode_str(mode Int) Text {
+    let ft = mode & 0o170000
+    let c0 = if ft == 0o140000 { "s" } else if ft == 0o120000 { "l" }
+    else if ft == 0o100000 { "-" } else if ft == 0o060000 { "b" }
+    else if ft == 0o040000 { "d" } else if ft == 0o020000 { "c" }
+    else if ft == 0o010000 { "p" } else { "?" }
+    let r1 = if (mode & 0o400) != 0 { "r" } else { "-" }
+    let w1 = if (mode & 0o200) != 0 { "w" } else { "-" }
+    let x1 = if (mode & 0o4000) != 0 { if (mode & 0o100) != 0 { "s" } else { "S" } }
+    else if (mode & 0o100) != 0 { "x" } else { "-" }
+    let r2 = if (mode & 0o040) != 0 { "r" } else { "-" }
+    let w2 = if (mode & 0o020) != 0 { "w" } else { "-" }
+    let x2 = if (mode & 0o2000) != 0 { if (mode & 0o010) != 0 { "s" } else { "S" } }
+    else if (mode & 0o010) != 0 { "x" } else { "-" }
+    let r3 = if (mode & 0o004) != 0 { "r" } else { "-" }
+    let w3 = if (mode & 0o002) != 0 { "w" } else { "-" }
+    let x3 = if (mode & 0o1000) != 0 { if (mode & 0o001) != 0 { "t" } else { "T" } }
+    else if (mode & 0o001) != 0 { "x" } else { "-" }
+    f"{c0}{r1}{w1}{x1}{r2}{w2}{x2}{r3}{w3}{x3}"
+}
+
+pub fn pn_loader_get_source_or_code(fullname Text, dirs List[Text], want_code Bool) Int {
+    let parts = fullname.split(".")
+    var rel = ""
+    var pi = 0
+    while pi < len(parts) {
+        if pi > 0 { rel = f"{rel}/" }
+        rel = f"{rel}{parts[pi]}"
+        pi += 1
+    }
+    var path_s = ""
+    var di = 0
+    while di < len(dirs) {
+        let p1 = f"{dirs[di]}/{rel}.py"
+        if fs.is_file(p1) {
+            path_s = p1
+            break
+        }
+        let p2 = f"{dirs[di]}/{rel}/__init__.py"
+        if fs.is_file(p2) {
+            path_s = p2
+            break
+        }
+        di += 1
+    }
+    if path_s.is_empty() { return VAL_NONE }
+    let src = match fs.read(path_s) {
+        Ok(s) => s
+        Err(_) => { return VAL_NONE }
+    }
+    if !want_code { return py_str_new(src) }
+    let hook = read_i64(rt_ctrl(), CTRL_COMPILE_HOOK)
+    if hook == 0 { return VAL_NONE }
+    let sv = py_str_new(src)
+    let fv = py_str_new(path_s)
+    let mv = py_str_new("exec")
+    let rv = unsafe { c_call_ptr(hook, sv, fv, mv, 0, 0, -1) }
+    py_decref(sv); py_decref(fv); py_decref(mv)
+    if rv == VAL_UNBOUND { return VAL_NONE }
+    rv
+}

@@ -1,0 +1,585 @@
+// runtime/stdlib_json_codec.taut — Formally Verified (`@verify.checkfree`) Pure-Taut `_json` String Codec
+//
+// Implements CPython 3.14 `_json.encode_basestring`, `_json.encode_basestring_ascii`, and
+// `_json.scanstring` with zero-copy raw byte scanning, full UTF-8 / UTF-16 surrogate pair
+// handling, strict RFC 8259 control-character & escape checks, and exact `json.JSONDecodeError`.
+
+import std.text
+import std.verify
+
+@verify.checkfree
+pub pure fn json_hex_digit_val(b Int) Int
+    requires b >= 0 && b <= 255
+    ensures result >= -1 && result <= 15
+{
+    if b >= 48 && b <= 57 { b - 48 }
+    else if b >= 65 && b <= 70 { b - 55 }
+    else if b >= 97 && b <= 102 { b - 87 }
+    else { -1 }
+}
+
+@verify.checkfree
+pub pure fn json_nibble_hex_ascii(n Int) Int
+    requires n >= 0 && n <= 15
+    ensures result >= 48 && result <= 102
+{
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+@verify.checkfree
+pub pure fn json_is_ws_byte(b Int) Bool
+    requires b >= 0 && b <= 255
+{
+    b.match(32 | 9 | 10 | 13)
+}
+
+@verify.checkfree
+pub pure fn json_needs_escape(b Int, ascii_only Bool) Bool
+    requires b >= 0 && b <= 255
+{
+    if b == 34 || b == 92 || b < 32 { true }
+    else if ascii_only && b >= 127 { true }
+    else { false }
+}
+
+@verify.checkfree
+pub pure fn json_combine_surrogates(hi Int, lo Int) Int
+    requires hi >= 0xD800 && hi <= 0xDBFF && lo >= 0xDC00 && lo <= 0xDFFF
+    ensures result >= 0x10000 && result <= 0x10FFFF
+{
+    0x10000 + (((hi - 0xD800) << 10) | (lo - 0xDC00))
+}
+
+@verify.checkfree
+pub pure fn json_split_surrogate_hi(cp Int) Int
+    requires cp >= 0x10000 && cp <= 0x10FFFF
+    ensures result >= 0xD800 && result <= 0xDBFF
+{
+    0xD800 | (((cp - 0x10000) >> 10) & 0x3FF)
+}
+
+@verify.checkfree
+pub pure fn json_split_surrogate_lo(cp Int) Int
+    requires cp >= 0x10000 && cp <= 0x10FFFF
+    ensures result >= 0xDC00 && result <= 0xDFFF
+{
+    0xDC00 | ((cp - 0x10000) & 0x3FF)
+}
+
+impl JsonOutBuf {
+    pub fn push_u4(inout self, code Int) {
+        let c = code & 0xFFFF
+        self.push_2(92, 117)
+        self.push_4(
+            json_nibble_hex_ascii((c >> 12) & 15),
+            json_nibble_hex_ascii((c >> 8) & 15),
+            json_nibble_hex_ascii((c >> 4) & 15),
+            json_nibble_hex_ascii(c & 15),
+        )
+    }
+
+    pub fn push_utf8_cp(inout self, cp Int) {
+        if cp < 0 || cp > 0x10FFFF { return }
+        if cp < 0x80 {
+            self.push_b(cp)
+        } else if cp < 0x800 {
+            self.push_2(0xC0 | (cp >> 6), 0x80 | (cp & 0x3F))
+        } else if cp < 0x10000 {
+            self.push_2(0xE0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3F))
+            self.push_b(0x80 | (cp & 0x3F))
+        } else {
+            self.push_4(
+                0xF0 | (cp >> 18),
+                0x80 | ((cp >> 12) & 0x3F),
+                0x80 | ((cp >> 6) & 0x3F),
+                0x80 | (cp & 0x3F),
+            )
+        }
+    }
+
+    pub fn push_str_quoted(inout self, sv Int, ascii_only Bool) {
+        let p = val_as_ptr(sv)
+        let n = read_len(p, OFF_OB_SIZE)
+        let dp = read_i64(p, 48)
+        self.ensure(n + 2)
+        let pos = self.len
+        if pos < 0 || pos > 4294967296 { return }
+        let dst = addr_add(self.buf, pos)
+        write_u8(dst, 0, 34)
+        var i = 0
+        while i < n {
+            let b = read_u8(dp, i)
+            if json_needs_escape(b, ascii_only) {
+                self.len = pos + 1 + i
+                break
+            }
+            write_u8(dst, 1 + i, b)
+            i += 1
+        }
+        if i == n {
+            write_u8(dst, 1 + n, 34)
+            self.len = pos + n + 2
+            return
+        }
+        while i >= 0 && i < n {
+            let b = read_u8(dp, i)
+            if !json_needs_escape(b, ascii_only) {
+                self.push_b(b)
+                i += 1
+            } else if b == 34 {
+                self.push_2(92, 34)
+                i += 1
+            } else if b == 92 {
+                self.push_2(92, 92)
+                i += 1
+            } else if b == 8 {
+                self.push_2(92, 98)
+                i += 1
+            } else if b == 12 {
+                self.push_2(92, 102)
+                i += 1
+            } else if b == 10 {
+                self.push_2(92, 110)
+                i += 1
+            } else if b == 13 {
+                self.push_2(92, 114)
+                i += 1
+            } else if b == 9 {
+                self.push_2(92, 116)
+                i += 1
+            } else if b < 32 || b == 127 {
+                self.push_u4(b)
+                i += 1
+            } else {
+                // Non-ASCII UTF-8 sequence when `ascii_only == true`
+                let sl = utf8_seq_len(b)
+                if sl == 2 && i + 1 < n {
+                    let cp = ((b & 0x1F) << 6) | (read_u8(dp, i + 1) & 0x3F)
+                    self.push_u4(cp)
+                    i += 2
+                } else if sl == 3 && i + 2 < n {
+                    let b1 = read_u8(dp, i + 1) & 0x3F
+                    let b2 = read_u8(dp, i + 2) & 0x3F
+                    let cp = ((b & 0x0F) << 12) | (b1 << 6) | b2
+                    self.push_u4(cp)
+                    i += 3
+                } else if sl == 4 && i + 3 < n {
+                    let b1 = read_u8(dp, i + 1) & 0x3F
+                    let b2 = read_u8(dp, i + 2) & 0x3F
+                    let b3 = read_u8(dp, i + 3) & 0x3F
+                    let cp = ((b & 0x07) << 18) | (b1 << 12) | (b2 << 6) | b3
+                    if cp >= 0x10000 && cp <= 0x10FFFF {
+                        self.push_u4(json_split_surrogate_hi(cp))
+                        self.push_u4(json_split_surrogate_lo(cp))
+                    } else {
+                        self.push_u4(cp)
+                    }
+                    i += 4
+                } else {
+                    self.push_u4(b)
+                    i += 1
+                }
+            }
+        }
+        self.push_b(34)
+    }
+}
+
+pub fn json_extract_str_val(v Int) Option[(Int, Bool)] {
+    if !val_is_ptr(v) { return None }
+    let p = val_as_ptr(v)
+    let k = obj_kind(p)
+    if k == KIND_STR { return Some((v, false)) }
+    if k == KIND_INSTANCE {
+        match py_dict_get_str(read_i64(p, 48), "__str_val__") {
+            Some(sv) => {
+                if val_is_ptr(sv) && obj_kind(val_as_ptr(sv)) == KIND_STR {
+                    return Some((sv, true))
+                }
+                py_decref(sv)
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+pub fn json_encode_basestring_pyval(v Int, ascii_only Bool) Result[Int, Text] {
+    match json_extract_str_val(v) {
+        Some(pair) => {
+            let (sv, owned) = pair
+            let n = read_len(val_as_ptr(sv), OFF_OB_SIZE)
+            var jb = JsonOutBuf.new(if n + 16 < 256 { 256 } else { n + 16 })
+            jb.push_str_quoted(sv, ascii_only)
+            let out = py_str_from_bytes_raw(jb.buf, jb.len)
+            mem_free(jb.buf)
+            if owned { py_decref(sv) }
+            Ok(out)
+        }
+        None => Err(f"TypeError: first argument must be a string, not {py_type_name(v)}")
+    }
+}
+
+pub fn py_bool_checked(v Int) Result[Bool, Text] {
+    if v == VAL_TRUE { return Ok(true) }
+    if v == VAL_FALSE || v == VAL_NONE { return Ok(false) }
+    if val_is_small_int(v) { return Ok(val_as_small_int(v) != 0) }
+    if val_is_float(v) { return Ok(val_as_float(v) != 0.0) }
+    if val_is_ptr(v) && obj_kind(val_as_ptr(v)) == KIND_INSTANCE {
+        match py_getattr_opt(v, "__bool__") {
+            Some(bm) => {
+                let res = py_call_reentrant_exc(bm, [], 0)
+                py_decref(bm)
+                match res {
+                    Ok(rv) => {
+                        if rv != VAL_TRUE && rv != VAL_FALSE {
+                            let tn = py_type_name(rv)
+                            py_decref(rv)
+                            return Err(f"TypeError: __bool__ should return bool, returned {tn}")
+                        }
+                        return Ok(rv == VAL_TRUE)
+                    }
+                    Err(ev) => {
+                        let msg = py_exc_format(ev)
+                        exc_set(ev)
+                        return Err(msg)
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(py_val_truthy(v))
+}
+
+pub fn raise_json_decode_error(msg Text, doc_val Int, char_pos Int) Result[Int, Text] {
+    let mods = read_i64(rt_ctrl(), CTRL_MODULES_DICT)
+    var jde_cls = 0
+    if mods != 0 {
+        match py_dict_get_str(mods, "json.decoder") {
+            Some(md) => {
+                if md != VAL_NONE && val_is_ptr(md) && obj_kind(val_as_ptr(md)) == KIND_MODULE {
+                    match py_dict_get_str(py_module_dict(md), "JSONDecodeError") {
+                        Some(c) => { jde_cls = c }
+                        None => {}
+                    }
+                }
+                py_decref(md)
+            }
+            None => {}
+        }
+        if jde_cls == 0 {
+            match py_dict_get_str(mods, "json") {
+                Some(mj) => {
+                    if mj != VAL_NONE && val_is_ptr(mj) && obj_kind(val_as_ptr(mj)) == KIND_MODULE {
+                        match py_dict_get_str(py_module_dict(mj), "JSONDecodeError") {
+                            Some(c) => { jde_cls = c }
+                            None => {}
+                        }
+                    }
+                    py_decref(mj)
+                }
+                None => {}
+            }
+        }
+    }
+    if jde_cls != 0 {
+        let mv = py_str_new(msg)
+        let pv = py_int_val(char_pos)
+        let cr = py_call_reentrant_exc(jde_cls, [mv, doc_val, pv], 0)
+        py_decref(mv)
+        py_decref(jde_cls)
+        match cr {
+            Ok(ev) => {
+                let fmt = py_exc_format(ev)
+                exc_set(ev)
+                return Err(fmt)
+            }
+            Err(ev2) => {
+                let fmt = py_exc_format(ev2)
+                exc_set(ev2)
+                return Err(fmt)
+            }
+        }
+    }
+    Err(f"ValueError: {msg}: char {char_pos}")
+}
+
+fn json_decode_hex4(dp Int, n Int, u_byte Int) Int {
+    if u_byte < 0 || u_byte + 4 >= n || n > 134217728 { return -1 }
+    let d0 = json_hex_digit_val(read_u8(dp, u_byte + 1))
+    let d1 = json_hex_digit_val(read_u8(dp, u_byte + 2))
+    let d2 = json_hex_digit_val(read_u8(dp, u_byte + 3))
+    let d3 = json_hex_digit_val(read_u8(dp, u_byte + 4))
+    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 { return -1 }
+    (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+}
+
+pub fn json_scanstring_at_bpos(
+    doc_val Int,
+    dp Int,
+    bn Int,
+    st_byte Int,
+    end_char Int,
+    strict Bool,
+) Result[(Int, Int, Int), Text] {
+    let begin_char = end_char - 1
+    if st_byte < 0 || st_byte >= bn {
+        match raise_json_decode_error("Unterminated string starting at", doc_val, begin_char) {
+            Ok(_) => {}
+            Err(e) => { return Err(e) }
+        }
+        return Err("ValueError: Unterminated string")
+    }
+    // Fast unescaped scan path (single-pass O(token_len) byte cursor!)
+    var bpos = st_byte
+    var cpos = end_char
+    var has_esc = false
+    while bpos >= 0 && bpos < bn {
+        let b = read_u8(dp, bpos)
+        if b == 34 {
+            let out = py_str_from_bytes_raw(addr_add(dp, st_byte), bpos - st_byte)
+            return Ok((out, bpos + 1, cpos + 1))
+        }
+        if b == 92 {
+            has_esc = true
+            break
+        }
+        if b < 32 {
+            if strict {
+                let ch_sv = py_str_from_bytes_raw(addr_add(dp, bpos), 1)
+                let ch_r = py_val_to_repr(ch_sv)
+                py_decref(ch_sv)
+                match raise_json_decode_error(f"Invalid control character {ch_r} at", doc_val, cpos) {
+                    Ok(_) => {}
+                    Err(e) => { return Err(e) }
+                }
+                return Err("ValueError: Invalid control character")
+            }
+            bpos += 1
+            cpos += 1
+            continue
+        }
+        let sl = utf8_seq_len(b)
+        bpos += if bpos + sl <= bn { sl } else { 1 }
+        cpos += 1
+    }
+    if !has_esc {
+        match raise_json_decode_error("Unterminated string starting at", doc_val, begin_char) {
+            Ok(_) => {}
+            Err(e) => { return Err(e) }
+        }
+        return Err("ValueError: Unterminated string")
+    }
+    // Escaped string decode path (bounded initial capacity, grows dynamically on demand)
+    let prefix_len = bpos - st_byte
+    var jb = JsonOutBuf.new(if prefix_len + 64 < 256 { 256 } else { prefix_len + 64 })
+    if prefix_len > 0 {
+        jb.push_raw(addr_add(dp, st_byte), prefix_len)
+    }
+    var terminated = false
+    while bpos >= 0 && bpos < bn {
+        let b = read_u8(dp, bpos)
+        if b == 34 {
+            terminated = true
+            bpos += 1
+            cpos += 1
+            break
+        }
+        if b == 92 {
+            if bpos + 1 >= bn {
+                mem_free(jb.buf)
+                match raise_json_decode_error("Unterminated string starting at", doc_val, begin_char) {
+                    Ok(_) => {}
+                    Err(e) => { return Err(e) }
+                }
+                return Err("ValueError: Unterminated string")
+            }
+            let esc = read_u8(dp, bpos + 1)
+            let esc_cpos = cpos + 1
+            if esc == 34 {
+                jb.push_b(34)
+                bpos += 2
+                cpos += 2
+            }
+            else if esc == 92 {
+                jb.push_b(92)
+                bpos += 2
+                cpos += 2
+            }
+            else if esc == 47 {
+                jb.push_b(47)
+                bpos += 2
+                cpos += 2
+            }
+            else if esc == 98 {
+                jb.push_b(8)
+                bpos += 2
+                cpos += 2
+            }
+            else if esc == 102 {
+                jb.push_b(12)
+                bpos += 2
+                cpos += 2
+            }
+            else if esc == 110 {
+                jb.push_b(10)
+                bpos += 2
+                cpos += 2
+            }
+            else if esc == 114 {
+                jb.push_b(13)
+                bpos += 2
+                cpos += 2
+            }
+            else if esc == 116 {
+                jb.push_b(9)
+                bpos += 2
+                cpos += 2
+            }
+            else if esc == 117 {
+                let uni = json_decode_hex4(dp, bn, bpos + 1)
+                if uni < 0 {
+                    mem_free(jb.buf)
+                    match raise_json_decode_error("Invalid \\uXXXX escape", doc_val, esc_cpos) {
+                        Ok(_) => {}
+                        Err(e) => { return Err(e) }
+                    }
+                    return Err("ValueError: Invalid \\uXXXX escape")
+                }
+                bpos += 6
+                cpos += 6
+                var final_cp = uni
+                if uni >= 0xD800 && uni <= 0xDBFF
+                    && bpos + 1 < bn
+                    && read_u8(dp, bpos) == 92
+                    && read_u8(dp, bpos + 1) == 117 {
+                    let uni2 = json_decode_hex4(dp, bn, bpos + 1)
+                    if uni2 < 0 {
+                        mem_free(jb.buf)
+                        match raise_json_decode_error("Invalid \\uXXXX escape", doc_val, cpos + 1) {
+                            Ok(_) => {}
+                            Err(e) => { return Err(e) }
+                        }
+                        return Err("ValueError: Invalid \\uXXXX escape")
+                    }
+                    if uni2 >= 0xDC00 && uni2 <= 0xDFFF {
+                        final_cp = json_combine_surrogates(uni, uni2)
+                        bpos += 6
+                        cpos += 6
+                    }
+                }
+                jb.push_utf8_cp(final_cp)
+            } else {
+                let sl = utf8_seq_len(esc)
+                let take = if bpos + 1 + sl <= bn { sl } else { 1 }
+                let esv = py_str_from_bytes_raw(addr_add(dp, bpos + 1), take)
+                let er = py_val_to_repr(esv)
+                py_decref(esv)
+                mem_free(jb.buf)
+                match raise_json_decode_error(f"Invalid \\escape: {er}", doc_val, cpos) {
+                    Ok(_) => {}
+                    Err(e) => { return Err(e) }
+                }
+                return Err("ValueError: Invalid escape")
+            }
+            continue
+        }
+        if b < 32 {
+            if strict {
+                let ch_sv = py_str_from_bytes_raw(addr_add(dp, bpos), 1)
+                let ch_r = py_val_to_repr(ch_sv)
+                py_decref(ch_sv)
+                mem_free(jb.buf)
+                match raise_json_decode_error(f"Invalid control character {ch_r} at", doc_val, cpos) {
+                    Ok(_) => {}
+                    Err(e) => { return Err(e) }
+                }
+                return Err("ValueError: Invalid control character")
+            }
+            jb.push_b(b)
+            bpos += 1
+            cpos += 1
+            continue
+        }
+        let sl = utf8_seq_len(b)
+        let take = if bpos + sl <= bn { sl } else { 1 }
+        jb.push_raw(addr_add(dp, bpos), take)
+        bpos += take
+        cpos += 1
+    }
+    if !terminated {
+        mem_free(jb.buf)
+        match raise_json_decode_error("Unterminated string starting at", doc_val, begin_char) {
+            Ok(_) => {}
+            Err(e) => { return Err(e) }
+        }
+        return Err("ValueError: Unterminated string")
+    }
+    let out = py_str_from_bytes_raw(jb.buf, jb.len)
+    mem_free(jb.buf)
+    Ok((out, bpos, cpos))
+}
+
+pub fn json_scanstring_raw(doc_val Int, sv Int, end_char Int, strict Bool) Result[(Int, Int), Text] {
+    let p = val_as_ptr(sv)
+    let bn = read_len(p, OFF_OB_SIZE)
+    let dp = read_i64(p, 48)
+    let cn = py_str_char_len_raw(dp, bn)
+    if end_char < 0 {
+        return Err("ValueError: end is out of bounds")
+    }
+    if end_char >= cn {
+        match raise_json_decode_error("Unterminated string starting at", doc_val, end_char - 1) {
+            Ok(_) => {}
+            Err(e) => { return Err(e) }
+        }
+        return Err("ValueError: Unterminated string")
+    }
+    let st_byte = if cn == bn { end_char } else { py_str_char_to_byte_raw(dp, bn, end_char) }
+    let (out, _, next_cp) = json_scanstring_at_bpos(doc_val, dp, bn, st_byte, end_char, strict)?
+    Ok((out, next_cp))
+}
+
+pub fn json_scanstring_pyval(args List[Int]) Result[Int, Text] {
+    if len(args) < 2 || len(args) > 3 {
+        return Err("TypeError: scanstring() takes 2 or 3 arguments")
+    }
+    let (sv, owned) = match json_extract_str_val(args[0]) {
+        Some(pair) => pair
+        None => { return Err(f"TypeError: first argument must be a string, not {py_type_name(args[0])}") }
+    }
+    if !py_is_int(args[1]) {
+        if owned { py_decref(sv) }
+        return Err(f"TypeError: 'int' object expected, got '{py_type_name(args[1])}'")
+    }
+    if val_is_ptr(args[1]) && obj_kind(val_as_ptr(args[1])) == KIND_INT_MP {
+        if owned { py_decref(sv) }
+        return Err("OverflowError: Python int too large to convert to C ssize_t")
+    }
+    let end_idx = py_as_int(args[1])
+    let strict = if len(args) >= 3 {
+        match py_bool_checked(args[2]) {
+            Ok(b) => b
+            Err(e) => {
+                if owned { py_decref(sv) }
+                return Err(e)
+            }
+        }
+    } else {
+        true
+    }
+    let res = json_scanstring_raw(args[0], sv, end_idx, strict)
+    if owned { py_decref(sv) }
+    match res {
+        Ok(pair) => {
+            let (s_out, next_cpos) = pair
+            let tup = py_tuple_new(2)
+            py_tuple_set_init(tup, 0, s_out)
+            py_tuple_set_init(tup, 1, py_int_val(next_cpos))
+            py_decref(s_out)
+            Ok(tup)
+        }
+        Err(e) => Err(e)
+    }
+}

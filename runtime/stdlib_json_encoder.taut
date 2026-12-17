@@ -1,0 +1,821 @@
+// runtime/stdlib_json_encoder.taut — Complete CPython 3.14 Native Pure-Taut `_json.Encoder`
+//
+// Powers unmodified CPython 3.14 `Lib/json/encoder.py` at native compiled speed
+// with zero-alloc direct dict walking, re-entrant mutation safety, circular-ref guards,
+// and PEP 678 `add_note()` error context.
+
+import std.text
+
+pub fn json_make_encoder_pyval(args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    var vals List[Int] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    var seen List[Bool] = [false, false, false, false, false, false, false, false, false]
+    if len(args) > 9 {
+        return Err("TypeError: make_encoder() takes at most 9 arguments")
+    }
+    var ai = 0
+    while ai < len(args) {
+        vals[ai] = args[ai]
+        seen[ai] = true
+        ai += 1
+    }
+    let pnames = [
+        "markers", "default", "encoder", "indent", "key_separator",
+        "item_separator", "sort_keys", "skipkeys", "allow_nan",
+    ]
+    var ki = 0
+    while ki < len(kw_names) && ki < len(kw_vals) {
+        let kn = kw_names[ki]
+        var idx = -1
+        var pi = 0
+        while pi < 9 {
+            if pnames[pi] == kn {
+                idx = pi
+                break
+            }
+            pi += 1
+        }
+        if idx < 0 { return Err(f"TypeError: make_encoder() got an unexpected keyword argument '{kn}'") }
+        if seen[idx] { return Err(f"TypeError: make_encoder() got multiple values for argument '{kn}'") }
+        vals[idx] = kw_vals[ki]
+        seen[idx] = true
+        ki += 1
+    }
+    var ci = 0
+    while ci < 9 {
+        if !seen[ci] { return Err(f"TypeError: make_encoder() missing required argument '{pnames[ci]}'") }
+        ci += 1
+    }
+    let markers = vals[0]
+    if markers != VAL_NONE {
+        let is_d = val_is_ptr(markers) && (obj_kind(val_as_ptr(markers)) == KIND_DICT
+            || py_inst_dict_backing(markers).is_some())
+        if !is_d {
+            return Err(f"TypeError: make_encoder() argument 1 must be dict or None, not {py_type_name(markers)}")
+        }
+    }
+    let (key_sep, own_ksep) = match json_extract_str_val(vals[4]) {
+        Some(pair) => pair
+        None => { return Err(f"TypeError: make_encoder() argument 5 must be str, not {py_type_name(vals[4])}") }
+    }
+    let (item_sep, own_isep) = match json_extract_str_val(vals[5]) {
+        Some(pair) => pair
+        None => {
+            if own_ksep { py_decref(key_sep) }
+            return Err(f"TypeError: make_encoder() argument 6 must be str, not {py_type_name(vals[5])}")
+        }
+    }
+    let sort_keys = match py_bool_checked(vals[6]) {
+        Ok(b) => b
+        Err(e) => {
+            if own_ksep { py_decref(key_sep) }
+            if own_isep { py_decref(item_sep) }
+            return Err(e)
+        }
+    }
+    let skipkeys = match py_bool_checked(vals[7]) {
+        Ok(b) => b
+        Err(e) => {
+            if own_ksep { py_decref(key_sep) }
+            if own_isep { py_decref(item_sep) }
+            return Err(e)
+        }
+    }
+    let allow_nan = match py_bool_checked(vals[8]) {
+        Ok(b) => b
+        Err(e) => {
+            if own_ksep { py_decref(key_sep) }
+            if own_isep { py_decref(item_sep) }
+            return Err(e)
+        }
+    }
+    // Normalize indent -> None or PyStr
+    var indent_str = VAL_NONE
+    var own_ind = false
+    if vals[3] != VAL_NONE {
+        match json_extract_str_val(vals[3]) {
+            Some(pair) => {
+                let (sv, ow) = pair
+                indent_str = sv
+                own_ind = ow
+            }
+            None => {
+                if py_is_int(vals[3]) {
+                    let nsp = py_as_int(vals[3])
+                    let cnt = if nsp <= 0 { 0 } else if nsp > 65536 { 65536 } else { nsp }
+                    var tb = text.TextBuilder.new()
+                    var si = 0
+                    while si < cnt {
+                        tb.push_byte(32)
+                        si += 1
+                    }
+                    indent_str = py_str_new(tb.finish())
+                    own_ind = true
+                } else {
+                    if own_ksep { py_decref(key_sep) }
+                    if own_isep { py_decref(item_sep) }
+                    return Err("TypeError: make_encoder() indent must be str, int, or None")
+                }
+            }
+        }
+    }
+    let cfg = py_tuple_new(9)
+    py_tuple_set_init(cfg, 0, markers)
+    py_tuple_set_init(cfg, 1, vals[1])
+    py_tuple_set_init(cfg, 2, vals[2])
+    py_tuple_set_init(cfg, 3, indent_str)
+    py_tuple_set_init(cfg, 4, key_sep)
+    py_tuple_set_init(cfg, 5, item_sep)
+    py_tuple_set_init(cfg, 6, val_bool(sort_keys))
+    py_tuple_set_init(cfg, 7, val_bool(skipkeys))
+    py_tuple_set_init(cfg, 8, val_bool(allow_nan))
+    if own_ind { py_decref(indent_str) }
+    if own_ksep { py_decref(key_sep) }
+    if own_isep { py_decref(item_sep) }
+    let oc = py_op_callable_new(OPCALL_JSON_ENC, cfg, 0, "Encoder")
+    py_decref(cfg)
+    Ok(oc)
+}
+
+record NativeJsonEncoder {
+    markers       Int
+    default_fn    Int
+    str_enc_fn    Int
+    fast_enc_mode Int // 0=custom, 1=utf8, 2=ascii
+    indent_sv     Int // VAL_NONE or PyStr
+    key_sep_sv    Int // PyStr (borrowed from cfg)
+    item_sep_sv   Int // PyStr (borrowed from cfg)
+    sort_keys     Bool
+    skipkeys      Bool
+    allow_nan     Bool
+    rec_limit     Int
+}
+
+impl NativeJsonEncoder {
+    fn push_pystr_raw(self, inout jb JsonOutBuf, sv Int) {
+        let sp = val_as_ptr(sv)
+        let n = read_len(sp, OFF_OB_SIZE)
+        if n > 0 { jb.push_raw(read_i64(sp, 48), n) }
+    }
+
+    fn push_indent(self, inout jb JsonOutBuf, level Int) {
+        if self.indent_sv == VAL_NONE { return }
+        jb.push_b(10)
+        if level <= 0 { return }
+        let ip = val_as_ptr(self.indent_sv)
+        let ilen = read_len(ip, OFF_OB_SIZE)
+        let idp = read_i64(ip, 48)
+        let lim = if level > 4096 { 4096 } else { level }
+        var i = 0
+        while i < lim {
+            jb.push_raw(idp, ilen)
+            i += 1
+        }
+    }
+
+    fn encode_str_val(self, inout jb JsonOutBuf, v Int) Result[Int, Text] {
+        if self.fast_enc_mode == 1 {
+            match json_extract_str_val(v) {
+                Some(pair) => {
+                    let (sv, ow) = pair
+                    jb.push_str_quoted(sv, false)
+                    if ow { py_decref(sv) }
+                    return Ok(0)
+                }
+                None => {}
+            }
+        } else if self.fast_enc_mode == 2 {
+            match json_extract_str_val(v) {
+                Some(pair) => {
+                    let (sv, ow) = pair
+                    jb.push_str_quoted(sv, true)
+                    if ow { py_decref(sv) }
+                    return Ok(0)
+                }
+                None => {}
+            }
+        }
+        let rv = json_call_preserving_exc(self.str_enc_fn, [v])?
+        match json_extract_str_val(rv) {
+            Some(pair) => {
+                let (sv, ow) = pair
+                let sp = val_as_ptr(sv)
+                jb.push_raw(read_i64(sp, 48), read_len(sp, OFF_OB_SIZE))
+                if ow { py_decref(sv) }
+                py_decref(rv)
+                Ok(0)
+            }
+            None => {
+                let tn = py_type_name(rv)
+                py_decref(rv)
+                Err(f"TypeError: encoder() must return a string, not {tn}")
+            }
+        }
+    }
+
+    fn encode_float_val(self, inout jb JsonOutBuf, f Float64) Result[Int, Text] {
+        if f != f {
+            if !self.allow_nan {
+                return Err("ValueError: Out of range float values are not JSON compliant: nan")
+            }
+            jb.push_cstr_lit("NaN")
+            return Ok(0)
+        }
+        if f == 1.0 / 0.0 {
+            if !self.allow_nan {
+                return Err("ValueError: Out of range float values are not JSON compliant: inf")
+            }
+            jb.push_cstr_lit("Infinity")
+            return Ok(0)
+        }
+        if f == -1.0 / 0.0 {
+            if !self.allow_nan {
+                return Err("ValueError: Out of range float values are not JSON compliant: -inf")
+            }
+            jb.push_cstr_lit("-Infinity")
+            return Ok(0)
+        }
+        jb.push_cstr_lit(py_float_to_str(f))
+        Ok(0)
+    }
+
+    fn encode_int_val(self, inout jb JsonOutBuf, iv Int) {
+        if val_is_small_int(iv) {
+            jb.push_i64(val_as_small_int(iv))
+            return
+        }
+        let p = val_as_ptr(iv)
+        let k = obj_kind(p)
+        if k == KIND_INT_BIG {
+            jb.push_i64(read_i64(p, 40))
+            return
+        }
+        jb.push_cstr_lit(py_val_to_str(iv))
+    }
+
+    fn mark_enter(self, obj Int) Result[Int, Text] {
+        if self.markers == VAL_NONE { return Ok(0) }
+        let mid = py_int_val(val_as_ptr(obj))
+        if py_dict_contains(self.markers, mid) {
+            discard py_exc_raise(EXC_VALUE_ERROR, "Circular reference detected")
+            return Err("ValueError: Circular reference detected")
+        }
+        py_dict_set(self.markers, mid, obj)
+        Ok(mid)
+    }
+
+    fn mark_leave(self, mid Int) {
+        if self.markers == VAL_NONE || mid == 0 { return }
+        match py_dict_del(self.markers, mid) {
+            Some(old) => { py_decref(old) }
+            None => {}
+        }
+    }
+
+    fn encode_list_like(self, inout jb JsonOutBuf, obj Int, level Int, depth Int) Result[Int, Text] {
+        let p = val_as_ptr(obj)
+        let k = obj_kind(p)
+        let n0 = if k == KIND_LIST || k == KIND_TUPLE {
+            read_len(p, OFF_OB_SIZE)
+        } else {
+            py_len_val(obj)?
+        }
+        if n0 == 0 {
+            jb.push_2(91, 93)
+            return Ok(0)
+        }
+        let mid = self.mark_enter(obj)?
+        let next_lvl = if level < 65536 { level + 1 } else { 65536 }
+        jb.push_b(91)
+        if self.indent_sv != VAL_NONE {
+            self.push_indent(jb, next_lvl)
+        }
+        var i = 0
+        while true {
+            // Re-check live length every step so re-entrant `default()` mutations (`lst.clear()`) NEVER UAF!
+            let cur_n = if k == KIND_LIST || k == KIND_TUPLE {
+                read_len(p, OFF_OB_SIZE)
+            } else {
+                match py_len_val(obj) {
+                    Ok(ln) => ln
+                    Err(_) => 0
+                }
+            }
+            if i >= cur_n { break }
+            if i > 0 {
+                self.push_pystr_raw(jb, self.item_sep_sv)
+                if self.indent_sv != VAL_NONE {
+                    self.push_indent(jb, next_lvl)
+                }
+            }
+            let elem = if k == KIND_LIST || k == KIND_TUPLE {
+                let it = read_i64(read_i64(p, 48), i * 8)
+                py_incref(it)
+                it
+            } else {
+                match py_getitem_simple(obj, py_int_val(i)) {
+                    Ok(it) => it
+                    Err(e) => {
+                        self.mark_leave(mid)
+                        return Err(e)
+                    }
+                }
+            }
+            let er = self.encode_val(jb, elem, next_lvl, depth + 1)
+            py_decref(elem)
+            match er {
+                Ok(_) => {}
+                Err(e) => {
+                    json_attach_note_current_exc(f"when serializing {py_type_name(obj)} item {i}")
+                    self.mark_leave(mid)
+                    return Err(e)
+                }
+            }
+            i += 1
+        }
+        if self.indent_sv != VAL_NONE {
+            self.push_indent(jb, level)
+        }
+        jb.push_b(93)
+        self.mark_leave(mid)
+        Ok(0)
+    }
+
+    fn key_to_json_str(self, key Int) Result[Option[(Int, Bool)], Text] {
+        match json_extract_str_val(key) {
+            Some(pair) => { return Ok(Some(pair)) }
+            None => {}
+        }
+        if key == VAL_TRUE { return Ok(Some((py_str_new("true"), true))) }
+        if key == VAL_FALSE { return Ok(Some((py_str_new("false"), true))) }
+        if key == VAL_NONE { return Ok(Some((py_str_new("null"), true))) }
+        match json_is_exact_or_sub_int(key) {
+            Some(pair) => {
+                let (iv, ow) = pair
+                var tb = JsonOutBuf.new(64)
+                self.encode_int_val(tb, iv)
+                let ks = py_str_from_bytes_raw(tb.buf, tb.len)
+                mem_free(tb.buf)
+                if ow { py_decref(iv) }
+                return Ok(Some((ks, true)))
+            }
+            None => {}
+        }
+        match json_is_exact_or_sub_float(key) {
+            Some(f) => {
+                var tb = JsonOutBuf.new(64)
+                match self.encode_float_val(tb, f) {
+                    Ok(_) => {
+                        let ks = py_str_from_bytes_raw(tb.buf, tb.len)
+                        mem_free(tb.buf)
+                        return Ok(Some((ks, true)))
+                    }
+                    Err(e) => {
+                        mem_free(tb.buf)
+                        return Err(e)
+                    }
+                }
+            }
+            None => {}
+        }
+        if self.skipkeys { return Ok(None) }
+        Err(f"TypeError: keys must be str, int, float, bool or None, not {py_type_name(key)}")
+    }
+
+    fn encode_dict_like(self, inout jb JsonOutBuf, obj Int, level Int, depth Int) Result[Int, Text] {
+        let p = val_as_ptr(obj)
+        let k = obj_kind(p)
+        let tname = py_type_name(obj)
+        var items_list = 0
+        var own_items = false
+        if k == KIND_DICT {
+            let live = read_len(p, OFF_OB_SIZE)
+            if live == 0 {
+                jb.push_2(123, 125)
+                return Ok(0)
+            }
+            let mid = self.mark_enter(obj)?
+            if !self.sort_keys && self.fast_enc_mode != 0 {
+                let next_lvl = if level < 65536 { level + 1 } else { 65536 }
+                jb.push_b(123)
+                var first = true
+                let used = read_len(p, 56)
+                let ents = read_i64(p, 48)
+                var i = 0
+                while i < used {
+                    let ek = read_i64(ents, i * 24 + 8)
+                    if ek != VAL_UNBOUND {
+                        let ev = read_i64(ents, i * 24 + 16)
+                        py_incref(ek)
+                        py_incref(ev)
+                        let kstr_opt = match self.key_to_json_str(ek) {
+                            Ok(o) => o
+                            Err(e) => {
+                                py_decref(ek); py_decref(ev)
+                                self.mark_leave(mid)
+                                return Err(e)
+                            }
+                        }
+                        match kstr_opt {
+                            None => {
+                                py_decref(ek); py_decref(ev)
+                            }
+                            Some(kpair) => {
+                                let (ks, own_ks) = kpair
+                                if first {
+                                    first = false
+                                    if self.indent_sv != VAL_NONE { self.push_indent(jb, next_lvl) }
+                                } else {
+                                    self.push_pystr_raw(jb, self.item_sep_sv)
+                                    if self.indent_sv != VAL_NONE { self.push_indent(jb, next_lvl) }
+                                }
+                                jb.push_str_quoted(ks, self.fast_enc_mode == 2)
+                                if own_ks { py_decref(ks) }
+                                self.push_pystr_raw(jb, self.key_sep_sv)
+                                let vr = self.encode_val(jb, ev, next_lvl, depth + 1)
+                                if vr.is_err() {
+                                    let kr_str = py_val_to_repr(ek)
+                                    json_attach_note_current_exc(f"when serializing {tname} item {kr_str}")
+                                    py_decref(ek); py_decref(ev)
+                                    self.mark_leave(mid)
+                                    return vr
+                                }
+                                py_decref(ek); py_decref(ev)
+                            }
+                        }
+                    }
+                    i += 1
+                }
+                if !first && self.indent_sv != VAL_NONE {
+                    self.push_indent(jb, level)
+                }
+                jb.push_b(125)
+                self.mark_leave(mid)
+                return Ok(0)
+            }
+            let pairs = py_list_new(live)
+            let used = read_len(p, 56)
+            let ents = read_i64(p, 48)
+            var i = 0
+            while i < used {
+                let ek = read_i64(ents, i * 24 + 8)
+                if ek != VAL_UNBOUND {
+                    let t = py_tuple_new(2)
+                    py_tuple_set_init(t, 0, ek)
+                    py_tuple_set_init(t, 1, read_i64(ents, i * 24 + 16))
+                    py_list_append(pairs, t)
+                    py_decref(t)
+                }
+                i += 1
+            }
+            let res = self.encode_dict_pairs(jb, pairs, tname, level, depth)
+            py_decref(pairs)
+            self.mark_leave(mid)
+            return res
+        }
+        if k == KIND_ORDERED_DICT {
+            let inner = read_i64(p, 40)
+            return self.encode_dict_like(jb, inner, level, depth)
+        }
+        match py_getattr_opt(obj, "items") {
+            Some(im) => {
+                let ir = json_call_preserving_exc(im, [])
+                py_decref(im)
+                let iv = ir?
+                if val_is_ptr(iv) && obj_kind(val_as_ptr(iv)) == KIND_LIST {
+                    items_list = iv
+                    own_items = true
+                } else {
+                    let lst = call_core_builtin(B_LIST, [iv], [], [])
+                    py_decref(iv)
+                    items_list = lst?
+                    own_items = true
+                }
+            }
+            None => {
+                jb.push_2(123, 125)
+                return Ok(0)
+            }
+        }
+        if py_list_len(items_list) == 0 {
+            if own_items { py_decref(items_list) }
+            jb.push_2(123, 125)
+            return Ok(0)
+        }
+        let mid = match self.mark_enter(obj) {
+            Ok(m) => m
+            Err(e) => {
+                if own_items { py_decref(items_list) }
+                return Err(e)
+            }
+        }
+        let res = self.encode_dict_pairs(jb, items_list, tname, level, depth)
+        if own_items { py_decref(items_list) }
+        self.mark_leave(mid)
+        res
+    }
+
+    fn encode_dict_pairs(
+        self,
+        inout jb JsonOutBuf,
+        pairs_list Int,
+        tname Text,
+        level Int,
+        depth Int
+    ) Result[Int, Text] {
+        var work_list = pairs_list
+        var own_work = false
+        if self.sort_keys {
+            let n0 = py_list_len(pairs_list)
+            let sorted_l = py_list_new(n0)
+            var ci = 0
+            while ci < n0 {
+                let cur_n = py_list_len(pairs_list)
+                if ci >= cur_n { break }
+                py_list_append(sorted_l, py_list_get_fast(pairs_list, ci))
+                ci += 1
+            }
+            let sn = py_list_len(sorted_l)
+            var i = 1
+            while i < sn {
+                let cur_p = py_list_get_fast(sorted_l, i)
+                py_incref(cur_p)
+                let cur_k = py_tuple_get_borrowed(cur_p, 0)
+                var j = i - 1
+                while j >= 0 {
+                    let prev_p = py_list_get_fast(sorted_l, j)
+                    let prev_k = py_tuple_get_borrowed(prev_p, 0)
+                    let cmp_r = json_compare_keys_lt(cur_k, prev_k)
+                    match cmp_r {
+                        Ok(is_lt) => {
+                            if is_lt {
+                                discard py_list_set(sorted_l, j + 1, prev_p)
+                                j -= 1
+                            } else {
+                                break
+                            }
+                        }
+                        Err(e) => {
+                            py_decref(cur_p)
+                            py_decref(sorted_l)
+                            return Err(e)
+                        }
+                    }
+                }
+                discard py_list_set(sorted_l, j + 1, cur_p)
+                py_decref(cur_p)
+                i += 1
+            }
+            work_list = sorted_l
+            own_work = true
+        }
+        let next_lvl = if level < 65536 { level + 1 } else { 65536 }
+        jb.push_b(123)
+        var first = true
+        var idx = 0
+        while true {
+            let cur_n = py_list_len(work_list)
+            if idx >= cur_n { break }
+            let pair = py_list_get_fast(work_list, idx)
+            py_incref(pair)
+            let ok_pair = val_is_ptr(pair) && (obj_kind(val_as_ptr(pair)) == KIND_TUPLE
+                || obj_kind(val_as_ptr(pair)) == KIND_LIST)
+                && read_len(val_as_ptr(pair), OFF_OB_SIZE) >= 2
+            if !ok_pair {
+                py_decref(pair)
+                if own_work { py_decref(work_list) }
+                return Err("ValueError: dictionary item must be a 2-tuple")
+            }
+            let raw_k = read_i64(read_i64(val_as_ptr(pair), 48), 0)
+            let raw_v = read_i64(read_i64(val_as_ptr(pair), 48), 8)
+            py_incref(raw_k)
+            py_incref(raw_v)
+            py_decref(pair)
+            let kstr_opt = match self.key_to_json_str(raw_k) {
+                Ok(o) => o
+                Err(e) => {
+                    py_decref(raw_k); py_decref(raw_v)
+                    if own_work { py_decref(work_list) }
+                    return Err(e)
+                }
+            }
+            match kstr_opt {
+                None => {
+                    py_decref(raw_k); py_decref(raw_v)
+                    idx += 1
+                    continue
+                }
+                Some(kpair) => {
+                    let (ks, own_ks) = kpair
+                    if first {
+                        first = false
+                        if self.indent_sv != VAL_NONE { self.push_indent(jb, next_lvl) }
+                    } else {
+                        self.push_pystr_raw(jb, self.item_sep_sv)
+                        if self.indent_sv != VAL_NONE { self.push_indent(jb, next_lvl) }
+                    }
+                    let kr = self.encode_str_val(jb, ks)
+                    if own_ks { py_decref(ks) }
+                    match kr {
+                        Ok(_) => {}
+                        Err(e) => {
+                            py_decref(raw_k); py_decref(raw_v)
+                            if own_work { py_decref(work_list) }
+                            return Err(e)
+                        }
+                    }
+                    self.push_pystr_raw(jb, self.key_sep_sv)
+                    let vr = self.encode_val(jb, raw_v, next_lvl, depth + 1)
+                    if vr.is_err() {
+                        let kr_str = py_val_to_repr(raw_k)
+                        json_attach_note_current_exc(f"when serializing {tname} item {kr_str}")
+                        py_decref(raw_k); py_decref(raw_v)
+                        if own_work { py_decref(work_list) }
+                        return vr
+                    }
+                    py_decref(raw_k); py_decref(raw_v)
+                }
+            }
+            idx += 1
+        }
+        if !first && self.indent_sv != VAL_NONE {
+            self.push_indent(jb, level)
+        }
+        jb.push_b(125)
+        if own_work { py_decref(work_list) }
+        Ok(0)
+    }
+
+    fn encode_val(self, inout jb JsonOutBuf, v Int, level Int, depth Int) Result[Int, Text] {
+        if depth > self.rec_limit {
+            discard py_exc_raise(EXC_RECURSION_ERROR, "maximum recursion depth exceeded")
+            return Err("RecursionError: maximum recursion depth exceeded")
+        }
+        if v == VAL_NONE {
+            jb.push_4(110, 117, 108, 108)
+            return Ok(0)
+        }
+        if v == VAL_TRUE {
+            jb.push_4(116, 114, 117, 101)
+            return Ok(0)
+        }
+        if v == VAL_FALSE {
+            jb.push_5(102, 97, 108, 115, 101)
+            return Ok(0)
+        }
+        if val_is_small_int(v) {
+            jb.push_i64(val_as_small_int(v))
+            return Ok(0)
+        }
+        if val_is_float(v) {
+            return self.encode_float_val(jb, val_as_float(v))
+        }
+        if val_is_ptr(v) {
+            let p = val_as_ptr(v)
+            let k = obj_kind(p)
+            if k == KIND_STR {
+                return self.encode_str_val(jb, v)
+            }
+            if k == KIND_INT_BIG || k == KIND_INT_MP {
+                self.encode_int_val(jb, v)
+                return Ok(0)
+            }
+            if k == KIND_BOOL_BOX {
+                if read_i64(p, 40) != 0 { jb.push_4(116, 114, 117, 101) }
+                else { jb.push_5(102, 97, 108, 115, 101) }
+                return Ok(0)
+            }
+            if k == KIND_FLOAT_BOX {
+                return self.encode_float_val(jb, read_f64(p, 40))
+            }
+            if k == KIND_LIST || k == KIND_TUPLE {
+                return self.encode_list_like(jb, v, level, depth)
+            }
+            if k == KIND_DICT || k == KIND_ORDERED_DICT {
+                return self.encode_dict_like(jb, v, level, depth)
+            }
+            if k == KIND_INSTANCE {
+                let cls = read_i64(p, 40)
+                if py_class_inherits_builtin(cls, B_STR) {
+                    return self.encode_str_val(jb, v)
+                }
+                if py_class_inherits_builtin(cls, B_INT) {
+                    match json_is_exact_or_sub_int(v) {
+                        Some(pair) => {
+                            let (iv, ow) = pair
+                            self.encode_int_val(jb, iv)
+                            if ow { py_decref(iv) }
+                            return Ok(0)
+                        }
+                        None => {}
+                    }
+                }
+                if py_class_inherits_builtin(cls, B_FLOAT) {
+                    match json_is_exact_or_sub_float(v) {
+                        Some(f) => { return self.encode_float_val(jb, f) }
+                        None => {}
+                    }
+                }
+                if py_class_inherits_builtin(cls, B_LIST) || py_class_inherits_builtin(cls, B_TUPLE) {
+                    return self.encode_list_like(jb, v, level, depth)
+                }
+                if py_class_inherits_builtin(cls, B_DICT) {
+                    return self.encode_dict_like(jb, v, level, depth)
+                }
+            }
+        }
+        let mid = self.mark_enter(v)?
+        let new_obj = match json_call_preserving_exc(self.default_fn, [v]) {
+            Ok(nv) => nv
+            Err(e) => {
+                self.mark_leave(mid)
+                return Err(e)
+            }
+        }
+        let r = self.encode_val(jb, new_obj, level, depth + 1)
+        py_decref(new_obj)
+        self.mark_leave(mid)
+        if r.is_err() {
+            let tn = py_type_name(v)
+            json_attach_note_current_exc(f"when serializing {tn} object")
+        }
+        r
+    }
+}
+
+fn json_compare_keys_lt(a Int, b Int) Result[Bool, Text] {
+    let a_str = json_extract_str_val(a).is_some()
+    let b_str = json_extract_str_val(b).is_some()
+    let a_num = py_is_int(a) || py_is_float(a) || a == VAL_TRUE || a == VAL_FALSE
+    let b_num = py_is_int(b) || py_is_float(b) || b == VAL_TRUE || b == VAL_FALSE
+    if (a_str && !b_str) || (!a_str && b_str) {
+        return Err(f"TypeError: '<' not supported between instances of '{py_type_name(a)}' and '{py_type_name(b)}'")
+    }
+    if (a_num && !b_num) || (!a_num && b_num) {
+        return Err(f"TypeError: '<' not supported between instances of '{py_type_name(a)}' and '{py_type_name(b)}'")
+    }
+    if a == VAL_NONE || b == VAL_NONE {
+        return Err(f"TypeError: '<' not supported between instances of '{py_type_name(a)}' and '{py_type_name(b)}'")
+    }
+    let c = py_val_cmp(a, b)
+    if c == -2 {
+        return Err(f"TypeError: '<' not supported between instances of '{py_type_name(a)}' and '{py_type_name(b)}'")
+    }
+    Ok(c < 0)
+}
+
+pub fn json_encoder_call_pyval(cfg Int, args List[Int]) Result[Int, Text] {
+    if len(args) != 2 {
+        return Err("TypeError: Encoder takes exactly 2 arguments (obj, _current_indent_level)")
+    }
+    if !py_is_int(args[1]) {
+        return Err(f"TypeError: '_current_indent_level' must be int, not {py_type_name(args[1])}")
+    }
+    let raw_lvl = py_as_int(args[1])
+    let start_lvl = if raw_lvl < 0 { 0 } else { raw_lvl }
+    let markers = py_tuple_get_borrowed(cfg, 0)
+    let def_fn = py_tuple_get_borrowed(cfg, 1)
+    let enc_fn = py_tuple_get_borrowed(cfg, 2)
+    let ind_sv = py_tuple_get_borrowed(cfg, 3)
+    let ksep_v = py_tuple_get_borrowed(cfg, 4)
+    let isep_v = py_tuple_get_borrowed(cfg, 5)
+    let sort_k = py_tuple_get_borrowed(cfg, 6) == VAL_TRUE
+    let skip_k = py_tuple_get_borrowed(cfg, 7) == VAL_TRUE
+    let allow_n = py_tuple_get_borrowed(cfg, 8) == VAL_TRUE
+
+    let fast_mode = if json_is_builtin_fn(enc_fn, S_M10_JSON_ENC_STR) {
+        1
+    } else if json_is_builtin_fn(enc_fn, S_M10_JSON_ENC_ASCII) {
+        2
+    } else {
+        0
+    }
+    let enc = NativeJsonEncoder {
+        markers = markers,
+        default_fn = def_fn,
+        str_enc_fn = enc_fn,
+        fast_enc_mode = fast_mode,
+        indent_sv = ind_sv,
+        key_sep_sv = ksep_v,
+        item_sep_sv = isep_v,
+        sort_keys = sort_k,
+        skipkeys = skip_k,
+        allow_nan = allow_n,
+        rec_limit = if vm_recursion_limit() < 120 { vm_recursion_limit() } else { 120 },
+    }
+    var jb = JsonOutBuf.new(512)
+    let r = enc.encode_val(jb, args[0], start_lvl, 0)
+    match r {
+        Ok(_) => {
+            let s = py_str_from_bytes_raw(jb.buf, jb.len)
+            mem_free(jb.buf)
+            let out = py_tuple_new(1)
+            py_tuple_set_init(out, 0, s)
+            py_decref(s)
+            Ok(out)
+        }
+        Err(e) => {
+            mem_free(jb.buf)
+            Err(e)
+        }
+    }
+}
