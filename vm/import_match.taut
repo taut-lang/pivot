@@ -22,6 +22,73 @@ fn load_module_in_dirs(
     var pi = 0
     while pi < len(dirs) {
         let dir = dirs[pi]
+        // 0. Check zip archive entry on sys.path (e.g. `sources.zip`)
+        if fs.is_file(dir) {
+            match runtime.py_find_spec_in_zip_entry(dir, full_name) {
+                Some(spec) => {
+                    let m = runtime.py_module_new(full_name)
+                    let md = runtime.py_module_dict(m)
+                    runtime.py_dict_set_str(md, "__spec__", spec)
+                    match runtime.py_getattr_opt(spec, "loader") {
+                        Some(ld) => {
+                            runtime.py_dict_set_str(md, "__loader__", ld)
+                            match runtime.py_getattr_opt(spec, "origin") {
+                                Some(ov) => {
+                                    if ov != runtime.VAL_NONE { runtime.py_dict_set_str(md, "__file__", ov) }
+                                    runtime.py_decref(ov)
+                                }
+                                None => {}
+                            }
+                            match runtime.py_getattr_opt(spec, "parent") {
+                                Some(pv) => {
+                                    if pv != runtime.VAL_NONE { runtime.py_dict_set_str(md, "__package__", pv) }
+                                    runtime.py_decref(pv)
+                                }
+                                None => {}
+                            }
+                            match runtime.py_getattr_opt(spec, "submodule_search_locations") {
+                                Some(sl) => {
+                                    if sl != runtime.VAL_NONE { runtime.py_dict_set_str(md, "__path__", sl) }
+                                    runtime.py_decref(sl)
+                                }
+                                None => {}
+                            }
+                            runtime.py_dict_set_str(mods, full_name, m)
+                            match runtime.py_getattr_opt(ld, "exec_module") {
+                                Some(em) => {
+                                    let er = vm_call_value(em, [m], [], [])
+                                    runtime.py_decref(em)
+                                    match er {
+                                        Ok(rv) => { runtime.py_decref(rv) }
+                                        Err(e) => {
+                                            runtime.py_decref(ld)
+                                            runtime.py_decref(spec)
+                                            runtime.py_decref(m)
+                                            return Err(e)
+                                        }
+                                    }
+                                }
+                                None => {}
+                            }
+                            runtime.py_decref(ld)
+                        }
+                        None => { runtime.py_dict_set_str(mods, full_name, m) }
+                    }
+                    runtime.py_decref(spec)
+                    match runtime.py_dict_get_str(mods, full_name) {
+                        Some(cur_m) => {
+                            runtime.py_decref(m)
+                            return Ok(Some(cur_m))
+                        }
+                        None => {}
+                    }
+                    return Ok(Some(m))
+                }
+                None => {}
+            }
+            pi += 1
+            continue
+        }
         // 1. Check PEP 3149 ABI-tagged native C-extension FIRST, then generic fallback
         var ei = 0
         while ei < len(exts) {
@@ -139,6 +206,83 @@ fn load_module_in_dirs(
     Ok(None)
 }
 
+fn exec_bootstrap_file(mod_name Text, py_path Text, mods Int) Result[Int, Text] {
+    let src = vm_read_py_source_file(py_path)?
+    let co = compiler.compile_source(src, mod_name)?
+    let m = runtime.py_module_new(mod_name)
+    let md = runtime.py_module_dict(m)
+    let file_str = runtime.py_str_new(py_path)
+    runtime.py_dict_set_str(md, "__file__", file_str)
+    runtime.py_decref(file_str)
+    runtime.py_dict_set_str(mods, mod_name, m)
+    let rv = vm_exec_code(co, md, 0, 0, 0, 0, 0)?
+    runtime.py_decref(rv)
+    Ok(m)
+}
+
+fn bootstrap_frozen_importlib(want_name Text, mods Int) Result[Int, Text] {
+    let dirs = sys_path_dirs()
+    var b_path = ""
+    var be_path = ""
+    var di = 0
+    while di < len(dirs) {
+        let cb = f"{dirs[di]}/importlib/_bootstrap.py"
+        let cbe = f"{dirs[di]}/importlib/_bootstrap_external.py"
+        if fs.is_file(cb) && fs.is_file(cbe) {
+            b_path = cb
+            be_path = cbe
+            break
+        }
+        di += 1
+    }
+    if b_path.is_empty() {
+        return Err(f"ModuleNotFoundError: No module named '{want_name}'")
+    }
+    let m_sys = vm_import_module("sys", true)?
+    let m_imp = vm_import_module("_imp", true)?
+    let b = match runtime.py_dict_get_str(mods, "_frozen_importlib") {
+        Some(existing) => existing
+        None => {
+            let nb = exec_bootstrap_file("_frozen_importlib", b_path, mods)?
+            match runtime.py_getattr_opt(nb, "_setup") {
+                Some(setup_fn) => {
+                    let sr = vm_call_value(setup_fn, [m_sys, m_imp], [], [])
+                    runtime.py_decref(setup_fn)
+                    let srv = sr?
+                    runtime.py_decref(srv)
+                }
+                None => {}
+            }
+            nb
+        }
+    }
+    runtime.py_decref(m_sys)
+    runtime.py_decref(m_imp)
+    let be = match runtime.py_dict_get_str(mods, "_frozen_importlib_external") {
+        Some(existing) => existing
+        None => {
+            let nbe = exec_bootstrap_file("_frozen_importlib_external", be_path, mods)?
+            match runtime.py_getattr_opt(nbe, "_set_bootstrap_module") {
+                Some(sbm_fn) => {
+                    let sr = vm_call_value(sbm_fn, [b], [], [])
+                    runtime.py_decref(sbm_fn)
+                    let srv = sr?
+                    runtime.py_decref(srv)
+                }
+                None => {}
+            }
+            runtime.py_dict_set_str(runtime.py_module_dict(b), "_bootstrap_external", nbe)
+            nbe
+        }
+    }
+    if want_name == "_frozen_importlib" {
+        runtime.py_decref(be)
+        return Ok(b)
+    }
+    runtime.py_decref(b)
+    Ok(be)
+}
+
 pub fn vm_import_module(mod_name Text, want_leaf Bool) Result[Int, Text] {
     let mods = runtime.init_stdlib_modules()
     let parts = mod_name.split(".")
@@ -151,6 +295,9 @@ pub fn vm_import_module(mod_name Text, want_leaf Bool) Result[Int, Text] {
                 return Ok(m)
             }
             None => {}
+        }
+        if mod_name == "_frozen_importlib" || mod_name == "_frozen_importlib_external" {
+            return bootstrap_frozen_importlib(mod_name, mods)
         }
         match runtime.lookup_builtin_module(mod_name) {
             Some(bm) => {
