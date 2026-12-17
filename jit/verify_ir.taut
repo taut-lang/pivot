@@ -1,34 +1,26 @@
-// jit/verify_ir.taut — Structural Tier-2 & OSR Kova SSA IR Soundness Verifier (M11 Verifier-First Mandate)
+// jit/verify_ir.taut — Single-Source-of-Truth Tier-2 & OSR Kova SSA IR Soundness Verifier (M11 Mandate)
 //
-// Fail-closed gate executed BEFORE `encode_kbc_*` & `kova_compile_and_publish`:
-//   1. CFG Integrity: every reachable block ends with a valid terminator (`JMP`/`BR`/`RET`/`UNREACH`),
-//      all branch targets lie in `[0, nblocks)`, and CFG edge argument arities match block params.
-//   2. Order-Independent SSA Types & Conservative Bitmask Provenance Lattice:
-//      `MAY_STACK = 1`, `MAY_EXT = 2`, `MAY_ENV = 4` joined via bitwise OR across `SELECT` and
-//      CFG block-parameter edges (mixed `SELECT(stack, ext)` retains `MAY_EXT`!).
-//      No `MAY_ENV` pointer may ever be stored to memory or passed to an opaque indirect call
-//      (blocking env spill+reload bypasses structurally!).
-//   3. Deopt-After-Mutation & Verified Callee-Deopt Propagation Soundness (blocks P0-05 structurally!):
-//      - Byte-range disjointness from the 8-byte deopt flag `[0, 8)` at `env_vid`: ONLY `off >= 8`
-//        is disjoint; negative, overlapping `1..7`, dynamic, and mixed-provenance `MAY_ENV` stores
-//        fail closed; storing `0` or a non-constant value into `env[0]` fails closed (blocking
-//        caller-erased deopt flags structurally!).
-//      - Forward CFG reachability forbids ANY deopt bail or deopting helper call after external mutation.
-//      - Flow-sensitive Pass 3.5 REQUIRES a fresh post-call `K_TY_I64` load of pure `MAY_ENV + 0`
-//        compared against `0` (`K_OP_BR`) before ANY subsequent observable external mutation!
-//   4. Division-by-Zero Guard Discipline (blocks P1-03 structurally!).
-//   5. SmallInt48 Guard Lattice (`TAG_UNSEEN`/`TAG_UNTAGGED`/`TAG_EXACT(x)`/`TAG_BAD`):
-//      Propagates across `BITCAST`, `SELECT`, arithmetic, and CFG block-parameter edges; ONLY the
-//      exact `0xFFFFFFFFFFFF` mask carries `TAG_EXACT(x)`, and ANY store or call consuming a tagged
-//      SmallInt requires a dominating `ICMP_EQ(ASHR(SHL(x, 16), 16), x)` true-edge guard!
+// Operates directly on the canonical read-only SSA view of `taut_kit.kova_kbc.KbcBuilder` (zero mirror lists)
+// BEFORE `encode_kbc_*` & `kova_compile_and_publish`:
+//   1. Builder Error & CFG Integrity: rejects any recorded `KbcBuilder` error, empty reachable blocks,
+//      mid-block terminators, missing terminators (`JMP`/`BR`/`SWITCH`/`RET`/`TRAP`/`UNREACH`),
+//      out-of-bounds targets, and CFG edge block-param arity/type mismatches.
+//   2. SSA Def-Before-Use & Dominance: computes exact Cooper-Harvey-Kennedy immediate dominators (`idom`)
+//      over the reachable CFG and rejects undefined/void/duplicate vregs, same-block use-before-def,
+//      and non-dominating cross-block uses across every operand mode (`A0`, `A0_A1`, `POOL`, `CALL_IND`,
+//      `JMP`, `BR`, `SWITCH`).
+//   3. Order-Independent SSA Types & Conservative Bitmask Provenance Lattice (`MAY_STACK`/`MAY_EXT`/`MAY_ENV`).
+//   4. Deopt-After-Mutation & Verified Callee-Deopt Propagation Soundness (blocks P0-05 structurally).
+//   5. Division-by-Zero Guard Discipline (blocks P1-03 structurally).
+//   6. SmallInt48 Guard Lattice & Dominating Exact Guard Dataflow (blocks P0-07 structurally).
 
 import pivot.runtime
-import taut_kit.kova_sdk.{
+import taut_kit.kova_kbc.{
     K_ICMP_EQ, K_ICMP_NE, K_INTRIN_V128_STORE, K_OP_ADD, K_OP_AND, K_OP_ASHR, K_OP_BITCAST, K_OP_BR, K_OP_CALL,
     K_OP_CALL_INDIRECT, K_OP_CONST_FLT, K_OP_CONST_INT, K_OP_FCMP, K_OP_FDIV, K_OP_ICMP, K_OP_INTRIN, K_OP_JMP,
     K_OP_LOAD, K_OP_LSHR, K_OP_MUL, K_OP_OR, K_OP_PTR_ADD, K_OP_RET, K_OP_SDIV, K_OP_SELECT, K_OP_SHL, K_OP_SREM,
-    K_OP_STACK_SLOT, K_OP_STORE, K_OP_SUB, K_OP_UNREACH, K_OP_XOR, K_TY_I64, K_TY_PTR, K_TY_VOID, MK_A0_A1_VID,
-    MK_A0_VID, MK_CALL_IND, MK_POOL_A0_A1,
+    K_OP_STACK_SLOT, K_OP_STORE, K_OP_SUB, K_OP_SWITCH, K_OP_TRAP, K_OP_UNREACH, K_OP_XOR, K_TY_I64, K_TY_PTR,
+    K_TY_VOID, KbcInst, MK_A0_A1_VID, MK_A0_VID, MK_BR, MK_CALL_IND, MK_JMP, MK_POOL_A0_A1, MK_RAW, MK_SWITCH,
 }
 
 const MAY_STACK       Int = 1
@@ -48,32 +40,66 @@ const TAG_BAD         Int = 3
 const ENV_OFF_LIM     Int = 1048576
 const MASK48_I64      Int = 281474976710655
 
+record FnSsaProv {
+    vsz           Int
+    vreg_ty       List[Int]
+    ptr_mask      List[Int]
+    env_off_state List[Int]
+    env_off       List[Int]
+    is_bparam_gt0 List[Bool]
+    iconst_known  List[Bool]
+    iconst_val    List[Int]
+    is_pure_fnptr List[Bool]
+}
+
+record SsaDomCtx {
+    nb           Int
+    vsz          Int
+    vreg_ty      List[Int]
+    vreg_def_bb  List[Int]
+    vreg_def_pos List[Int]
+    idom         List[Int]
+}
+
 fn is_term_kop(op Int) Bool {
-    op.match(K_OP_JMP | K_OP_BR | K_OP_RET | K_OP_UNREACH)
+    op.match(K_OP_JMP | K_OP_BR | K_OP_SWITCH | K_OP_RET | K_OP_TRAP | K_OP_UNREACH)
 }
 
 fn is_mutating_ext_call(inst KbcInst, pure_fn_vids List[Bool]) Bool {
     if (inst.op.as(Int)) != K_OP_CALL_INDIRECT { return false }
     let fp = inst.a0.as(Int)
-    if fp >= 0 && fp < len(pure_fn_vids) && pure_fn_vids[fp] {
-        return false
-    }
-    true
+    !(fp >= 0 && fp < len(pure_fn_vids) && pure_fn_vids[fp])
 }
 
-fn merge_ptr_prov(
-    inout ptr_mask List[Int],
-    inout env_off_state List[Int],
-    inout env_off List[Int],
-    vid Int,
-    add_mask Int,
-    add_eos Int,
-    add_off Int,
-) Bool {
-    if vid < 0 || vid >= len(ptr_mask) || add_mask == 0 { return false }
-    let old_m = ptr_mask[vid]
-    let old_s = env_off_state[vid]
-    let old_o = env_off[vid]
+fn is_tagged_state(st Int) Bool { st == TAG_EXACT || st == TAG_BAD }
+
+fn is_iconst_eq(prov FnSsaProv, v Int, val Int) Bool {
+    v >= 0 && v < prov.vsz && prov.iconst_known[v] && prov.iconst_val[v] == val
+}
+
+fn check_smallint48_use(
+    fn_name Text,
+    bb Int,
+    v Int,
+    vsz Int,
+    tag_state List[Int],
+    tag_src List[Int],
+    vid_to_c48_bit List[Int],
+    checked48_bb Int,
+    what Text,
+) Result[Bool, Text] {
+    if v < 0 || v >= vsz || !is_tagged_state(tag_state[v]) { return Ok(true) }
+    let src_v = tag_src[v]
+    let bidx = if tag_state[v] == TAG_EXACT && src_v >= 0 && src_v < vsz { vid_to_c48_bit[src_v] } else { -1 }
+    if bidx >= 0 && bidx < 62 && (checked48_bb & (1 << bidx)) != 0 { return Ok(true) }
+    Err(f"JitVerifyError({fn_name}@bb{bb}): {what} (P0-07)")
+}
+
+fn merge_ptr_prov(inout p FnSsaProv, vid Int, add_mask Int, add_eos Int, add_off Int) Bool {
+    if vid < 0 || vid >= len(p.ptr_mask) || add_mask == 0 { return false }
+    let old_m = p.ptr_mask[vid]
+    let old_s = p.env_off_state[vid]
+    let old_o = p.env_off[vid]
     let nm = old_m | add_mask
     var ns = old_s
     var noff = old_o
@@ -90,42 +116,28 @@ fn merge_ptr_prov(
         }
     }
     if nm != old_m || ns != old_s || noff != old_o {
-        ptr_mask[vid] = nm
-        env_off_state[vid] = ns
-        env_off[vid] = noff
+        p.ptr_mask[vid] = nm
+        p.env_off_state[vid] = ns
+        p.env_off[vid] = noff
         return true
     }
     false
 }
 
-fn join_tag_prov(
-    inout tag_state List[Int],
-    inout tag_src List[Int],
-    dst Int,
-    src_st Int,
-    src_v Int,
-) Bool {
+fn join_tag_prov(inout tag_state List[Int], inout tag_src List[Int], dst Int, src_st Int, src_v Int) Bool {
     if dst < 0 || dst >= len(tag_state) || src_st == TAG_UNSEEN { return false }
     let old_s = tag_state[dst]
     let old_v = tag_src[dst]
-    var ns = old_s
-    var nv = old_v
+    var ns = TAG_BAD
+    var nv = -1
     if old_s == TAG_UNSEEN {
         ns = src_st
         nv = if src_st == TAG_EXACT { src_v } else { -1 }
-    } else if old_s == TAG_BAD || src_st == TAG_BAD {
-        ns = TAG_BAD
-        nv = -1
     } else if old_s == TAG_UNTAGGED && src_st == TAG_UNTAGGED {
         ns = TAG_UNTAGGED
-        nv = -1
     } else if old_s == TAG_EXACT && src_st == TAG_EXACT && old_v == src_v {
         ns = TAG_EXACT
         nv = old_v
-    } else {
-        // Mixing tagged SmallInt with untagged I64 or distinct tagged sources -> unguardable!
-        ns = TAG_BAD
-        nv = -1
     }
     if ns != old_s || nv != old_v {
         tag_state[dst] = ns
@@ -135,58 +147,60 @@ fn join_tag_prov(
     false
 }
 
-fn resolve_src_ptr_mask(v Int, to_ptr Bool, ptr_mask List[Int], is_bparam_gt0 List[Bool]) Int {
-    var m = if ptr_mask[v] != 0 { ptr_mask[v] } else if !is_bparam_gt0[v] { MAY_RAW } else { 0 }
+fn resolve_src_ptr_mask(p FnSsaProv, v Int, to_ptr Bool) Int {
+    var m = if p.ptr_mask[v] != 0 { p.ptr_mask[v] } else if !p.is_bparam_gt0[v] { MAY_RAW } else { 0 }
     if to_ptr && (m & MAY_RAW) != 0 { m = (m & (~MAY_RAW)) | MAY_EXT }
     m
 }
 
-fn any_operand_has_env(fb KbcBuilder, ins KbcInst, vsz Int, ptr_mask List[Int]) Bool {
-    let mk = ins.mk.as(Int)
+fn inst_val_operands(fb KbcBuilder, ins KbcInst) List[Int] {
+    let k = fb.kbc
+    let mk = ins.mode.as(Int)
     let a0 = ins.a0.as(Int)
     let a1 = ins.a1.as(Int)
+    var out List[Int] = []
     if mk == MK_A0_VID {
-        return a0 >= 0 && a0 < vsz && (ptr_mask[a0] & MAY_ENV) != 0
-    }
-    if mk == MK_A0_A1_VID {
-        return (a0 >= 0 && a0 < vsz && (ptr_mask[a0] & MAY_ENV) != 0)
-            || (a1 >= 0 && a1 < vsz && (ptr_mask[a1] & MAY_ENV) != 0)
-    }
-    if mk == MK_POOL_A0_A1 {
-        var k = 0
-        while k < a1 && a0 + k >= 0 && a0 + k < len(fb.pool_vids) {
-            let ov = fb.pool_vids[a0 + k].as(Int)
-            if ov >= 0 && ov < vsz && (ptr_mask[ov] & MAY_ENV) != 0 { return true }
-            k += 1
+        out.push(a0)
+    } else if mk == MK_A0_A1_VID {
+        out.push(a0)
+        out.push(a1)
+    } else if mk == MK_POOL_A0_A1 {
+        let plen = k.pool_len()
+        var idx = 0
+        while idx < a1 && a0 + idx >= 0 && a0 + idx < plen {
+            out.push(k.pool_vid(a0 + idx))
+            idx += 1
         }
-        return false
-    }
-    if mk == MK_CALL_IND {
-        if a0 >= 0 && a0 < vsz && (ptr_mask[a0] & MAY_ENV) != 0 { return true }
+    } else if mk == MK_CALL_IND {
+        out.push(a0)
         let n = ins.extra.as(Int)
-        var k = 0
-        while k < n && a1 + k >= 0 && a1 + k < len(fb.pool_vids) {
-            let ov = fb.pool_vids[a1 + k].as(Int)
-            if ov >= 0 && ov < vsz && (ptr_mask[ov] & MAY_ENV) != 0 { return true }
-            k += 1
+        let plen = k.pool_len()
+        var idx = 0
+        while idx < n && a1 + idx >= 0 && a1 + idx < plen {
+            out.push(k.pool_vid(a1 + idx))
+            idx += 1
         }
-        return false
+    }
+    out
+}
+
+fn any_operand_has_env(fb KbcBuilder, ins KbcInst, p FnSsaProv) Bool {
+    for _, ov in inst_val_operands(fb, ins) {
+        if ov >= 0 && ov < p.vsz && (p.ptr_mask[ov] & MAY_ENV) != 0 { return true }
     }
     false
 }
 
-fn step_ptr_prov_inst(
-    fb KbcBuilder,
-    ins KbcInst,
-    vsz Int,
-    is_bparam_gt0 List[Bool],
-    iconst_known List[Bool],
-    iconst_val List[Int],
-    inout is_pure_fnptr List[Bool],
-    inout ptr_mask List[Int],
-    inout env_off_state List[Int],
-    inout env_off List[Int],
-) Bool {
+fn any_operand_has_tag(fb KbcBuilder, ins KbcInst, vsz Int, tag_state List[Int]) Bool {
+    for _, ov in inst_val_operands(fb, ins) {
+        if ov >= 0 && ov < vsz && is_tagged_state(tag_state[ov]) { return true }
+    }
+    false
+}
+
+fn step_ptr_prov_inst(fb KbcBuilder, ins KbcInst, inout p FnSsaProv) Bool {
+    let k = fb.kbc
+    let vsz = p.vsz
     let vid = ins.vid.as(Int)
     let op = ins.op.as(Int)
     let a0 = ins.a0.as(Int)
@@ -194,15 +208,15 @@ fn step_ptr_prov_inst(
     if vid < 0 || vid >= vsz { return false }
     var ch = false
     if op == K_OP_PTR_ADD && a0 >= 0 && a0 < vsz {
-        var bm = resolve_src_ptr_mask(a0, true, ptr_mask, is_bparam_gt0)
-        let off_has_env = a1 >= 0 && a1 < vsz && (ptr_mask[a1] & MAY_ENV) != 0
+        var bm = resolve_src_ptr_mask(p, a0, true)
+        let off_has_env = a1 >= 0 && a1 < vsz && (p.ptr_mask[a1] & MAY_ENV) != 0
         if off_has_env { bm = bm | MAY_ENV }
         var neos = ENV_OFF_NONE
         var noff = 0
         if (bm & MAY_ENV) != 0 {
-            if !off_has_env && env_off_state[a0] == ENV_OFF_KNOWN && a1 >= 0 && a1 < vsz && iconst_known[a1] {
-                let o0 = env_off[a0]
-                let o1 = iconst_val[a1]
+            if !off_has_env && p.env_off_state[a0] == ENV_OFF_KNOWN && a1 >= 0 && a1 < vsz && p.iconst_known[a1] {
+                let o0 = p.env_off[a0]
+                let o1 = p.iconst_val[a1]
                 if o0 >= -ENV_OFF_LIM && o0 <= ENV_OFF_LIM && o1 >= -ENV_OFF_LIM && o1 <= ENV_OFF_LIM {
                     neos = ENV_OFF_KNOWN
                     noff = o0 + o1
@@ -213,171 +227,369 @@ fn step_ptr_prov_inst(
                 neos = ENV_OFF_UNKNOWN
             }
         }
-        if bm != 0 && merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, bm, neos, noff) { ch = true }
+        if bm != 0 && merge_ptr_prov(p, vid, bm, neos, noff) { ch = true }
     } else if op == K_OP_BITCAST && a0 >= 0 && a0 < vsz {
-        if is_pure_fnptr[a0] && !is_pure_fnptr[vid] {
-            is_pure_fnptr[vid] = true
+        if p.is_pure_fnptr[a0] && !p.is_pure_fnptr[vid] {
+            p.is_pure_fnptr[vid] = true
             ch = true
         }
-        let am = resolve_src_ptr_mask(a0, (ins.ty.as(Int)) == K_TY_PTR, ptr_mask, is_bparam_gt0)
-        if am != 0 && merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, am, env_off_state[a0], env_off[a0]) {
-            ch = true
-        }
-    } else if op == K_OP_SELECT && a1 >= 3 && a0 >= 0 && a0 + 2 < len(fb.pool_vids) {
-        let tv = fb.pool_vids[a0 + 1].as(Int)
-        let fv = fb.pool_vids[a0 + 2].as(Int)
+        let am = resolve_src_ptr_mask(p, a0, (ins.ty.as(Int)) == K_TY_PTR)
+        if am != 0 && merge_ptr_prov(p, vid, am, p.env_off_state[a0], p.env_off[a0]) { ch = true }
+    } else if op == K_OP_SELECT && a1 >= 3 && a0 >= 0 && a0 + 2 < k.pool_len() {
+        let tv = k.pool_vid(a0 + 1)
+        let fv = k.pool_vid(a0 + 2)
         let to_p = (ins.ty.as(Int)) == K_TY_PTR
         if tv >= 0 && tv < vsz {
-            let tm = resolve_src_ptr_mask(tv, to_p, ptr_mask, is_bparam_gt0)
-            if tm != 0 && merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, tm, env_off_state[tv], env_off[tv]) {
-                ch = true
-            }
+            let tm = resolve_src_ptr_mask(p, tv, to_p)
+            if tm != 0 && merge_ptr_prov(p, vid, tm, p.env_off_state[tv], p.env_off[tv]) { ch = true }
         }
         if fv >= 0 && fv < vsz {
-            let fm = resolve_src_ptr_mask(fv, to_p, ptr_mask, is_bparam_gt0)
-            if fm != 0 && merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, fm, env_off_state[fv], env_off[fv]) {
-                ch = true
-            }
+            let fm = resolve_src_ptr_mask(p, fv, to_p)
+            if fm != 0 && merge_ptr_prov(p, vid, fm, p.env_off_state[fv], p.env_off[fv]) { ch = true }
         }
     } else if (ins.ty.as(Int)) != K_TY_VOID && op != K_OP_LOAD && op != K_OP_CALL
         && op != K_OP_CONST_INT && op != K_OP_CONST_FLT && op != K_OP_STACK_SLOT {
-        // Conservatively propagate MAY_ENV across ALL arithmetic, bitwise, cast, intrinsic, and indirect-call ops!
-        if any_operand_has_env(fb, ins, vsz, ptr_mask)
-            && merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, MAY_ENV, ENV_OFF_UNKNOWN, 0) {
-            ch = true
-        }
+        if any_operand_has_env(fb, ins, p) && merge_ptr_prov(p, vid, MAY_ENV, ENV_OFF_UNKNOWN, 0) { ch = true }
     }
     ch
 }
 
-fn is_tagged_state(st Int) Bool {
-    st == TAG_EXACT || st == TAG_BAD
+fn propagate_edge_ptr(fb KbcBuilder, tgt Int, start Int, cnt Int, inout p FnSsaProv) Result[Bool, Text] {
+    let k = fb.kbc
+    let np = k.block_param_count(tgt)
+    if cnt != np {
+        return Err(f"JitVerifyError({k.name()}): CFG edge arg count {cnt} != target bb{tgt} param count {np}")
+    }
+    let plen = k.pool_len()
+    var ch = false
+    var idx = 0
+    while idx < cnt {
+        if start + idx < 0 || start + idx >= plen {
+            return Err(f"JitVerifyError({k.name()}): CFG edge arg pool index out of bounds")
+        }
+        let av = k.pool_vid(start + idx)
+        let pv = k.block_param_vid(tgt, idx)
+        if av >= 0 && av < p.vsz && pv >= 0 && pv < p.vsz {
+            let am = if p.ptr_mask[av] != 0 { p.ptr_mask[av] } else if !p.is_bparam_gt0[av] { MAY_RAW } else { 0 }
+            if am != 0 && merge_ptr_prov(p, pv, am, p.env_off_state[av], p.env_off[av]) { ch = true }
+        }
+        idx += 1
+    }
+    Ok(ch)
 }
 
-fn any_operand_has_tag(fb KbcBuilder, ins KbcInst, vsz Int, tag_state List[Int]) Bool {
-    let mk = ins.mk.as(Int)
-    let a0 = ins.a0.as(Int)
-    let a1 = ins.a1.as(Int)
-    if mk == MK_A0_VID {
-        return a0 >= 0 && a0 < vsz && is_tagged_state(tag_state[a0])
-    }
-    if mk == MK_A0_A1_VID {
-        return (a0 >= 0 && a0 < vsz && is_tagged_state(tag_state[a0]))
-            || (a1 >= 0 && a1 < vsz && is_tagged_state(tag_state[a1]))
-    }
-    if mk == MK_POOL_A0_A1 {
-        var k = 0
-        while k < a1 && a0 + k >= 0 && a0 + k < len(fb.pool_vids) {
-            let ov = fb.pool_vids[a0 + k].as(Int)
-            if ov >= 0 && ov < vsz && is_tagged_state(tag_state[ov]) { return true }
-            k += 1
+fn propagate_edge_tag(
+    fb KbcBuilder,
+    tgt Int,
+    start Int,
+    cnt Int,
+    vsz Int,
+    inout tag_state List[Int],
+    inout tag_src List[Int],
+) Bool {
+    let k = fb.kbc
+    let plen = k.pool_len()
+    var ch = false
+    var idx = 0
+    while idx < cnt && start + idx >= 0 && start + idx < plen {
+        let av = k.pool_vid(start + idx)
+        let pv = k.block_param_vid(tgt, idx)
+        if av >= 0 && av < vsz && pv >= 0 && pv < vsz {
+            let ast = if tag_state[av] == TAG_UNSEEN { TAG_UNTAGGED } else { tag_state[av] }
+            if join_tag_prov(tag_state, tag_src, pv, ast, tag_src[av]) { ch = true }
         }
-        return false
+        idx += 1
     }
-    if mk == MK_CALL_IND {
-        if a0 >= 0 && a0 < vsz && is_tagged_state(tag_state[a0]) { return true }
-        let n = ins.extra.as(Int)
-        var k = 0
-        while k < n && a1 + k >= 0 && a1 + k < len(fb.pool_vids) {
-            let ov = fb.pool_vids[a1 + k].as(Int)
-            if ov >= 0 && ov < vsz && is_tagged_state(tag_state[ov]) { return true }
-            k += 1
+    ch
+}
+
+fn block_cfg_succs(fb KbcBuilder, b Int, nb Int) List[Int] {
+    let k = fb.kbc
+    var out List[Int] = []
+    let insts = k.block_insts(b)
+    let ni = len(insts)
+    if ni == 0 { return out }
+    let term = insts[ni - 1]
+    let lop = term.op.as(Int)
+    if lop == K_OP_JMP {
+        let tgt = term.extra.as(Int)
+        if tgt >= 0 && tgt < nb { out.push(tgt) }
+    } else if lop == K_OP_BR {
+        match k.br_desc(term.a1.as(Int)) {
+            Some(br) => {
+                let tb = br.tbb.as(Int)
+                let fbb = br.fbb.as(Int)
+                if tb >= 0 && tb < nb { out.push(tb) }
+                if fbb >= 0 && fbb < nb && fbb != tb { out.push(fbb) }
+            }
+            None => {}
         }
-        return false
+    } else if lop == K_OP_SWITCH {
+        match k.switch_desc(term.a1.as(Int)) {
+            Some(sw) => {
+                let db = sw.def_bb.as(Int)
+                if db >= 0 && db < nb { out.push(db) }
+                let sbbs = k.switch_bbs()
+                let st = sw.start.as(Int)
+                let cnt = sw.cnt.as(Int)
+                var ci = 0
+                while ci < cnt && st + ci >= 0 && st + ci < len(sbbs) {
+                    let cb = sbbs[st + ci].as(Int)
+                    if cb >= 0 && cb < nb { out.push(cb) }
+                    ci += 1
+                }
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+fn dom_intersect(b1 Int, b2 Int, idom List[Int], rpo_num List[Int], nb Int) Int {
+    var f1 = b1
+    var f2 = b2
+    var steps = 0
+    while f1 != f2 && steps < nb * 2 + 4 {
+        steps += 1
+        while f1 >= 0 && f1 < nb && f2 >= 0 && f2 < nb && rpo_num[f1] > rpo_num[f2] && steps < nb * 2 + 4 {
+            f1 = idom[f1]
+            steps += 1
+        }
+        while f1 >= 0 && f1 < nb && f2 >= 0 && f2 < nb && rpo_num[f2] > rpo_num[f1] && steps < nb * 2 + 4 {
+            f2 = idom[f2]
+            steps += 1
+        }
+        if f1 < 0 || f1 >= nb || f2 < 0 || f2 >= nb { return 0 }
+    }
+    f1
+}
+
+fn compute_idom(fb KbcBuilder, reachable List[Bool], nb Int) List[Int] {
+    var dfs_vis = List.filled(nb, false)
+    var stk_bb List[Int] = [0]
+    var stk_done List[Bool] = [false]
+    var post List[Int] = []
+    var dfs_steps = 0
+    while len(stk_bb) > 0 && dfs_steps < nb * 8 + 32 {
+        dfs_steps += 1
+        let b = stk_bb.pop().unwrap_or(0)
+        let done = stk_done.pop().unwrap_or(true)
+        if b < 0 || b >= nb { continue }
+        if done {
+            post.push(b)
+        } else if !dfs_vis[b] {
+            dfs_vis[b] = true
+            stk_bb.push(b)
+            stk_done.push(true)
+            let succs = block_cfg_succs(fb, b, nb)
+            var si = len(succs) - 1
+            while si >= 0 {
+                let s = succs[si]
+                if s >= 0 && s < nb && !dfs_vis[s] {
+                    stk_bb.push(s)
+                    stk_done.push(false)
+                }
+                si -= 1
+            }
+        }
+    }
+    var rpo_order List[Int] = []
+    var rpo_num = List.filled(nb, -1)
+    var pi = len(post) - 1
+    while pi >= 0 {
+        let b = post[pi]
+        rpo_num[b] = len(rpo_order)
+        rpo_order.push(b)
+        pi -= 1
+    }
+    var preds List[List[Int]] = []
+    var bi = 0
+    while bi < nb {
+        preds.push([])
+        bi += 1
+    }
+    for b, is_r in reachable {
+        if is_r {
+            for _, s in block_cfg_succs(fb, b, nb) {
+                if s >= 0 && s < nb { preds[s].push(b) }
+            }
+        }
+    }
+    var idom = List.filled(nb, -1)
+    idom[0] = 0
+    var changed = true
+    var iters = 0
+    while changed && iters < nb * 4 + 8 {
+        changed = false
+        iters += 1
+        var ri = 1
+        while ri < len(rpo_order) {
+            let b = rpo_order[ri]
+            var new_idom = -1
+            for _, p in preds[b] {
+                if p >= 0 && p < nb && idom[p] >= 0 {
+                    new_idom = if new_idom < 0 { p } else { dom_intersect(p, new_idom, idom, rpo_num, nb) }
+                }
+            }
+            if new_idom >= 0 && idom[b] != new_idom {
+                idom[b] = new_idom
+                changed = true
+            }
+            ri += 1
+        }
+    }
+    idom
+}
+
+fn block_dominates(dom_bb Int, use_bb Int, idom List[Int], nb Int) Bool {
+    if dom_bb < 0 || dom_bb >= nb || use_bb < 0 || use_bb >= nb { return false }
+    var cur = use_bb
+    var steps = 0
+    while cur >= 0 && cur < nb && steps <= nb {
+        if cur == dom_bb { return true }
+        if cur == 0 { return dom_bb == 0 }
+        let nxt = idom[cur]
+        if nxt == cur { return false }
+        cur = nxt
+        steps += 1
     }
     false
 }
 
-fn propagate_edge_ptr_only(
-    fb KbcBuilder,
-    tgt Int,
-    start Int,
-    cnt Int,
-    vsz Int,
-    is_bparam_gt0 List[Bool],
-    inout ptr_mask List[Int],
-    inout env_off_state List[Int],
-    inout env_off List[Int],
-) Result[Bool, Text] {
-    let np = if tgt >= 0 && tgt < len(fb.blk_param_vids) { len(fb.blk_param_vids[tgt]) } else { 0 }
-    if cnt != np {
-        return Err(f"JitVerifyError({fb.name}): CFG edge arg count {cnt} != target bb{tgt} param count {np}")
+fn check_vreg_use(ctx SsaDomCtx, fn_name Text, bb Int, ii Int, u Int) Result[Bool, Text] {
+    if u < 0 || u >= ctx.vsz || ctx.vreg_def_bb[u] < 0 {
+        return Err(f"JitVerifyError({fn_name}@bb{bb}): undefined or void SSA vreg v{u}")
     }
-    var ch = false
-    var k = 0
-    while k < cnt {
-        if start + k < 0 || start + k >= len(fb.pool_vids) {
-            return Err(f"JitVerifyError({fb.name}): CFG edge arg pool index out of bounds")
+    let dbb = ctx.vreg_def_bb[u]
+    if dbb == bb {
+        if ctx.vreg_def_pos[u] >= ii {
+            return Err(f"JitVerifyError({fn_name}@bb{bb}): SSA use-before-def of v{u} at inst {ii}")
         }
-        let av = fb.pool_vids[start + k].as(Int)
-        let pv = fb.blk_param_vids[tgt][k]
-        if av >= 0 && av < vsz && pv >= 0 && pv < vsz {
-            let am = if ptr_mask[av] != 0 {
-                ptr_mask[av]
-            } else if !is_bparam_gt0[av] {
-                MAY_RAW
-            } else {
-                0
-            }
-            if am != 0 && merge_ptr_prov(ptr_mask, env_off_state, env_off, pv, am, env_off_state[av], env_off[av]) {
-                ch = true
-            }
-        }
-        k += 1
+    } else if !block_dominates(dbb, bb, ctx.idom, ctx.nb) {
+        return Err(f"JitVerifyError({fn_name}@bb{bb}): SSA def of v{u} in bb{dbb} does not dominate bb{bb}")
     }
-    Ok(ch)
+    Ok(true)
 }
 
-fn propagate_edge_full(
+fn check_edge_args_ssa(
+    ctx SsaDomCtx,
     fb KbcBuilder,
+    bb Int,
+    ii Int,
     tgt Int,
     start Int,
     cnt Int,
-    vsz Int,
-    is_bparam_gt0 List[Bool],
-    inout ptr_mask List[Int],
-    inout env_off_state List[Int],
-    inout env_off List[Int],
-    inout tag_state List[Int],
-    inout tag_src List[Int],
 ) Result[Bool, Text] {
-    let np = if tgt >= 0 && tgt < len(fb.blk_param_vids) { len(fb.blk_param_vids[tgt]) } else { 0 }
+    let k = fb.kbc
+    let np = k.block_param_count(tgt)
     if cnt != np {
-        return Err(f"JitVerifyError({fb.name}): CFG edge arg count {cnt} != target bb{tgt} param count {np}")
+        return Err(f"JitVerifyError({k.name()}@bb{bb}): CFG edge arg count {cnt} != target bb{tgt} param count {np}")
     }
-    var ch = false
-    var k = 0
-    while k < cnt {
-        if start + k < 0 || start + k >= len(fb.pool_vids) {
-            return Err(f"JitVerifyError({fb.name}): CFG edge arg pool index out of bounds")
+    let plen = k.pool_len()
+    if start < 0 || cnt < 0 || start > plen || cnt > plen - start {
+        return Err(f"JitVerifyError({k.name()}@bb{bb}): CFG edge arg pool slice [{start}..+{cnt}] out of bounds")
+    }
+    var m = 0
+    while m < cnt {
+        let av = k.pool_vid(start + m)
+        discard check_vreg_use(ctx, k.name(), bb, ii, av)?
+        let pty = k.block_param_ty(tgt, m)
+        if ctx.vreg_ty[av] != pty {
+            return Err(
+                f"JitVerifyError({k.name()}@bb{bb}): CFG edge arg {m} type {ctx.vreg_ty[av]} != bb{tgt} param type {pty}"
+            )
         }
-        let av = fb.pool_vids[start + k].as(Int)
-        let pv = fb.blk_param_vids[tgt][k]
-        if av >= 0 && av < vsz && pv >= 0 && pv < vsz {
-            let am = if ptr_mask[av] != 0 {
-                ptr_mask[av]
-            } else if !is_bparam_gt0[av] {
-                MAY_RAW
+        m += 1
+    }
+    Ok(true)
+}
+
+fn verify_ssa_defs_and_dominance(fb KbcBuilder, reachable List[Bool], ctx SsaDomCtx) Result[Bool, Text] {
+    let k = fb.kbc
+    let plen = k.pool_len()
+    for bb, is_r in reachable {
+        if !is_r { continue }
+        for ii, ins in k.block_insts(bb) {
+            let op = ins.op.as(Int)
+            let mk = ins.mode.as(Int)
+            let a0 = ins.a0.as(Int)
+            let a1 = ins.a1.as(Int)
+            if mk == MK_RAW {
+                if (op == K_OP_CONST_INT || op == K_OP_CONST_FLT) && k.const_at(a0).is_none() {
+                    return Err(f"JitVerifyError({k.name()}@bb{bb}): const pool index {a0} out of bounds")
+                }
+            } else if mk.match(MK_A0_VID | MK_A0_A1_VID | MK_POOL_A0_A1 | MK_CALL_IND) {
+                if mk == MK_POOL_A0_A1 && (a0 < 0 || a1 < 0 || a0 > plen || a1 > plen - a0) {
+                    return Err(f"JitVerifyError({k.name()}@bb{bb}): vreg pool slice [{a0}..+{a1}] out of bounds")
+                }
+                if mk == MK_CALL_IND {
+                    let n = ins.extra.as(Int)
+                    if a1 < 0 || n < 0 || a1 > plen || n > plen - a1 {
+                        return Err(f"JitVerifyError({k.name()}@bb{bb}): indirect-call arg slice out of bounds")
+                    }
+                }
+                for _, u in inst_val_operands(fb, ins) {
+                    discard check_vreg_use(ctx, k.name(), bb, ii, u)?
+                }
+            } else if mk == MK_JMP {
+                discard check_edge_args_ssa(ctx, fb, bb, ii, ins.extra.as(Int), a0, a1)?
+            } else if mk == MK_BR {
+                discard check_vreg_use(ctx, k.name(), bb, ii, a0)?
+                let br = match k.br_desc(a1) {
+                    Some(d) => d
+                    None => { return Err(f"JitVerifyError({k.name()}@bb{bb}): BR desc {a1} out of bounds") }
+                }
+                discard check_edge_args_ssa(ctx, fb, bb, ii, br.tbb.as(Int), br.tstart.as(Int), br.tcnt.as(Int))?
+                discard check_edge_args_ssa(ctx, fb, bb, ii, br.fbb.as(Int), br.fstart.as(Int), br.fcnt.as(Int))?
+            } else if mk == MK_SWITCH {
+                discard check_vreg_use(ctx, k.name(), bb, ii, a0)?
             } else {
-                0
-            }
-            if am != 0 && merge_ptr_prov(ptr_mask, env_off_state, env_off, pv, am, env_off_state[av], env_off[av]) {
-                ch = true
-            }
-            let ast = if tag_state[av] == TAG_UNSEEN { TAG_UNTAGGED } else { tag_state[av] }
-            if join_tag_prov(tag_state, tag_src, pv, ast, tag_src[av]) {
-                ch = true
+                return Err(f"JitVerifyError({k.name()}@bb{bb}): unknown KBC operand mode {mk}")
             }
         }
-        k += 1
     }
-    Ok(ch)
+    Ok(true)
+}
+
+fn mark_flag_edge(tgt Int, nb Int, inout flags List[Bool]) Bool {
+    if tgt >= 0 && tgt < nb && !flags[tgt] {
+        flags[tgt] = true
+        return true
+    }
+    false
+}
+
+fn enqueue_bb(tgt Int, inout reachable List[Bool], inout bfs List[Int]) {
+    if tgt >= 0 && tgt < len(reachable) && !reachable[tgt] {
+        reachable[tgt] = true
+        bfs.push(tgt)
+    }
+}
+
+fn meet_c48_edge(tgt Int, mask Int, nb Int, inout seen List[Bool], inout checked_in List[Int]) Bool {
+    if tgt < 0 || tgt >= nb { return false }
+    if !seen[tgt] {
+        seen[tgt] = true
+        checked_in[tgt] = mask
+        return true
+    }
+    if (checked_in[tgt] & mask) != checked_in[tgt] {
+        checked_in[tgt] = checked_in[tgt] & mask
+        return true
+    }
+    false
 }
 
 fn compute_reachable_blocks(fb KbcBuilder) Result[List[Bool], Text] {
-    let nb = len(fb.blk_insts)
-    if nb <= 0 {
-        return Err("JitVerifyError: empty KBC function (0 basic blocks)")
+    let k = fb.kbc
+    if k.has_errors() {
+        let errs = k.builder_errors()
+        let first = if len(errs) > 0 { errs[0] } else { "unknown KBC builder error" }
+        return Err(f"JitVerifyError({k.name()}): KBC builder error: {first}")
+    }
+    let nb = k.block_count()
+    if nb <= 0 || nb > 65535 {
+        return Err(f"JitVerifyError({k.name()}): invalid KBC basic block count {nb}")
     }
     var reachable = List.filled(nb, false)
     var bfs List[Int] = [0]
@@ -386,270 +598,302 @@ fn compute_reachable_blocks(fb KbcBuilder) Result[List[Bool], Text] {
     while qh < len(bfs) {
         let b = bfs[qh]
         qh += 1
-        let insts = fb.blk_insts[b]
+        let insts = k.block_insts(b)
         let ni = len(insts)
-        if ni > 0 {
-            let term = insts[ni - 1]
-            let lop = term.op.as(Int)
-            if !is_term_kop(lop) {
-                return Err(f"JitVerifyError({fb.name}): reachable block {b} missing terminator (last op={lop})")
+        if ni == 0 {
+            return Err(f"JitVerifyError({k.name()}): reachable block bb{b} missing terminator (empty)")
+        }
+        var ci = 0
+        while ci + 1 < ni {
+            if is_term_kop(insts[ci].op.as(Int)) {
+                return Err(f"JitVerifyError({k.name()}): block bb{b} has instruction(s) after terminator")
             }
-            if lop == K_OP_JMP {
-                let tgt = term.extra.as(Int)
-                if tgt < 0 || tgt >= nb {
-                    return Err(f"JitVerifyError({fb.name}): JMP target {tgt} out of [0, {nb})")
+            ci += 1
+        }
+        let term = insts[ni - 1]
+        let lop = term.op.as(Int)
+        if !is_term_kop(lop) {
+            return Err(f"JitVerifyError({k.name()}): reachable block {b} missing terminator (last op={lop})")
+        }
+        if lop == K_OP_JMP {
+            let tgt = term.extra.as(Int)
+            if tgt < 0 || tgt >= nb { return Err(f"JitVerifyError({k.name()}): JMP target {tgt} out of [0, {nb})") }
+            enqueue_bb(tgt, reachable, bfs)
+        } else if lop == K_OP_BR {
+            let di = term.a1.as(Int)
+            let br = match k.br_desc(di) {
+                Some(d) => d
+                None => { return Err(f"JitVerifyError({k.name()}): BR desc {di} out of bounds") }
+            }
+            let tb = br.tbb.as(Int)
+            let fbb = br.fbb.as(Int)
+            if tb < 0 || tb >= nb || fbb < 0 || fbb >= nb {
+                return Err(f"JitVerifyError({k.name()}): BR targets ({tb}, {fbb}) out of [0, {nb})")
+            }
+            enqueue_bb(tb, reachable, bfs)
+            enqueue_bb(fbb, reachable, bfs)
+        } else if lop == K_OP_SWITCH {
+            let di = term.a1.as(Int)
+            let sw = match k.switch_desc(di) {
+                Some(d) => d
+                None => { return Err(f"JitVerifyError({k.name()}): SWITCH desc {di} out of bounds") }
+            }
+            let db = sw.def_bb.as(Int)
+            if db < 0 || db >= nb || k.block_param_count(db) != 0 {
+                return Err(f"JitVerifyError({k.name()}): invalid SWITCH default target bb{db}")
+            }
+            enqueue_bb(db, reachable, bfs)
+            let sbbs = k.switch_bbs()
+            let st = sw.start.as(Int)
+            let cnt = sw.cnt.as(Int)
+            if st < 0 || cnt < 0 || st > len(sbbs) || cnt > len(sbbs) - st {
+                return Err(f"JitVerifyError({k.name()}): SWITCH table slice out of bounds")
+            }
+            var si = 0
+            while si < cnt {
+                let cb = sbbs[st + si].as(Int)
+                if cb < 0 || cb >= nb || k.block_param_count(cb) != 0 {
+                    return Err(f"JitVerifyError({k.name()}): invalid SWITCH case target bb{cb}")
                 }
-                if !reachable[tgt] {
-                    reachable[tgt] = true
-                    bfs.push(tgt)
-                }
-            } else if lop == K_OP_BR {
-                let di = term.a1.as(Int)
-                if di < 0 || di >= len(fb.br_descs) {
-                    return Err(f"JitVerifyError({fb.name}): BR desc {di} out of bounds")
-                }
-                let br = fb.br_descs[di]
-                let tb = br.tbb.as(Int)
-                let fbb = br.fbb.as(Int)
-                if tb < 0 || tb >= nb || fbb < 0 || fbb >= nb {
-                    return Err(f"JitVerifyError({fb.name}): BR targets ({tb}, {fbb}) out of [0, {nb})")
-                }
-                if !reachable[tb] {
-                    reachable[tb] = true
-                    bfs.push(tb)
-                }
-                if !reachable[fbb] {
-                    reachable[fbb] = true
-                    bfs.push(fbb)
-                }
+                enqueue_bb(cb, reachable, bfs)
+                si += 1
             }
         }
     }
     Ok(reachable)
 }
 
-fn summarize_fn_direct_effects(
+fn build_fn_ssa_prov(
     fb KbcBuilder,
+    reachable List[Bool],
     env_vid Int,
     pure_call_addrs List[Int],
-) Result[(Bool, Bool, List[Int]), Text] {
-    let reachable = compute_reachable_blocks(fb)?
-    let nb = len(fb.blk_insts)
-    let max_vid = fb.next_vid.id()
+) Result[FnSsaProv, Text] {
+    let k = fb.kbc
+    let nb = k.block_count()
+    let max_vid = k.vreg_count()
+    if max_vid < 0 || max_vid > 100000000 {
+        return Err(f"JitVerifyError({k.name()}): invalid vreg count {max_vid}")
+    }
     let vsz = if max_vid > 0 { max_vid + 1 } else { 1 }
-    var ptr_mask = List.filled(vsz, 0)
-    var env_off_state = List.filled(vsz, ENV_OFF_NONE)
-    var env_off = List.filled(vsz, 0)
-    var is_bparam_gt0 = List.filled(vsz, false)
-    var iconst_known = List.filled(vsz, false)
-    var iconst_val = List.filled(vsz, 0)
-    var is_pure_fnptr = List.filled(vsz, false)
+    var vreg_def_bb = List.filled(vsz, -1)
+    var vreg_def_pos = List.filled(vsz, -1)
+    var prov = FnSsaProv {
+        vsz,
+        vreg_ty = List.filled(vsz, K_TY_VOID),
+        ptr_mask = List.filled(vsz, 0),
+        env_off_state = List.filled(vsz, ENV_OFF_NONE),
+        env_off = List.filled(vsz, 0),
+        is_bparam_gt0 = List.filled(vsz, false),
+        iconst_known = List.filled(vsz, false),
+        iconst_val = List.filled(vsz, 0),
+        is_pure_fnptr = List.filled(vsz, false),
+    }
 
-    // Pass 0: seed entry params, non-entry block param flags, constants, STACK_SLOT, and pointer/raw provenance.
-    var sbp_b = 0
-    while sbp_b < nb && sbp_b < len(fb.blk_param_vids) && sbp_b < len(fb.blk_param_tys) {
-        if reachable[sbp_b] {
-            var pk_i = 0
-            while pk_i < len(fb.blk_param_vids[sbp_b]) && pk_i < len(fb.blk_param_tys[sbp_b]) {
-                let pv = fb.blk_param_vids[sbp_b][pk_i]
-                let pt = fb.blk_param_tys[sbp_b][pk_i]
-                if pv >= 0 && pv < vsz {
-                    if sbp_b == 0 {
-                        if pt == K_TY_PTR {
-                            if pv == env_vid {
-                                discard merge_ptr_prov(ptr_mask, env_off_state, env_off, pv, MAY_ENV, ENV_OFF_KNOWN, 0)
-                            } else {
-                                discard merge_ptr_prov(ptr_mask, env_off_state, env_off, pv, MAY_EXT, ENV_OFF_NONE, 0)
-                            }
-                        } else {
-                            discard merge_ptr_prov(ptr_mask, env_off_state, env_off, pv, MAY_RAW, ENV_OFF_NONE, 0)
-                        }
-                    } else {
-                        is_bparam_gt0[pv] = true
-                    }
-                }
-                pk_i += 1
+    // Pass 0: populate ALL reachable block params, instruction SSA defs/types, constants, and base provenance.
+    for bp_b, is_r in reachable {
+        if !is_r { continue }
+        let np = k.block_param_count(bp_b)
+        var pk_i = 0
+        while pk_i < np {
+            let pv = k.block_param_vid(bp_b, pk_i)
+            let pt = k.block_param_ty(bp_b, pk_i)
+            if pv < 0 || pv >= vsz {
+                return Err(f"JitVerifyError({k.name()}@bb{bp_b}): invalid block param vreg v{pv}")
             }
+            if vreg_def_bb[pv] >= 0 {
+                return Err(f"JitVerifyError({k.name()}@bb{bp_b}): duplicate SSA definition for v{pv}")
+            }
+            prov.vreg_ty[pv] = pt
+            if pt != K_TY_VOID {
+                vreg_def_bb[pv] = bp_b
+                vreg_def_pos[pv] = -1
+            }
+            if bp_b == 0 {
+                if pt == K_TY_PTR {
+                    if pv == env_vid {
+                        discard merge_ptr_prov(prov, pv, MAY_ENV, ENV_OFF_KNOWN, 0)
+                    } else {
+                        discard merge_ptr_prov(prov, pv, MAY_EXT, ENV_OFF_NONE, 0)
+                    }
+                } else {
+                    discard merge_ptr_prov(prov, pv, MAY_RAW, ENV_OFF_NONE, 0)
+                }
+            } else {
+                prov.is_bparam_gt0[pv] = true
+            }
+            pk_i += 1
         }
-        sbp_b += 1
     }
     if env_vid >= 0 && env_vid < vsz {
-        discard merge_ptr_prov(ptr_mask, env_off_state, env_off, env_vid, MAY_ENV, ENV_OFF_KNOWN, 0)
+        discard merge_ptr_prov(prov, env_vid, MAY_ENV, ENV_OFF_KNOWN, 0)
     }
 
-    var bb = 0
-    while bb < nb {
-        if reachable[bb] {
-            let insts = fb.blk_insts[bb]
-            var ii = 0
-            while ii < len(insts) {
-                let ins = insts[ii]
-                let vid = ins.vid.as(Int)
-                let op = ins.op.as(Int)
-                let a0 = ins.a0.as(Int)
-                if vid >= 0 && vid < vsz {
-                    if op == K_OP_STACK_SLOT {
-                        discard merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, MAY_STACK, ENV_OFF_NONE, 0)
-                    } else if op == K_OP_CONST_INT {
-                        discard merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, MAY_RAW, ENV_OFF_NONE, 0)
-                        if a0 >= 0 && a0 < len(fb.consts) {
-                            let cv = fb.consts[a0].wrapping_as(Int)
-                            iconst_known[vid] = true
-                            iconst_val[vid] = cv
-                            var pi = 0
-                            while pi < len(pure_call_addrs) {
-                                if pure_call_addrs[pi] == cv {
-                                    is_pure_fnptr[vid] = true
-                                    break
-                                }
-                                pi += 1
+    for bb, is_r in reachable {
+        if !is_r { continue }
+        for ii, ins in k.block_insts(bb) {
+            let vid = ins.vid.as(Int)
+            let op = ins.op.as(Int)
+            let ty = ins.ty.as(Int)
+            let a0 = ins.a0.as(Int)
+            if vid < 0 || vid >= vsz {
+                return Err(f"JitVerifyError({k.name()}@bb{bb}): invalid instruction vreg v{vid}")
+            }
+            prov.vreg_ty[vid] = ty
+            if ty != K_TY_VOID && !is_term_kop(op) {
+                if vreg_def_bb[vid] >= 0 {
+                    return Err(f"JitVerifyError({k.name()}@bb{bb}): duplicate SSA definition for v{vid}")
+                }
+                vreg_def_bb[vid] = bb
+                vreg_def_pos[vid] = ii
+            }
+            if op == K_OP_STACK_SLOT {
+                discard merge_ptr_prov(prov, vid, MAY_STACK, ENV_OFF_NONE, 0)
+            } else if op == K_OP_CONST_INT {
+                discard merge_ptr_prov(prov, vid, MAY_RAW, ENV_OFF_NONE, 0)
+                match k.const_at(a0) {
+                    Some(raw_c) => {
+                        let cv = raw_c.wrapping_as(Int)
+                        prov.iconst_known[vid] = true
+                        prov.iconst_val[vid] = cv
+                        for _, pa in pure_call_addrs {
+                            if pa == cv {
+                                prov.is_pure_fnptr[vid] = true
+                                break
                             }
                         }
-                    } else if (ins.ty.as(Int)) == K_TY_PTR && op != K_OP_PTR_ADD && op != K_OP_BITCAST
-                        && op != K_OP_SELECT {
-                        discard merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, MAY_EXT, ENV_OFF_NONE, 0)
-                    } else if (ins.ty.as(Int)) != K_TY_VOID && (ins.ty.as(Int)) != K_TY_PTR && op != K_OP_BITCAST
-                        && op != K_OP_SELECT {
-                        discard merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, MAY_RAW, ENV_OFF_NONE, 0)
                     }
+                    None => {}
                 }
-                ii += 1
+            } else if ty == K_TY_PTR && op != K_OP_PTR_ADD && op != K_OP_BITCAST && op != K_OP_SELECT {
+                discard merge_ptr_prov(prov, vid, MAY_EXT, ENV_OFF_NONE, 0)
+            } else if ty != K_TY_VOID && ty != K_TY_PTR && op != K_OP_BITCAST && op != K_OP_SELECT {
+                discard merge_ptr_prov(prov, vid, MAY_RAW, ENV_OFF_NONE, 0)
             }
         }
-        bb += 1
     }
 
-    // Pass 0.5 (order-independent fixpoint): bitmask pointer provenance across PTR_ADD, BITCAST, SELECT, CFG edges.
+    // Pass 0.25: Exact SSA dominance, def-before-use, defined-vreg & CFG block-param arity/type gate!
+    let dom_ctx = SsaDomCtx {
+        nb,
+        vsz,
+        vreg_ty = prov.vreg_ty,
+        vreg_def_bb,
+        vreg_def_pos,
+        idom = compute_idom(fb, reachable, nb),
+    }
+    discard verify_ssa_defs_and_dominance(fb, reachable, dom_ctx)?
+
+    // Pass 0.5: Order-independent bitmask pointer provenance fixpoint across ops & CFG edges.
     var pchanged = true
     var piters = 0
     while pchanged && piters < vsz * 2 + nb * 2 + 16 {
         pchanged = false
         piters += 1
-        bb = 0
-        while bb < nb {
-            if reachable[bb] {
-                let insts = fb.blk_insts[bb]
-                var ii = 0
-                while ii < len(insts) {
-                    let ins = insts[ii]
-                    let op = ins.op.as(Int)
-                    let a0 = ins.a0.as(Int)
-                    let a1 = ins.a1.as(Int)
-                    if step_ptr_prov_inst(
-                        fb, ins, vsz, is_bparam_gt0, iconst_known, iconst_val, is_pure_fnptr,
-                        ptr_mask, env_off_state, env_off,
-                    ) {
-                        pchanged = true
-                    }
-                    if op == K_OP_JMP {
-                        if propagate_edge_ptr_only(fb, ins.extra.as(Int), a0, a1, vsz, is_bparam_gt0, ptr_mask, env_off_state, env_off)? {
-                            pchanged = true
-                        }
-                    } else if op == K_OP_BR {
-                        let br = fb.br_descs[a1]
-                        if propagate_edge_ptr_only(fb, br.tbb.as(Int), br.tstart.as(Int), br.tcnt.as(Int), vsz, is_bparam_gt0, ptr_mask, env_off_state, env_off)? {
-                            pchanged = true
-                        }
-                        if propagate_edge_ptr_only(fb, br.fbb.as(Int), br.fstart.as(Int), br.fcnt.as(Int), vsz, is_bparam_gt0, ptr_mask, env_off_state, env_off)? {
-                            pchanged = true
-                        }
-                    }
-                    ii += 1
-                }
-            }
-            bb += 1
-        }
-    }
-    if pchanged {
-        return Err(f"JitVerifyError({fb.name}): non-convergent SSA provenance in effect summary")
-    }
-
-    var can_deopt = false
-    var can_mutate = false
-    var callees List[Int] = []
-    bb = 0
-    while bb < nb {
-        if reachable[bb] {
-            let insts = fb.blk_insts[bb]
-            var ii = 0
-            while ii < len(insts) {
-                let ins = insts[ii]
+        for bb, is_r in reachable {
+            if !is_r { continue }
+            for _, ins in k.block_insts(bb) {
                 let op = ins.op.as(Int)
                 let a0 = ins.a0.as(Int)
                 let a1 = ins.a1.as(Int)
-                if op == K_OP_STORE {
-                    if a1 >= 0 && a1 < vsz && (ptr_mask[a1] & MAY_ENV) != 0 {
-                        can_deopt = true
+                if step_ptr_prov_inst(fb, ins, prov) { pchanged = true }
+                if op == K_OP_JMP {
+                    if propagate_edge_ptr(fb, ins.extra.as(Int), a0, a1, prov)? { pchanged = true }
+                } else if op == K_OP_BR {
+                    let br = match k.br_desc(a1) {
+                        Some(d) => d
+                        None => { return Err(f"JitVerifyError({k.name()}): BR desc {a1} out of bounds") }
                     }
-                    let pm = if a0 >= 0 && a0 < vsz { ptr_mask[a0] } else { MAY_EXT }
-                    if env_vid >= 0 && (pm & MAY_ENV) != 0 {
-                        let known_disjoint = a0 >= 0 && a0 < vsz && env_off_state[a0] == ENV_OFF_KNOWN
-                            && env_off[a0] >= 8
-                        if !known_disjoint { can_deopt = true }
+                    if propagate_edge_ptr(fb, br.tbb.as(Int), br.tstart.as(Int), br.tcnt.as(Int), prov)? {
+                        pchanged = true
                     }
-                    if (pm & (MAY_EXT | MAY_RAW)) != 0 || pm == 0 {
-                        can_mutate = true
-                    }
-                } else if op == K_OP_INTRIN && (ins.extra.as(Int)) == K_INTRIN_V128_STORE {
-                    let dst = if a0 >= 0 && a0 < len(fb.pool_vids) { fb.pool_vids[a0].as(Int) } else { -1 }
-                    let pm = if dst >= 0 && dst < vsz { ptr_mask[dst] } else { MAY_EXT }
-                    if (pm & MAY_ENV) != 0 { can_deopt = true }
-                    if (pm & (MAY_EXT | MAY_RAW)) != 0 || pm == 0 { can_mutate = true }
-                } else if op == K_OP_CALL_INDIRECT {
-                    if a0 >= 0 && a0 < vsz && (ptr_mask[a0] & MAY_ENV) != 0 { can_deopt = true }
-                    let n_args = ins.extra.as(Int)
-                    var ai = 0
-                    while ai < n_args && a1 + ai >= 0 && a1 + ai < len(fb.pool_vids) {
-                        let av = fb.pool_vids[a1 + ai].as(Int)
-                        if av >= 0 && av < vsz && (ptr_mask[av] & MAY_ENV) != 0 { can_deopt = true }
-                        ai += 1
-                    }
-                    if is_mutating_ext_call(ins, is_pure_fnptr) { can_mutate = true }
-                } else if op == K_OP_CALL {
-                    callees.push(ins.extra.as(Int))
-                } else if op == K_OP_RET {
-                    var ri = 0
-                    while ri < a1 && a0 + ri >= 0 && a0 + ri < len(fb.pool_vids) {
-                        let rv = fb.pool_vids[a0 + ri].as(Int)
-                        if rv >= 0 && rv < vsz && (ptr_mask[rv] & MAY_ENV) != 0 { can_deopt = true }
-                        ri += 1
+                    if propagate_edge_ptr(fb, br.fbb.as(Int), br.fstart.as(Int), br.fcnt.as(Int), prov)? {
+                        pchanged = true
                     }
                 }
-                ii += 1
             }
         }
-        bb += 1
     }
-    Ok((can_deopt, can_mutate, callees))
+    if pchanged {
+        return Err(f"JitVerifyError({k.name()}): non-convergent SSA pointer provenance")
+    }
+    Ok(prov)
+}
+
+fn summarize_fn_direct_effects(
+    fb KbcBuilder,
+    reachable List[Bool],
+    prov FnSsaProv,
+    env_vid Int,
+) (Bool, Bool, List[Int]) {
+    let k = fb.kbc
+    let vsz = prov.vsz
+    let plen = k.pool_len()
+    var can_deopt = false
+    var can_mutate = false
+    var callees List[Int] = []
+    for bb, is_r in reachable {
+        if !is_r { continue }
+        for _, ins in k.block_insts(bb) {
+            let op = ins.op.as(Int)
+            let a0 = ins.a0.as(Int)
+            let a1 = ins.a1.as(Int)
+            if op == K_OP_STORE {
+                if a1 >= 0 && a1 < vsz && (prov.ptr_mask[a1] & MAY_ENV) != 0 { can_deopt = true }
+                let pm = if a0 >= 0 && a0 < vsz { prov.ptr_mask[a0] } else { MAY_EXT }
+                if env_vid >= 0 && (pm & MAY_ENV) != 0 {
+                    let known_disjoint = a0 >= 0 && a0 < vsz && prov.env_off_state[a0] == ENV_OFF_KNOWN
+                        && prov.env_off[a0] >= 8
+                    if !known_disjoint { can_deopt = true }
+                }
+                if (pm & (MAY_EXT | MAY_RAW)) != 0 || pm == 0 { can_mutate = true }
+            } else if op == K_OP_INTRIN && (ins.extra.as(Int)) == K_INTRIN_V128_STORE {
+                let dst = k.pool_vid(a0)
+                let pm = if dst >= 0 && dst < vsz { prov.ptr_mask[dst] } else { MAY_EXT }
+                if (pm & MAY_ENV) != 0 { can_deopt = true }
+                if (pm & (MAY_EXT | MAY_RAW)) != 0 || pm == 0 { can_mutate = true }
+            } else if op == K_OP_CALL_INDIRECT {
+                if a0 >= 0 && a0 < vsz && (prov.ptr_mask[a0] & MAY_ENV) != 0 { can_deopt = true }
+                let n_args = ins.extra.as(Int)
+                var ai = 0
+                while ai < n_args && a1 + ai >= 0 && a1 + ai < plen {
+                    let av = k.pool_vid(a1 + ai)
+                    if av >= 0 && av < vsz && (prov.ptr_mask[av] & MAY_ENV) != 0 { can_deopt = true }
+                    ai += 1
+                }
+                if is_mutating_ext_call(ins, prov.is_pure_fnptr) { can_mutate = true }
+            } else if op == K_OP_CALL {
+                callees.push(ins.extra.as(Int))
+            } else if op == K_OP_RET {
+                var ri = 0
+                while ri < a1 && a0 + ri >= 0 && a0 + ri < plen {
+                    let rv = k.pool_vid(a0 + ri)
+                    if rv >= 0 && rv < vsz && (prov.ptr_mask[rv] & MAY_ENV) != 0 { can_deopt = true }
+                    ri += 1
+                }
+            }
+        }
+    }
+    (can_deopt, can_mutate, callees)
 }
 
 fn verify_kbc_fn_with_summaries(
     fb KbcBuilder,
+    reachable List[Bool],
+    prov FnSsaProv,
     env_vid Int,
     is_osr Bool,
-    pure_call_addrs List[Int],
     fn_can_deopt List[Bool],
     fn_mutates List[Bool],
 ) Result[Int, Text] {
-    let reachable = compute_reachable_blocks(fb)?
-    let nb = len(fb.blk_insts)
-    let max_vid = fb.next_vid.id()
-    let vsz = if max_vid > 0 { max_vid + 1 } else { 1 }
+    let k = fb.kbc
+    let nb = k.block_count()
+    let vsz = prov.vsz
+    let plen = k.pool_len()
+    let tag_int_i64 = runtime.TAG_INT_U64.wrapping_as(Int)
 
-    var vreg_ty = List.filled(vsz, K_TY_VOID)
-    var ptr_mask = List.filled(vsz, 0)
-    var env_off_state = List.filled(vsz, ENV_OFF_NONE)
-    var env_off = List.filled(vsz, 0)
-    var is_bparam_gt0 = List.filled(vsz, false)
-    var iconst_known = List.filled(vsz, false)
-    var iconst_val = List.filled(vsz, 0)
-    var is_zero_iconst = List.filled(vsz, false)
-    var is_const16 = List.filled(vsz, false)
-    var is_mask48_const = List.filled(vsz, false)
     var is_zero_fconst = List.filled(vsz, false)
     var is_nonzero_fconst = List.filled(vsz, false)
-    var is_tag_int_const = List.filled(vsz, false)
-    var is_pure_fnptr = List.filled(vsz, false)
     var tag_state = List.filled(vsz, TAG_UNSEEN)
     var tag_src = List.filled(vsz, -1)
     var mask48_src = List.filled(vsz, -1)
@@ -658,341 +902,212 @@ fn verify_kbc_fn_with_summaries(
     var fit48_cond_src = List.filled(vsz, -1)
     var fzero_checked_vid = List.filled(vsz, false)
 
-    // Pass 0 (order-independent): populate ALL block param types, instruction SSA types, and constants.
-    var bp_b = 0
-    while bp_b < nb && bp_b < len(fb.blk_param_vids) && bp_b < len(fb.blk_param_tys) {
-        if reachable[bp_b] {
-            var pk_i = 0
-            while pk_i < len(fb.blk_param_vids[bp_b]) && pk_i < len(fb.blk_param_tys[bp_b]) {
-                let pv = fb.blk_param_vids[bp_b][pk_i]
-                let pt = fb.blk_param_tys[bp_b][pk_i]
-                if pv >= 0 && pv < vsz {
-                    vreg_ty[pv] = pt
-                    if bp_b == 0 {
-                        if pt == K_TY_PTR {
-                            if pv == env_vid {
-                                discard merge_ptr_prov(ptr_mask, env_off_state, env_off, pv, MAY_ENV, ENV_OFF_KNOWN, 0)
-                            } else {
-                                discard merge_ptr_prov(ptr_mask, env_off_state, env_off, pv, MAY_EXT, ENV_OFF_NONE, 0)
-                            }
-                        } else {
-                            discard merge_ptr_prov(ptr_mask, env_off_state, env_off, pv, MAY_RAW, ENV_OFF_NONE, 0)
-                            if pt == K_TY_I64 { tag_state[pv] = TAG_UNTAGGED }
+    let np0 = k.block_param_count(0)
+    var p0i = 0
+    while p0i < np0 {
+        let pv = k.block_param_vid(0, p0i)
+        if pv >= 0 && pv < vsz && k.block_param_ty(0, p0i) == K_TY_I64 { tag_state[pv] = TAG_UNTAGGED }
+        p0i += 1
+    }
+    for bb, is_r in reachable {
+        if !is_r { continue }
+        for _, ins in k.block_insts(bb) {
+            let vid = ins.vid.as(Int)
+            let op = ins.op.as(Int)
+            if vid >= 0 && vid < vsz {
+                if op == K_OP_CONST_INT {
+                    tag_state[vid] = TAG_UNTAGGED
+                } else if op == K_OP_CONST_FLT {
+                    match k.const_at(ins.a0.as(Int)) {
+                        Some(raw_f) => {
+                            let fv = Float.from_bits(raw_f.wrapping_as(Int))
+                            if fv == 0.0 { is_zero_fconst[vid] = true } else { is_nonzero_fconst[vid] = true }
                         }
-                    } else {
-                        is_bparam_gt0[pv] = true
+                        None => {}
                     }
                 }
-                pk_i += 1
             }
         }
-        bp_b += 1
-    }
-    if env_vid >= 0 && env_vid < vsz {
-        discard merge_ptr_prov(ptr_mask, env_off_state, env_off, env_vid, MAY_ENV, ENV_OFF_KNOWN, 0)
     }
 
-    let tag_int_i64 = runtime.TAG_INT_U64.wrapping_as(Int)
-    var bb = 0
-    while bb < nb {
-        if reachable[bb] {
-            let insts = fb.blk_insts[bb]
-            var ii = 0
-            while ii < len(insts) {
-                let ins = insts[ii]
-                let vid = ins.vid.as(Int)
-                let op = ins.op.as(Int)
-                let a0 = ins.a0.as(Int)
-                if vid >= 0 && vid < vsz {
-                    vreg_ty[vid] = ins.ty.as(Int)
-                    if op == K_OP_STACK_SLOT {
-                        discard merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, MAY_STACK, ENV_OFF_NONE, 0)
-                    } else if op == K_OP_CONST_INT {
-                        discard merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, MAY_RAW, ENV_OFF_NONE, 0)
-                        tag_state[vid] = TAG_UNTAGGED
-                        if a0 >= 0 && a0 < len(fb.consts) {
-                            let cv = fb.consts[a0].wrapping_as(Int)
-                            iconst_known[vid] = true
-                            iconst_val[vid] = cv
-                            if cv == 0 { is_zero_iconst[vid] = true }
-                            if cv == 16 { is_const16[vid] = true }
-                            if cv == MASK48_I64 { is_mask48_const[vid] = true }
-                            if cv == tag_int_i64 { is_tag_int_const[vid] = true }
-                            var pi = 0
-                            while pi < len(pure_call_addrs) {
-                                if pure_call_addrs[pi] == cv {
-                                    is_pure_fnptr[vid] = true
-                                    break
-                                }
-                                pi += 1
-                            }
-                        }
-                    } else if op == K_OP_CONST_FLT {
-                        discard merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, MAY_RAW, ENV_OFF_NONE, 0)
-                        if a0 >= 0 && a0 < len(fb.consts) {
-                            let fv = Float.from_bits(fb.consts[a0].wrapping_as(Int))
-                            if fv == 0.0 { is_zero_fconst[vid] = true }
-                            else { is_nonzero_fconst[vid] = true }
-                        }
-                    } else if (ins.ty.as(Int)) == K_TY_PTR && op != K_OP_PTR_ADD && op != K_OP_BITCAST
-                        && op != K_OP_SELECT {
-                        discard merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, MAY_EXT, ENV_OFF_NONE, 0)
-                    } else if (ins.ty.as(Int)) != K_TY_VOID && (ins.ty.as(Int)) != K_TY_PTR && op != K_OP_BITCAST
-                        && op != K_OP_SELECT {
-                        discard merge_ptr_prov(ptr_mask, env_off_state, env_off, vid, MAY_RAW, ENV_OFF_NONE, 0)
-                    }
-                }
-                ii += 1
-            }
-        }
-        bb += 1
-    }
-
-    // Pass 0.5 (order-independent fixpoint): bitmask pointer provenance + SmallInt48 tag lattice
-    // across PTR_ADD, BITCAST, SELECT, ALL value-producing ops, AND CFG block-parameter edges!
+    // Pass 0.5: Order-independent SmallInt48 tag & FDIV zero-check fixpoint across ops & CFG edges.
     var pchanged = true
     var piters = 0
     while pchanged && piters < vsz * 2 + nb * 2 + 16 {
         pchanged = false
         piters += 1
-        bb = 0
-        while bb < nb {
-            if reachable[bb] {
-                let insts = fb.blk_insts[bb]
-                var ii = 0
-                while ii < len(insts) {
-                    let ins = insts[ii]
-                    let vid = ins.vid.as(Int)
-                    let op = ins.op.as(Int)
-                    let a0 = ins.a0.as(Int)
-                    let a1 = ins.a1.as(Int)
-                    if vid >= 0 && vid < vsz {
-                        if step_ptr_prov_inst(
-                            fb, ins, vsz, is_bparam_gt0, iconst_known, iconst_val, is_pure_fnptr,
-                            ptr_mask, env_off_state, env_off,
-                        ) {
-                            pchanged = true
-                        }
-                        if op == K_OP_BITCAST && a0 >= 0 && a0 < vsz {
-                            if tag_state[a0] != TAG_UNSEEN
-                                && join_tag_prov(tag_state, tag_src, vid, tag_state[a0], tag_src[a0]) {
-                                pchanged = true
-                            }
-                        } else if op == K_OP_SELECT && a1 >= 3 && a0 >= 0 && a0 + 2 < len(fb.pool_vids) {
-                            let tv = fb.pool_vids[a0 + 1].as(Int)
-                            let fv = fb.pool_vids[a0 + 2].as(Int)
-                            if tv >= 0 && tv < vsz {
-                                let tst = if tag_state[tv] == TAG_UNSEEN { TAG_UNTAGGED } else { tag_state[tv] }
-                                if join_tag_prov(tag_state, tag_src, vid, tst, tag_src[tv]) { pchanged = true }
-                            }
-                            if fv >= 0 && fv < vsz {
-                                let fst = if tag_state[fv] == TAG_UNSEEN { TAG_UNTAGGED } else { tag_state[fv] }
-                                if join_tag_prov(tag_state, tag_src, vid, fst, tag_src[fv]) { pchanged = true }
-                            }
-                        } else if op == K_OP_SHL {
-                            if a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz && is_const16[a1] && shl16_src[vid] != a0 {
-                                shl16_src[vid] = a0
-                                pchanged = true
-                            }
-                        } else if op == K_OP_ASHR {
-                            if a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz && is_const16[a1] && shl16_src[a0] >= 0
-                                && sext48_src[vid] != shl16_src[a0] {
-                                sext48_src[vid] = shl16_src[a0]
-                                pchanged = true
-                            }
-                        } else if op == K_OP_AND && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
-                            // ONLY exact 0xFFFFFFFFFFFF payload mask on an untagged value carries SmallInt48 provenance!
-                            if is_mask48_const[a1] && !is_tagged_state(tag_state[a0]) && mask48_src[vid] != a0 {
-                                mask48_src[vid] = a0
-                                pchanged = true
-                            } else if is_mask48_const[a0] && !is_tagged_state(tag_state[a1]) && mask48_src[vid] != a1 {
-                                mask48_src[vid] = a1
-                                pchanged = true
-                            }
-                        } else if op == K_OP_OR && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
-                            if is_tag_int_const[a0] {
-                                let ns = if mask48_src[a1] >= 0 && !is_tagged_state(tag_state[a1]) {
-                                    TAG_EXACT
-                                } else {
-                                    TAG_BAD
-                                }
-                                if join_tag_prov(tag_state, tag_src, vid, ns, mask48_src[a1]) { pchanged = true }
-                            } else if is_tag_int_const[a1] {
-                                let ns = if mask48_src[a0] >= 0 && !is_tagged_state(tag_state[a0]) {
-                                    TAG_EXACT
-                                } else {
-                                    TAG_BAD
-                                }
-                                if join_tag_prov(tag_state, tag_src, vid, ns, mask48_src[a0]) { pchanged = true }
-                            } else if is_tagged_state(tag_state[a0]) || is_tagged_state(tag_state[a1]) {
-                                if join_tag_prov(tag_state, tag_src, vid, TAG_BAD, -1) { pchanged = true }
-                            }
-                        } else if op == K_OP_FCMP && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
-                            if is_zero_fconst[a1] && !fzero_checked_vid[a0] {
-                                fzero_checked_vid[a0] = true
-                                pchanged = true
-                            }
-                            if is_zero_fconst[a0] && !fzero_checked_vid[a1] {
-                                fzero_checked_vid[a1] = true
-                                pchanged = true
-                            }
-                        } else if op == K_OP_ICMP {
-                            let pred = ins.extra.as(Int)
-                            if pred == K_ICMP_EQ && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
-                                if sext48_src[a0] == a1 && fit48_cond_src[vid] != a1 {
-                                    fit48_cond_src[vid] = a1
-                                    pchanged = true
-                                } else if sext48_src[a1] == a0 && fit48_cond_src[vid] != a0 {
-                                    fit48_cond_src[vid] = a0
-                                    pchanged = true
-                                }
-                            }
-                        }
-                        // Default-propagate SmallInt48 tag provenance conservatively across ALL other value ops
-                        // (MUL, SDIV, SREM, SHL, LSHR, ASHR, AND, ADD, SUB, XOR, casts, calls, intrinsics, etc.)!
-                        if (ins.ty.as(Int)) != K_TY_VOID && op != K_OP_CONST_INT && op != K_OP_CONST_FLT
-                            && op != K_OP_STACK_SLOT && op != K_OP_BITCAST && op != K_OP_SELECT
-                            && op != K_OP_ICMP && op != K_OP_FCMP && op != K_OP_OR {
-                            if any_operand_has_tag(fb, ins, vsz, tag_state)
-                                && join_tag_prov(tag_state, tag_src, vid, TAG_BAD, -1) {
-                                pchanged = true
-                            }
-                        }
-                    }
-                    if op == K_OP_JMP {
-                        if propagate_edge_full(fb, ins.extra.as(Int), a0, a1, vsz, is_bparam_gt0, ptr_mask, env_off_state, env_off, tag_state, tag_src)? {
-                            pchanged = true
-                        }
-                    } else if op == K_OP_BR {
-                        let br = fb.br_descs[a1]
-                        if propagate_edge_full(fb, br.tbb.as(Int), br.tstart.as(Int), br.tcnt.as(Int), vsz, is_bparam_gt0, ptr_mask, env_off_state, env_off, tag_state, tag_src)? {
-                            pchanged = true
-                        }
-                        if propagate_edge_full(fb, br.fbb.as(Int), br.fstart.as(Int), br.fcnt.as(Int), vsz, is_bparam_gt0, ptr_mask, env_off_state, env_off, tag_state, tag_src)? {
-                            pchanged = true
-                        }
-                    }
-                    ii += 1
-                }
-            }
-            bb += 1
-        }
-    }
-    if pchanged {
-        return Err(f"JitVerifyError({fb.name}): non-convergent SSA provenance in verifier")
-    }
-
-    // Pass 1 (order-independent): validate NO K_TY_PTR / MAY_ENV / MAY_STACK enters ANY integer/bitwise/shift op!
-    bb = 0
-    while bb < nb {
-        if reachable[bb] {
-            let insts = fb.blk_insts[bb]
-            var ii = 0
-            while ii < len(insts) {
-                let ins = insts[ii]
+        for bb, is_r in reachable {
+            if !is_r { continue }
+            for _, ins in k.block_insts(bb) {
+                let vid = ins.vid.as(Int)
                 let op = ins.op.as(Int)
                 let a0 = ins.a0.as(Int)
                 let a1 = ins.a1.as(Int)
-                if op.match(K_OP_ADD | K_OP_SUB | K_OP_MUL | K_OP_SDIV | K_OP_SREM | K_OP_AND | K_OP_OR | K_OP_XOR |
-                    K_OP_SHL | K_OP_LSHR | K_OP_ASHR) {
-                    let bad0 = a0 >= 0 && a0 < vsz
-                        && (vreg_ty[a0] == K_TY_PTR || (ptr_mask[a0] & (MAY_ENV | MAY_STACK)) != 0)
-                    let bad1 = a1 >= 0 && a1 < vsz
-                        && (vreg_ty[a1] == K_TY_PTR || (ptr_mask[a1] & (MAY_ENV | MAY_STACK)) != 0)
-                    if bad0 || bad1 {
-                        return Err(
-                            f"JitVerifyError({fb.name}@bb{bb}): pointer vreg used in integer op {op} — possible swapped env_vid/val_vid (P0-07)"
-                        )
+                if vid >= 0 && vid < vsz {
+                    if op == K_OP_BITCAST && a0 >= 0 && a0 < vsz {
+                        if tag_state[a0] != TAG_UNSEEN
+                            && join_tag_prov(tag_state, tag_src, vid, tag_state[a0], tag_src[a0]) {
+                            pchanged = true
+                        }
+                    } else if op == K_OP_SELECT && a1 >= 3 && a0 >= 0 && a0 + 2 < plen {
+                        let tv = k.pool_vid(a0 + 1)
+                        let fv = k.pool_vid(a0 + 2)
+                        if tv >= 0 && tv < vsz {
+                            let tst = if tag_state[tv] == TAG_UNSEEN { TAG_UNTAGGED } else { tag_state[tv] }
+                            if join_tag_prov(tag_state, tag_src, vid, tst, tag_src[tv]) { pchanged = true }
+                        }
+                        if fv >= 0 && fv < vsz {
+                            let fst = if tag_state[fv] == TAG_UNSEEN { TAG_UNTAGGED } else { tag_state[fv] }
+                            if join_tag_prov(tag_state, tag_src, vid, fst, tag_src[fv]) { pchanged = true }
+                        }
+                    } else if op == K_OP_SHL {
+                        if a0 >= 0 && a0 < vsz && is_iconst_eq(prov, a1, 16) && shl16_src[vid] != a0 {
+                            shl16_src[vid] = a0
+                            pchanged = true
+                        }
+                    } else if op == K_OP_ASHR {
+                        if a0 >= 0 && a0 < vsz && is_iconst_eq(prov, a1, 16) && shl16_src[a0] >= 0
+                            && sext48_src[vid] != shl16_src[a0] {
+                            sext48_src[vid] = shl16_src[a0]
+                            pchanged = true
+                        }
+                    } else if op == K_OP_AND && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
+                        let src = if is_iconst_eq(prov, a1, MASK48_I64) { a0 }
+                        else if is_iconst_eq(prov, a0, MASK48_I64) { a1 } else { -1 }
+                        if src >= 0 && !is_tagged_state(tag_state[src]) && mask48_src[vid] != src {
+                            mask48_src[vid] = src
+                            pchanged = true
+                        }
+                    } else if op == K_OP_OR && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
+                        let pay = if is_iconst_eq(prov, a0, tag_int_i64) { a1 }
+                        else if is_iconst_eq(prov, a1, tag_int_i64) { a0 } else { -1 }
+                        if pay >= 0 {
+                            let ns = if mask48_src[pay] >= 0 && !is_tagged_state(tag_state[pay]) {
+                                TAG_EXACT
+                            } else {
+                                TAG_BAD
+                            }
+                            if join_tag_prov(tag_state, tag_src, vid, ns, mask48_src[pay]) { pchanged = true }
+                        } else if is_tagged_state(tag_state[a0]) || is_tagged_state(tag_state[a1]) {
+                            if join_tag_prov(tag_state, tag_src, vid, TAG_BAD, -1) { pchanged = true }
+                        }
+                    } else if op == K_OP_FCMP && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
+                        if is_zero_fconst[a1] && !fzero_checked_vid[a0] {
+                            fzero_checked_vid[a0] = true
+                            pchanged = true
+                        }
+                        if is_zero_fconst[a0] && !fzero_checked_vid[a1] {
+                            fzero_checked_vid[a1] = true
+                            pchanged = true
+                        }
+                    } else if op == K_OP_ICMP && (ins.extra.as(Int)) == K_ICMP_EQ
+                        && a0 >= 0 && a0 < vsz && a1 >= 0 && a1 < vsz {
+                        if sext48_src[a0] == a1 && fit48_cond_src[vid] != a1 {
+                            fit48_cond_src[vid] = a1
+                            pchanged = true
+                        } else if sext48_src[a1] == a0 && fit48_cond_src[vid] != a0 {
+                            fit48_cond_src[vid] = a0
+                            pchanged = true
+                        }
+                    }
+                    if (ins.ty.as(Int)) != K_TY_VOID && op != K_OP_CONST_INT && op != K_OP_CONST_FLT
+                        && op != K_OP_STACK_SLOT && op != K_OP_BITCAST && op != K_OP_SELECT
+                        && op != K_OP_ICMP && op != K_OP_FCMP && op != K_OP_OR {
+                        if any_operand_has_tag(fb, ins, vsz, tag_state)
+                            && join_tag_prov(tag_state, tag_src, vid, TAG_BAD, -1) {
+                            pchanged = true
+                        }
                     }
                 }
-                ii += 1
+                if op == K_OP_JMP {
+                    if propagate_edge_tag(fb, ins.extra.as(Int), a0, a1, vsz, tag_state, tag_src) { pchanged = true }
+                } else if op == K_OP_BR {
+                    match k.br_desc(a1) {
+                        Some(br) => {
+                            if propagate_edge_tag(fb, br.tbb.as(Int), br.tstart.as(Int), br.tcnt.as(Int), vsz, tag_state, tag_src) {
+                                pchanged = true
+                            }
+                            if propagate_edge_tag(fb, br.fbb.as(Int), br.fstart.as(Int), br.fcnt.as(Int), vsz, tag_state, tag_src) {
+                                pchanged = true
+                            }
+                        }
+                        None => {}
+                    }
+                }
             }
         }
-        bb += 1
+    }
+    if pchanged {
+        return Err(f"JitVerifyError({k.name()}): non-convergent SSA tag provenance in verifier")
+    }
+
+    // Pass 1 (order-independent): validate NO K_TY_PTR / MAY_ENV / MAY_STACK enters ANY integer/bitwise/shift op!
+    for bb, is_r in reachable {
+        if !is_r { continue }
+        for _, ins in k.block_insts(bb) {
+            let op = ins.op.as(Int)
+            if op.match(K_OP_ADD | K_OP_SUB | K_OP_MUL | K_OP_SDIV | K_OP_SREM | K_OP_AND | K_OP_OR | K_OP_XOR |
+                K_OP_SHL | K_OP_LSHR | K_OP_ASHR) {
+                let a0 = ins.a0.as(Int)
+                let a1 = ins.a1.as(Int)
+                let bad0 = a0 >= 0 && a0 < vsz
+                    && (prov.vreg_ty[a0] == K_TY_PTR || (prov.ptr_mask[a0] & (MAY_ENV | MAY_STACK)) != 0)
+                let bad1 = a1 >= 0 && a1 < vsz
+                    && (prov.vreg_ty[a1] == K_TY_PTR || (prov.ptr_mask[a1] & (MAY_ENV | MAY_STACK)) != 0)
+                if bad0 || bad1 {
+                    return Err(
+                        f"JitVerifyError({k.name()}@bb{bb}): pointer vreg used in integer op {op} — possible swapped env_vid/val_vid (P0-07)"
+                    )
+                }
+            }
+        }
     }
 
     // Pass 1.5: Forward CFG intersection dataflow for dominating exact SmallInt48 guards!
     var vid_to_c48_bit = List.filled(vsz, -1)
     var n_c48_bits = 0
-    var cv_i = 0
-    while cv_i < vsz {
-        let sx = fit48_cond_src[cv_i]
-        if sx >= 0 && sx < vsz && vid_to_c48_bit[sx] < 0 {
-            if n_c48_bits < 62 {
-                vid_to_c48_bit[sx] = n_c48_bits
-                n_c48_bits += 1
-            }
+    for _, sx in fit48_cond_src {
+        if sx >= 0 && sx < vsz && vid_to_c48_bit[sx] < 0 && n_c48_bits < 62 {
+            vid_to_c48_bit[sx] = n_c48_bits
+            n_c48_bits += 1
         }
-        cv_i += 1
     }
     var seen_c48 = List.filled(nb, false)
     var checked48_in = List.filled(nb, 0)
     seen_c48[0] = true
-    checked48_in[0] = 0
     var c48_changed = true
     var c48_iters = 0
     while c48_changed && c48_iters < nb * 4 + 8 {
         c48_changed = false
         c48_iters += 1
-        bb = 0
-        while bb < nb {
-            if !reachable[bb] || !seen_c48[bb] {
-                bb += 1
-                continue
-            }
-            let insts = fb.blk_insts[bb]
-            let ni = len(insts)
-            if ni == 0 {
-                bb += 1
-                continue
-            }
-            let last = insts[ni - 1]
+        for bb, is_r in reachable {
+            if !is_r || !seen_c48[bb] { continue }
+            let insts = k.block_insts(bb)
+            if len(insts) == 0 { continue }
+            let last = insts[len(insts) - 1]
             let lop = last.op.as(Int)
             let cur_m = checked48_in[bb]
             if lop == K_OP_JMP {
-                let tgt = last.extra.as(Int)
-                if tgt >= 0 && tgt < nb {
-                    if !seen_c48[tgt] {
-                        seen_c48[tgt] = true
-                        checked48_in[tgt] = cur_m
-                        c48_changed = true
-                    } else if (checked48_in[tgt] & cur_m) != checked48_in[tgt] {
-                        checked48_in[tgt] = checked48_in[tgt] & cur_m
-                        c48_changed = true
-                    }
-                }
+                if meet_c48_edge(last.extra.as(Int), cur_m, nb, seen_c48, checked48_in) { c48_changed = true }
             } else if lop == K_OP_BR {
                 let cond = last.a0.as(Int)
-                let br = fb.br_descs[last.a1.as(Int)]
-                let tb = br.tbb.as(Int)
-                let fbb = br.fbb.as(Int)
-                var t_mask = cur_m
-                if cond >= 0 && cond < vsz && fit48_cond_src[cond] >= 0 {
-                    let bidx = vid_to_c48_bit[fit48_cond_src[cond]]
-                    if bidx >= 0 && bidx < 62 { t_mask = t_mask | (1 << bidx) }
-                }
-                if tb >= 0 && tb < nb {
-                    if !seen_c48[tb] {
-                        seen_c48[tb] = true
-                        checked48_in[tb] = t_mask
-                        c48_changed = true
-                    } else if (checked48_in[tb] & t_mask) != checked48_in[tb] {
-                        checked48_in[tb] = checked48_in[tb] & t_mask
-                        c48_changed = true
+                match k.br_desc(last.a1.as(Int)) {
+                    Some(br) => {
+                        var t_mask = cur_m
+                        if cond >= 0 && cond < vsz && fit48_cond_src[cond] >= 0 {
+                            let bidx = vid_to_c48_bit[fit48_cond_src[cond]]
+                            if bidx >= 0 && bidx < 62 { t_mask = t_mask | (1 << bidx) }
+                        }
+                        if meet_c48_edge(br.tbb.as(Int), t_mask, nb, seen_c48, checked48_in) { c48_changed = true }
+                        if meet_c48_edge(br.fbb.as(Int), cur_m, nb, seen_c48, checked48_in) { c48_changed = true }
                     }
+                    None => {}
                 }
-                if fbb >= 0 && fbb < nb {
-                    if !seen_c48[fbb] {
-                        seen_c48[fbb] = true
-                        checked48_in[fbb] = cur_m
-                        c48_changed = true
-                    } else if (checked48_in[fbb] & cur_m) != checked48_in[fbb] {
-                        checked48_in[fbb] = checked48_in[fbb] & cur_m
-                        c48_changed = true
-                    }
+            } else if lop == K_OP_SWITCH {
+                for _, stgt in block_cfg_succs(fb, bb, nb) {
+                    if meet_c48_edge(stgt, cur_m, nb, seen_c48, checked48_in) { c48_changed = true }
                 }
             }
-            bb += 1
         }
     }
 
@@ -1000,160 +1115,103 @@ fn verify_kbc_fn_with_summaries(
     // forbidden env[0] zero-clear, dominating SmallInt48 guards, deopt bails, and external mutations!
     var blk_deopt = List.filled(nb, false)
     var blk_mutates = List.filled(nb, false)
-
-    bb = 0
-    while bb < nb {
-        if !reachable[bb] {
-            bb += 1
-            continue
-        }
-        let insts = fb.blk_insts[bb]
+    for bb, is_r in reachable {
+        if !is_r { continue }
         var local_mut = false
-        var ii = 0
-        while ii < len(insts) {
-            let ins = insts[ii]
+        for _, ins in k.block_insts(bb) {
             let op = ins.op.as(Int)
             let a0 = ins.a0.as(Int)
             let a1 = ins.a1.as(Int)
-
             if op == K_OP_FDIV {
-                let div_safe = a1 >= 0 && a1 < vsz && (is_nonzero_fconst[a1] || fzero_checked_vid[a1])
-                if !div_safe {
-                    return Err(f"JitVerifyError({fb.name}@bb{bb}): unguarded K_OP_FDIV without zero-divisor check (P1-03)")
+                if !(a1 >= 0 && a1 < vsz && (is_nonzero_fconst[a1] || fzero_checked_vid[a1])) {
+                    return Err(f"JitVerifyError({k.name()}@bb{bb}): unguarded K_OP_FDIV without zero-divisor check (P1-03)")
                 }
-            }
-
-            if op == K_OP_STORE {
-                // Block `MAY_ENV` pointer spill/escape into stack or external memory (P0-05 spill-bypass gate!)
-                if a1 >= 0 && a1 < vsz && (ptr_mask[a1] & MAY_ENV) != 0 {
-                    return Err(
-                        f"JitVerifyError({fb.name}@bb{bb}): storing MAY_ENV pointer to memory rejected fail-closed (P0-05)"
-                    )
+            } else if op == K_OP_STORE {
+                if a1 >= 0 && a1 < vsz && (prov.ptr_mask[a1] & MAY_ENV) != 0 {
+                    return Err(f"JitVerifyError({k.name()}@bb{bb}): storing MAY_ENV pointer to memory rejected fail-closed (P0-05)")
                 }
-                // Check SmallInt48 tag soundness on EVERY store (including stack spills so TAG_BAD cannot be smuggled!)
-                if a1 >= 0 && a1 < vsz && (tag_state[a1] == TAG_EXACT || tag_state[a1] == TAG_BAD) {
-                    let src_v = tag_src[a1]
-                    let bidx = if tag_state[a1] == TAG_EXACT && src_v >= 0
-                        && src_v < vsz { vid_to_c48_bit[src_v] } else { -1 }
-                    let guarded = bidx >= 0 && bidx < 62 && (checked48_in[bb] & (1 << bidx)) != 0
-                    if !guarded {
-                        return Err(
-                            f"JitVerifyError({fb.name}@bb{bb}): unguarded or malformed SmallInt48 truncation store (P0-07)"
-                        )
-                    }
-                }
-                let pm = if a0 >= 0 && a0 < vsz { ptr_mask[a0] } else { MAY_EXT }
+                discard check_smallint48_use(
+                    k.name(), bb, a1, vsz, tag_state, tag_src, vid_to_c48_bit, checked48_in[bb],
+                    "unguarded or malformed SmallInt48 truncation store",
+                )?
+                let pm = if a0 >= 0 && a0 < vsz { prov.ptr_mask[a0] } else { MAY_EXT }
                 if env_vid >= 0 && (pm & MAY_ENV) != 0 {
-                    let known_disjoint = a0 >= 0 && a0 < vsz && env_off_state[a0] == ENV_OFF_KNOWN && env_off[a0] >= 8
+                    let known_disjoint = a0 >= 0 && a0 < vsz && prov.env_off_state[a0] == ENV_OFF_KNOWN
+                        && prov.env_off[a0] >= 8
                     if !known_disjoint {
                         let exact_pure_zero = pm == MAY_ENV && a0 >= 0 && a0 < vsz
-                            && env_off_state[a0] == ENV_OFF_KNOWN && env_off[a0] == 0
+                            && prov.env_off_state[a0] == ENV_OFF_KNOWN && prov.env_off[a0] == 0
                         if !exact_pure_zero {
-                            return Err(
-                                f"JitVerifyError({fb.name}@bb{bb}): overlapping/negative/dynamic/mixed MAY_ENV store offset rejected fail-closed (P0-05)"
-                            )
+                            return Err(f"JitVerifyError({k.name()}@bb{bb}): overlapping/negative/dynamic/mixed MAY_ENV store offset rejected fail-closed (P0-05)")
                         }
-                        // Forbid storing `0` or any non-constant value into `env[0]` (blocks caller-erased deopt flags!)
-                        let provably_nonzero = a1 >= 0 && a1 < vsz && iconst_known[a1] && iconst_val[a1] != 0
-                        if !provably_nonzero {
-                            return Err(
-                                f"JitVerifyError({fb.name}@bb{bb}): clearing or non-constant store to env[0] deopt flag rejected fail-closed (P0-05)"
-                            )
+                        if !(a1 >= 0 && a1 < vsz && prov.iconst_known[a1] && prov.iconst_val[a1] != 0) {
+                            return Err(f"JitVerifyError({k.name()}@bb{bb}): clearing or non-constant store to env[0] deopt flag rejected fail-closed (P0-05)")
                         }
                         if local_mut {
-                            return Err(
-                                f"JitVerifyError({fb.name}@bb{bb}): deopt bail in same block AFTER observable external mutation (P0-05)"
-                            )
+                            return Err(f"JitVerifyError({k.name()}@bb{bb}): deopt bail in same block AFTER observable external mutation (P0-05)")
                         }
                         blk_deopt[bb] = true
                     }
                 }
-                // Independently check `MAY_EXT | MAY_RAW` so mixed `SELECT(stack, ext/raw)` ALWAYS counts as external!
                 if (pm & (MAY_EXT | MAY_RAW)) != 0 || pm == 0 {
                     local_mut = true
                     blk_mutates[bb] = true
                 }
             } else if op == K_OP_INTRIN && (ins.extra.as(Int)) == K_INTRIN_V128_STORE {
-                let dst = if a0 >= 0 && a0 < len(fb.pool_vids) { fb.pool_vids[a0].as(Int) } else { -1 }
-                let pm = if dst >= 0 && dst < vsz { ptr_mask[dst] } else { MAY_EXT }
+                let dst = k.pool_vid(a0)
+                let pm = if dst >= 0 && dst < vsz { prov.ptr_mask[dst] } else { MAY_EXT }
                 if (pm & MAY_ENV) != 0 {
-                    return Err(f"JitVerifyError({fb.name}@bb{bb}): V128_STORE to MAY_ENV rejected fail-closed (P0-05)")
+                    return Err(f"JitVerifyError({k.name()}@bb{bb}): V128_STORE to MAY_ENV rejected fail-closed (P0-05)")
                 }
                 if (pm & (MAY_EXT | MAY_RAW)) != 0 || pm == 0 {
                     local_mut = true
                     blk_mutates[bb] = true
                 }
             } else if op == K_OP_CALL_INDIRECT {
-                if a0 >= 0 && a0 < vsz && (ptr_mask[a0] & MAY_ENV) != 0 {
-                    return Err(
-                        f"JitVerifyError({fb.name}@bb{bb}): indirect call target tainted by MAY_ENV rejected fail-closed (P0-05)"
-                    )
+                if a0 >= 0 && a0 < vsz && (prov.ptr_mask[a0] & MAY_ENV) != 0 {
+                    return Err(f"JitVerifyError({k.name()}@bb{bb}): indirect call target tainted by MAY_ENV rejected fail-closed (P0-05)")
                 }
                 let n_args = ins.extra.as(Int)
                 var ai = 0
-                while ai < n_args && a1 + ai >= 0 && a1 + ai < len(fb.pool_vids) {
-                    let av = fb.pool_vids[a1 + ai].as(Int)
-                    if av >= 0 && av < vsz {
-                        if (ptr_mask[av] & MAY_ENV) != 0 {
-                            return Err(
-                                f"JitVerifyError({fb.name}@bb{bb}): passing MAY_ENV pointer to indirect call rejected fail-closed (P0-05)"
-                            )
-                        }
-                        if tag_state[av] == TAG_EXACT || tag_state[av] == TAG_BAD {
-                            let src_v = tag_src[av]
-                            let bidx = if tag_state[av] == TAG_EXACT && src_v >= 0
-                                && src_v < vsz { vid_to_c48_bit[src_v] } else { -1 }
-                            let guarded = bidx >= 0 && bidx < 62 && (checked48_in[bb] & (1 << bidx)) != 0
-                            if !guarded {
-                                return Err(
-                                    f"JitVerifyError({fb.name}@bb{bb}): unguarded or malformed SmallInt48 passed to call (P0-07)"
-                                )
-                            }
-                        }
+                while ai < n_args && a1 + ai >= 0 && a1 + ai < plen {
+                    let av = k.pool_vid(a1 + ai)
+                    if av >= 0 && av < vsz && (prov.ptr_mask[av] & MAY_ENV) != 0 {
+                        return Err(f"JitVerifyError({k.name()}@bb{bb}): passing MAY_ENV pointer to indirect call rejected fail-closed (P0-05)")
                     }
+                    discard check_smallint48_use(
+                        k.name(), bb, av, vsz, tag_state, tag_src, vid_to_c48_bit, checked48_in[bb],
+                        "unguarded or malformed SmallInt48 passed to call",
+                    )?
                     ai += 1
                 }
-                if is_mutating_ext_call(ins, is_pure_fnptr) {
+                if is_mutating_ext_call(ins, prov.is_pure_fnptr) {
                     local_mut = true
                     blk_mutates[bb] = true
                 }
             } else if op == K_OP_CALL {
                 let callee = ins.extra.as(Int)
                 if callee < 0 || callee >= len(fn_can_deopt) {
-                    return Err(f"JitVerifyError({fb.name}@bb{bb}): K_OP_CALL callee {callee} outside module")
+                    return Err(f"JitVerifyError({k.name()}@bb{bb}): K_OP_CALL callee {callee} outside module")
                 }
                 var ai = 0
-                while ai < a1 && a0 + ai >= 0 && a0 + ai < len(fb.pool_vids) {
-                    let av = fb.pool_vids[a0 + ai].as(Int)
-                    if av >= 0 && av < vsz {
-                        if (ptr_mask[av] & MAY_ENV) != 0 {
-                            let ok_env_fwd = ai == 0 && ptr_mask[av] == MAY_ENV
-                                && env_off_state[av] == ENV_OFF_KNOWN && env_off[av] == 0
-                            if !ok_env_fwd {
-                                return Err(
-                                    f"JitVerifyError({fb.name}@bb{bb}): non-canonical MAY_ENV arg passed to K_OP_CALL rejected fail-closed (P0-05)"
-                                )
-                            }
-                        }
-                        if tag_state[av] == TAG_EXACT || tag_state[av] == TAG_BAD {
-                            let src_v = tag_src[av]
-                            let bidx = if tag_state[av] == TAG_EXACT && src_v >= 0
-                                && src_v < vsz { vid_to_c48_bit[src_v] } else { -1 }
-                            let guarded = bidx >= 0 && bidx < 62 && (checked48_in[bb] & (1 << bidx)) != 0
-                            if !guarded {
-                                return Err(
-                                    f"JitVerifyError({fb.name}@bb{bb}): unguarded SmallInt48 passed to K_OP_CALL (P0-07)"
-                                )
-                            }
+                while ai < a1 && a0 + ai >= 0 && a0 + ai < plen {
+                    let av = k.pool_vid(a0 + ai)
+                    if av >= 0 && av < vsz && (prov.ptr_mask[av] & MAY_ENV) != 0 {
+                        let ok_env_fwd = ai == 0 && prov.ptr_mask[av] == MAY_ENV
+                            && prov.env_off_state[av] == ENV_OFF_KNOWN && prov.env_off[av] == 0
+                        if !ok_env_fwd {
+                            return Err(f"JitVerifyError({k.name()}@bb{bb}): non-canonical MAY_ENV arg passed to K_OP_CALL rejected fail-closed (P0-05)")
                         }
                     }
+                    discard check_smallint48_use(
+                        k.name(), bb, av, vsz, tag_state, tag_src, vid_to_c48_bit, checked48_in[bb],
+                        "unguarded SmallInt48 passed to K_OP_CALL",
+                    )?
                     ai += 1
                 }
                 if fn_can_deopt[callee] {
                     if local_mut {
-                        return Err(
-                            f"JitVerifyError({fb.name}@bb{bb}): call to deopting helper #{callee} AFTER observable external mutation (P0-05 interprocedural)"
-                        )
+                        return Err(f"JitVerifyError({k.name()}@bb{bb}): call to deopting helper #{callee} AFTER observable external mutation (P0-05 interprocedural)")
                     }
                     blk_deopt[bb] = true
                 }
@@ -1163,35 +1221,19 @@ fn verify_kbc_fn_with_summaries(
                 }
             } else if op == K_OP_RET {
                 var ri = 0
-                while ri < a1 && a0 + ri >= 0 && a0 + ri < len(fb.pool_vids) {
-                    let rv = fb.pool_vids[a0 + ri].as(Int)
-                    if rv >= 0 && rv < vsz {
-                        if (ptr_mask[rv] & MAY_ENV) != 0 {
-                            return Err(
-                                f"JitVerifyError({fb.name}@bb{bb}): returning MAY_ENV pointer rejected fail-closed (P0-05)"
-                            )
-                        }
-                        if is_tagged_state(tag_state[rv]) {
-                            let src_v = tag_src[rv]
-                            let bidx = if tag_state[rv] == TAG_EXACT && src_v >= 0 && src_v < vsz {
-                                vid_to_c48_bit[src_v]
-                            } else {
-                                -1
-                            }
-                            let guarded = bidx >= 0 && bidx < 62 && (checked48_in[bb] & (1 << bidx)) != 0
-                            if !guarded {
-                                return Err(
-                                    f"JitVerifyError({fb.name}@bb{bb}): returning unguarded or malformed SmallInt48 rejected fail-closed (P0-07)"
-                                )
-                            }
-                        }
+                while ri < a1 && a0 + ri >= 0 && a0 + ri < plen {
+                    let rv = k.pool_vid(a0 + ri)
+                    if rv >= 0 && rv < vsz && (prov.ptr_mask[rv] & MAY_ENV) != 0 {
+                        return Err(f"JitVerifyError({k.name()}@bb{bb}): returning MAY_ENV pointer rejected fail-closed (P0-05)")
                     }
+                    discard check_smallint48_use(
+                        k.name(), bb, rv, vsz, tag_state, tag_src, vid_to_c48_bit, checked48_in[bb],
+                        "returning unguarded or malformed SmallInt48 rejected fail-closed",
+                    )?
                     ri += 1
                 }
             }
-            ii += 1
         }
-        bb += 1
     }
 
     // Pass 3: Forward CFG dataflow for `mut_on_entry[bb]` (forbids deopt after mutation across blocks!).
@@ -1201,86 +1243,37 @@ fn verify_kbc_fn_with_summaries(
     while changed && iters < nb * 4 + 8 {
         changed = false
         iters += 1
-        bb = 0
-        while bb < nb {
-            if !reachable[bb] {
-                bb += 1
-                continue
-            }
-            let insts = fb.blk_insts[bb]
-            let ni = len(insts)
-            if ni == 0 {
-                bb += 1
-                continue
-            }
-            let out_mut = mut_on_entry[bb] || blk_mutates[bb]
-            if out_mut {
-                let last = insts[ni - 1]
-                let lop = last.op.as(Int)
-                if lop == K_OP_JMP {
-                    let tgt = last.extra.as(Int)
-                    if tgt >= 0 && tgt < nb && !mut_on_entry[tgt] {
-                        mut_on_entry[tgt] = true
-                        changed = true
-                    }
-                } else if lop == K_OP_BR {
-                    let br = fb.br_descs[last.a1.as(Int)]
-                    let tb = br.tbb.as(Int)
-                    let fbb = br.fbb.as(Int)
-                    if tb >= 0 && tb < nb && !mut_on_entry[tb] {
-                        mut_on_entry[tb] = true
-                        changed = true
-                    }
-                    if fbb >= 0 && fbb < nb && !mut_on_entry[fbb] {
-                        mut_on_entry[fbb] = true
-                        changed = true
-                    }
+        for bb, is_r in reachable {
+            if is_r && (mut_on_entry[bb] || blk_mutates[bb]) {
+                for _, stgt in block_cfg_succs(fb, bb, nb) {
+                    if mark_flag_edge(stgt, nb, mut_on_entry) { changed = true }
                 }
             }
-            bb += 1
         }
     }
-
-    bb = 0
-    while bb < nb {
-        if reachable[bb] && blk_deopt[bb] && mut_on_entry[bb] {
+    for bb, is_r in reachable {
+        if is_r && blk_deopt[bb] && mut_on_entry[bb] {
             let mode_s = if is_osr { "OSR" } else { "Tier-2" }
-            return Err(
-                f"JitVerifyError({fb.name}@bb{bb}): {mode_s} deopt bail reachable after committed observable mutation (P0-05)"
-            )
+            return Err(f"JitVerifyError({k.name()}@bb{bb}): {mode_s} deopt bail reachable after committed observable mutation (P0-05)")
         }
-        bb += 1
     }
 
     // Pass 3.5: Flow-sensitive callee-deopt propagation verification (P0-05 interprocedural)!
-    // Because Pass 2 forbids clearing `env[0]` anywhere, once a deopting helper sets `env[0] != 0`,
-    // ONLY a fresh post-call `K_TY_I64` load of pure `MAY_ENV + 0` compared against `0` (`K_OP_BR`)
-    // proves the deopt flag is still zero on the taken edge!
     var pend_in = List.filled(nb, false)
     var pd_changed = true
     var pd_iters = 0
     while pd_changed && pd_iters < nb * 4 + 8 {
         pd_changed = false
         pd_iters += 1
-        bb = 0
-        while bb < nb {
-            if !reachable[bb] {
-                bb += 1
-                continue
-            }
-            let insts = fb.blk_insts[bb]
-            let ni = len(insts)
-            if ni == 0 {
-                bb += 1
-                continue
-            }
+        for bb, is_r in reachable {
+            if !is_r { continue }
+            let insts = k.block_insts(bb)
+            if len(insts) == 0 { continue }
             var pend = pend_in[bb]
             var fresh_df = -1
             var fresh_eq0 = -1
             var fresh_ne0 = -1
-            var ii = 0
-            while ii < ni {
-                let ins = insts[ii]
+            for _, ins in insts {
                 let vid = ins.vid.as(Int)
                 let op = ins.op.as(Int)
                 let a0 = ins.a0.as(Int)
@@ -1288,9 +1281,7 @@ fn verify_kbc_fn_with_summaries(
                 if op == K_OP_CALL {
                     let callee = ins.extra.as(Int)
                     if callee >= 0 && callee < len(fn_mutates) && fn_mutates[callee] && pend {
-                        return Err(
-                            f"JitVerifyError({fb.name}@bb{bb}): mutating call #{callee} while callee deopt flag is unchecked (P0-05)"
-                        )
+                        return Err(f"JitVerifyError({k.name()}@bb{bb}): mutating call #{callee} while callee deopt flag is unchecked (P0-05)")
                     }
                     if callee >= 0 && callee < len(fn_can_deopt) && fn_can_deopt[callee] {
                         pend = true
@@ -1299,67 +1290,53 @@ fn verify_kbc_fn_with_summaries(
                         fresh_ne0 = -1
                     }
                 } else if op == K_OP_LOAD {
-                    if env_vid >= 0 && a0 >= 0 && a0 < vsz && ptr_mask[a0] == MAY_ENV
-                        && env_off_state[a0] == ENV_OFF_KNOWN && env_off[a0] == 0 && (ins.ty.as(Int)) == K_TY_I64 {
+                    if env_vid >= 0 && a0 >= 0 && a0 < vsz && prov.ptr_mask[a0] == MAY_ENV
+                        && prov.env_off_state[a0] == ENV_OFF_KNOWN && prov.env_off[a0] == 0
+                        && (ins.ty.as(Int)) == K_TY_I64 {
                         fresh_df = vid
                     }
                 } else if op == K_OP_ICMP && fresh_df >= 0 {
                     let pred = ins.extra.as(Int)
-                    let cmp_df0 = (a0 == fresh_df && a1 >= 0 && a1 < vsz && is_zero_iconst[a1])
-                        || (a1 == fresh_df && a0 >= 0 && a0 < vsz && is_zero_iconst[a0])
-                    if cmp_df0 {
-                        if pred == K_ICMP_EQ { fresh_eq0 = vid }
-                        else if pred == K_ICMP_NE { fresh_ne0 = vid }
+                    if (a0 == fresh_df && is_iconst_eq(prov, a1, 0)) || (a1 == fresh_df && is_iconst_eq(prov, a0, 0)) {
+                        if pred == K_ICMP_EQ { fresh_eq0 = vid } else if pred == K_ICMP_NE { fresh_ne0 = vid }
                     }
                 } else if op == K_OP_STORE {
-                    let pm = if a0 >= 0 && a0 < vsz { ptr_mask[a0] } else { MAY_EXT }
+                    let pm = if a0 >= 0 && a0 < vsz { prov.ptr_mask[a0] } else { MAY_EXT }
                     if ((pm & (MAY_EXT | MAY_RAW)) != 0 || pm == 0) && pend {
-                        return Err(
-                            f"JitVerifyError({fb.name}@bb{bb}): external store while callee deopt flag is unchecked (P0-05)"
-                        )
+                        return Err(f"JitVerifyError({k.name()}@bb{bb}): external store while callee deopt flag is unchecked (P0-05)")
                     }
                     if env_vid >= 0 && (pm & MAY_ENV) != 0 && a0 >= 0 && a0 < vsz
-                        && env_off_state[a0] == ENV_OFF_KNOWN && env_off[a0] == 0 {
+                        && prov.env_off_state[a0] == ENV_OFF_KNOWN && prov.env_off[a0] == 0 {
                         pend = true
                         fresh_df = -1
                         fresh_eq0 = -1
                         fresh_ne0 = -1
                     }
                 } else if (op == K_OP_INTRIN && (ins.extra.as(Int)) == K_INTRIN_V128_STORE)
-                    || is_mutating_ext_call(ins, is_pure_fnptr) {
+                    || is_mutating_ext_call(ins, prov.is_pure_fnptr) {
                     if pend {
-                        return Err(
-                            f"JitVerifyError({fb.name}@bb{bb}): observable mutation while callee deopt flag is unchecked (P0-05)"
-                        )
+                        return Err(f"JitVerifyError({k.name()}@bb{bb}): observable mutation while callee deopt flag is unchecked (P0-05)")
                     }
                 }
-                ii += 1
             }
-            let last = insts[ni - 1]
+            let last = insts[len(insts) - 1]
             let lop = last.op.as(Int)
-            if lop == K_OP_JMP {
-                let tgt = last.extra.as(Int)
-                if pend && tgt >= 0 && tgt < nb && !pend_in[tgt] {
-                    pend_in[tgt] = true
-                    pd_changed = true
-                }
-            } else if lop == K_OP_BR {
+            if lop == K_OP_BR {
                 let cond = last.a0.as(Int)
-                let br = fb.br_descs[last.a1.as(Int)]
-                let tb = br.tbb.as(Int)
-                let fbb = br.fbb.as(Int)
-                let t_pend = if cond >= 0 && cond == fresh_eq0 { false } else { pend }
-                let f_pend = if cond >= 0 && cond == fresh_ne0 { false } else { pend }
-                if t_pend && tb >= 0 && tb < nb && !pend_in[tb] {
-                    pend_in[tb] = true
-                    pd_changed = true
+                match k.br_desc(last.a1.as(Int)) {
+                    Some(br) => {
+                        let t_pend = if cond >= 0 && cond == fresh_eq0 { false } else { pend }
+                        let f_pend = if cond >= 0 && cond == fresh_ne0 { false } else { pend }
+                        if t_pend && mark_flag_edge(br.tbb.as(Int), nb, pend_in) { pd_changed = true }
+                        if f_pend && mark_flag_edge(br.fbb.as(Int), nb, pend_in) { pd_changed = true }
+                    }
+                    None => {}
                 }
-                if f_pend && fbb >= 0 && fbb < nb && !pend_in[fbb] {
-                    pend_in[fbb] = true
-                    pd_changed = true
+            } else if pend {
+                for _, stgt in block_cfg_succs(fb, bb, nb) {
+                    if mark_flag_edge(stgt, nb, pend_in) { pd_changed = true }
                 }
             }
-            bb += 1
         }
     }
 
@@ -1377,30 +1354,31 @@ pub fn verify_kbc_module_soundness(
     if nf <= 0 || nf != len(env_vids) {
         return Err("JitVerifyError: invalid module function/env_vid counts")
     }
+    var fn_reach List[List[Bool]] = []
+    var fn_provs List[FnSsaProv] = []
     var fn_can_deopt = List.filled(nf, false)
     var fn_mutates = List.filled(nf, false)
     var fn_callees List[List[Int]] = []
-    var fi = 0
-    while fi < nf {
-        let (cd, cm, cs) = summarize_fn_direct_effects(fbs[fi], env_vids[fi], pure_call_addrs)?
+    for fi, fb in fbs {
+        let reach = compute_reachable_blocks(fb)?
+        let prov = build_fn_ssa_prov(fb, reach, env_vids[fi], pure_call_addrs)?
+        let (cd, cm, cs) = summarize_fn_direct_effects(fb, reach, prov, env_vids[fi])
+        fn_reach.push(reach)
+        fn_provs.push(prov)
         fn_can_deopt[fi] = cd
         fn_mutates[fi] = cm
         fn_callees.push(cs)
-        fi += 1
     }
     var changed = true
     var iters = 0
     while changed && iters < nf * 4 + 4 {
         changed = false
         iters += 1
-        fi = 0
+        var fi = 0
         while fi < nf {
-            let cs = fn_callees[fi]
-            var ci = 0
-            while ci < len(cs) {
-                let cal = cs[ci]
+            for _, cal in fn_callees[fi] {
                 if cal < 0 || cal >= nf {
-                    return Err(f"JitVerifyError({fbs[fi].name}): K_OP_CALL target {cal} outside [0, {nf})")
+                    return Err(f"JitVerifyError({fbs[fi].name()}): K_OP_CALL target {cal} outside [0, {nf})")
                 }
                 if fn_can_deopt[cal] && !fn_can_deopt[fi] {
                     fn_can_deopt[fi] = true
@@ -1410,19 +1388,16 @@ pub fn verify_kbc_module_soundness(
                     fn_mutates[fi] = true
                     changed = true
                 }
-                ci += 1
             }
             fi += 1
         }
     }
     var total_blocks = 0
-    fi = 0
-    while fi < nf {
+    for fi, fb in fbs {
         let nb = verify_kbc_fn_with_summaries(
-            fbs[fi], env_vids[fi], is_osr, pure_call_addrs, fn_can_deopt, fn_mutates,
+            fb, fn_reach[fi], fn_provs[fi], env_vids[fi], is_osr, fn_can_deopt, fn_mutates,
         )?
         total_blocks += nb
-        fi += 1
     }
     Ok(total_blocks)
 }
