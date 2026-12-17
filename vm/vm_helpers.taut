@@ -223,7 +223,18 @@ pub fn vm_exec_build_class(
             }
             None => {
                 match runtime.py_class_new_checked(cls_name, bases, cdict) {
-                    Ok(c) => { cls = c }
+                    Ok(c) => {
+                        cls = c
+                        match runtime.py_invoke_init_subclass(cls, ckwn, ckwv) {
+                            Ok(_) => {}
+                            Err(e) => {
+                                runtime.py_decref(cls)
+                                runtime.py_decref(nm_v)
+                                runtime.py_decref(cdict)
+                                return Err(e)
+                            }
+                        }
+                    }
                     Err(e) => {
                         runtime.py_decref(nm_v)
                         runtime.py_decref(cdict)
@@ -268,25 +279,9 @@ pub fn vm_exec_build_class(
     var vi = 0
     while vi < vn {
         let ksv = runtime.py_list_get_fast(cks, vi)
-        let kname = runtime.py_str_to_text(ksv)
         match runtime.py_dict_get_opt(cls_dict, ksv) {
             Some(mv) => {
                 rebind_class_member(mv, cdict, gdict, cls)
-                if runtime.val_is_ptr(mv)
-                    && runtime.obj_kind(runtime.val_as_ptr(mv)) == runtime.KIND_INSTANCE {
-                    match runtime.py_getattr_opt(mv, "__set_name__") {
-                        Some(snm) => {
-                            let an_v = runtime.py_str_new(kname)
-                            match vm_call_value(snm, [cls, an_v], [], []) {
-                                Ok(sr) => { runtime.py_decref(sr) }
-                                Err(_) => {}
-                            }
-                            runtime.py_decref(an_v)
-                            runtime.py_decref(snm)
-                        }
-                        None => {}
-                    }
-                }
                 runtime.py_decref(mv)
             }
             None => {}
@@ -294,12 +289,22 @@ pub fn vm_exec_build_class(
         vi += 1
     }
     runtime.py_decref(cks)
+    if !used_custom_meta {
+        match runtime.py_invoke_set_name(cls) {
+            Ok(_) => {}
+            Err(e) => {
+                runtime.py_decref(cls)
+                runtime.py_decref(cdict)
+                return Err(e)
+            }
+        }
+    }
 
     if used_custom_meta {
         let nm_v = runtime.py_str_new(cls_name)
         match runtime.py_class_lookup(metaclass, "__init__") {
             Some(init_fn) => {
-                let r = vm_call_value(init_fn, [cls, nm_v, bases, cdict], [], [])
+                let r = vm_call_value(init_fn, [cls, nm_v, bases, cdict], ckwn, ckwv)
                 runtime.py_decref(init_fn)
                 runtime.py_decref(nm_v)
                 match r {
@@ -317,31 +322,39 @@ pub fn vm_exec_build_class(
 
     runtime.py_finalize_enum_class(cls)
 
-    // Call base class `__init_subclass__(cls, **kwargs)` hook!
-    match runtime.py_class_lookup_after(cls, cls, "__init_subclass__") {
-        Some(ism) => {
-            let fn_to_call = if runtime.val_is_ptr(ism)
-                && runtime.obj_kind(runtime.val_as_ptr(ism)) == runtime.KIND_CLASSMETHOD {
-                let f = runtime.read_i64(runtime.val_as_ptr(ism), 40)
-                runtime.py_incref(f)
-                f
-            } else {
-                runtime.py_incref(ism)
-                ism
+    // Call base class `__init_subclass__(cls, **kwargs)` hook when default metaclass built the class!
+    if !used_custom_meta {
+        match runtime.py_class_lookup_after(cls, cls, "__init_subclass__") {
+            Some(ism) => {
+                let fn_to_call = if runtime.val_is_ptr(ism)
+                    && runtime.obj_kind(runtime.val_as_ptr(ism)) == runtime.KIND_CLASSMETHOD {
+                    let f = runtime.read_i64(runtime.val_as_ptr(ism), 40)
+                    runtime.py_incref(f)
+                    f
+                } else {
+                    runtime.py_incref(ism)
+                    ism
+                }
+                let r = vm_call_value(fn_to_call, [cls], ckwn, ckwv)
+                runtime.py_decref(fn_to_call)
+                runtime.py_decref(ism)
+                match r {
+                    Ok(ir) => { runtime.py_decref(ir) }
+                    Err(ie) => {
+                        runtime.py_decref(cls)
+                        runtime.py_decref(cdict)
+                        return Err(ie)
+                    }
+                }
             }
-            let r = vm_call_value(fn_to_call, [cls], ckwn, ckwv)
-            runtime.py_decref(fn_to_call)
-            runtime.py_decref(ism)
-            match r {
-                Ok(ir) => { runtime.py_decref(ir) }
-                Err(ie) => {
+            None => {
+                if len(ckwn) > 0 {
                     runtime.py_decref(cls)
                     runtime.py_decref(cdict)
-                    return Err(ie)
+                    return Err("TypeError: __init_subclass__() takes no keyword arguments")
                 }
             }
         }
-        None => {}
     }
 
     runtime.py_decref(cdict)
@@ -807,10 +820,11 @@ pub fn vm_unwind_with_all(with_buf Int, with_sp Int) Bool {
 
 fn vm_set_err(msg Text) {
     if !runtime.exc_occurred() {
+        let clean = strip_err_type_prefix(msg)
         if msg.starts_with("UnboundLocalError") {
             match runtime.py_dict_get_str(runtime.init_builtins_dict(), "UnboundLocalError") {
                 Some(ule_cls) => {
-                    let ev = runtime.py_exc_new_with_cls(runtime.EXC_NAME_ERROR, ule_cls, "UnboundLocalError", msg)
+                    let ev = runtime.py_exc_new_with_cls(runtime.EXC_NAME_ERROR, ule_cls, "UnboundLocalError", clean)
                     runtime.py_decref(ule_cls)
                     runtime.exc_set(ev)
                     return
@@ -818,7 +832,7 @@ fn vm_set_err(msg Text) {
                 None => {}
             }
         }
-        discard runtime.py_exc_raise(classify_err_type(msg), msg)
+        discard runtime.py_exc_raise(classify_err_type(msg), clean)
     }
 }
 
@@ -858,9 +872,13 @@ pub fn vm_exec_code(
 
 pub pure fn classify_err_type(msg Text) Int {
     if msg.starts_with("ZeroDivisionError") { runtime.EXC_ZERO_DIV }
+    else if msg.starts_with("ArithmeticError") || msg.starts_with("FloatingPointError") { runtime.EXC_ARITHMETIC_ERROR }
     else if msg.starts_with("TypeError") { runtime.EXC_TYPE_ERROR }
+    else if msg.starts_with("UnicodeDecodeError") || msg.starts_with("UnicodeEncodeError")
+        || msg.starts_with("UnicodeError") || msg.starts_with("UnicodeTranslateError") { runtime.EXC_UNICODE_ERROR }
     else if msg.starts_with("ValueError") { runtime.EXC_VALUE_ERROR }
-    else if msg.starts_with("KeyError") || msg.starts_with("LookupError") { runtime.EXC_KEY_ERROR }
+    else if msg.starts_with("LookupError") { runtime.EXC_LOOKUP_ERROR }
+    else if msg.starts_with("KeyError") { runtime.EXC_KEY_ERROR }
     else if msg.starts_with("IndexError") { runtime.EXC_INDEX_ERROR }
     else if msg.starts_with("AttributeError") { runtime.EXC_ATTR_ERROR }
     else if msg.starts_with("StopAsyncIteration") { runtime.EXC_STOP_ASYNC_ITER }
@@ -868,10 +886,18 @@ pub pure fn classify_err_type(msg Text) Int {
     else if msg.starts_with("AssertionError") { runtime.EXC_ASSERT_ERROR }
     else if msg.starts_with("NameError") || msg.starts_with("UnboundLocalError") { runtime.EXC_NAME_ERROR }
     else if msg.starts_with("ImportError") || msg.starts_with("ModuleNotFoundError") { runtime.EXC_IMPORT_ERROR }
+    else if msg.starts_with("ConnectionError") || msg.starts_with("BrokenPipeError")
+        || msg.starts_with("ConnectionAbortedError") || msg.starts_with("ConnectionRefusedError")
+        || msg.starts_with("ConnectionResetError") { runtime.EXC_CONNECTION_ERROR }
     else if msg.starts_with("OSError") || msg.starts_with("FileNotFoundError") || msg.starts_with("FileExistsError")
         || msg.starts_with("PermissionError") || msg.starts_with("IsADirectoryError")
-        || msg.starts_with("NotADirectoryError") { runtime.EXC_OS_ERROR }
-    else if msg.starts_with("RuntimeError") || msg.starts_with("RecursionError") { runtime.EXC_RUNTIME_ERROR }
+        || msg.starts_with("NotADirectoryError") || msg.starts_with("TimeoutError")
+        || msg.starts_with("BlockingIOError") || msg.starts_with("ChildProcessError")
+        || msg.starts_with("ProcessLookupError") || msg.starts_with("InterruptedError")
+        || msg.starts_with("IOError") { runtime.EXC_OS_ERROR }
+    else if msg.starts_with("RecursionError") { runtime.EXC_RECURSION_ERROR }
+    else if msg.starts_with("RuntimeError") || msg.starts_with("EOFError")
+        || msg.starts_with("ReferenceError") || msg.starts_with("SystemError") { runtime.EXC_RUNTIME_ERROR }
     else if msg.starts_with("SyntaxError") || msg.starts_with("IndentationError")
         || msg.starts_with("TabError") { runtime.EXC_SYNTAX_ERROR }
     else if msg.starts_with("OverflowError") { runtime.EXC_OVERFLOW_ERROR }

@@ -327,22 +327,30 @@ fn set_env_ro_cstr(k Ptr[UInt8], v Text) {
     unsafe { discard _putenv_s(k, v.as_cstr_ptr()) }
 }
 
-fn parse_hex_ptr_cstr(p Ptr[UInt8]) Int {
-    if p.is_null() { return 0 }
-    let base = p.as(Int)
+fn parse_hex_u64_at(base Int, off Int) (Bool, Int) {
     var acc UInt64 = 0u64
     var i = 0
     while i < 16 {
-        let b = read_u8(base, i)
-        if b == 0 { break }
+        let b = read_u8(base, off + i)
+        if b == 0 { return (false, 0) }
         let d = if b >= 48 && b <= 57 { b - 48 }
         else if b >= 97 && b <= 102 { b - 87 }
         else if b >= 65 && b <= 70 { b - 55 }
-        else { return 0 }
+        else { return (false, 0) }
         acc = (acc << 4u64) | (d.as(UInt64))
         i += 1
     }
-    acc.wrapping_as(Int)
+    (true, acc.wrapping_as(Int))
+}
+
+fn parse_pid_hex_ptr_cstr(p Ptr[UInt8], cur_pid Int) Int {
+    if p.is_null() { return 0 }
+    let base = p.as(Int)
+    let (ok_pid, pid_v) = parse_hex_u64_at(base, 0)
+    if !ok_pid || pid_v != cur_pid || read_u8(base, 16) != 58 { return 0 }
+    let (ok_addr, addr_v) = parse_hex_u64_at(base, 17)
+    if !ok_addr { return 0 }
+    addr_v
 }
 
 fn fmt_hex_ptr(addr Int) Text {
@@ -529,8 +537,14 @@ pub record PivotCtrlBlock {
     compile_hook   Int64
     locals_hook    Int64
     thread_epoch   Int64
-    exc_tb_head    Int64
-    exc_tb_lock    Int64
+    exc_tb_head     Int64
+    exc_tb_lock     Int64
+    builtin_modules Int64
+    recursion_limit Int64
+    int_max_digits  Int64
+    trash_depth     Int64
+    trash_head      Int64
+    eq_depth        Int64
 }
 
 pub const CTRL_BLOCK_SIZE     Int = PivotCtrlBlock.type.size
@@ -581,22 +595,34 @@ pub const CTRL_GC_STATE       Int = PivotCtrlBlock.type.offset_of(gc_state)
 pub const CTRL_COMPILE_HOOK   Int = PivotCtrlBlock.type.offset_of(compile_hook)
 pub const CTRL_LOCALS_HOOK    Int = PivotCtrlBlock.type.offset_of(locals_hook)
 pub const CTRL_THREAD_EPOCH   Int = PivotCtrlBlock.type.offset_of(thread_epoch)
-pub const CTRL_EXC_TB_HEAD    Int = PivotCtrlBlock.type.offset_of(exc_tb_head)
-pub const CTRL_EXC_TB_LOCK    Int = PivotCtrlBlock.type.offset_of(exc_tb_lock)
+pub const CTRL_EXC_TB_HEAD      Int = PivotCtrlBlock.type.offset_of(exc_tb_head)
+pub const CTRL_EXC_TB_LOCK      Int = PivotCtrlBlock.type.offset_of(exc_tb_lock)
+pub const CTRL_BUILTIN_MODULES  Int = PivotCtrlBlock.type.offset_of(builtin_modules)
+pub const CTRL_RECURSION_LIMIT  Int = PivotCtrlBlock.type.offset_of(recursion_limit)
+pub const CTRL_INT_MAX_DIGITS   Int = PivotCtrlBlock.type.offset_of(int_max_digits)
+pub const CTRL_TRASH_DEPTH      Int = PivotCtrlBlock.type.offset_of(trash_depth)
+pub const CTRL_TRASH_HEAD       Int = PivotCtrlBlock.type.offset_of(trash_head)
+pub const CTRL_EQ_DEPTH         Int = PivotCtrlBlock.type.offset_of(eq_depth)
 
-// Unforgeable high-32 ob_meta tag for genuine Pivot traceback objects ('TBK1' = 0x54424B31).
+// Unforgeable high-32 ob_meta tags for genuine Pivot traceback / frame / code objects.
 pub const TB_META_MAGIC       Int = 1413630769
+pub const FRAME_META_MAGIC    Int = 1179795789
+pub const CODE_META_MAGIC     Int = 1129268293
 
-pub fn py_mark_traceback_obj(tb Int) {
-    if val_is_ptr(tb) {
-        let p = val_as_ptr(tb)
+fn py_mark_module_magic(obj Int, magic Int) {
+    if val_is_ptr(obj) {
+        let p = val_as_ptr(obj)
         if obj_kind(p) == KIND_MODULE {
             let lo = wrapping { (read_i64(p, OFF_OB_META).wrapping_as(UInt64)) & 0xFFFFFFFFu64 }
-            let hi = ((TB_META_MAGIC.as(UInt64)) << 32u64)
+            let hi = ((magic.wrapping_as(UInt64)) << 32u64)
             write_i64(p, OFF_OB_META, (lo | hi).wrapping_as(Int))
         }
     }
 }
+
+pub fn py_mark_traceback_obj(tb Int) { py_mark_module_magic(tb, TB_META_MAGIC) }
+pub fn py_mark_frame_obj(fm Int) { py_mark_module_magic(fm, FRAME_META_MAGIC) }
+pub fn py_mark_code_obj(fc Int) { py_mark_module_magic(fc, CODE_META_MAGIC) }
 
 pub fn py_is_traceback_obj(v Int) Bool {
     if !val_is_ptr(v) { return false }
@@ -804,9 +830,11 @@ pub fn os_thread_join(h Int) {
 pub fn rt_bind_thread_ctrl(_ctrl Int) {}
 
 pub fn rt_ctrl() Int {
-    // Zero-heap `.rodata` C-string lookup via Wave 1 `c"PIVOT_RT_CTRL"`!
+    // Zero-heap `.rodata` C-string lookup via Wave 1 `c"PIVOT_RT_CTRL"`, scoped strictly to current PID
+    // so forked/exec'd child `pivot` processes NEVER dereference a parent process's dead virtual address!
+    let cur_pid = os_getpid_raw()
     let ep = unsafe { getenv(c"PIVOT_RT_CTRL") }
-    let existing = parse_hex_ptr_cstr(ep)
+    let existing = parse_pid_hex_ptr_cstr(ep, cur_pid)
     if existing != 0 { return existing }
     let ctrl = mem_alloc(CTRL_BLOCK_SIZE)
     write_i64(ctrl, CTRL_NEXT_TID, 1)
@@ -817,7 +845,7 @@ pub fn rt_ctrl() Int {
     let seg0 = mem_alloc(TSEG_BYTES)
     write_i64(ctrl, CTRL_THREAD_EPOCHS, 0)
     write_i64(ctrl, CTRL_THREAD_SLOTS, seg0)
-    set_env_ro_cstr(c"PIVOT_RT_CTRL", fmt_hex_ptr(ctrl))
+    set_env_ro_cstr(c"PIVOT_RT_CTRL", f"{fmt_hex_ptr(cur_pid)}:{fmt_hex_ptr(ctrl)}")
     ctrl
 }
 
@@ -1019,6 +1047,28 @@ pub fn exc_enter_except() {
     write_i64(node, 8, prev_head)
     atomic_store64(s_addr, 24, node)
     atomic_store64(s_addr, 16, 0)
+}
+
+pub fn exc_handled_head() Int {
+    let ctrl = rt_ctrl()
+    let s_addr = tid_slot_addr_c(ctrl, current_tid())
+    if s_addr == 0 { return 0 }
+    atomic_load64(s_addr, 24)
+}
+
+pub fn exc_unwind_handled_to(target_head Int) {
+    let ctrl = rt_ctrl()
+    let s_addr = tid_slot_addr_c(ctrl, current_tid())
+    if s_addr == 0 { return }
+    var head = atomic_load64(s_addr, 24)
+    while head != 0 && head != target_head {
+        let ev = read_i64(head, 0)
+        let prev_head = read_i64(head, 8)
+        atomic_store64(s_addr, 24, prev_head)
+        mem_free(head)
+        if ev != 0 { py_decref(ev) }
+        head = prev_head
+    }
 }
 
 pub fn exc_leave_except() {

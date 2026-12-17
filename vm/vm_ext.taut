@@ -153,16 +153,19 @@ fn vm_iter_next(it Int) Result[Option[Int], Text] {
             }
         }
     }
-    Ok(runtime.py_iter_next_builtin(it))
+    runtime.py_iter_next_fallible(it)
 }
 
 pub fn vm_exec_unpack_ex(stk Int, sp Int, before_n Int, after_n Int) (Int, Bool) {
     let seq = runtime.read_i64(stk, (sp - 1) * 8)
+    let seq_ty = runtime.py_type_name(seq)
     let it_res = runtime.py_iter_new(seq)
     runtime.py_decref(seq)
     match it_res {
         Err(e) => {
-            vm_set_err(e)
+            if e.contains("is not iterable") {
+                vm_set_err(f"TypeError: cannot unpack non-iterable {seq_ty} object")
+            } else { vm_set_err(e) }
             return (sp - 1, true)
         }
         Ok(it) => {
@@ -320,17 +323,11 @@ pub fn vm_exec_dict_update(stk Int, sp Int, aux Int) (Int, Bool) {
             i = 0
             while i < len(snap_k) {
                 let ek = snap_k[i]
-                if aux == 1 {
-                    if !runtime.val_is_ptr(ek) || runtime.obj_kind(runtime.val_as_ptr(ek)) != runtime.KIND_STR {
-                        ok = false
-                        err_msg = "TypeError: keywords must be strings"
-                        break
-                    }
-                    if runtime.py_dict_contains(dst, ek) {
-                        ok = false
-                        err_msg = f"TypeError: got multiple values for keyword argument '{runtime.py_str_to_text(ek)}'"
-                        break
-                    }
+                if aux == 1 && runtime.py_dict_contains(dst, ek) {
+                    let pfx = if sp >= 5 { vm_callee_qual_prefix(runtime.read_i64(stk, (sp - 5) * 8)) } else { "" }
+                    ok = false
+                    err_msg = f"TypeError: {pfx}got multiple values for keyword argument '{runtime.py_val_to_str(ek)}'"
+                    break
                 }
                 runtime.py_dict_set(dst, ek, snap_v[i])
                 if runtime.exc_occurred() {
@@ -356,20 +353,12 @@ pub fn vm_exec_dict_update(stk Int, sp Int, aux Int) (Int, Bool) {
                                     while true {
                                         match vm_iter_next(it) {
                                             Ok(Some(k)) => {
-                                                if aux == 1 {
-                                                    if !runtime.val_is_ptr(k)
-                                                        || runtime.obj_kind(runtime.val_as_ptr(k)) != runtime.KIND_STR {
-                                                        ok = false
-                                                        err_msg = "TypeError: keywords must be strings"
-                                                        runtime.py_decref(k)
-                                                        break
-                                                    }
-                                                    if runtime.py_dict_contains(dst, k) {
-                                                        ok = false
-                                                        err_msg = f"TypeError: got multiple values for keyword argument '{runtime.py_str_to_text(k)}'"
-                                                        runtime.py_decref(k)
-                                                        break
-                                                    }
+                                                if aux == 1 && runtime.py_dict_contains(dst, k) {
+                                                    let pfx = if sp >= 5 { vm_callee_qual_prefix(runtime.read_i64(stk, (sp - 5) * 8)) } else { "" }
+                                                    ok = false
+                                                    err_msg = f"TypeError: {pfx}got multiple values for keyword argument '{runtime.py_val_to_str(k)}'"
+                                                    runtime.py_decref(k)
+                                                    break
                                                 }
                                                 match vm_load_subscr(mapping, k) {
                                                     Ok(v) => {
@@ -477,7 +466,12 @@ pub fn vm_binop_int_m10(op Int, a Int, b Int) Result[Int, Text] {
         if runtime.py_bigint_cmp(b, runtime.py_int_val(0)) >= 0 {
             return runtime.py_bigint_pow(a, b, 0)
         }
-        return Ok(runtime.val_float(runtime.c_pow(runtime.py_as_float(a), runtime.py_as_float(b))))
+        let fa = runtime.py_as_float(a)
+        let fb = runtime.py_as_float(b)
+        if fa == 0.0 && fb < 0.0 {
+            return Err("ZeroDivisionError: 0.0 cannot be raised to a negative power")
+        }
+        return Ok(runtime.val_float(runtime.c_pow(fa, fb)))
     }
     let both_bool = runtime.val_is_bool(a) && runtime.val_is_bool(b)
     if op == compiler.OP_BIN_AND {
@@ -695,6 +689,7 @@ pub fn vm_binop_extra_m10(op Int, a Int, b Int) Option[Result[Int, Text]] {
             compiler.OP_BIN_XOR => "__rxor__"
             compiler.OP_BIN_LSHIFT => "__rlshift__"
             compiler.OP_BIN_RSHIFT => "__rrshift__"
+            compiler.OP_BIN_MATMUL => "__rmatmul__"
             _ => ""
         }
         if !rdunder.is_empty() {
@@ -890,9 +885,13 @@ pub fn vm_compile_from_rt(src_v Int, fn_v Int, mode_v Int, flags_i Int, dont_inh
             src = runtime.py_str_to_text(src_v)
         } else if sk == runtime.KIND_BYTES || sk == runtime.KIND_BYTEARRAY {
             let sp = runtime.val_as_ptr(src_v)
-            let sv = runtime.py_str_from_bytes_raw(runtime.read_i64(sp, 48), runtime.read_i64(sp, runtime.OFF_OB_SIZE))
-            src = runtime.py_str_to_text(sv)
-            runtime.py_decref(sv)
+            match runtime.py_decode_py_source_bytes(runtime.read_i64(sp, 48), runtime.read_i64(sp, runtime.OFF_OB_SIZE)) {
+                Ok(s) => { src = s }
+                Err(e) => {
+                    vm_set_syntax_err(e, "", fname)
+                    return runtime.VAL_UNBOUND
+                }
+            }
         } else if sk == runtime.KIND_CODE_VIEW {
             runtime.py_incref(src_v)
             return src_v
@@ -922,11 +921,10 @@ pub fn vm_compile_from_rt(src_v Int, fn_v Int, mode_v Int, flags_i Int, dont_inh
         vm_set_err("ValueError: compile() mode must be 'exec', 'eval' or 'single'")
         return runtime.VAL_UNBOUND
     }
-    match compiler.compile_source_opts(compile_src, fname, opt_i) {
+    let co_res = compiler.compile_source_full(compile_src, fname, opt_i, mode_code == 2, eff_future)
+    match co_res {
         Err(e) => {
-            let msg = if e.starts_with("SyntaxError")
-                || e.starts_with("IndentationError") { e } else { f"SyntaxError: {e}" }
-            vm_set_err(msg)
+            vm_set_syntax_err(e, src, fname)
             runtime.VAL_UNBOUND
         }
         Ok(co) => {
@@ -948,17 +946,35 @@ pub fn vm_compile_from_rt(src_v Int, fn_v Int, mode_v Int, flags_i Int, dont_inh
 pub fn vm_exec_from_rt(src_v Int, gdict_in Int, ldict_in Int) Int {
     let gdict = if gdict_in != 0 && runtime.val_is_ptr(gdict_in) { gdict_in } else { runtime.py_dict_new() }
     var co_res Result[Int, Text] = Err("SyntaxError: empty code")
+    var exec_src = ""
     if runtime.val_is_ptr(src_v) && runtime.obj_kind(runtime.val_as_ptr(src_v)) == runtime.KIND_CODE_VIEW {
-        co_res = Ok(runtime.read_i64(runtime.val_as_ptr(src_v), 40))
+        let co_p = runtime.read_i64(runtime.val_as_ptr(src_v), 40)
+        let ncell_tot = runtime.read_i64(co_p, compiler.CODE_OFF_NCELLS)
+        let ncell_v = (runtime.read_i64(co_p, compiler.CODE_OFF_CELL_META) >> 32) & 65535
+        if ncell_tot > ncell_v {
+            vm_set_err("TypeError: code object passed to exec() may not contain free variables")
+            if gdict_in == 0 { runtime.py_decref(gdict) }
+            return runtime.VAL_UNBOUND
+        }
+        co_res = Ok(co_p)
+    } else if runtime.val_is_ptr(src_v)
+        && (runtime.obj_kind(runtime.val_as_ptr(src_v)) == runtime.KIND_BYTES
+        || runtime.obj_kind(runtime.val_as_ptr(src_v)) == runtime.KIND_BYTEARRAY) {
+        let sp = runtime.val_as_ptr(src_v)
+        match runtime.py_decode_py_source_bytes(runtime.read_i64(sp, 48), runtime.read_i64(sp, runtime.OFF_OB_SIZE)) {
+            Ok(s) => {
+                exec_src = s
+                co_res = compiler.compile_source(s, "<string>")
+            }
+            Err(e) => { co_res = Err(e) }
+        }
     } else {
-        let src = runtime.py_str_to_text(src_v)
-        co_res = compiler.compile_source(src, "<string>")
+        exec_src = runtime.py_str_to_text(src_v)
+        co_res = compiler.compile_source(exec_src, "<string>")
     }
     match co_res {
         Err(e) => {
-            let msg = if e.starts_with("SyntaxError")
-                || e.starts_with("IndentationError") { e } else { f"SyntaxError: {e}" }
-            vm_set_err(msg)
+            vm_set_syntax_err(e, exec_src, "<string>")
             if gdict_in == 0 { runtime.py_decref(gdict) }
             return runtime.VAL_UNBOUND
         }
@@ -1039,18 +1055,45 @@ pub fn vm_eval_from_rt(src_v Int, gdict_in Int, ldict_in Int) Int {
     }
     var out = runtime.VAL_UNBOUND
     var co_res Result[Int, Text] = Err("SyntaxError: empty eval")
+    var eval_src = ""
     if runtime.val_is_ptr(src_v) && runtime.obj_kind(runtime.val_as_ptr(src_v)) == runtime.KIND_CODE_VIEW {
-        co_res = Ok(runtime.read_i64(runtime.val_as_ptr(src_v), 40))
+        let co_p = runtime.read_i64(runtime.val_as_ptr(src_v), 40)
+        let ncell_tot = runtime.read_i64(co_p, compiler.CODE_OFF_NCELLS)
+        let ncell_v = (runtime.read_i64(co_p, compiler.CODE_OFF_CELL_META) >> 32) & 65535
+        if ncell_tot > ncell_v {
+            vm_set_err("TypeError: code object passed to eval() may not contain free variables")
+            runtime.py_decref(work)
+            if gdict_in == 0 { runtime.py_decref(gdict) }
+            return runtime.VAL_UNBOUND
+        }
+        co_res = Ok(co_p)
+    } else if runtime.val_is_ptr(src_v)
+        && (runtime.obj_kind(runtime.val_as_ptr(src_v)) == runtime.KIND_BYTES
+        || runtime.obj_kind(runtime.val_as_ptr(src_v)) == runtime.KIND_BYTEARRAY) {
+        let sp = runtime.val_as_ptr(src_v)
+        match runtime.py_decode_py_source_bytes(runtime.read_i64(sp, 48), runtime.read_i64(sp, runtime.OFF_OB_SIZE)) {
+            Ok(s) => {
+                eval_src = s
+                let wrapped = f"__pivot_eval_res__ = ({s.trim()})\n"
+                co_res = compiler.compile_source(wrapped, "<string>")
+            }
+            Err(e) => { co_res = Err(e) }
+        }
     } else {
-        let src = runtime.py_str_to_text(src_v).trim()
-        let wrapped = f"__pivot_eval_res__ = ({src})\n"
-        co_res = compiler.compile_source(wrapped, "<eval>")
+        eval_src = runtime.py_str_to_text(src_v)
+        let wrapped = f"__pivot_eval_res__ = ({eval_src.trim()})\n"
+        co_res = compiler.compile_source(wrapped, "<string>")
     }
     match co_res {
         Err(e) => {
-            let msg = if e.starts_with("SyntaxError")
-                || e.starts_with("IndentationError") { e } else { f"SyntaxError: {e}" }
-            vm_set_err(msg)
+            var real_e = e
+            if !eval_src.is_empty() {
+                match compiler.compile_source(eval_src, "<string>") {
+                    Err(e2) => { real_e = e2 }
+                    Ok(_) => {}
+                }
+            }
+            vm_set_syntax_err(real_e, eval_src, "<string>")
         }
         Ok(co) => {
             match vm_exec_code(co, work, 0, 0, 0, 0, 0) {
@@ -1075,7 +1118,7 @@ pub fn vm_eval_from_rt(src_v Int, gdict_in Int, ldict_in Int) Int {
 // =========================================================================
 // Full Python `%` String Formatting (`%(key)s`, `%r`, `%02d`, `%.3f`, `%%`)
 // =========================================================================
-pub fn str_percent_fmt_full(fmt Text, arg Int) Text {
+pub fn str_percent_fmt_full(fmt Text, arg Int) Result[Text, Text] {
     var vals List[Int] = []
     var tup_src = 0
     if runtime.val_is_ptr(arg) {
@@ -1196,14 +1239,23 @@ pub fn str_percent_fmt_full(fmt Text, arg Int) Text {
         let wd = width_s.finish()
         let pr = prec_s.finish()
         if conv == 114 || conv == 97 { // %r / %a
-            tb.push(runtime.py_val_to_repr(cur_v))
+            let raw = runtime.py_val_to_repr(cur_v)
+            if fl.is_empty() && wd.is_empty() && pr.is_empty() {
+                tb.push(raw)
+            } else {
+                let sv = runtime.py_str_new(raw)
+                let al = if fl.contains("-") { "<" } else { ">" }
+                tb.push(runtime.py_format_val(sv, f"{al}{wd}{pr}s"))
+                runtime.py_decref(sv)
+            }
         } else if conv == 115 { // %s
             let raw = runtime.py_val_to_str(cur_v)
             if fl.is_empty() && wd.is_empty() && pr.is_empty() {
                 tb.push(raw)
             } else {
                 let sv = runtime.py_str_new(raw)
-                tb.push(runtime.py_format_val(sv, f"{wd}{pr}s"))
+                let al = if fl.contains("-") { "<" } else { ">" }
+                tb.push(runtime.py_format_val(sv, f"{al}{wd}{pr}s"))
                 runtime.py_decref(sv)
             }
         } else if conv == 99 { // %c
@@ -1213,6 +1265,13 @@ pub fn str_percent_fmt_full(fmt Text, arg Int) Text {
                 tb.push(runtime.py_val_to_str(cur_v))
             }
         } else {
+            if conv.match(100 | 105 | 117 | 120 | 88 | 111) {
+                if !runtime.py_is_int(cur_v) && !runtime.py_is_float(cur_v) && runtime.py_try_index(cur_v).is_none() {
+                    if owned { runtime.py_decref(cur_v) }
+                    if tup_src != 0 { runtime.py_decref(tup_src) }
+                    return Err(f"TypeError: %{fmt[i - 1..i]} format: a real number is required, not {runtime.py_type_name(cur_v)}")
+                }
+            }
             let spec_c = if conv == 105 || conv == 117 { "d" } else { fmt[i - 1..i] }
             let spec = f"{fl}{wd}{pr}{spec_c}"
             tb.push(runtime.py_format_val(cur_v, spec))
@@ -1220,7 +1279,7 @@ pub fn str_percent_fmt_full(fmt Text, arg Int) Text {
         if owned { runtime.py_decref(cur_v) }
     }
     if tup_src != 0 { runtime.py_decref(tup_src) }
-    tb.finish()
+    Ok(tb.finish())
 }
 
 fn sys_path_dirs() List[Text] {
@@ -1292,4 +1351,76 @@ pub fn vm_exec_make_function_stk(stk Int, sp_in Int, arg Int, active_cls Int, gd
     if defs != 0 { runtime.py_decref(defs) }
     runtime.write_i64(stk, sp * 8, fnv)
     sp + 1
+}
+
+pub fn vm_try_inst_sub_binop(op Int, a_in Int, b_in Int) Option[Result[Int, Text]] {
+    let a_is_inst = runtime.val_is_ptr(a_in) && runtime.obj_kind(runtime.val_as_ptr(a_in)) == runtime.KIND_INSTANCE
+    let b_is_inst = runtime.val_is_ptr(b_in) && runtime.obj_kind(runtime.val_as_ptr(b_in)) == runtime.KIND_INSTANCE
+    if !a_is_inst && !b_is_inst { return None }
+    let dunder = match op {
+        compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT => "__add__"
+        compiler.OP_BIN_SUB | compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT => "__sub__"
+        compiler.OP_BIN_MUL | compiler.OP_MUL_INT | compiler.OP_MUL_FLOAT => "__mul__"
+        compiler.OP_BIN_DIV => "__truediv__"
+        compiler.OP_BIN_FLOORDIV => "__floordiv__"
+        compiler.OP_BIN_MOD => "__mod__"
+        compiler.OP_BIN_POW => "__pow__"
+        compiler.OP_BIN_LSHIFT => "__lshift__"
+        compiler.OP_BIN_RSHIFT => "__rshift__"
+        compiler.OP_BIN_MATMUL => "__matmul__"
+        _ => ""
+    }
+    let rdunder = match op {
+        compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT => "__radd__"
+        compiler.OP_BIN_SUB | compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT => "__rsub__"
+        compiler.OP_BIN_MUL | compiler.OP_MUL_INT | compiler.OP_MUL_FLOAT => "__rmul__"
+        compiler.OP_BIN_DIV => "__rtruediv__"
+        compiler.OP_BIN_FLOORDIV => "__rfloordiv__"
+        compiler.OP_BIN_MOD => "__rmod__"
+        compiler.OP_BIN_POW => "__rpow__"
+        compiler.OP_BIN_LSHIFT => "__rlshift__"
+        compiler.OP_BIN_RSHIFT => "__rrshift__"
+        compiler.OP_BIN_MATMUL => "__rmatmul__"
+        _ => ""
+    }
+    if dunder.is_empty() { return None }
+    var tried_custom = false
+    if a_is_inst {
+        match runtime.py_lookup_special_method(a_in, dunder) {
+            Some(m) => {
+                tried_custom = true
+                let r = vm_call_value(m, [b_in], [], [])
+                runtime.py_decref(m)
+                match r {
+                    Ok(rv) => {
+                        if rv != runtime.py_notimpl_val() { return Some(Ok(rv)) }
+                        runtime.py_decref(rv)
+                    }
+                    Err(e) => { return Some(Err(e)) }
+                }
+            }
+            None => {}
+        }
+    }
+    if b_is_inst {
+        match runtime.py_lookup_special_method(b_in, rdunder) {
+            Some(m) => {
+                tried_custom = true
+                let r = vm_call_value(m, [a_in], [], [])
+                runtime.py_decref(m)
+                match r {
+                    Ok(rv) => {
+                        if rv != runtime.py_notimpl_val() { return Some(Ok(rv)) }
+                        runtime.py_decref(rv)
+                    }
+                    Err(e) => { return Some(Err(e)) }
+                }
+            }
+            None => {}
+        }
+    }
+    if tried_custom && a_is_inst && b_is_inst {
+        return Some(Err(f"TypeError: unsupported operand type(s) for '{runtime.py_type_name(a_in)}' and '{runtime.py_type_name(b_in)}'"))
+    }
+    None
 }

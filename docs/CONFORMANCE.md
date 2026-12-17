@@ -1,10 +1,12 @@
 # Pivot Python 3.14t Conformance Matrix (`docs/CONFORMANCE.md`)
 
 **Baseline**: Python **3.13t / 3.14t+ Free-Threaded (`Py_GIL_DISABLED = 1`) ONLY** — zero legacy `< 3.13` Python compatibility baggage.
-**Verification Standard**: Every suite in `tools/run_py_conformance/main.taut` (**52 `Lib/test`-aligned suites**) and `tools/run_tests/main.taut` (**55 E2E + C-extension + `.taut` + DLPack + JIT negative-control tests**) is verified **bit-for-bit** across:
+**Verification Standard**: Every suite in `tools/run_py_conformance/main.taut` (**52 `Lib/test`-aligned suites**) and `tools/run_tests/main.taut` (**56 E2E + C-extension + `.taut` + DLPack + 2D strided `ndarray_ext.c` + JIT negative-control tests**) is verified **bit-for-bit** across:
 1. `./pivot` (Automatic Kova Wave 16 Tier-2 Native `v128` SIMD/FMA JIT + Mid-Loop OSR enabled)
 2. `./pivot --no-jit` (Adaptive-specializing bytecode interpreter)
 3. Host `python3` (CPython 3.14 differential oracle; for Python 3.14-only PEPs 750/649 on older CI runners, verified against locked CPython 3.14.8 golden stdout)
+
+In addition, `tools/run_libtest/main.taut` mounts **unmodified official CPython 3.14 `Lib/*.py`** directly (`--stdlib-strict`, zero shadowing) and executes upstream `Lib/test` modules and packages in an isolated temporary scratch directory.
 
 ---
 
@@ -85,10 +87,31 @@ taut build tools/run_py_conformance/main.taut --backend kova --opt O2 -o build/r
 
 ---
 
-## 3. Honest M9 Boundaries (Tracked for Next Milestones)
+## 3. Official Unmodified CPython 3.14 `Lib/` & `Lib/test` Conformance (`64/288` Applicable Suites Strict PASS)
+
+Run via:
+```bash
+taut build tools/run_libtest/main.taut --backend kova --opt O2 -o build/run_libtest
+./build/run_libtest --optional-stdlib
+```
+
+- **Phase 1 — Strict Unmodified `Lib/*.py` Mount**: **48/48** target official CPython 3.14 `Lib/*.py` modules load cleanly with `--stdlib-strict` (verified ZERO shadowing) and **24/24** functional differential probes match CPython 3.14.8 with 0-byte diff.
+- **Phase 2 — Upstream `Lib/test` (`434` suites discovered: `398` `test_*.py` + `36` `test_*/` packages)**:
+  - **Strict `PASS`**: **`64 / 288`** applicable suites (**`1,174 / 1,395`** executed/run unittest methods, `0` FAIL, `0` ERROR, `0` XPASS, `0` skipped-only passes — expanded from `13` suites / `101` methods!).
+  - **`NotApplicable`**: **`146`** (`tests/conformance/notapplicable.yaml` — CPython internals, C-API harnesses, GUI/Tkinter/curses, external C libraries such as sqlite3/ctypes/bz2/lzma).
+  - **`XFAIL`**: **`224`** (`tests/conformance/xfail.yaml` — honest remaining applicable gaps, automatically flagged as `XPASS` as soon as a suite passes).
+- **Strictly Passing Official `Lib/test` Suites (`64`)**:
+  `test__colorize` (7, 1 skip), `test__locale` (6, 4 skip), `test__opcode` (7), `test_abstract_numbers` (7), `test_augassign` (7), `test_baseexception` (11), `test_bisect` (46), `test_bufio` (4), `test_calendar` (79), `test_call` (189, 182 skip), `test_cmd` (3, 2 skip), `test_colorsys` (8), `test_contains` (4), `test_copyreg` (6), `test_decorators` (16), `test_difflib` (57), `test_dynamicclassattribute` (12, 1 skip), `test_eof` (6), `test_errno` (3), `test_exception_variations` (30), `test_flufl` (4), `test_fnmatch` (24), `test_generator_stop` (2), `test_genericpath` (25, 2 skip), `test_getopt` (10, 1 skip), `test_getpass` (24, 8 skip), `test_global` (20), `test_graphlib` (17), `test_html` (2), `test_int_literal` (6), **`test_json` (223, 1 skip — official package)**, `test_keyword` (11), `test_keywordonlyarg` (11), `test_linecache` (29), `test_longexp` (1), `test_mimetypes` (44, 3 skip), `test_netrc` (24, 1 skip), `test_nturl2path` (6), `test_numeric_tower` (9), `test_opcodes` (8), `test_popen` (5), `test_pow` (7), `test_print` (9), `test_quopri` (11), `test_sched` (11), `test_scope` (41, 3 skip), `test_script_helper` (10), `test_secrets` (11), `test_select` (6, 1 skip), `test_shlex` (45, 1 skip), `test_sort` (21), `test_stat` (22, 6 skip), `test_strftime` (4), `test_subclassinit` (17), `test_sundry` (1), `test_textwrap` (68), **`test_tomllib` (18 — official package)**, `test_typechecks` (6), `test_unary` (6), `test_unicode_file` (2), `test_unpack_ex` (1 — full doctests), `test_urllib_response` (4), `test_utf8source` (3), `test_webbrowser` (58, 4 skip).
+- **Pure-Taut Native `_json` Accelerator (`runtime/stdlib_json_{codec,encoder,scanner}.taut`)**:
+  - Implements full CPython 3.14 `_json` surface (`scanstring`, `encode_basestring`, `encode_basestring_ascii`, `make_scanner`, `make_encoder`) with `@verify.checkfree` bounds-safe string codec helpers, single-pass O(N) byte-cursor scanning, zero-alloc `strtod` float parsing, and PEP 678 error notes.
+  - Passes **223/223** (`222` executed, `1` skipped) official unmodified `Lib/test/test_json` (both `TestC*` and `TestPy*`) and runs a 62 KB nested Unicode JSON roundtrip (`500` records × `20` iters, 5-run median) in **`0.883 ms` `dumps` / `2.838 ms` `loads` (`3.721 ms` total)** vs **`51.247 ms` / `21,609.820 ms`** for pure-Python `Lib/json` on Pivot (**`58×` `dumps` / `7,614×` `loads` / `5,821×` end-to-end speedup**; CPython 3.14.8 C `_json`: `0.292 ms` / `0.286 ms`).
+
+---
+
+## 4. Honest Remaining Boundaries (Tracked for Next Milestones)
 
 To stay 100% transparent about current scope vs full CPython 3.14t `Lib/test`:
-- **Arbitrary-precision `int` (> 64-bit)**: currently 48-bit unboxed SmallInt + 64-bit boxed `Int64`.
+- **Remaining `224` applicable `xfail.yaml` suites**: full `ast`/`compile()` AST nodes & bytecode code-object introspection, full Unicode `unicodedata` character properties/CJK codecs, `pickle` C-accelerator, `re` backreferences/lookbehind assertions, and `datetime` C-accelerator.
 - **Cyclic garbage collection**: biased refcounting + QSBR reclaims acyclic graphs deterministically (`live=0`); a stop-the-world cycle collector on top of QSBR for reference cycles is planned next.
 - **Async OS I/O**: `asyncio` provides a complete stackless cooperative event loop (`run`, `gather`, `TaskGroup`, `sleep`, `create_task`, `Queue`, `Lock`, `Event`, `Semaphore`, `wait_for`, `async for`, `async with`), while non-blocking OS socket/selector I/O (`asyncio.start_server`, `open_connection`) is planned next.
-- **Additional stdlib & Windows JIT**: `http`, `socket`, `sqlite3`, `ctypes`, `multiprocessing`, `tp_as_number`/`tp_as_mapping` C-API slots, and Windows `libkova.dll` Tier-2 JIT are tracked for future milestones.
+- **Additional stdlib & Windows JIT**: `socket`/`ssl`/`http`, `sqlite3`, `ctypes`, `multiprocessing`, `tp_as_number`/`tp_as_mapping` C-API slots, and Windows `libkova.dll` Tier-2 JIT are tracked for future milestones.
