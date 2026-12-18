@@ -2,6 +2,7 @@
 
 import std.os.io
 import std.text
+import pivot.abi
 
 pub const B_PRINT       Int = 1
 pub const B_LEN         Int = 2
@@ -150,8 +151,8 @@ pub fn init_builtins_dict() Int {
     py_dict_set_str(d, "None", VAL_NONE)
     py_dict_set_str(d, "True", VAL_TRUE)
     py_dict_set_str(d, "False", VAL_FALSE)
-    register_m10_builtins(d)
     write_i64(ctrl, CTRL_BUILTINS_DICT, d)
+    register_m10_builtins(d)
     d
 }
 
@@ -163,7 +164,7 @@ fn reg_b(d Int, name Text, bid Int) {
 
 fn parse_str_to_int(s Text, base Int) Result[Int, Text] {
     let t = s.trim()
-    if t.is_empty() { return Err(f"ValueError: invalid literal for int(): '{s}'") }
+    if t.is_empty() { return Err(f"ValueError: invalid literal for int() with base {base}: '{s}'") }
     var i = 0
     var neg = false
     if t.byte_at(0) == 45 {
@@ -191,12 +192,12 @@ fn parse_str_to_int(s Text, base Int) Result[Int, Text] {
         else if c >= 65 && c <= 90 { c - 55 }
         else if c >= 97 && c <= 122 { c - 87 }
         else { -1 }
-        if d < 0 || d >= b { return Err(f"ValueError: invalid literal for int(): '{s}'") }
+        if d < 0 || d >= b { return Err(f"ValueError: invalid literal for int() with base {b}: '{s}'") }
         any_d = true
         acc = wrapping { acc * b + d }
         i += 1
     }
-    if !any_d { return Err(f"ValueError: invalid literal for int(): '{s}'") }
+    if !any_d { return Err(f"ValueError: invalid literal for int() with base {b}: '{s}'") }
     Ok(if neg { wrapping { 0 - acc } } else { acc })
 }
 
@@ -292,6 +293,9 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
         let eid = bid - B_EXC_BASE
         if eid == EXC_EXCEPTION_GROUP || eid == EXC_BASE_EXC_GROUP {
             return py_exc_group_ctor(eid, args)
+        }
+        if eid == EXC_OS_ERROR {
+            return py_oserror_ctor_pep3151(args)
         }
         let msg = if len(args) >= 1 { py_val_to_str(args[0]) } else { "" }
         let ex = if eid == EXC_STOP_ITER && len(args) >= 1 {
@@ -428,21 +432,7 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
         if len(args) != 1 { return Err("TypeError: len() takes exactly one argument") }
         return Ok(py_int_val(py_len_val(args[0])?))
     }
-    if bid == B_RANGE {
-        if len(args) < 1 || len(args) > 3 { return Err("TypeError: range expected 1 to 3 arguments") }
-        var ri = 0
-        while ri < len(args) {
-            if !py_is_int(args[ri]) && py_try_index(args[ri]).is_none() {
-                return Err(f"TypeError: '{py_type_name(args[ri])}' object cannot be interpreted as an integer")
-            }
-            ri += 1
-        }
-        if len(args) == 1 { return Ok(py_range_new(0, py_as_int(args[0]), 1)) }
-        if len(args) == 2 { return Ok(py_range_new(py_as_int(args[0]), py_as_int(args[1]), 1)) }
-        let st = py_as_int(args[2])
-        if st == 0 { return Err("ValueError: range() arg 3 must not be zero") }
-        return Ok(py_range_new(py_as_int(args[0]), py_as_int(args[1]), st))
-    }
+    if bid == B_RANGE { return py_builtin_range(args) }
     if bid == B_INT { return call_m10_int_builtin(args) }
     if bid == B_FLOAT { return call_m10_float_builtin(args) }
     if bid == B_STR {
@@ -475,6 +465,8 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
         return Ok(py_str_new(py_val_to_str(obj_v)))
     }
     if bid == B_BOOL {
+        if len(kw_names) > 0 { return Err("TypeError: bool() takes no keyword arguments") }
+        if len(args) > 1 { return Err(f"TypeError: bool expected at most 1 argument, got {len(args)}") }
         if len(args) == 0 { return Ok(VAL_FALSE) }
         return Ok(val_bool(py_val_truthy_fallible(args[0])?))
     }
@@ -490,18 +482,40 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
                 let errs = if len(args) >= 3 { py_str_to_text(args[2]) } else { "strict" }
                 return py_str_encode_codec(py_str_to_text(a), enc, errs)
             }
-            if k.match(KIND_BYTES | KIND_BYTEARRAY | KIND_MEMVIEW) {
-                return Ok(py_bytes_new_raw(read_i64(p, 48), read_i64(p, OFF_OB_SIZE)))
+            match py_bytes_from_buffer_obj(a) {
+                Some(r) => { return r }
+                None => {}
             }
             let it = py_iter_new(a)?
             let ba = py_bytearray_new(0)
             while true {
-                match py_iter_next_builtin(it) {
-                    Some(v) => {
-                        py_bytearray_append(ba, py_as_int(v))
+                match py_iter_next_fallible(it) {
+                    Ok(Some(v)) => {
+                        let iv_opt = if py_is_int(v) { Some(py_as_int(v)) } else { py_try_index(v) }
+                        let tn = if iv_opt.is_none() { py_type_name(v) } else { "" }
                         py_decref(v)
+                        match iv_opt {
+                            Some(bv) => {
+                                if abi.abi_byte_in_range(bv) == 0 {
+                                    py_decref(ba)
+                                    py_decref(it)
+                                    return Err("ValueError: bytes must be in range(0, 256)")
+                                }
+                                py_bytearray_append(ba, bv)
+                            }
+                            None => {
+                                py_decref(ba)
+                                py_decref(it)
+                                return Err(f"TypeError: '{tn}' object cannot be interpreted as an integer")
+                            }
+                        }
                     }
-                    None => { break }
+                    Ok(None) => { break }
+                    Err(e) => {
+                        py_decref(ba)
+                        py_decref(it)
+                        return Err(e)
+                    }
                 }
             }
             py_decref(it)
@@ -528,12 +542,33 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
             let it = py_iter_new(a)?
             let ba = py_bytearray_new(0)
             while true {
-                match py_iter_next_builtin(it) {
-                    Some(v) => {
-                        py_bytearray_append(ba, py_as_int(v))
+                match py_iter_next_fallible(it) {
+                    Ok(Some(v)) => {
+                        let iv_opt = if py_is_int(v) { Some(py_as_int(v)) } else { py_try_index(v) }
+                        let tn = if iv_opt.is_none() { py_type_name(v) } else { "" }
                         py_decref(v)
+                        match iv_opt {
+                            Some(bv) => {
+                                if abi.abi_byte_in_range(bv) == 0 {
+                                    py_decref(ba)
+                                    py_decref(it)
+                                    return Err("ValueError: byte must be in range(0, 256)")
+                                }
+                                py_bytearray_append(ba, bv)
+                            }
+                            None => {
+                                py_decref(ba)
+                                py_decref(it)
+                                return Err(f"TypeError: '{tn}' object cannot be interpreted as an integer")
+                            }
+                        }
                     }
-                    None => { break }
+                    Ok(None) => { break }
+                    Err(e) => {
+                        py_decref(ba)
+                        py_decref(it)
+                        return Err(e)
+                    }
                 }
             }
             py_decref(it)
@@ -543,6 +578,7 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
     }
     if bid == B_LIST {
         if len(args) == 0 { return Ok(py_list_new(4)) }
+        discard py_check_length_hint_propagates(args[0])?
         let it = py_iter_new(args[0])?
         let out = py_list_new(8)
         while true {
@@ -594,19 +630,36 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
     if bid == B_DICT {
         if len(args) > 1 { return Err(f"TypeError: dict expected at most 1 argument, got {len(args)}") }
         let d = py_dict_new()
-        if len(args) >= 1 && val_is_ptr(args[0]) && obj_kind(val_as_ptr(args[0])) == KIND_INSTANCE {
-            match py_inst_dict_backing(args[0]) {
-                Some(bd) => {
-                    let cpy = py_dict_copy(bd)
-                    py_decref(bd); py_decref(d)
-                    var ki = 0
-                    while ki < len(kw_names) {
-                        py_dict_set_str(cpy, kw_names[ki], kw_vals[ki])
-                        ki += 1
-                    }
-                    return Ok(cpy)
+        if len(args) >= 1 && val_is_ptr(args[0]) {
+            let p0 = val_as_ptr(args[0])
+            let k0 = obj_kind(p0)
+            let src_bd = if k0 == KIND_DEFAULTDICT { read_i64(p0, 48) }
+            else if k0 == KIND_ORDERED_DICT || k0 == KIND_COUNTER { read_i64(p0, 40) }
+            else { 0 }
+            if src_bd != 0 {
+                let cpy = py_dict_copy(src_bd)
+                py_decref(d)
+                var ki = 0
+                while ki < len(kw_names) {
+                    py_dict_set_str(cpy, kw_names[ki], kw_vals[ki])
+                    ki += 1
                 }
-                None => {}
+                return Ok(cpy)
+            }
+            if k0 == KIND_INSTANCE {
+                match py_inst_dict_backing(args[0]) {
+                    Some(bd) => {
+                        let cpy = py_dict_copy(bd)
+                        py_decref(bd); py_decref(d)
+                        var ki = 0
+                        while ki < len(kw_names) {
+                            py_dict_set_str(cpy, kw_names[ki], kw_vals[ki])
+                            ki += 1
+                        }
+                        return Ok(cpy)
+                    }
+                    None => {}
+                }
             }
         }
         match py_dict_update_full(d, args, kw_names, kw_vals) {
@@ -660,7 +713,22 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
             var bi = 0
             while bi < nb {
                 let b = py_tuple_get_borrowed(bases, bi)
-                if val_is_ptr(b) && obj_kind(val_as_ptr(b)) == KIND_CLASS {
+                let is_cls = val_is_ptr(b) && obj_kind(val_as_ptr(b)) == KIND_CLASS
+                let is_btype = val_is_ptr(b) && obj_kind(val_as_ptr(b)) == KIND_BUILTIN
+                    && py_builtin_is_type(read_i64(val_as_ptr(b), 40))
+                if !is_cls && !is_btype {
+                    match py_getattr_opt(b, "__mro_entries__") {
+                        Some(me) => {
+                            py_decref(me)
+                            return Err("TypeError: type() doesn't support MRO entry resolution; use types.new_class()")
+                        }
+                        None => {
+                            if exc_occurred() { exc_clear() }
+                        }
+                    }
+                    return Err("TypeError: bases must be types")
+                }
+                if is_cls {
                     let bm = read_i64(val_as_ptr(b), 80)
                     if bm != 0 && val_is_ptr(bm) && obj_kind(val_as_ptr(bm)) == KIND_CLASS {
                         meta = bm
@@ -727,6 +795,10 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
                     return Ok(meta)
                 }
             }
+            match py_type_of_stdlib_kind(ak) {
+                Some(st) => { return Ok(st) }
+                None => {}
+            }
         }
         let tname = py_type_name(a)
         let bd = init_builtins_dict()
@@ -758,6 +830,7 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
         return Ok(val_bool(py_issubclass(args[0], args[1])))
     }
     if bid == B_ID {
+        if len(kw_names) > 0 { return Err("TypeError: id() takes no keyword arguments") }
         if len(args) != 1 { return Err("TypeError: id() takes 1 argument") }
         let v = args[0]
         return Ok(py_int_val(if val_is_ptr(v) { val_as_ptr(v) } else { v & 0x7FFFFFFFFFFF }))
@@ -765,11 +838,15 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
     if bid == B_HASH {
         if len(args) != 1 { return Err("TypeError: hash() takes 1 argument") }
         if !py_is_hashable(args[0]) { return Err(f"TypeError: unhashable type: '{py_type_name(args[0])}'") }
-        return Ok(py_int_val(py_val_hash(args[0])))
+        let hv = py_val_hash(args[0])
+        if exc_occurred() { return Err(py_exc_format(exc_get())) }
+        return Ok(py_int_val(hv))
     }
     if bid == B_REPR {
         if len(args) != 1 { return Err("TypeError: repr() takes 1 argument") }
-        return Ok(py_str_new(py_val_to_repr(args[0])))
+        let rs = py_val_to_repr(args[0])
+        if exc_occurred() { return Err(py_exc_format(exc_get())) }
+        return Ok(py_str_new(rs))
     }
     if bid == B_ABS {
         if len(args) != 1 { return Err("TypeError: abs() takes 1 argument") }
@@ -782,7 +859,7 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
         if py_is_complex(a) {
             let re = py_complex_real(a)
             let im = py_complex_imag(a)
-            return Ok(val_float(unsafe { sqrt(re * re + im * im) }))
+            return Ok(val_float(py_complex_hypot_checked(re, im, true)?))
         }
         if val_is_ptr(a) {
             let p = val_as_ptr(a)
@@ -1051,7 +1128,7 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
         }
         let a = py_as_int(args[0])
         let b = py_as_int(args[1])
-        if b == 0 { return Err("ZeroDivisionError: integer division or modulo by zero") }
+        if b == 0 { return Err("ZeroDivisionError: division by zero") }
         let q = py_floor_div_int(a, b)
         let r = py_mod_int(a, b)
         let tup = py_tuple_new(2)
@@ -1133,7 +1210,30 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
     }
     if bid == B_REVERSED {
         if len(args) != 1 { return Err("TypeError: reversed() expects 1 argument") }
-        let it = py_iter_new(args[0])?
+        let src = args[0]
+        var orig_track = 0
+        var exp_ver = 0
+        if val_is_ptr(src) {
+            let sp = val_as_ptr(src)
+            let sk = obj_kind(sp)
+            if sk == KIND_LIST && (read_i64(sp, OFF_OB_META) & LIST_META_DICT_VIEW) == 0 {
+                return Ok(py_iter_list_reversed_new(src))
+            }
+            if sk == KIND_DEQUE {
+                orig_track = src
+                exp_ver = read_i64(sp, 80) & 0x3FFFFFFF
+            } else if sk == KIND_DICT {
+                orig_track = src
+                exp_ver = atomic_load64(sp, 88) & 0x3FFFFFFF
+            } else if sk == KIND_LIST && (read_i64(sp, OFF_OB_META) & LIST_META_DICT_VIEW) != 0 {
+                let od = read_i64(sp, 64)
+                if od != 0 && val_is_ptr(od) {
+                    orig_track = od
+                    exp_ver = atomic_load64(val_as_ptr(od), 88) & 0x3FFFFFFF
+                }
+            }
+        }
+        let it = py_iter_new(src)?
         let out = py_list_new(8)
         while true {
             match py_iter_next_fallible(it) {
@@ -1151,6 +1251,9 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
         }
         py_decref(it)
         py_list_reverse(out)
+        if orig_track != 0 {
+            return Ok(py_iter_from_owned_list_tracked(out, orig_track, exp_ver))
+        }
         return py_iter_from_owned_list(out)
     }
     if bid == B_ANY || bid == B_ALL {
@@ -1289,13 +1392,16 @@ pub fn call_core_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals L
             if ld != 0 && val_is_ptr(ld) && obj_kind(val_as_ptr(ld)) == KIND_DICT {
                 let ks = py_dict_keys_list(ld)
                 py_decref(ld)
+                discard py_list_sort_full(ks, [], [])
                 return Ok(ks)
             }
             if ld != 0 { py_decref(ld) }
         }
         let gd = read_i64(ctrl, CTRL_CUR_GDICT)
         if gd != 0 && val_is_ptr(gd) && obj_kind(val_as_ptr(gd)) == KIND_DICT {
-            return Ok(py_dict_keys_list(gd))
+            let ks = py_dict_keys_list(gd)
+            discard py_list_sort_full(ks, [], [])
+            return Ok(ks)
         }
         return Ok(py_list_new(0))
     }

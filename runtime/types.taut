@@ -610,9 +610,23 @@ pub fn py_get_buffer_info(v Int) (Bool, Int, Int, Int, Bool) {
     }
     if k == KIND_MEMVIEW {
         let fl = read_i64(p, 64)
+        if (fl & 2) != 0 { return (false, 0, 0, 1, true) }
         let isz = (fl >> 8) & 255
         let ro = (fl & 1) != 0
         return (true, read_i64(p, 48), read_len(p, OFF_OB_SIZE), if isz > 0 { isz } else { 1 }, ro)
+    }
+    if k == KIND_INSTANCE {
+        let id = read_i64(p, 48)
+        if id != 0 {
+            match py_dict_get_str(id, "__bytes_val__") {
+                Some(bv) => {
+                    let info = py_get_buffer_info(bv)
+                    py_decref(bv)
+                    return info
+                }
+                None => {}
+            }
+        }
     }
     if k == KIND_BYTESIO {
         return (true, read_i64(p, 48), read_len(p, OFF_OB_SIZE), 1, false)
@@ -627,7 +641,74 @@ pub fn py_get_buffer_info(v Int) (Bool, Int, Int, Int, Bool) {
     (false, 0, 0, 1, true)
 }
 
+pub fn py_bytes_from_buffer_obj(a Int) Option[Result[Int, Text]] {
+    let p = val_as_ptr(a)
+    let k = obj_kind(p)
+    if k == KIND_MEMVIEW {
+        if (read_i64(p, 64) & 2) != 0 {
+            return Some(Err("ValueError: operation forbidden on released memoryview object"))
+        }
+        return Some(Ok(py_bytes_new_raw(read_i64(p, 48), read_i64(p, OFF_OB_SIZE))))
+    }
+    if k.match(KIND_BYTES | KIND_BYTEARRAY) {
+        return Some(Ok(py_bytes_new_raw(read_i64(p, 48), read_i64(p, OFF_OB_SIZE))))
+    }
+    if k == KIND_INSTANCE {
+        match py_lookup_special_method(a, "__buffer__") {
+            Some(bm) => {
+                let r = py_call_reentrant_exc(bm, [py_int_val(0)], 0)
+                py_decref(bm)
+                match r {
+                    Ok(mv) => {
+                        let (ok, dp, blen, _, _) = py_get_buffer_info(mv)
+                        let out = if ok { Ok(py_bytes_new_raw(dp, blen)) } else { Err("TypeError: __buffer__ did not return a buffer") }
+                        py_decref(mv)
+                        return Some(out)
+                    }
+                    Err(ev) => {
+                        let msg = py_exc_format(ev)
+                        exc_set(ev)
+                        return Some(Err(msg))
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    None
+}
+
 pub fn py_memview_new(owner_val Int) Result[Int, Text] {
+    if val_is_ptr(owner_val) {
+        let op = val_as_ptr(owner_val)
+        let ok0 = obj_kind(op)
+        if ok0 == KIND_MEMVIEW && (read_i64(op, 64) & 2) != 0 {
+            return Err("ValueError: operation forbidden on released memoryview object")
+        }
+        if ok0 == KIND_INSTANCE {
+            match py_lookup_special_method(owner_val, "__buffer__") {
+                Some(bm) => {
+                    let r = py_call_reentrant_exc(bm, [py_int_val(0)], 0)
+                    py_decref(bm)
+                    match r {
+                        Ok(mv) => {
+                            if !val_is_ptr(mv) || obj_kind(val_as_ptr(mv)) != KIND_MEMVIEW {
+                                py_decref(mv)
+                                return Err("TypeError: __buffer__ did not return a memoryview")
+                            }
+                            return Ok(mv)
+                        }
+                        Err(ev) => {
+                            let msg = py_exc_format(ev)
+                            exc_set(ev)
+                            return Err(msg)
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
     let (ok, dp, blen, isz, ro) = py_get_buffer_info(owner_val)
     if !ok {
         return Err("TypeError: memoryview: a bytes-like object is required")
@@ -638,7 +719,9 @@ pub fn py_memview_new(owner_val Int) Result[Int, Text] {
     write_i64(obj, OFF_OB_SIZE, blen)
     write_i64(obj, 48, dp)
     write_i64(obj, 56, owner_p)
-    write_i64(obj, 64, (isz << 8) | (if ro { 1 } else { 0 }))
+    let fc = if obj_kind(owner_p) == KIND_MEMVIEW { (read_i64(owner_p, 64) >> 16) & 255 } else { 66 }
+    let stride_bits = if obj_kind(owner_p) == KIND_MEMVIEW { read_i64(owner_p, 64) & -4294967292 } else { 0 }
+    write_i64(obj, 64, (isz << 8) | (fc << 16) | (if ro { 1 } else { 0 }) | stride_bits)
     Ok(val_ptr(obj))
 }
 
@@ -667,4 +750,79 @@ pub fn py_memview_subslice(mv_val Int, lo_in Int, hi_in Int) Int {
     write_i64(obj, 56, owner_p)
     write_i64(obj, 64, fl)
     val_ptr(obj)
+}
+
+pub fn py_memview_subslice_strided(mv_val Int, lo_in Int, hi_in Int, step Int) Int {
+    let p = val_as_ptr(mv_val)
+    let dp = read_i64(p, 48)
+    let owner_p = read_i64(p, 56)
+    let fl = read_i64(p, 64)
+    let isz0 = (fl >> 8) & 255
+    let isz = if isz0 > 0 { isz0 } else { 1 }
+    let orig_st = if (fl & 4) != 0 { fl >> 32 } else { isz }
+    var cnt = 0
+    var ii = lo_in
+    while (step > 0 && ii < hi_in) || (step < 0 && ii > hi_in) {
+        cnt += 1
+        ii += step
+    }
+    let new_st = orig_st * step
+    let new_dp = if cnt > 0 { addr_add(dp, lo_in * orig_st) } else { dp }
+    if owner_p != 0 { py_incref_ptr(owner_p) }
+    let obj = obj_alloc(KIND_MEMVIEW, 72)
+    write_i64(obj, OFF_OB_SIZE, cnt * isz)
+    write_i64(obj, 48, new_dp)
+    write_i64(obj, 56, owner_p)
+    let base_fl = (fl & 0xFFFFFFFF) | 4
+    write_i64(obj, 64, base_fl | (new_st << 32))
+    val_ptr(obj)
+}
+
+pub fn py_slice_new(start Int, stop Int, step Int, flags Int) Int {
+    let obj = obj_alloc(KIND_SLICE, 72)
+    write_i64(obj, 40, start)
+    write_i64(obj, 48, stop)
+    write_i64(obj, 56, step)
+    write_i64(obj, 64, flags)
+    val_ptr(obj)
+}
+
+pub fn py_slice_new_vals(start_v Int, stop_v Int, step_v Int) Int {
+    let obj = obj_alloc(KIND_SLICE, 72)
+    py_incref(start_v)
+    py_incref(stop_v)
+    py_incref(step_v)
+    write_i64(obj, 40, start_v)
+    write_i64(obj, 48, stop_v)
+    write_i64(obj, 56, step_v)
+    write_i64(obj, 64, 8)
+    val_ptr(obj)
+}
+
+pub pure fn adjust_slice_indices(n_in Int, start Int, stop Int, step Int, flags Int) (Int, Int, Int) {
+    let n = if n_in < 0 { 0 } else { n_in }
+    let st = if (flags & 4) != 0 { step } else { 1 }
+    var lo = if (flags & 1) != 0 { start } else if st > 0 { 0 } else { n - 1 }
+    var hi = if (flags & 2) != 0 { stop } else if st > 0 { n } else { -1 }
+    if (flags & 1) != 0 {
+        if lo < 0 { lo = if lo < -n { -1 } else { lo + n } }
+        if st > 0 {
+            if lo < 0 { lo = 0 }
+            if lo > n { lo = n }
+        } else {
+            if lo < -1 { lo = -1 }
+            if lo >= n { lo = n - 1 }
+        }
+    }
+    if (flags & 2) != 0 {
+        if hi < 0 { hi = if hi < -n { -1 } else { hi + n } }
+        if st > 0 {
+            if hi < 0 { hi = 0 }
+            if hi > n { hi = n }
+        } else {
+            if hi < -1 { hi = -1 }
+            if hi >= n { hi = n - 1 }
+        }
+    }
+    (lo, hi, st)
 }

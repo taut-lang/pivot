@@ -1912,6 +1912,299 @@ theorem pyHashIntFloat_agree (m e : Nat) :
   pyHashIntFloat_signed_agree false m e
 
 -- =========================================================================
+-- 20b. Phase 5 Verified Python 3.14 Runtime, Numeric & Codec Invariants
+-- =========================================================================
+
+def recursionDepthAllowed (depth limit : Nat) : Bool :=
+  decide (depth < limit)
+
+theorem recursionDepthAllowed_bounded (depth limit : Nat)
+    (hok : recursionDepthAllowed depth limit = true) :
+    depth < limit := by
+  unfold recursionDepthAllowed at hok
+  exact of_decide_eq_true hok
+
+theorem recursionDepthAllowed_rejects_at_limit (depth limit : Nat)
+    (hge : depth ≥ limit) :
+    recursionDepthAllowed depth limit = false := by
+  unfold recursionDepthAllowed
+  exact decide_eq_false (by omega)
+
+def richcmpReflect (op : Nat) : Nat :=
+  if op = 0 then 4
+  else if op = 1 then 5
+  else if op = 2 then 2
+  else if op = 3 then 3
+  else if op = 4 then 0
+  else 1
+
+theorem richcmpReflect_involutive (op : Nat) (h : op ≤ 5) :
+    richcmpReflect (richcmpReflect op) = op := by
+  have : op = 0 ∨ op = 1 ∨ op = 2 ∨ op = 3 ∨ op = 4 ∨ op = 5 := by omega
+  rcases this with rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+
+theorem richcmpReflect_in_bounds (op : Nat) (h : op ≤ 5) :
+    richcmpReflect op ≤ 5 := by
+  have : op = 0 ∨ op = 1 ∨ op = 2 ∨ op = 3 ∨ op = 4 ∨ op = 5 := by omega
+  rcases this with rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+
+def ieee754HexExp (expBits : Nat) : Int :=
+  if expBits = 0 then -1022 else (expBits : Int) - 1023
+
+theorem ieee754HexExp_bounds (expBits : Nat) (h : expBits ≤ 2046) :
+    -1022 ≤ ieee754HexExp expBits ∧ ieee754HexExp expBits ≤ 1023 := by
+  unfold ieee754HexExp
+  split <;> omega
+
+theorem ieee754HexExp_normal_injective (e1 e2 : Nat)
+    (h1 : 1 ≤ e1) (h2 : 1 ≤ e2)
+    (heq : ieee754HexExp e1 = ieee754HexExp e2) :
+    e1 = e2 := by
+  unfold ieee754HexExp at heq
+  have hn1 : e1 ≠ 0 := by omega
+  have hn2 : e2 ≠ 0 := by omega
+  simp [hn1, hn2] at heq
+  omega
+
+def iterRemainingLen (total pos : Nat) : Nat :=
+  if pos ≥ total then 0 else total - pos
+
+theorem iterRemainingLen_monotone (total pos : Nat) (hlt : pos < total) :
+    iterRemainingLen total (pos + 1) < iterRemainingLen total pos ∧
+    iterRemainingLen total pos ≤ total := by
+  unfold iterRemainingLen
+  split <;> split <;> omega
+
+theorem iterRemainingLen_exhausted_zero (total pos : Nat) (hge : pos ≥ total) :
+    iterRemainingLen total pos = 0 := by
+  unfold iterRemainingLen
+  simp [hge]
+
+def structOffsetInBounds (bufLen : Nat) (offset : Int) (itemSize : Nat) : Bool :=
+  if offset < 0 || offset > (bufLen : Int) then false
+  else decide ((itemSize : Int) ≤ (bufLen : Int) - offset)
+
+theorem structOffsetInBounds_no_overflow (bufLen itemSize : Nat) (offset : Int)
+    (hok : structOffsetInBounds bufLen offset itemSize = true) :
+    0 ≤ offset ∧ offset ≤ (bufLen : Int) ∧ offset + (itemSize : Int) ≤ (bufLen : Int) := by
+  unfold structOffsetInBounds at hok
+  split at hok
+  · contradiction
+  · rename_i hcond
+    have h1 : ¬ (offset < 0) ∧ ¬ (offset > (bufLen : Int)) := by
+      simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at hcond
+      exact hcond
+    have h2 : (itemSize : Int) ≤ (bufLen : Int) - offset := of_decide_eq_true hok
+    omega
+
+theorem structOffsetInBounds_rejects_huge_offset (bufLen itemSize : Nat) (offset : Int)
+    (hbig : offset > (bufLen : Int)) :
+    structOffsetInBounds bufLen offset itemSize = false := by
+  unfold structOffsetInBounds
+  have hcond : (offset < 0 || offset > (bufLen : Int)) = true := by
+    simp only [Bool.or_eq_true, decide_eq_true_eq]
+    exact Or.inr hbig
+  simp [hcond]
+
+def b64EncodedLen (n : Nat) : Nat :=
+  ((n + 2) / 3) * 4
+
+theorem b64EncodedLen_exact (n : Nat) :
+    b64EncodedLen n % 4 = 0 ∧ n ≤ b64EncodedLen n := by
+  unfold b64EncodedLen
+  constructor
+  · omega
+  · omega
+
+theorem b64EncodedLen_monotone (a b : Nat) (h : a ≤ b) :
+    b64EncodedLen a ≤ b64EncodedLen b := by
+  unfold b64EncodedLen
+  have hdiv : (a + 2) / 3 ≤ (b + 2) / 3 := Nat.div_le_div_right (by omega)
+  omega
+
+def mangleEligible (nameLen : Nat) (startsDunder endsDunder : Bool) : Bool :=
+  decide (nameLen ≥ 3) && startsDunder && !endsDunder
+
+theorem mangleEligible_excludes_dunder (nameLen : Nat) (startsDunder : Bool) :
+    mangleEligible nameLen startsDunder true = false := by
+  unfold mangleEligible
+  simp
+
+theorem mangleEligible_requires_prefix (nameLen : Nat) (startsDunder endsDunder : Bool)
+    (hok : mangleEligible nameLen startsDunder endsDunder = true) :
+    nameLen ≥ 3 ∧ startsDunder = true ∧ endsDunder = false := by
+  unfold mangleEligible at hok
+  simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hok
+  exact ⟨hok.1.1, hok.1.2, hok.2⟩
+
+def iterVersionValid (expectedVer currentVer : Nat) : Bool :=
+  decide (expectedVer = currentVer)
+
+theorem iterVersionValid_exact (expectedVer currentVer : Nat) :
+    iterVersionValid expectedVer currentVer = true ↔ expectedVer = currentVer := by
+  unfold iterVersionValid
+  simp
+
+theorem iterVersionValid_rejects_mutated (expectedVer currentVer : Nat)
+    (hmut : expectedVer ≠ currentVer) :
+    iterVersionValid expectedVer currentVer = false := by
+  unfold iterVersionValid
+  exact decide_eq_false hmut
+
+def errnoOserrorSubclass (errNo : Int) : Nat :=
+  if errNo = 2 then 1
+  else if errNo = 17 then 2
+  else if errNo = 21 then 3
+  else if errNo = 20 then 4
+  else if errNo = 1 || errNo = 13 then 5
+  else if errNo = 11 || errNo = 35 || errNo = 36 || errNo = 37 || errNo = 114 || errNo = 115 then 6
+  else if errNo = 60 || errNo = 110 then 7
+  else if errNo = 32 || errNo = 58 || errNo = 108 then 8
+  else if errNo = 61 || errNo = 111 then 9
+  else if errNo = 54 || errNo = 104 then 10
+  else if errNo = 53 || errNo = 103 then 11
+  else if errNo = 10 then 12
+  else if errNo = 4 then 13
+  else if errNo = 3 then 14
+  else 0
+
+private theorem ite_le_14 {p : Prop} [Decidable p] {a b : Nat} (ha : a ≤ 14) (hb : b ≤ 14) :
+    (if p then a else b) ≤ 14 := by
+  split <;> assumption
+
+theorem errnoOserrorSubclass_bounded (errNo : Int) :
+    errnoOserrorSubclass errNo ≤ 14 := by
+  unfold errnoOserrorSubclass
+  repeat (apply ite_le_14; decide)
+  decide
+
+theorem errnoOserrorSubclass_enoent_canonical :
+    errnoOserrorSubclass 2 = 1 ∧ errnoOserrorSubclass 17 = 2 ∧ errnoOserrorSubclass 21 = 3 ∧
+    errnoOserrorSubclass 37 = 6 ∧ errnoOserrorSubclass 114 = 6 := by
+  decide
+
+def weakrefDerefState (targetPtr : Int) (targetRc : Int) : Nat :=
+  if targetPtr ≠ 0 && targetRc > 0 then 1 else 0
+
+theorem weakrefDerefState_sound (targetPtr targetRc : Int) :
+    (weakrefDerefState targetPtr targetRc = 0 ∨ weakrefDerefState targetPtr targetRc = 1) ∧
+    (weakrefDerefState targetPtr targetRc = 1 ↔ targetPtr ≠ 0 ∧ targetRc > 0) := by
+  unfold weakrefDerefState
+  by_cases h : (targetPtr ≠ 0 && targetRc > 0) = true
+  · simp only [h, ↓reduceIte, or_true, true_and]
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    exact ⟨fun _ => h, fun _ => trivial⟩
+  · simp only [h, Bool.false_eq_true, ↓reduceIte, true_or, true_and]
+    constructor
+    · intro h01; cases h01
+    · intro ⟨hptr, hrc⟩
+      exfalso
+      apply h
+      simp [hptr, hrc]
+
+theorem weakrefDerefState_dead_fails_closed (targetPtr targetRc : Int)
+    (hdead : targetPtr = 0 ∨ targetRc ≤ 0) :
+    weakrefDerefState targetPtr targetRc = 0 := by
+  unfold weakrefDerefState
+  cases hdead with
+  | inl hp => simp [hp]
+  | inr hr =>
+    have hgt : decide (targetRc > 0) = false := decide_eq_false (by omega)
+    simp [hgt]
+
+def byteInRange (v : Int) : Nat :=
+  if v ≥ 0 && v ≤ 255 then 1 else 0
+
+theorem byteInRange_exact (v : Int) :
+    (byteInRange v = 0 ∨ byteInRange v = 1) ∧
+    (byteInRange v = 1 ↔ 0 ≤ v ∧ v ≤ 255) := by
+  unfold byteInRange
+  by_cases h : (v ≥ 0 && v ≤ 255) = true
+  · simp only [h, ↓reduceIte, or_true, true_and]
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    exact ⟨fun _ => h, fun _ => trivial⟩
+  · simp only [h, Bool.false_eq_true, ↓reduceIte, true_or, true_and]
+    constructor
+    · intro h01; cases h01
+    · intro ⟨hlo, hhi⟩
+      exfalso
+      apply h
+      simp [hlo, hhi]
+
+theorem byteInRange_rejects_oob (v : Int) (hoob : v < 0 ∨ v > 255) :
+    byteInRange v = 0 := by
+  unfold byteInRange
+  cases hoob with
+  | inl hlo =>
+    have hge : decide (v ≥ 0) = false := decide_eq_false (by omega)
+    simp [hge]
+  | inr hhi =>
+    have hle : decide (v ≤ 255) = false := decide_eq_false (by omega)
+    simp [hle]
+
+def packPos (line col1 endCol1 : Nat) : Nat :=
+  line + col1 * 16777216 + endCol1 * 8796093022208
+
+theorem packPos_roundtrip (line col1 endCol1 : Nat)
+    (hl : line < 16777216) (hc : col1 < 524288) (_he : endCol1 < 524288) :
+    packPos line col1 endCol1 % 16777216 = line ∧
+    (packPos line col1 endCol1 / 16777216) % 524288 = col1 ∧
+    packPos line col1 endCol1 / 8796093022208 = endCol1 := by
+  unfold packPos
+  refine ⟨?_, ?_, ?_⟩ <;> omega
+
+theorem packPos_bounded_62bit (line col1 endCol1 : Nat)
+    (hl : line < 16777216) (hc : col1 < 524288) (he : endCol1 < 524288) :
+    packPos line col1 endCol1 < 4611686018427387904 := by
+  unfold packPos
+  omega
+
+def genReentryAllowed (state : Nat) : Int :=
+  if state = 2 then 0 else if state = 3 then -1 else 1
+
+theorem genReentryAllowed_sound (state : Nat) (hs : state ≤ 3) :
+    (genReentryAllowed state = -1 ∨ genReentryAllowed state = 0 ∨ genReentryAllowed state = 1) ∧
+    (state = 2 → genReentryAllowed state = 0) ∧
+    (state = 3 → genReentryAllowed state = -1) ∧
+    ((state = 0 ∨ state = 1) → genReentryAllowed state = 1) := by
+  unfold genReentryAllowed
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · split
+    · exact Or.inr (Or.inl rfl)
+    · split
+      · exact Or.inl rfl
+      · exact Or.inr (Or.inr rfl)
+  · intro h; subst h; decide
+  · intro h; subst h; decide
+  · intro h; rcases h with rfl | rfl <;> decide
+
+theorem genReentryAllowed_rejects_running :
+    genReentryAllowed 2 = 0 := by
+  decide
+
+def memviewIsCContiguous (itemsize : Nat) (stride : Int) (n : Nat) : Nat :=
+  if n ≤ 1 ∨ stride = (itemsize : Int) then 1 else 0
+
+theorem memviewIsCContiguous_exact (itemsize : Nat) (stride : Int) (n : Nat) :
+    (memviewIsCContiguous itemsize stride n = 0 ∨ memviewIsCContiguous itemsize stride n = 1) ∧
+    (memviewIsCContiguous itemsize stride n = 1 ↔ n ≤ 1 ∨ stride = (itemsize : Int)) := by
+  unfold memviewIsCContiguous
+  by_cases h : n ≤ 1 ∨ stride = (itemsize : Int)
+  · simp [h]
+  · simp [h]
+
+theorem memviewIsCContiguous_rejects_strided (itemsize : Nat) (stride : Int) (n : Nat)
+    (hn : n > 1) (hs : stride ≠ (itemsize : Int)) :
+    memviewIsCContiguous itemsize stride n = 0 := by
+  unfold memviewIsCContiguous
+  have h : ¬ (n ≤ 1 ∨ stride = (itemsize : Int)) := by
+    intro hc
+    rcases hc with hle | heq
+    · omega
+    · exact hs heq
+  simp [h]
+
+-- =========================================================================
 -- 21. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
 
@@ -2053,5 +2346,33 @@ theorem pyHashIntFloat_agree (m e : Nat) :
 #print axioms pyHashIntFloat_signed_agree
 #print axioms pyHash_neg_one_normalized
 #print axioms pyHashIntFloat_agree
+#print axioms recursionDepthAllowed_bounded
+#print axioms recursionDepthAllowed_rejects_at_limit
+#print axioms richcmpReflect_involutive
+#print axioms richcmpReflect_in_bounds
+#print axioms ieee754HexExp_bounds
+#print axioms ieee754HexExp_normal_injective
+#print axioms iterRemainingLen_monotone
+#print axioms iterRemainingLen_exhausted_zero
+#print axioms structOffsetInBounds_no_overflow
+#print axioms structOffsetInBounds_rejects_huge_offset
+#print axioms b64EncodedLen_exact
+#print axioms b64EncodedLen_monotone
+#print axioms mangleEligible_excludes_dunder
+#print axioms mangleEligible_requires_prefix
+#print axioms iterVersionValid_exact
+#print axioms iterVersionValid_rejects_mutated
+#print axioms errnoOserrorSubclass_bounded
+#print axioms errnoOserrorSubclass_enoent_canonical
+#print axioms weakrefDerefState_sound
+#print axioms weakrefDerefState_dead_fails_closed
+#print axioms byteInRange_exact
+#print axioms byteInRange_rejects_oob
+#print axioms packPos_roundtrip
+#print axioms packPos_bounded_62bit
+#print axioms genReentryAllowed_sound
+#print axioms genReentryAllowed_rejects_running
+#print axioms memviewIsCContiguous_exact
+#print axioms memviewIsCContiguous_rejects_strided
 
 end PivotMetatheory

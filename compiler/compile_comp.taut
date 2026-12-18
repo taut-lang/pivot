@@ -7,6 +7,53 @@ import pivot.front
 import pivot.runtime
 
 impl FnCompiler {
+    fn set_pos_line(inout self, line Int) {
+        if line > 0 { self.cur_line = abi.abi_pack_pos_clamped(line, 0, 0) }
+    }
+
+    fn set_pos_expr(inout self, e front.Expr) {
+        if e.line > 0 {
+            let has_span = e.end_col > e.col && e.col >= 0
+            let c1 = if has_span { e.col + 1 } else { 0 }
+            let e1 = if has_span { e.end_col + 1 } else { 0 }
+            self.cur_line = abi.abi_pack_pos_clamped(e.line, c1, e1)
+        }
+    }
+
+    fn collect_nested_globals(inout self, stmts List[Int]) {
+        var i = 0
+        while i < len(stmts) {
+            let sid = stmts[i]
+            if sid >= 0 && sid < len(self.ast.stmts) {
+                let s = self.ast.stmts[sid]
+                if s.kind == front.ST_GLOBAL {
+                    var j = 0
+                    while j < len(s.names) {
+                        self.globals.insert(s.names[j])
+                        j += 1
+                    }
+                } else {
+                    if len(s.body) > 0 { self.collect_nested_globals(s.body) }
+                    if len(s.orelse) > 0 { self.collect_nested_globals(s.orelse) }
+                    if len(s.finalbody) > 0 { self.collect_nested_globals(s.finalbody) }
+                    var hi = 0
+                    while hi < len(s.handlers) {
+                        self.collect_nested_globals(s.handlers[hi].body)
+                        hi += 1
+                    }
+                }
+            }
+            i += 1
+        }
+    }
+
+    fn set_pos_expr_id(inout self, ex_id Int) {
+        if ex_id >= 0 && ex_id < len(self.ast.exprs) {
+            let e = self.ast.exprs[ex_id]
+            self.set_pos_expr(e)
+        }
+    }
+
     // Unwind all active `finally`, `with`, and `except` frames from TOS down to `target_depth`
     // before emitting a `return`, `break`, or `continue` transfer (P1-19).
     fn unwind_finals_to(inout self, target_depth Int) Result[Int, Text] {
@@ -170,6 +217,7 @@ impl FnCompiler {
         fc.firstlineno = if e.line > 0 { e.line } else { 1 }
         fc.is_gen = is_gen
         fc.future_flags = self.future_flags
+        fc.mangle_cls = self.mangle_cls
         discard fc.add_local(".0")
         fc.argcount = 1
 
@@ -260,8 +308,11 @@ impl FnCompiler {
         discard self.emit(OP_LOAD_CONST, 0, ci_co)
         discard self.emit(OP_MAKE_FUNCTION, 0, flags)
         // Outermost iterable is evaluated eagerly in the ENCLOSING scope (PEP 289)!
+        let it_ex = self.ast.exprs[e.comps[0].iter_ex]
         self.compile_expr(e.comps[0].iter_ex)?
+        self.set_pos_expr(it_ex)
         discard self.emit(OP_GET_ITER, 0, 0)
+        self.set_pos_expr(it_ex)
         discard self.emit(OP_CALL, 0, 1)
         Ok(0)
     }
@@ -286,13 +337,16 @@ impl FnCompiler {
             return Ok(0)
         }
         let cl = e.comps[idx]
+        let cl_it_ex = self.ast.exprs[cl.iter_ex]
         if idx == 0 {
             discard self.emit(OP_LOAD_FAST, 0, 0)
         } else {
             self.compile_expr(cl.iter_ex)?
+            self.set_pos_expr(cl_it_ex)
             discard self.emit(OP_GET_ITER, 0, 0)
         }
         let loop_top = len(self.ins)
+        self.set_pos_expr(cl_it_ex)
         let j_end = self.emit(OP_FOR_ITER, 0, 0)
         discard self.emit_store_target(cl.target_ex)?
         var skip_js List[Int] = []
@@ -328,6 +382,7 @@ impl FnCompiler {
         fc.is_coro = is_coro
         fc.optimize = self.optimize
         fc.future_flags = self.future_flags
+        fc.mangle_cls = self.mangle_cls
         var def_exes List[Int] = []
         var va_name = ""
         var kw_name = ""
@@ -336,11 +391,11 @@ impl FnCompiler {
         while pi < len(params) {
             let p = params[pi]
             if p.is_vararg {
-                va_name = p.name
+                va_name = fc.mangle(p.name)
             } else if p.is_kwarg {
-                kw_name = p.name
+                kw_name = fc.mangle(p.name)
             } else if !p.is_kwonly {
-                discard fc.add_local(p.name)
+                discard fc.add_local(fc.mangle(p.name))
                 fc.argcount += 1
                 if p.is_posonly { fc.posonly_count += 1 }
                 if p.default_ex >= 0 {
@@ -356,7 +411,7 @@ impl FnCompiler {
         while pi < len(params) {
             let p = params[pi]
             if !p.is_vararg && !p.is_kwarg && p.is_kwonly {
-                discard fc.add_local(p.name)
+                discard fc.add_local(fc.mangle(p.name))
                 fc.argcount += 1
                 fc.kwonly_count += 1
                 if p.default_ex >= 0 {
@@ -571,5 +626,57 @@ impl FnCompiler {
             oi += 1
         }
         s
+    }
+
+    fn finalize_code(self) Result[Int, Text] {
+        var flags = 0
+        if !self.is_module && !self.is_class { flags = flags | CODE_FLAG_FUNC }
+        if self.is_gen { flags = flags | CODE_FLAG_GENERATOR }
+        if self.is_coro { flags = flags | CODE_FLAG_COROUTINE }
+        if self.vararg_slot >= 0 { flags = flags | CODE_FLAG_VARARG }
+        if self.kwarg_slot >= 0 { flags = flags | CODE_FLAG_KWARG }
+        flags = flags | ((self.kwonly_count & 65535) << 16)
+        flags = flags | ((self.future_flags & 0x1FE0000) << 32)
+        // Explicit deterministic cell_idx -> local_slot + name mapping (P0-10 & P1-28!)
+        var cell_slots List[Int] = []
+        var cell_names List[Text] = []
+        var cmask = 0
+        var ci = 0
+        while ci < len(self.cellvars) {
+            let ls = self.find_local(self.cellvars[ci])
+            let is_param = ls >= 0 && (ls < self.argcount || ls == self.vararg_slot || ls == self.kwarg_slot)
+            cell_slots.push(if is_param { ls } else { -1 })
+            cell_names.push(self.cellvars[ci])
+            if is_param && ls < 30 {
+                cmask = cmask | (1 << ls)
+            }
+            ci += 1
+        }
+        var fi = 0
+        while fi < len(self.freevars) {
+            cell_slots.push(-1)
+            cell_names.push(self.freevars[fi])
+            fi += 1
+        }
+        let cmeta = ((len(self.cellvars) & 65535) << 32) | (cmask & 0xFFFFFFFF)
+        let co = code_alloc(
+            self.name,
+            self.ins,
+            self.consts,
+            self.names,
+            self.varnames,
+            self.argcount,
+            flags,
+            self.vararg_slot,
+            self.kwarg_slot,
+            len(self.cellvars) + len(self.freevars),
+            cmeta,
+            self.ic_count.index(),
+        )
+        let pos_and_line = (self.posonly_count & 0xFFFFFFFF) | ((self.firstlineno & 0xFFFFFFFF) << 32)
+        code_set_ext(co, cell_slots, cell_names, pos_and_line)
+        code_set_lines(co, self.lines)
+        discard verify_code_obj(co)?
+        Ok(co)
     }
 }

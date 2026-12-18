@@ -1,6 +1,7 @@
 // vm/vm_exc.taut — Exception Matching Validation, Message Normalization & Recursion Guard Helpers
 
 import std.text
+import pivot.abi
 import pivot.compiler
 import pivot.runtime
 
@@ -80,8 +81,11 @@ pub fn vm_match_exc_checked(expected Int, cur Int) Result[Bool, Text] {
 
 pub fn vm_recursion_exceeded() Bool {
     let user_lim = runtime.vm_recursion_limit()
-    let hard_lim = if user_lim < 145 { user_lim } else { 145 }
-    if runtime.vm_current_frame_depth() >= hard_lim {
+    let hard_lim = if user_lim < 130 { user_lim } else { 130 }
+    let d_raw = runtime.vm_current_frame_depth()
+    let d = if d_raw < 0 { 0 } else if d_raw > 1048576 { 1048576 } else { d_raw }
+    let lim = if hard_lim < 1 { 1 } else if hard_lim > 1048576 { 1048576 } else { hard_lim }
+    if abi.abi_recursion_depth_allowed(d, lim) == 0 {
         discard runtime.py_exc_raise(runtime.EXC_RECURSION_ERROR, "maximum recursion depth exceeded")
         return true
     }
@@ -97,5 +101,399 @@ pub fn vm_load_classderef(co Int, gdict Int, cells_len Int, arg Int) Option[Int]
     if runtime.val_is_ptr(gdict) && runtime.obj_kind(runtime.val_as_ptr(gdict)) == runtime.KIND_DICT {
         return runtime.py_dict_get_opt(gdict, name_v)
     }
+    None
+}
+
+/// Break any `__context__` cycle back to `ev` and attach `handled` if `ev.__context__` is unset.
+pub fn vm_attach_exc_context(ev Int, handled Int) {
+    if ev == 0 || handled == 0 || handled == ev || handled == runtime.VAL_NONE { return }
+    if !runtime.val_is_ptr(ev) || runtime.obj_kind(runtime.val_as_ptr(ev)) != runtime.KIND_EXCEPTION { return }
+    let ep = runtime.val_as_ptr(ev)
+    if (runtime.read_i64(ep, 96) & 2) != 0 { return }
+    let cur_ctx = runtime.read_i64(ep, 88)
+    if cur_ctx != 0 && cur_ctx != runtime.VAL_NONE { return }
+    var walk = handled
+    var steps = 0
+    while walk != 0 && walk != runtime.VAL_NONE && runtime.val_is_ptr(walk)
+        && runtime.obj_kind(runtime.val_as_ptr(walk)) == runtime.KIND_EXCEPTION && steps < 64 {
+        let wp = runtime.val_as_ptr(walk)
+        let nxt = runtime.read_i64(wp, 88)
+        if nxt == ev {
+            runtime.write_i64(wp, 88, runtime.VAL_NONE)
+            runtime.py_decref(nxt)
+            break
+        }
+        walk = nxt
+        steps += 1
+    }
+    let cur_cause = runtime.read_i64(ep, 80)
+    let cur_sup = runtime.read_i64(ep, 96)
+    runtime.py_exc_set_chain(
+        ev,
+        if cur_cause != 0 { cur_cause } else { runtime.VAL_NONE },
+        handled,
+        cur_sup != 0,
+    )
+}
+
+/// Record exact traceback frame (`tb_lineno`, `tb_lasti`, `tb_frame`, `tb_next`) and implicit
+/// `__context__` chaining whenever an exception occurs or unwinds through a VM frame.
+pub fn vm_record_exc_tb(frame_node Int, co Int, err_pc Int) {
+    if frame_node != 0 { runtime.vm_frame_set_pc(frame_node, err_pc) }
+    let ev = runtime.exc_get()
+    if ev == 0 || !runtime.val_is_ptr(ev) || runtime.obj_kind(runtime.val_as_ptr(ev)) != runtime.KIND_EXCEPTION {
+        return
+    }
+    let ep = runtime.val_as_ptr(ev)
+    vm_attach_exc_context(ev, runtime.exc_handled_get())
+    let ln = runtime.py_code_line_at(co, err_pc)
+    let old_tb = runtime.py_exc_get_tb(ep)
+    if old_tb != 0 && old_tb != runtime.VAL_NONE && frame_node != 0
+        && runtime.val_is_ptr(old_tb) && runtime.obj_kind(runtime.val_as_ptr(old_tb)) == runtime.KIND_MODULE {
+        match runtime.py_dict_get_str(runtime.py_module_dict(old_tb), "__pivot_node__") {
+            Some(nv) => {
+                let same_f = runtime.py_as_int(nv) == frame_node
+                runtime.py_decref(nv)
+                if same_f {
+                    var allow_reraise = false
+                    if co != 0 && err_pc >= 0 && err_pc < runtime.read_i64(co, 8) {
+                        let ins_at = runtime.read_i64(runtime.read_i64(co, 0), err_pc * 8)
+                        if compiler.decode_op(ins_at) == compiler.OP_RAISE_VARARGS && compiler.decode_arg(ins_at) >= 1 {
+                            match runtime.py_dict_get_str(runtime.py_module_dict(old_tb), "tb_lasti") {
+                                Some(lv) => {
+                                    allow_reraise = runtime.py_as_int(lv) != err_pc * 2
+                                    runtime.py_decref(lv)
+                                }
+                                None => {}
+                            }
+                        }
+                    }
+                    if !allow_reraise {
+                        runtime.py_decref(old_tb)
+                        return
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    let next_tb = if old_tb != 0 && old_tb != runtime.VAL_NONE { old_tb } else { runtime.VAL_NONE }
+    let new_tb = runtime.py_exc_make_tb_at(frame_node, ln, err_pc * 2, next_tb)
+    if old_tb != 0 && old_tb != runtime.VAL_NONE { runtime.py_decref(old_tb) }
+    runtime.py_exc_set_tb(ev, new_tb)
+    runtime.py_decref(new_tb)
+}
+
+pub fn vm_format_too_many_pos_err(
+    fp Int,
+    pos_count Int,
+    n_pdef Int,
+    n_pos Int,
+    kw_names List[Text],
+    vars_ptr Int,
+    argcount Int,
+) Text {
+    let min_pos = if pos_count >= n_pdef { pos_count - n_pdef } else { 0 }
+    let fname = vm_fn_qualname(fp)
+    var kwonly_given = 0
+    var ki = 0
+    while ki < len(kw_names) {
+        var pi = pos_count
+        while pi < argcount {
+            if runtime.py_str_to_text(runtime.read_i64(vars_ptr, pi * 8)) == kw_names[ki] {
+                kwonly_given += 1
+                break
+            }
+            pi += 1
+        }
+        ki += 1
+    }
+    let takes_s = if min_pos < pos_count {
+        f"from {min_pos} to {pos_count} positional arguments"
+    } else if pos_count == 1 {
+        "1 positional argument"
+    } else {
+        f"{pos_count} positional arguments"
+    }
+    if kwonly_given > 0 {
+        let pos_noun = if n_pos == 1 { "argument" } else { "arguments" }
+        let kw_noun = if kwonly_given == 1 { "argument" } else { "arguments" }
+        return f"TypeError: {fname}() takes {takes_s} but {n_pos} positional {pos_noun} (and {kwonly_given} keyword-only {kw_noun}) were given"
+    }
+    let verb = if n_pos == 1 { "was" } else { "were" }
+    f"TypeError: {fname}() takes {takes_s} but {n_pos} {verb} given"
+}
+
+pub fn vm_fn_qualname(fp Int) Text {
+    let fd = runtime.read_i64(fp, 128)
+    if fd != 0 && runtime.val_is_ptr(fd) {
+        match runtime.py_dict_get_str(fd, "__qualname__") {
+            Some(qv) => {
+                if runtime.val_is_ptr(qv) && runtime.obj_kind(runtime.val_as_ptr(qv)) == runtime.KIND_STR {
+                    let s = runtime.py_str_to_text(qv)
+                    runtime.py_decref(qv)
+                    if !s.is_empty() { return s }
+                } else {
+                    runtime.py_decref(qv)
+                }
+            }
+            None => {}
+        }
+    }
+    runtime.py_str_to_text(runtime.read_i64(fp, 72))
+}
+
+fn vm_join_arg_names(names List[Text]) Text {
+    let n = len(names)
+    if n == 0 { return "" }
+    if n == 1 { return f"'{names[0]}'" }
+    if n == 2 { return f"'{names[0]}' and '{names[1]}'" }
+    var tb = text.TextBuilder.new()
+    var i = 0
+    while i < n {
+        if i == n - 1 {
+            tb.push(", and '")
+        } else if i > 0 {
+            tb.push(", '")
+        } else {
+            tb.push("'")
+        }
+        tb.push(names[i])
+        tb.push("'")
+        i += 1
+    }
+    tb.finish()
+}
+
+pub fn vm_format_missing_args_err(fp Int, lbuf Int, vars_ptr Int, pos_count Int, argcount Int) Option[Text] {
+    var miss_pos List[Text] = []
+    var miss_kw List[Text] = []
+    var i = 0
+    while i < argcount {
+        if runtime.read_i64(lbuf, i * 8) == runtime.VAL_UNBOUND {
+            let pname = runtime.py_str_to_text(runtime.read_i64(vars_ptr, i * 8))
+            if i < pos_count { miss_pos.push(pname) } else { miss_kw.push(pname) }
+        }
+        i += 1
+    }
+    if len(miss_pos) == 0 && len(miss_kw) == 0 { return None }
+    let qn = vm_fn_qualname(fp)
+    if len(miss_pos) > 0 {
+        let cnt = len(miss_pos)
+        let noun = if cnt == 1 { "argument" } else { "arguments" }
+        return Some(f"TypeError: {qn}() missing {cnt} required positional {noun}: {vm_join_arg_names(miss_pos)}")
+    }
+    let cnt = len(miss_kw)
+    let noun = if cnt == 1 { "argument" } else { "arguments" }
+    Some(f"TypeError: {qn}() missing {cnt} required keyword-only {noun}: {vm_join_arg_names(miss_kw)}")
+}
+
+pub fn vm_instantiate_exc_class(
+    callee Int,
+    exc_base_id Int,
+    pos List[Int],
+    kw_names List[Text],
+    kw_vals List[Int],
+) Result[Int, Text] {
+    var custom_new = 0
+    match runtime.py_class_lookup(callee, "__new__") {
+        Some(nf) => {
+            if runtime.val_is_ptr(nf) {
+                let nfk = runtime.obj_kind(runtime.val_as_ptr(nf))
+                if nfk == runtime.KIND_FUNC || nfk == runtime.KIND_STATICMETHOD {
+                    custom_new = nf
+                } else {
+                    runtime.py_decref(nf)
+                }
+            } else {
+                runtime.py_decref(nf)
+            }
+        }
+        None => {}
+    }
+    var ex = 0
+    if custom_new != 0 {
+        var new_args List[Int] = [callee]
+        var ni = 0
+        while ni < len(pos) {
+            new_args.push(pos[ni])
+            ni += 1
+        }
+        let nr = vm_call_value(custom_new, new_args, kw_names, kw_vals)
+        runtime.py_decref(custom_new)
+        ex = nr?
+    } else {
+        let p = runtime.val_as_ptr(callee)
+        let cname = runtime.py_str_to_text(runtime.read_i64(p, 40))
+        let msg = if len(pos) > 0 { runtime.py_val_to_str(pos[0]) } else { "" }
+        ex = runtime.py_exc_new_with_cls(exc_base_id, callee, cname, msg)
+        let tup = runtime.py_tuple_new(len(pos))
+        var ai = 0
+        while ai < len(pos) {
+            runtime.py_tuple_set_init(tup, ai, pos[ai])
+            ai += 1
+        }
+        let ed = runtime.py_exc_get_dict(ex, true)
+        if ed != 0 { runtime.py_dict_set_str(ed, "__pivot_args__", tup) }
+        runtime.py_decref(tup)
+        runtime.py_exc_init_builtin_attrs(ex, exc_base_id, cname, pos)
+    }
+    match runtime.py_class_lookup(callee, "__init__") {
+        Some(init_fn) => {
+            var init_args List[Int] = [ex]
+            var ii = 0
+            while ii < len(pos) {
+                init_args.push(pos[ii])
+                ii += 1
+            }
+            let ir = vm_call_value(init_fn, init_args, kw_names, kw_vals)
+            runtime.py_decref(init_fn)
+            match ir {
+                Ok(rv) => { runtime.py_decref(rv) }
+                Err(e) => {
+                    runtime.py_decref(ex)
+                    return Err(e)
+                }
+            }
+        }
+        None => {}
+    }
+    Ok(ex)
+}
+
+/// CPython 3.14 `LOAD_SPECIAL` (`aux == 255`): resolves `__aenter__`/`__aexit__` strictly on
+/// `type(obj)` (or metaclass for `KIND_CLASS`, or exact builtin protocol bindings), NEVER instance/module dicts!
+pub fn vm_load_special_attr(obj Int, aname Text) Option[Int] {
+    if runtime.val_is_ptr(obj) {
+        let p = runtime.val_as_ptr(obj)
+        let k = runtime.obj_kind(p)
+        if k == runtime.KIND_INSTANCE {
+            match runtime.lookup_type_special_bound(obj, aname) {
+                Ok(opt) => {
+                    if opt.is_some() { return opt }
+                }
+                Err(e) => {
+                    if !runtime.exc_occurred() { vm_set_err(e) }
+                    return None
+                }
+            }
+        } else if k == runtime.KIND_CLASS {
+            let meta = runtime.read_i64(p, 80)
+            if meta != 0 && runtime.val_is_ptr(meta)
+                && runtime.obj_kind(runtime.val_as_ptr(meta)) == runtime.KIND_CLASS {
+                match runtime.py_class_lookup(meta, aname) {
+                    Some(m) => {
+                        if runtime.val_is_ptr(m) {
+                            let mp = runtime.val_as_ptr(m)
+                            let mk = runtime.obj_kind(mp)
+                            if mk == runtime.KIND_FUNC {
+                                let bm = runtime.py_bound_method_new(m, obj)
+                                runtime.py_decref(m)
+                                return Some(bm)
+                            }
+                            if mk == runtime.KIND_STATICMETHOD {
+                                let fn_v = runtime.read_i64(mp, 40)
+                                runtime.py_incref(fn_v)
+                                runtime.py_decref(m)
+                                return Some(fn_v)
+                            }
+                            if mk == runtime.KIND_CLASSMETHOD {
+                                let fn_v = runtime.read_i64(mp, 40)
+                                let bm = runtime.py_bound_method_new(fn_v, meta)
+                                runtime.py_decref(m)
+                                return Some(bm)
+                            }
+                            if mk == runtime.KIND_PROPERTY {
+                                let fget = runtime.read_i64(mp, 40)
+                                if fget == 0 {
+                                    runtime.py_decref(m)
+                                    vm_set_err("AttributeError: unreadable attribute")
+                                    return None
+                                }
+                                let gr = runtime.py_call_reentrant_exc(fget, [obj], 0)
+                                runtime.py_decref(m)
+                                match gr {
+                                    Ok(gv) => { return Some(gv) }
+                                    Err(ev) => {
+                                        runtime.exc_set(ev)
+                                        return None
+                                    }
+                                }
+                            }
+                            if mk == runtime.KIND_INSTANCE {
+                                let dcls = runtime.read_i64(mp, 40)
+                                match runtime.py_class_lookup(dcls, "__get__") {
+                                    Some(gm) => {
+                                        let gk = if runtime.val_is_ptr(gm) {
+                                            runtime.obj_kind(runtime.val_as_ptr(gm))
+                                        } else {
+                                            0
+                                        }
+                                        let gr = if gk == runtime.KIND_FUNC {
+                                            runtime.py_call_reentrant_exc(gm, [m, obj, meta], 0)
+                                        } else if gk == runtime.KIND_STATICMETHOD {
+                                            runtime.py_call_reentrant_exc(
+                                                runtime.read_i64(runtime.val_as_ptr(gm), 40),
+                                                [obj, meta],
+                                                0
+                                            )
+                                        } else if gk == runtime.KIND_CLASSMETHOD {
+                                            runtime.py_call_reentrant_exc(
+                                                runtime.read_i64(runtime.val_as_ptr(gm), 40),
+                                                [dcls, obj, meta],
+                                                0
+                                            )
+                                        } else {
+                                            runtime.py_call_reentrant_exc(gm, [obj, meta], 0)
+                                        }
+                                        runtime.py_decref(gm)
+                                        runtime.py_decref(m)
+                                        match gr {
+                                            Ok(gv) => { return Some(gv) }
+                                            Err(ev) => {
+                                                runtime.exc_set(ev)
+                                                return None
+                                            }
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
+                        return Some(m)
+                    }
+                    None => {}
+                }
+            }
+        } else if k == runtime.KIND_ASYNC_LOCK {
+            if aname == "__aenter__" {
+                return Some(runtime.py_builtin_new(runtime.M_AL_AENTER, aname, obj))
+            }
+            if aname == "__aexit__" {
+                return Some(runtime.py_builtin_new(runtime.M_AL_AEXIT, aname, obj))
+            }
+        } else if k == runtime.KIND_TASKGROUP {
+            if aname == "__aenter__" {
+                return Some(runtime.py_builtin_new(runtime.M_TG_AENTER, aname, obj))
+            }
+            if aname == "__aexit__" {
+                return Some(runtime.py_builtin_new(runtime.M_TG_AEXIT, aname, obj))
+            }
+        }
+    }
+    let sync_nm = if aname == "__aenter__" { "__enter__" } else { "__exit__" }
+    let has_sync = match runtime.lookup_type_special_bound(obj, sync_nm) {
+        Ok(Some(sm)) => {
+            runtime.py_decref(sm)
+            true
+        }
+        _ => false
+    }
+    let hint = if has_sync {
+        f" (missed {aname} method) but it supports the context manager protocol. Did you mean to use 'with'?"
+    } else {
+        f" (missed {aname} method)"
+    }
+    vm_set_err(f"TypeError: '{runtime.py_type_name(obj)}' object does not support the asynchronous context manager protocol{hint}")
     None
 }

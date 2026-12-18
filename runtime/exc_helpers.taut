@@ -1,6 +1,7 @@
 // runtime/exc_helpers.taut — Exception Attribute, Traceback Frame, Builtin Module & Message Helpers
 
 import std.text
+import pivot.abi
 
 fn parse_syntax_lineno(msg Text) Int {
     let tag = "at line "
@@ -39,19 +40,39 @@ fn parse_syntax_lineno(msg Text) Int {
     1
 }
 
-pub fn py_exc_make_default_tb() Int {
+pub fn py_code_line_at(co Int, pc Int) Int {
+    if co == 0 { return 1 }
+    let lptr = read_i64(co, CO_OFF_LINES_PTR)
+    let n_ins = read_len(co, CO_OFF_INS_LEN)
+    if lptr != 0 && pc >= 0 && pc < n_ins {
+        let ln = abi.abi_pos_line(read_i64(lptr, pc * 8))
+        if ln > 0 { return ln }
+    }
+    let fl = (read_i64(co, CO_OFF_POSONLY) >> 32) & 0xFFFFFFFF
+    if fl > 0 { fl } else { 1 }
+}
+
+pub fn py_exc_make_tb_at(node Int, lineno Int, lasti Int, next_tb Int) Int {
     let tb = py_module_new("<traceback>")
     py_mark_traceback_obj(tb)
     let dtb = py_module_dict(tb)
-    let top = vm_frame_top()
-    let rem = if vm_current_frame_depth() > 96 { 0 } else { 3 }
-    let fm = if top != 0 { py_build_frame_from_node(top, rem) } else { py_build_frame_from_node(0, 0) }
+    let rem = if next_tb != 0 && next_tb != VAL_NONE { 0 } else if vm_current_frame_depth() > 64 { 0 } else { 2 }
+    let fm = if node != 0 { py_build_frame_from_node(node, rem) } else { py_build_frame_from_node(0, 0) }
     py_dict_set_str(dtb, "tb_frame", fm)
     py_decref(fm)
-    py_dict_set_str(dtb, "tb_next", VAL_NONE)
-    py_dict_set_str(dtb, "tb_lineno", py_int_val(1))
-    py_dict_set_str(dtb, "tb_lasti", py_int_val(0))
+    py_dict_set_str(dtb, "tb_next", if next_tb != 0 { next_tb } else { VAL_NONE })
+    py_dict_set_str(dtb, "tb_lineno", py_int_val(if lineno > 0 { lineno } else { 1 }))
+    py_dict_set_str(dtb, "tb_lasti", py_int_val(if lasti >= 0 { lasti } else { 0 }))
+    py_dict_set_str(dtb, "__pivot_node__", py_int_val(node))
     tb
+}
+
+pub fn py_exc_make_default_tb() Int {
+    let top = vm_frame_top()
+    let co = if top != 0 { read_i64(top, 8) } else { 0 }
+    let pc = if top != 0 { vm_frame_get_pc(top) } else { 0 }
+    let ln = py_code_line_at(co, pc)
+    py_exc_make_tb_at(top, ln, pc * 2, VAL_NONE)
 }
 
 pub pure fn py_exc_parse_errno(msg Text) Int {
@@ -120,8 +141,45 @@ fn py_build_frame_locals(node Int, gd Int) Int {
 }
 
 pub fn py_build_frame_from_node(node Int, rem_back Int) Int {
+    if node != 0 {
+        let cached = read_i64(node, 80)
+        if cached != 0 {
+            let dfm_c = py_module_dict(cached)
+            let co_c = read_i64(node, 8)
+            let f_pc_c = vm_frame_get_pc(node)
+            if co_c != 0 {
+                py_dict_set_str(dfm_c, "f_lineno", py_int_val(py_code_line_at(co_c, f_pc_c)))
+            }
+            if rem_back > 0 {
+                let prev_c = read_i64(node, 0)
+                if prev_c != 0 {
+                    var need_back = rem_back > 2
+                    if !need_back {
+                        match py_dict_get_str(dfm_c, "f_back") {
+                            Some(bv) => {
+                                need_back = bv == VAL_NONE
+                                py_decref(bv)
+                            }
+                            None => { need_back = true }
+                        }
+                    }
+                    if need_back {
+                        let back_c = py_build_frame_from_node(prev_c, rem_back - 1)
+                        py_dict_set_str(dfm_c, "f_back", back_c)
+                        py_decref(back_c)
+                    }
+                }
+            }
+            py_incref(cached)
+            return cached
+        }
+    }
     let fm = py_module_new("<frame>")
     py_mark_frame_obj(fm)
+    if node != 0 {
+        py_incref(fm)
+        write_i64(node, 80, fm)
+    }
     let dfm = py_module_dict(fm)
     let g_raw = if node != 0 { read_i64(node, 32) } else { 0 }
     let g = if g_raw != 0 { g_raw } else { read_i64(rt_ctrl(), CTRL_CUR_GDICT) }
@@ -138,8 +196,11 @@ pub fn py_build_frame_from_node(node Int, rem_back Int) Int {
     } else {
         py_dict_set_str(dfm, "f_back", VAL_NONE)
     }
-    py_dict_set_str(dfm, "f_lineno", py_int_val(1))
     let co = if node != 0 { read_i64(node, 8) } else { 0 }
+    let f_pc = if node != 0 { vm_frame_get_pc(node) } else { 0 }
+    let f_ln = if co != 0 { py_code_line_at(co, f_pc) } else { 1 }
+    py_dict_set_str(dfm, "f_lineno", py_int_val(f_ln))
+    reg_s(dfm, "clear", S_M10_GC_NOOP)
     if co != 0 {
         let fv = py_dict_get_str(gd, "__file__") ?? 0
         let fc = py_code_view_new_compiled(co, fv, 0)
@@ -313,7 +374,24 @@ pub fn py_exc_getattr_extra(obj Int, name Text) Option[Int] {
     if name == "msg" || name == "strerror" {
         let mv = read_i64(p, 56); py_incref(mv); return Some(mv)
     }
-    if name.match("name" | "path" | "filename") { return Some(VAL_NONE) }
+    if name == "filename" {
+        let msg = py_str_to_text(read_i64(p, 56))
+        let n = msg.len()
+        if n >= 4 && msg.byte_at(n - 1) == 39 {
+            var pos = -1
+            var i = 0
+            while i + 3 <= n {
+                if msg.byte_at(i) == 58 && msg.byte_at(i + 1) == 32 && msg.byte_at(i + 2) == 39 {
+                    pos = i + 3
+                    break
+                }
+                i += 1
+            }
+            if pos >= 0 && pos <= n - 1 { return Some(py_str_new(msg[pos..(n - 1)])) }
+        }
+        return Some(VAL_NONE)
+    }
+    if name.match("name" | "path") { return Some(VAL_NONE) }
     None
 }
 
@@ -353,17 +431,89 @@ pub fn py_object_reduce_ex(self_in Int, args List[Int], is_ex Bool) Result[Int, 
     let p = val_as_ptr(obj)
     let k = obj_kind(p)
     if k == KIND_SLICE {
-        let fl = read_i64(p, 64)
-        let s1 = if (fl & 1) != 0 { py_int_val(read_i64(p, 40)) } else { VAL_NONE }
-        let s2 = if (fl & 2) != 0 { py_int_val(read_i64(p, 48)) } else { VAL_NONE }
-        let s3 = if (fl & 4) != 0 { py_int_val(read_i64(p, 56)) } else { VAL_NONE }
+        let s1 = py_slice_get_val(p, 0)
+        let s2 = py_slice_get_val(p, 1)
+        let s3 = py_slice_get_val(p, 2)
         let at = py_tuple_new(3)
         py_tuple_set_init(at, 0, s1); py_tuple_set_init(at, 1, s2); py_tuple_set_init(at, 2, s3)
+        py_decref(s1); py_decref(s2); py_decref(s3)
         let bdict = init_builtins_dict()
         let scls = py_dict_get_str(bdict, "slice") ?? py_builtin_new(B_SLICE, "slice", 0)
         let res = py_tuple_new(2)
         py_tuple_set_init(res, 0, scls); py_tuple_set_init(res, 1, at)
         py_decref(scls); py_decref(at)
+        return Ok(res)
+    }
+    if k == KIND_DEFAULTDICT {
+        let fac = read_i64(p, 40)
+        let bd = read_i64(p, 48)
+        let at = py_tuple_new(1)
+        py_tuple_set_init(at, 0, fac)
+        let mods = read_i64(rt_ctrl(), CTRL_MODULES_DICT)
+        let dd_cls = match py_dict_get_str(mods, "collections") {
+            Some(cm) => {
+                let c = py_dict_get_str(py_module_dict(cm), "defaultdict") ?? py_builtin_new(S_COL_DEFAULTDICT, "defaultdict", 0)
+                py_decref(cm)
+                c
+            }
+            None => py_builtin_new(S_COL_DEFAULTDICT, "defaultdict", 0)
+        }
+        let items_l = py_dict_items_list(bd)
+        let items_it = py_iter_from_owned_list(items_l)?
+        let res = py_tuple_new(5)
+        py_tuple_set_init(res, 0, dd_cls)
+        py_tuple_set_init(res, 1, at)
+        py_tuple_set_init(res, 2, VAL_NONE)
+        py_tuple_set_init(res, 3, VAL_NONE)
+        py_tuple_set_init(res, 4, items_it)
+        py_decref(dd_cls); py_decref(at); py_decref(items_it)
+        return Ok(res)
+    }
+    if k == KIND_DEQUE {
+        let ml = read_i64(p, 72)
+        let mods = read_i64(rt_ctrl(), CTRL_MODULES_DICT)
+        let dq_cls = match py_dict_get_str(mods, "collections") {
+            Some(cm) => {
+                let c = py_dict_get_str(py_module_dict(cm), "deque") ?? py_builtin_new(S_COL_DEQUE, "deque", 0)
+                py_decref(cm)
+                c
+            }
+            None => py_builtin_new(S_COL_DEQUE, "deque", 0)
+        }
+        let lst = py_deque_to_list(obj)
+        let it = py_iter_from_owned_list(lst)?
+        let at = if ml >= 0 {
+            let t = py_tuple_new(2)
+            let empty = py_tuple_new(0)
+            py_tuple_set_init(t, 0, empty)
+            py_tuple_set_init(t, 1, py_int_val(ml))
+            py_decref(empty)
+            t
+        } else {
+            py_tuple_new(0)
+        }
+        let res = py_tuple_new(4)
+        py_tuple_set_init(res, 0, dq_cls)
+        py_tuple_set_init(res, 1, at)
+        py_tuple_set_init(res, 2, VAL_NONE)
+        py_tuple_set_init(res, 3, it)
+        py_decref(dq_cls); py_decref(at); py_decref(it)
+        return Ok(res)
+    }
+    if k == KIND_SET || k == KIND_FROZENSET {
+        let bdict = init_builtins_dict()
+        let scls = if k == KIND_SET {
+            py_dict_get_str(bdict, "set") ?? py_builtin_new(B_SET, "set", 0)
+        } else {
+            py_dict_get_str(bdict, "frozenset") ?? py_builtin_new(B_FROZENSET, "frozenset", 0)
+        }
+        let ks = py_dict_keys_list(obj)
+        let at = py_tuple_new(1)
+        py_tuple_set_init(at, 0, ks)
+        let res = py_tuple_new(2)
+        py_tuple_set_init(res, 0, scls)
+        py_tuple_set_init(res, 1, at)
+        py_decref(scls); py_decref(ks); py_decref(at)
         return Ok(res)
     }
     if k == KIND_EXCEPTION {
@@ -508,10 +658,66 @@ pub fn py_object_reduce_ex(self_in Int, args List[Int], is_ex Bool) Result[Int, 
         }
         if fn_v == 0 {
             fn_v = copyreg_lookup_helper("__newobj__", cls)
-            args_v = py_tuple_new(1)
-            py_tuple_set_init(args_v, 0, cls)
+            match py_dict_get_str(read_i64(p, 48), "__tuple_val__") {
+                Some(tv) => {
+                    args_v = py_tuple_new(2)
+                    py_tuple_set_init(args_v, 0, cls)
+                    py_tuple_set_init(args_v, 1, tv)
+                    py_decref(tv)
+                }
+                None => {
+                    args_v = py_tuple_new(1)
+                    py_tuple_set_init(args_v, 0, cls)
+                }
+            }
         }
-        let res = if state_v != VAL_NONE {
+        // Strip Pivot internal builtin-subclass backing keys from pickled state dict
+        if state_v != VAL_NONE && val_is_ptr(state_v) && obj_kind(val_as_ptr(state_v)) == KIND_DICT {
+            let internal_keys = ["__pivot_list_base__", "__pivot_dict_base__", "__pivot_set_base__", "__tuple_val__", "__pivot_int_val__", "__pivot_float_val__", "__pivot_str_val__", "__pivot_bytes_val__"]
+            var ik = 0
+            while ik < len(internal_keys) {
+                let kk = py_str_new(internal_keys[ik])
+                match py_dict_del(state_v, kk) {
+                    Some(old) => { py_decref(old) }
+                    None => {}
+                }
+                py_decref(kk)
+                ik += 1
+            }
+            if py_dict_len(state_v) == 0 {
+                if own_state { py_decref(state_v) }
+                state_v = VAL_NONE
+                own_state = false
+            }
+        }
+        var list_it = VAL_NONE
+        var dict_it = VAL_NONE
+        match py_inst_list_backing(obj) {
+            Some(bl) => {
+                list_it = py_iter_new(bl)?
+                py_decref(bl)
+            }
+            None => {}
+        }
+        match py_inst_dict_backing(obj) {
+            Some(bd) => {
+                let items_l = py_dict_items_list(bd)
+                dict_it = py_iter_from_owned_list(items_l)?
+                py_decref(bd)
+            }
+            None => {}
+        }
+        let res = if dict_it != VAL_NONE {
+            let t = py_tuple_new(5)
+            py_tuple_set_init(t, 0, fn_v); py_tuple_set_init(t, 1, args_v); py_tuple_set_init(t, 2, state_v)
+            py_tuple_set_init(t, 3, list_it); py_tuple_set_init(t, 4, dict_it)
+            t
+        } else if list_it != VAL_NONE {
+            let t = py_tuple_new(4)
+            py_tuple_set_init(t, 0, fn_v); py_tuple_set_init(t, 1, args_v); py_tuple_set_init(t, 2, state_v)
+            py_tuple_set_init(t, 3, list_it)
+            t
+        } else if state_v != VAL_NONE {
             let t = py_tuple_new(3)
             py_tuple_set_init(t, 0, fn_v); py_tuple_set_init(t, 1, args_v); py_tuple_set_init(t, 2, state_v)
             t
@@ -520,6 +726,8 @@ pub fn py_object_reduce_ex(self_in Int, args List[Int], is_ex Bool) Result[Int, 
             py_tuple_set_init(t, 0, fn_v); py_tuple_set_init(t, 1, args_v)
             t
         }
+        if list_it != VAL_NONE { py_decref(list_it) }
+        if dict_it != VAL_NONE { py_decref(dict_it) }
         py_decref(fn_v); py_decref(args_v)
         if own_state { py_decref(state_v) }
         return Ok(res)
@@ -654,7 +862,7 @@ pub fn py_exc_setattr_extra(obj Int, name Text, val Int) Result[Int, Text] {
         let oc = read_i64(p, 80)
         py_incref(val)
         write_i64(p, 80, val)
-        write_i64(p, 96, 1)
+        write_i64(p, 96, (read_i64(p, 96) & 2) | 1)
         if oc != 0 { py_decref(oc) }
         return Ok(VAL_NONE)
     }
@@ -662,11 +870,13 @@ pub fn py_exc_setattr_extra(obj Int, name Text, val Int) Result[Int, Text] {
         let ox = read_i64(p, 88)
         py_incref(val)
         write_i64(p, 88, val)
+        write_i64(p, 96, read_i64(p, 96) | 2)
         if ox != 0 { py_decref(ox) }
         return Ok(VAL_NONE)
     }
     if name == "__suppress_context__" {
-        write_i64(p, 96, if py_val_truthy(val) { 1 } else { 0 })
+        let keep_exp = read_i64(p, 96) & 2
+        write_i64(p, 96, keep_exp | (if py_val_truthy(val) { 1 } else { 0 }))
         return Ok(VAL_NONE)
     }
     let d = py_exc_get_dict(obj, true)
@@ -708,56 +918,201 @@ pub pure fn py_builtin_module_name(bid Int) Text {
     if bid >= 1440 && bid <= 1459 { return "_bisect" }
     if bid >= 1420 && bid <= 1439 { return "_heapq" }
     if bid >= 1230 && bid <= 1249 { return "_functools" }
-    if bid == 1990 || bid == 1991 { return "_collections" }
+    if bid == 1990 || bid == 1991 || bid == S_COL_DEQUE || bid == S_COL_COUNTER
+        || bid == S_COL_DEFAULTDICT || bid == S_COL_ODICT {
+        return "collections"
+    }
     if bid == 1992 || bid == 1993 { return "_string" }
     if bid >= 1995 && bid <= 1999 { return "_weakref" }
     if bid >= 2017 && bid <= 2021 { return "_abc" }
     "builtins"
 }
 
+pub fn py_slice_get_val(p Int, idx Int) Int {
+    let fl = read_i64(p, 64)
+    if (fl & 8) != 0 {
+        let v = read_i64(p, 40 + idx * 8)
+        py_incref(v)
+        return v
+    }
+    if idx == 0 { return if (fl & 1) != 0 { py_int_val(read_i64(p, 40)) } else { VAL_NONE } }
+    if idx == 1 { return if (fl & 2) != 0 { py_int_val(read_i64(p, 48)) } else { VAL_NONE } }
+    if (fl & 4) != 0 { py_int_val(read_i64(p, 56)) } else { VAL_NONE }
+}
+
+pub fn py_slice_is_hashable_ptr(p Int) Bool {
+    let fl = read_i64(p, 64)
+    if (fl & 8) == 0 { return true }
+    py_is_hashable(read_i64(p, 40)) && py_is_hashable(read_i64(p, 48)) && py_is_hashable(read_i64(p, 56))
+}
+
+pub fn py_slice_adjust(sp Int, n Int) Result[(Int, Int, Int), Text] {
+    let fl_raw = read_i64(sp, 64)
+    if (fl_raw & 8) == 0 {
+        let st = if (fl_raw & 4) != 0 { read_i64(sp, 56) } else { 1 }
+        if (fl_raw & 4) != 0 && st == 0 { return Err("ValueError: slice step cannot be zero") }
+        return Ok(adjust_slice_indices(n, read_i64(sp, 40), read_i64(sp, 48), st, fl_raw))
+    }
+    var s1 = 0
+    var s2 = 0
+    var s3 = 1
+    var fl = 0
+    let v1 = read_i64(sp, 40)
+    let v2 = read_i64(sp, 48)
+    let v3 = read_i64(sp, 56)
+    if v1 != VAL_NONE {
+        match py_try_index(v1) {
+            Some(iv) => {
+                s1 = iv
+                fl = fl | 1
+            }
+            None => { return Err("TypeError: slice indices must be integers or None or have an __index__ method") }
+        }
+    }
+    if v2 != VAL_NONE {
+        match py_try_index(v2) {
+            Some(iv) => {
+                s2 = iv
+                fl = fl | 2
+            }
+            None => { return Err("TypeError: slice indices must be integers or None or have an __index__ method") }
+        }
+    }
+    if v3 != VAL_NONE {
+        match py_try_index(v3) {
+            Some(iv) => {
+                s3 = iv
+                fl = fl | 4
+            }
+            None => { return Err("TypeError: slice indices must be integers or None or have an __index__ method") }
+        }
+    }
+    if (fl & 4) != 0 && s3 == 0 { return Err("ValueError: slice step cannot be zero") }
+    Ok(adjust_slice_indices(n, s1, s2, s3, fl))
+}
+
 pub fn py_slice_hash_ptr(p Int) Int {
     let fl = read_i64(p, 64)
-    let h1 = if (fl & 1) != 0 { py_hash_i64(read_i64(p, 40)) } else { 1000003 }
-    let h2 = if (fl & 2) != 0 { py_hash_i64(read_i64(p, 48)) } else { 1000003 }
-    let h3 = if (fl & 4) != 0 { py_hash_i64(read_i64(p, 56)) } else { 1000003 }
+    let h1 = if (fl & 8) != 0 { py_val_hash(read_i64(p, 40)) } else if (fl & 1) != 0 { py_hash_i64(read_i64(p, 40)) } else { 1000003 }
+    let h2 = if (fl & 8) != 0 { py_val_hash(read_i64(p, 48)) } else if (fl & 2) != 0 { py_hash_i64(read_i64(p, 48)) } else { 1000003 }
+    let h3 = if (fl & 8) != 0 { py_val_hash(read_i64(p, 56)) } else if (fl & 4) != 0 { py_hash_i64(read_i64(p, 56)) } else { 1000003 }
     let h = wrapping { ((h1 * 1000003) ^ (h2 * 31) ^ h3) & 0x7FFFFFFFFFFFFFFF }
     if h == 0 { 1 } else { h }
 }
 
 pub fn py_slice_eq_ptr(pa Int, pb Int) Bool {
-    let fa = read_i64(pa, 64)
-    let fb = read_i64(pb, 64)
-    fa == fb
-        && ((fa & 1) == 0 || read_i64(pa, 40) == read_i64(pb, 40))
-        && ((fa & 2) == 0 || read_i64(pa, 48) == read_i64(pb, 48))
-        && ((fa & 4) == 0 || read_i64(pa, 56) == read_i64(pb, 56))
+    if pa == pb { return true }
+    let a1 = py_slice_get_val(pa, 0); let b1 = py_slice_get_val(pb, 0)
+    let ok1 = a1 == b1 || py_val_eq(a1, b1)
+    py_decref(a1); py_decref(b1)
+    if !ok1 { return false }
+    let a2 = py_slice_get_val(pa, 1); let b2 = py_slice_get_val(pb, 1)
+    let ok2 = a2 == b2 || py_val_eq(a2, b2)
+    py_decref(a2); py_decref(b2)
+    if !ok2 { return false }
+    let a3 = py_slice_get_val(pa, 2); let b3 = py_slice_get_val(pb, 2)
+    let ok3 = a3 == b3 || py_val_eq(a3, b3)
+    py_decref(a3); py_decref(b3)
+    ok3
 }
 
 pub fn py_slice_repr_ptr(p Int) Text {
-    let fl = read_i64(p, 64)
-    let s1 = if (fl & 1) != 0 { f"{read_i64(p, 40)}" } else { "None" }
-    let s2 = if (fl & 2) != 0 { f"{read_i64(p, 48)}" } else { "None" }
-    let s3 = if (fl & 4) != 0 { f"{read_i64(p, 56)}" } else { "None" }
+    let v1 = py_slice_get_val(p, 0)
+    let v2 = py_slice_get_val(p, 1)
+    let v3 = py_slice_get_val(p, 2)
+    let s1 = py_val_to_repr(v1)
+    let s2 = py_val_to_repr(v2)
+    let s3 = py_val_to_repr(v3)
+    py_decref(v1); py_decref(v2); py_decref(v3)
     f"slice({s1}, {s2}, {s3})"
 }
 
-pub fn py_code_positions_iter() Int {
-    let lst = py_list_new(16)
-    let tup = py_tuple_new(4)
-    py_tuple_set_init(tup, 0, VAL_NONE)
-    py_tuple_set_init(tup, 1, VAL_NONE)
-    py_tuple_set_init(tup, 2, VAL_NONE)
-    py_tuple_set_init(tup, 3, VAL_NONE)
+pub fn py_code_positions_iter_for_co(co Int) Int {
+    let raw_n = if co != 0 { read_len(co, CO_OFF_INS_LEN) } else { 0 }
+    let n = if raw_n < 16 { 16 } else if raw_n > 65536 { 65536 } else { raw_n }
+    let lptr = if co != 0 { read_i64(co, CO_OFF_LINES_PTR) } else { 0 }
+    let lst = py_list_new(n)
     var i = 0
-    while i < 16 {
+    while i < n {
+        var ln = 0
+        var c1 = 0
+        var e1 = 0
+        if co != 0 && i < raw_n {
+            if lptr != 0 {
+                let w = read_i64(lptr, i * 8)
+                ln = abi.abi_pos_line(w)
+                c1 = abi.abi_pos_col1(w)
+                e1 = abi.abi_pos_end_col1(w)
+            }
+            if ln <= 0 { ln = py_code_line_at(co, i) }
+        }
+        let lv = if ln > 0 { py_int_val(ln) } else { VAL_NONE }
+        let cv = if c1 > 0 { py_int_val(c1 - 1) } else { VAL_NONE }
+        let ev = if e1 > 0 { py_int_val(e1 - 1) } else { VAL_NONE }
+        let tup = py_tuple_new(4)
+        py_tuple_set_init(tup, 0, lv)
+        py_tuple_set_init(tup, 1, lv)
+        py_tuple_set_init(tup, 2, cv)
+        py_tuple_set_init(tup, 3, ev)
         py_list_append(lst, tup)
+        py_decref(tup)
         i += 1
     }
-    py_decref(tup)
     match py_iter_from_owned_list(lst) {
         Ok(it) => it
         Err(_) => py_list_new(0)
     }
+}
+
+pub fn py_bound_method_repr(p Int) Text {
+    let fn_v = read_i64(p, 40)
+    let self_v = read_i64(p, 48)
+    let fnm = if val_is_ptr(fn_v) && obj_kind(val_as_ptr(fn_v)) == KIND_FUNC {
+        py_str_to_text(read_i64(val_as_ptr(fn_v), 72))
+    } else if val_is_ptr(fn_v) && obj_kind(val_as_ptr(fn_v)) == KIND_BUILTIN {
+        py_str_to_text(read_i64(val_as_ptr(fn_v), 48))
+    } else {
+        "method"
+    }
+    let cname = if val_is_ptr(self_v) && obj_kind(val_as_ptr(self_v)) == KIND_INSTANCE {
+        py_str_to_text(read_i64(val_as_ptr(read_i64(val_as_ptr(self_v), 40)), 40))
+    } else {
+        py_type_name(self_v)
+    }
+    let sr = py_val_to_repr(self_v)
+    f"<bound method {cname}.{fnm} of {sr}>"
+}
+
+pub fn py_inst_default_repr(p Int) Text {
+    let cls = read_i64(p, 40)
+    let cname = py_str_to_text(read_i64(val_as_ptr(cls), 40))
+    let b64 = read_i64(p, 64)
+    if b64 != 0 && py_class_inherits_builtin(cls, S_COL_DEFAULTDICT) {
+        if !py_repr_enter(p) {
+            let ds = if py_dict_len(b64) == 0 { "{}" } else { "{...}" }
+            return f"{cname}(..., {ds})"
+        }
+        let fac = match py_dict_get_str(read_i64(p, 48), "default_factory") {
+            Some(fv) => fv
+            None => VAL_NONE
+        }
+        let fs = py_val_to_repr(fac)
+        if fac != VAL_NONE { py_decref(fac) }
+        let ds = py_val_to_repr(b64)
+        py_repr_leave(p)
+        return f"{cname}({fs}, {ds})"
+    }
+    if b64 != 0 && py_class_inherits_builtin(cls, B_DICT) {
+        if !py_repr_enter(p) { return "{...}" }
+        let ds = py_val_to_repr(b64)
+        py_repr_leave(p)
+        return ds
+    }
+    f"<{cname} object>"
+}
+
+pub fn py_code_positions_iter() Int {
+    py_code_positions_iter_for_co(0)
 }
 
 pub fn py_exc_to_str(p Int) Text {
@@ -820,8 +1175,19 @@ pub fn py_exc_to_str(p Int) Text {
                     }
                     None => {}
                 }
-                if !fn_s.is_empty() && !raw_msg.contains(f"({fn_s}, line ") {
-                    return f"{raw_msg} ({fn_s}, line {ln})"
+                var base_fn = fn_s
+                var last_sep = -1
+                var si = 0
+                while si < fn_s.len() {
+                    let sb = fn_s.byte_at(si)
+                    if sb == 47 || sb == 92 { last_sep = si }
+                    si += 1
+                }
+                if last_sep >= 0 && last_sep + 1 < fn_s.len() {
+                    base_fn = fn_s[last_sep + 1..fn_s.len()]
+                }
+                if !base_fn.is_empty() && !raw_msg.contains(f"({base_fn}, line ") {
+                    return f"{raw_msg} ({base_fn}, line {ln})"
                 }
             }
             None => {}
@@ -938,5 +1304,104 @@ pub fn py_inst_lt_cmp(a Int, b Int, only_custom Bool) Int {
             }
         }
         None => -4
+    }
+}
+
+pub fn py_dir_extra_m10(k Int, p Int) Int {
+    var names List[Text] = []
+    if k == KIND_GENERATOR {
+        names = [
+            "__class__", "__del__", "__delattr__", "__dir__", "__doc__", "__eq__", "__format__",
+            "__ge__", "__getattribute__", "__getstate__", "__gt__", "__hash__", "__init__",
+            "__init_subclass__", "__iter__", "__le__", "__lt__", "__name__", "__ne__", "__new__",
+            "__next__", "__qualname__", "__reduce__", "__reduce_ex__", "__repr__", "__setattr__",
+            "__sizeof__", "__str__", "__subclasshook__", "close", "gi_code", "gi_frame",
+            "gi_running", "gi_suspended", "gi_yieldfrom", "send", "throw",
+        ]
+    } else if k == KIND_BUILTIN {
+        let bid = read_i64(p, 40)
+        if bid == B_LIST {
+            names = [
+                "__add__", "__class__", "__class_getitem__", "__contains__", "__delattr__",
+                "__delitem__", "__dir__", "__doc__", "__eq__", "__format__", "__ge__",
+                "__getattribute__", "__getitem__", "__getstate__", "__gt__", "__hash__", "__iadd__",
+                "__imul__", "__init__", "__init_subclass__", "__iter__", "__le__", "__len__",
+                "__lt__", "__mul__", "__ne__", "__new__", "__reduce__", "__reduce_ex__", "__repr__",
+                "__reversed__", "__rmul__", "__setattr__", "__setitem__", "__sizeof__", "__str__",
+                "__subclasshook__", "append", "clear", "copy", "count", "extend", "index", "insert",
+                "pop", "remove", "reverse", "sort",
+            ]
+        } else if bid == B_TUPLE {
+            names = [
+                "__add__", "__class__", "__class_getitem__", "__contains__", "__delattr__",
+                "__dir__", "__doc__", "__eq__", "__format__", "__ge__", "__getattribute__",
+                "__getitem__", "__getstate__", "__gt__", "__hash__", "__init__",
+                "__init_subclass__", "__iter__", "__le__", "__len__", "__lt__", "__mul__", "__ne__",
+                "__new__", "__reduce__", "__reduce_ex__", "__repr__", "__rmul__", "__setattr__",
+                "__sizeof__", "__str__", "__subclasshook__", "count", "index",
+            ]
+        } else if bid == B_DICT {
+            names = [
+                "__class__", "__class_getitem__", "__contains__", "__delattr__", "__delitem__",
+                "__dir__", "__doc__", "__eq__", "__format__", "__ge__", "__getattribute__",
+                "__getitem__", "__getstate__", "__gt__", "__hash__", "__init__",
+                "__init_subclass__", "__ior__", "__iter__", "__le__", "__len__", "__lt__", "__ne__",
+                "__new__", "__or__", "__reduce__", "__reduce_ex__", "__repr__", "__reversed__",
+                "__ror__", "__setattr__", "__setitem__", "__sizeof__", "__str__",
+                "__subclasshook__", "clear", "copy", "fromkeys", "get", "items", "keys", "pop",
+                "popitem", "setdefault", "update", "values",
+            ]
+        }
+    }
+    let out = py_list_new(len(names))
+    var i = 0
+    while i < len(names) {
+        let sv = py_str_new(names[i])
+        py_list_append(out, sv)
+        py_decref(sv)
+        i += 1
+    }
+    out
+}
+
+pub fn py_try_str_text(v Int) Option[Text] {
+    if !val_is_ptr(v) { return None }
+    let p = val_as_ptr(v)
+    let k = obj_kind(p)
+    if k == KIND_STR { return Some(py_str_to_text(v)) }
+    if k == KIND_INSTANCE {
+        match py_dict_get_str(read_i64(p, 48), "__str_val__") {
+            Some(sv) => {
+                let t = py_str_to_text(sv)
+                py_decref(sv)
+                return Some(t)
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+pub fn vm_frame_clear_cached_local(node Int, co Int, slot Int) {
+    if node == 0 || co == 0 || slot < 0 { return }
+    let cached = read_i64(node, 80)
+    if cached == 0 || !val_is_ptr(cached) { return }
+    let nvars = read_len(co, CO_OFF_NLOCALS)
+    if slot >= nvars { return }
+    let vptr = read_i64(co, CO_OFF_VARS_PTR)
+    if vptr == 0 { return }
+    let vname = read_i64(vptr, slot * 8)
+    let dfm = py_module_dict(cached)
+    match py_dict_get_str(dfm, "f_locals") {
+        Some(fl) => {
+            if val_is_ptr(fl) && obj_kind(val_as_ptr(fl)) == KIND_DICT {
+                match py_dict_del(fl, vname) {
+                    Some(old_v) => { py_decref(old_v) }
+                    None => {}
+                }
+            }
+            py_decref(fl)
+        }
+        None => {}
     }
 }

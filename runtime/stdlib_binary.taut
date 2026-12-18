@@ -1,6 +1,7 @@
 // runtime/stdlib_binary.taut — Pure-Taut M1 Stdlib: struct, hashlib (FIPS 180-4 SHA-256), pathlib.Path
 
 import std.text
+import pivot.abi
 
 // =========================================================================
 // struct: pack / unpack / calcsize (little-endian '<', big-endian '>'/'!', native '='/'@')
@@ -314,6 +315,10 @@ pub const M10_STRUCT_UNPACK      Int = 2727
 pub const M10_STRUCT_PACK_INTO   Int = 2728
 pub const M10_STRUCT_UNPACK_FROM Int = 2729
 pub const M10_STRUCT_ITER_UNPACK Int = 2730
+pub const M10_PB_INIT            Int = 2731
+pub const M10_PB_RAW             Int = 2732
+pub const M10_PB_RELEASE         Int = 2733
+pub const M10_PB_BUFFER          Int = 2734
 
 fn struct_fmt_text(v Int) Result[Text, Text] {
     if val_is_ptr(v) {
@@ -339,10 +344,17 @@ pub fn struct_pack_into_impl(fmt Text, buf_val Int, offset Int, vals List[Int]) 
         py_decref(packed)
         return Err("TypeError: argument must be read-write bytes-like object")
     }
-    let off = if offset < 0 { b_len + offset } else { offset }
-    if off < 0 || off + p_len > b_len {
+    let off = if offset < 0 {
+        if offset < -1073741824 { -1 } else { b_len + offset }
+    } else {
+        offset
+    }
+    let bl_c = if b_len < 0 { 0 } else if b_len > 1073741824 { 1073741824 } else { b_len }
+    let pl_c = if p_len < 0 { 0 } else if p_len > 1073741824 { 1073741824 } else { p_len }
+    let in_rng = off >= -1073741824 && off <= 1073741824
+    if !in_rng || abi.abi_struct_offset_in_bounds(bl_c, off, pl_c) == 0 {
         py_decref(packed)
-        return Err(f"struct.error: pack_into requires a buffer of at least {off + p_len} bytes")
+        return Err(f"struct.error: pack_into requires a buffer of at least {p_len} bytes for packing at offset {offset} (actual buffer size is {b_len})")
     }
     if p_len > 0 { mem_copy(addr_add(b_dp, off), p_dp, p_len) }
     py_decref(packed)
@@ -353,9 +365,16 @@ pub fn struct_unpack_from_impl(fmt Text, buf_val Int, offset Int) Result[Int, Te
     let total = struct_calcsize_impl(fmt)?
     let (ok, b_dp, b_len, _, _) = py_get_buffer_info(buf_val)
     if !ok { return Err("TypeError: a bytes-like object is required") }
-    let off = if offset < 0 { b_len + offset } else { offset }
-    if off < 0 || off + total > b_len {
-        return Err(f"struct.error: unpack_from requires a buffer of at least {off + total} bytes")
+    let off = if offset < 0 {
+        if offset < -1073741824 { -1 } else { b_len + offset }
+    } else {
+        offset
+    }
+    let bl_c = if b_len < 0 { 0 } else if b_len > 1073741824 { 1073741824 } else { b_len }
+    let tl_c = if total < 0 { 0 } else if total > 1073741824 { 1073741824 } else { total }
+    let in_rng = off >= -1073741824 && off <= 1073741824
+    if !in_rng || abi.abi_struct_offset_in_bounds(bl_c, off, tl_c) == 0 {
+        return Err(f"struct.error: unpack_from requires a buffer of at least {total} bytes for unpacking at offset {offset} (actual buffer size is {b_len})")
     }
     let slice_b = py_bytes_new_raw(addr_add(b_dp, off), total)
     let r = struct_unpack_impl(fmt, slice_b)
@@ -399,6 +418,68 @@ pub fn call_struct_cls_method(mid Int, self_val Int, args List[Int]) Result[Int,
         return Err("TypeError: expected Struct instance")
     }
     let id = read_i64(val_as_ptr(self_val), 48)
+    if mid == M10_PB_INIT {
+        if len(args) != 1 { return Err("TypeError: PickleBuffer() takes exactly 1 argument") }
+        let mv = py_memview_new(args[0])?
+        py_dict_set_str(id, "_view", mv); py_decref(mv)
+        py_dict_set_str(id, "_released", VAL_FALSE)
+        return Ok(VAL_NONE)
+    }
+    if mid == M10_PB_RELEASE {
+        py_dict_set_str(id, "_released", VAL_TRUE)
+        match py_dict_get_str(id, "_view") {
+            Some(v) => {
+                if val_is_ptr(v) && obj_kind(val_as_ptr(v)) == KIND_MEMVIEW {
+                    discard call_builtin_method(M_MV_RELEASE, v, [], [], [])
+                }
+                py_decref(v)
+            }
+            None => {}
+        }
+        py_dict_set_str(id, "_view", VAL_NONE)
+        return Ok(VAL_NONE)
+    }
+    if mid == M10_PB_BUFFER || mid == M10_PB_RAW {
+        var rel = false
+        match py_dict_get_str(id, "_released") {
+            Some(rv) => {
+                rel = rv == VAL_TRUE
+                py_decref(rv)
+            }
+            None => {}
+        }
+        if rel { return Err("ValueError: operation forbidden on released PickleBuffer object") }
+        let v = match py_dict_get_str(id, "_view") {
+            Some(vv) => vv
+            None => { return Err("ValueError: operation forbidden on released PickleBuffer object") }
+        }
+        if !val_is_ptr(v) || obj_kind(val_as_ptr(v)) != KIND_MEMVIEW {
+            py_decref(v)
+            return Err("ValueError: operation forbidden on released PickleBuffer object")
+        }
+        if mid == M10_PB_BUFFER {
+            let r = py_memview_new(v)
+            py_decref(v)
+            return r
+        }
+        let vp = val_as_ptr(v)
+        let fl = read_i64(vp, 64)
+        let isz0 = (fl >> 8) & 255
+        let isz = if isz0 >= 1 && isz0 <= 64 { isz0 } else { 1 }
+        let st_raw = if (fl & 4) != 0 { fl >> 32 } else { isz }
+        let st = if st_raw < -1073741824 { -1073741824 } else if st_raw > 1073741824 { 1073741824 } else { st_raw }
+        let n_raw = read_i64(vp, OFF_OB_SIZE) / isz
+        let n_el = if n_raw < 0 { 0 } else if n_raw > 1073741824 { 1073741824 } else { n_raw }
+        if abi.abi_memview_is_c_contiguous(isz, st, n_el) == 0 {
+            py_decref(v)
+            return Err("BufferError: memoryview: non-contiguous buffer")
+        }
+        let bs = py_str_new("B")
+        let r = call_builtin_method(M_MV_CAST, v, [bs], [], [])
+        py_decref(bs)
+        py_decref(v)
+        return r
+    }
     if mid == M10_STRUCT_INIT {
         if len(args) < 1 { return Err("TypeError: Struct() missing required argument 'format'") }
         let fmt = struct_fmt_text(args[0])?

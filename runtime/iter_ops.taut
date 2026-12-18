@@ -1,4 +1,6 @@
 // runtime/iter_ops.taut — Synchronized & Fallible Python Iterator Protocol (P0-01 / P1-29 / P2-05)
+
+import pivot.abi
 //
 // `KIND_ITER` layout (80B):
 //   +40 target       (PyVal: list/tuple/range/str/bytes/keys-snapshot/instance)
@@ -19,9 +21,110 @@ fn alloc_iter_obj(target Int, cur Int, step_or_flag Int, orig_dict Int, expected
     val_ptr(obj)
 }
 
+pub const LIST_META_DICT_VIEW  Int = 0x01000000 // bit 24 (disjoint from kind 0..15, GC 16..17, ver 32..63)
+pub const LIST_META_VIEW_SHIFT Int = 25         // bits 25..26: 0=keys, 1=values, 2=items
+
+pub fn py_dict_view_list_new(dict_val Int, view_kind Int) Int {
+    let tmp = if view_kind == 0 {
+        py_dict_keys_list(dict_val)
+    } else if view_kind == 1 {
+        py_dict_values_list(dict_val)
+    } else {
+        py_dict_items_list(dict_val)
+    }
+    let tp = val_as_ptr(tmp)
+    let sz = read_i64(tp, OFF_OB_SIZE)
+    let items = read_i64(tp, 48)
+    let cap = read_i64(tp, 56)
+    write_i64(tp, OFF_OB_SIZE, 0)
+    write_i64(tp, 48, 0)
+    py_decref(tmp)
+    let obj = obj_alloc(KIND_LIST, 72)
+    write_i64(obj, OFF_OB_SIZE, sz)
+    write_i64(obj, 48, items)
+    write_i64(obj, 56, cap)
+    py_incref(dict_val)
+    write_i64(obj, 64, dict_val)
+    let base_meta = read_i64(obj, OFF_OB_META)
+    write_i64(obj, OFF_OB_META, base_meta | LIST_META_DICT_VIEW | ((view_kind & 3) << LIST_META_VIEW_SHIFT))
+    val_ptr(obj)
+}
+
 pub fn py_iter_from_owned_list(lst Int) Result[Int, Text] {
     let it = alloc_iter_obj(lst, 0, 0, 0, 0, false)
     Ok(it)
+}
+
+pub fn py_iter_from_owned_list_tracked(lst Int, orig Int, exp_ver Int) Int {
+    alloc_iter_obj(lst, 0, 0, orig, exp_ver, false)
+}
+
+pub fn py_iter_list_reversed_new(lst Int) Int {
+    let n = py_list_len(lst)
+    alloc_iter_obj(lst, n - 1, 9, 0, 0, true)
+}
+
+/// Propagates non-TypeError exceptions from `__len__` / `__length_hint__` when pre-sizing
+/// containers (`list(it)`, `list.extend(it)`, `bytearray.extend(it)`).
+pub fn py_check_length_hint_propagates(iterable Int) Result[Int, Text] {
+    if !val_is_ptr(iterable) { return Ok(0) }
+    let k = obj_kind(val_as_ptr(iterable))
+    if k != KIND_INSTANCE { return Ok(0) }
+    match py_lookup_special_method(iterable, "__len__") {
+        Some(lm) => {
+            let lr = py_call_reentrant_exc(lm, [], 0)
+            py_decref(lm)
+            match lr {
+                Ok(rv) => {
+                    if !py_is_int(rv) {
+                        let tn = py_type_name(rv)
+                        py_decref(rv)
+                        return Err(f"TypeError: '{tn}' object cannot be interpreted as an integer")
+                    }
+                    let n = py_as_int(rv)
+                    py_decref(rv)
+                    if n < 0 { return Err("ValueError: __len__() should return >= 0") }
+                    return Ok(n)
+                }
+                Err(ev) => {
+                    let msg = py_exc_format(ev)
+                    exc_set(ev)
+                    return Err(msg)
+                }
+            }
+        }
+        None => {}
+    }
+    match py_lookup_special_method(iterable, "__length_hint__") {
+        Some(hm) => {
+            let hr = py_call_reentrant_exc(hm, [], 0)
+            py_decref(hm)
+            match hr {
+                Ok(rv) => {
+                    if rv == py_notimpl_val() {
+                        py_decref(rv)
+                        return Ok(0)
+                    }
+                    if !py_is_int(rv) {
+                        let tn = py_type_name(rv)
+                        py_decref(rv)
+                        return Err(f"TypeError: __length_hint__ must be an integer, not {tn}")
+                    }
+                    let n = py_as_int(rv)
+                    py_decref(rv)
+                    if n < 0 { return Err("ValueError: __length_hint__() should return >= 0") }
+                    return Ok(n)
+                }
+                Err(ev) => {
+                    let msg = py_exc_format(ev)
+                    exc_set(ev)
+                    return Err(msg)
+                }
+            }
+        }
+        None => {}
+    }
+    Ok(0)
 }
 
 pub fn py_iter_enumerate_new(src Int, start Int) Result[Int, Text] {
@@ -110,6 +213,13 @@ pub fn py_iter_new(target Int) Result[Int, Text] {
         py_incref(target)
         return Ok(target)
     }
+    if k == KIND_WEAKREF && (read_i64(p, 56) & 1) != 0 {
+        let deref = py_weakref_deref(target)
+        if deref == VAL_NONE { return Err(py_weakref_raise_dead()) }
+        let r = py_iter_new(deref)
+        py_decref(deref)
+        return r
+    }
     if k == KIND_RANGE {
         return Ok(alloc_iter_obj(target, read_i64(p, 40), read_i64(p, 56), 0, 0, true))
     }
@@ -130,7 +240,23 @@ pub fn py_iter_new(target Int) Result[Int, Text] {
     }
     if k == KIND_DEQUE {
         let lst = py_deque_to_list(target)
-        return Ok(alloc_iter_obj(lst, 0, 0, 0, 0, false))
+        let ver = read_i64(p, 80) & 0x3FFFFFFF
+        return Ok(alloc_iter_obj(lst, 0, 0, target, ver, false))
+    }
+    if k == KIND_LIST && (read_i64(p, OFF_OB_META) & LIST_META_DICT_VIEW) != 0 {
+        let orig_d = read_i64(p, 64)
+        let vk = (read_i64(p, OFF_OB_META) >> LIST_META_VIEW_SHIFT) & 3
+        if orig_d != 0 && val_is_ptr(orig_d) {
+            let exp_sh = atomic_load64(val_as_ptr(orig_d), 88) & 0x3FFFFFFF
+            let snap = if vk == 0 {
+                py_dict_keys_list(orig_d)
+            } else if vk == 1 {
+                py_dict_values_list(orig_d)
+            } else {
+                py_dict_items_list(orig_d)
+            }
+            return Ok(alloc_iter_obj(snap, 0, 0, orig_d, exp_sh, false))
+        }
     }
     if k == KIND_TEMPLATE {
         let lst = py_template_iter_list(target)
@@ -299,6 +425,21 @@ pub fn py_iter_next_fallible(it Int) Result[Option[Int], Text] {
         return Ok(Some(py_int_val(cur)))
     }
     let mode = read_i64(ip, 56)
+    if mode == 8 { return Ok(None) }
+    if mode == 9 {
+        // Live `reversed(list)` cursor (tracks mutations and permanently exhausts on OOB/underflow!)
+        let cur = read_i64(ip, 48)
+        let tp9 = val_as_ptr(tgt0)
+        let n9 = read_len(tp9, OFF_OB_SIZE)
+        if cur < 0 || cur >= n9 {
+            write_i64(ip, 56, 8)
+            return Ok(None)
+        }
+        write_i64(ip, 48, cur - 1)
+        let v = read_i64(read_i64(tp9, 48), cur * 8)
+        py_incref(v)
+        return Ok(Some(v))
+    }
     if mode == 6 {
         let is_b = val_is_ptr(tgt0) && obj_kind(val_as_ptr(tgt0)) == KIND_BYTESIO
         let ln = call_m2_method(if is_b { M_BIO_READLINE } else { M_SIO_READLINE }, tgt0, [], [], [])?
@@ -504,12 +645,25 @@ pub fn py_iter_next_fallible(it Int) Result[Option[Int], Text] {
     let orig_d = read_i64(ip, 64)
     if orig_d != 0 && val_is_ptr(orig_d) {
         let odp = val_as_ptr(orig_d)
-        let exp_sh = read_i64(ip, 72)
-        if atomic_load64(odp, 88) != exp_sh {
-            let label = if obj_kind(odp) == KIND_SET { "Set" } else { "dictionary" }
-            let msg = f"RuntimeError: {label} changed size during iteration"
-            exc_set(py_exc_new(EXC_RUNTIME_ERROR, f"{label} changed size during iteration"))
-            return Err(msg)
+        let odk = obj_kind(odp)
+        let exp_raw = read_i64(ip, 72)
+        if odk == KIND_DEQUE {
+            let cur_v = read_i64(odp, 80) & 0x3FFFFFFF
+            let exp_v = exp_raw & 0x3FFFFFFF
+            if abi.abi_iter_version_valid(exp_v, cur_v) == 0 {
+                let msg = "RuntimeError: deque mutated during iteration"
+                exc_set(py_exc_new(EXC_RUNTIME_ERROR, "deque mutated during iteration"))
+                return Err(msg)
+            }
+        } else if odk == KIND_DICT || odk == KIND_SET {
+            let cur_sh = atomic_load64(odp, 88) & 0x3FFFFFFF
+            let exp_sh = exp_raw & 0x3FFFFFFF
+            if abi.abi_iter_version_valid(exp_sh, cur_sh) == 0 {
+                let label = if odk == KIND_SET { "Set" } else { "dictionary" }
+                let msg = f"RuntimeError: {label} changed size during iteration"
+                exc_set(py_exc_new(EXC_RUNTIME_ERROR, f"{label} changed size during iteration"))
+                return Err(msg)
+            }
         }
     }
     let tgt = read_i64(ip, 40)
@@ -554,7 +708,10 @@ pub fn py_iter_next_fallible(it Int) Result[Option[Int], Text] {
         }
         let idx = read_len(ip, 48)
         let n = read_len(tp, OFF_OB_SIZE)
-        if idx >= n { return Ok(None) }
+        if idx >= n {
+            write_i64(ip, 56, 8)
+            return Ok(None)
+        }
         write_i64(ip, 48, idx + 1)
         let v = read_i64(read_i64(tp, 48), idx * 8)
         py_incref(v)
@@ -603,4 +760,84 @@ pub fn py_iter_next_builtin(it Int) Option[Int] {
             None
         }
     }
+}
+
+/// CPython `__length_hint__` on built-in iterators (`KIND_ITER`), governed by `abi.abi_iter_remaining_len`.
+/// Returns `Some(n)` when an exact or estimated remaining count is known, `None` for open-ended iterators.
+pub fn py_iter_length_hint(it Int) Option[Int] {
+    if !val_is_ptr(it) { return None }
+    let ip = val_as_ptr(it)
+    if obj_kind(ip) != KIND_ITER { return None }
+    let mode = read_i64(ip, 56)
+    let tgt = read_i64(ip, 40)
+    if !val_is_ptr(tgt) { return None }
+    let tp = val_as_ptr(tgt)
+    let tk = obj_kind(tp)
+    if tk == KIND_RANGE {
+        let cur = read_i64(ip, 48)
+        let stop = read_i64(tp, 48)
+        let step = read_i64(ip, 56)
+        if step > 0 {
+            if cur >= stop { return Some(0) }
+            let diff = stop - cur
+            return Some((diff + step - 1) / step)
+        }
+        if step < 0 {
+            if cur <= stop { return Some(0) }
+            let diff = cur - stop
+            let pstep = 0 - step
+            return Some((diff + pstep - 1) / pstep)
+        }
+        return Some(0)
+    }
+    if mode == 8 { return Some(0) }
+    if mode == 9 {
+        let cur = read_i64(ip, 48)
+        let n9 = read_len(tp, OFF_OB_SIZE)
+        if cur < 0 || cur >= n9 { return Some(0) }
+        return Some(cur + 1)
+    }
+    // Modes 2..7 are lazy wrappers (enumerate/zip/map/filter/readline/callable) without a fixed array cursor
+    if mode >= 2 { return None }
+    if mode == 0 {
+        let orig_d = read_i64(ip, 64)
+        if orig_d != 0 && val_is_ptr(orig_d) {
+            let odp = val_as_ptr(orig_d)
+            let odk = obj_kind(odp)
+            let exp_v = read_i64(ip, 72) & 0x3FFFFFFF
+            if odk == KIND_DEQUE {
+                let cur_v = read_i64(odp, 80) & 0x3FFFFFFF
+                if abi.abi_iter_version_valid(exp_v, cur_v) == 0 { return Some(0) }
+            } else if odk == KIND_DICT || odk == KIND_SET {
+                let cur_sh = atomic_load64(odp, 88) & 0x3FFFFFFF
+                if abi.abi_iter_version_valid(exp_v, cur_sh) == 0 { return Some(0) }
+            }
+        }
+        let pos_raw = read_len(ip, 48)
+        let pos = if pos_raw < 0 { 0 } else if pos_raw > 1073741824 { 1073741824 } else { pos_raw }
+        if tk.match(KIND_LIST | KIND_TUPLE | KIND_BYTES | KIND_BYTEARRAY | KIND_MEMVIEW | KIND_ARRAY |
+            KIND_STRUCT_ARRAY) {
+            let n_raw = read_len(tp, OFF_OB_SIZE)
+            let tot = if n_raw < 0 { 0 } else if n_raw > 1073741824 { 1073741824 } else { n_raw }
+            return Some(abi.abi_iter_remaining_len(tot, pos))
+        }
+        if tk == KIND_STR {
+            let blen = read_len(tp, OFF_OB_SIZE)
+            if pos >= blen { return Some(0) }
+            let dp = read_i64(tp, 48)
+            var i = pos
+            var cnt = 0
+            while i < blen {
+                let b = read_u8(dp, i)
+                var step = 1
+                if b >= 0xF0 && i + 4 <= blen { step = 4 }
+                else if b >= 0xE0 && i + 3 <= blen { step = 3 }
+                else if b >= 0xC0 && i + 2 <= blen { step = 2 }
+                i += step
+                cnt += 1
+            }
+            return Some(cnt)
+        }
+    }
+    None
 }
