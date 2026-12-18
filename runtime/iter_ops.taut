@@ -64,6 +64,118 @@ pub fn py_iter_list_reversed_new(lst Int) Int {
     alloc_iter_obj(lst, n - 1, 9, 0, 0, true)
 }
 
+/// Canonical CPython 3.14 `PyNumber_Index(v)`:
+/// - Returns `(owned_int_val, err_type_name)` where `owned_int_val` satisfies `py_is_int` (preserving `KIND_INT_MP` BigInt!).
+/// - Exact `int`/`bool` and `int` subclasses (`class A(int)`, `IntEnum`) use their integer value directly without calling `__index__`.
+/// - Other instances/metaclasses call type-level `__index__` via `lookup_type_special_bound` and emit `DeprecationWarning`
+///   when `__index__` returns a strict `int` subclass (`bool` or `class A(int)`).
+/// - Borrows `v` (does not decref `v`).
+pub fn py_number_index_pair(v Int) Result[(Int, Text), Text] {
+    if py_is_int(v) {
+        py_incref(v)
+        return Ok((v, py_type_name(v)))
+    }
+    if val_is_ptr(v) {
+        let k = obj_kind(val_as_ptr(v))
+        if k == KIND_INSTANCE {
+            match py_int_enum_raw_val(v) {
+                Some(iv) => { return Ok((iv, py_type_name(v))) }
+                None => {}
+            }
+        }
+        if k == KIND_INSTANCE || k == KIND_CLASS {
+            match lookup_type_special_bound(v, "__index__")? {
+                Some(m) => {
+                    let r = py_call_reentrant_exc(m, [], 0)
+                    py_decref(m)
+                    match r {
+                        Ok(res) => {
+                            let is_bool_res = val_is_bool(res)
+                                || (val_is_ptr(res) && obj_kind(val_as_ptr(res)) == KIND_BOOL_BOX)
+                            if py_is_int(res) {
+                                let tn = py_type_name(res)
+                                if is_bool_res {
+                                    let wmsg = f"__index__ returned non-int (type {tn}).  The ability to return an instance of a strict subclass of int is deprecated, and may be removed in a future version of Python."
+                                    match py_emit_warning(wmsg, "DeprecationWarning") {
+                                        Ok(_) => {}
+                                        Err(we) => {
+                                            py_decref(res)
+                                            return Err(we)
+                                        }
+                                    }
+                                }
+                                return Ok((res, tn))
+                            }
+                            match py_int_enum_raw_val(res) {
+                                Some(iv) => {
+                                    let tn = py_type_name(res)
+                                    py_decref(res)
+                                    let wmsg = f"__index__ returned non-int (type {tn}).  The ability to return an instance of a strict subclass of int is deprecated, and may be removed in a future version of Python."
+                                    match py_emit_warning(wmsg, "DeprecationWarning") {
+                                        Ok(_) => {}
+                                        Err(we) => {
+                                            py_decref(iv)
+                                            return Err(we)
+                                        }
+                                    }
+                                    return Ok((iv, tn))
+                                }
+                                None => {
+                                    let tn = py_type_name(res)
+                                    py_decref(res)
+                                    return Err(f"TypeError: __index__ returned non-int (type {tn})")
+                                }
+                            }
+                        }
+                        Err(ev) => {
+                            let msg = py_exc_format(ev)
+                            exc_set(ev)
+                            return Err(msg)
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    Err(f"TypeError: '{py_type_name(v)}' object cannot be interpreted as an integer")
+}
+
+/// Canonical CPython 3.14 `slot_sq_length` / `PyObject_Size` result coercion (`__len__()` -> `0 <= n <= i64::MAX`).
+/// Consumes (decrefs) `lv` on ALL return paths (`Ok` and `Err`).
+pub fn py_len_result_to_ssize(lv Int) Result[Int, Text] {
+    let idx_r = py_number_index_pair(lv)
+    py_decref(lv)
+    let (iv, tn) = idx_r?
+    if py_is_bigint_mp(iv) {
+        let p = val_as_ptr(iv)
+        let is_neg = if read_i64(p, 48) != 0 && read_i64(p, OFF_OB_SIZE) > 0 { 1 } else { 0 }
+        let max_v = py_int_val(9223372036854775807)
+        let exceeds = if is_neg == 0 && py_bigint_cmp(iv, max_v) > 0 { 1 } else { 0 }
+        py_decref(max_v)
+        let cls = abi.abi_len_ssize_classify(is_neg, exceeds)
+        if cls == -1 {
+            py_decref(iv)
+            return Err("ValueError: __len__() should return >= 0")
+        }
+        if cls == -2 {
+            py_decref(iv)
+            return Err(f"OverflowError: cannot fit '{tn}' into an index-sized integer")
+        }
+        let n = py_as_int(iv)
+        py_decref(iv)
+        if n < 0 { return Err("ValueError: __len__() should return >= 0") }
+        return Ok(n)
+    }
+    let n = py_as_int(iv)
+    py_decref(iv)
+    let cls = abi.abi_len_ssize_classify(if n < 0 { 1 } else { 0 }, 0)
+    if cls == -1 {
+        return Err("ValueError: __len__() should return >= 0")
+    }
+    Ok(n)
+}
+
 /// Propagates non-TypeError exceptions from `__len__` / `__length_hint__` when pre-sizing
 /// containers (`list(it)`, `list.extend(it)`, `bytearray.extend(it)`).
 pub fn py_check_length_hint_propagates(iterable Int) Result[Int, Text] {
@@ -75,17 +187,7 @@ pub fn py_check_length_hint_propagates(iterable Int) Result[Int, Text] {
             let lr = py_call_reentrant_exc(lm, [], 0)
             py_decref(lm)
             match lr {
-                Ok(rv) => {
-                    if !py_is_int(rv) {
-                        let tn = py_type_name(rv)
-                        py_decref(rv)
-                        return Err(f"TypeError: '{tn}' object cannot be interpreted as an integer")
-                    }
-                    let n = py_as_int(rv)
-                    py_decref(rv)
-                    if n < 0 { return Err("ValueError: __len__() should return >= 0") }
-                    return Ok(n)
-                }
+                Ok(rv) => { return py_len_result_to_ssize(rv) }
                 Err(ev) => {
                     let msg = py_exc_format(ev)
                     exc_set(ev)

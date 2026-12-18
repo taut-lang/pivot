@@ -2204,6 +2204,28 @@ theorem memviewIsCContiguous_rejects_strided (itemsize : Nat) (stride : Int) (n 
     · exact hs heq
   simp [h]
 
+def lenSsizeClassify (isNeg exceedsSsize : Nat) : Int :=
+  if isNeg ≠ 0 then -1 else if exceedsSsize ≠ 0 then -2 else 1
+
+theorem lenSsizeClassify_exact (isNeg exceedsSsize : Nat)
+    (hn : isNeg ≤ 1) (he : exceedsSsize ≤ 1) :
+    (lenSsizeClassify isNeg exceedsSsize = -1 ∨
+     lenSsizeClassify isNeg exceedsSsize = -2 ∨
+     lenSsizeClassify isNeg exceedsSsize = 1) ∧
+    (isNeg = 1 → lenSsizeClassify isNeg exceedsSsize = -1) ∧
+    (isNeg = 0 ∧ exceedsSsize = 1 → lenSsizeClassify isNeg exceedsSsize = -2) ∧
+    (isNeg = 0 ∧ exceedsSsize = 0 → lenSsizeClassify isNeg exceedsSsize = 1) ∧
+    (lenSsizeClassify isNeg exceedsSsize = 1 → isNeg = 0 ∧ exceedsSsize = 0) := by
+  unfold lenSsizeClassify
+  have hn' : isNeg = 0 ∨ isNeg = 1 := by omega
+  have he' : exceedsSsize = 0 ∨ exceedsSsize = 1 := by omega
+  rcases hn' with rfl | rfl <;> rcases he' with rfl | rfl <;> decide
+
+theorem lenSsizeClassify_neg_priority (exceedsSsize : Nat) :
+    lenSsizeClassify 1 exceedsSsize = -1 := by
+  unfold lenSsizeClassify
+  simp
+
 -- =========================================================================
 -- 21. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
@@ -2374,5 +2396,7 @@ theorem memviewIsCContiguous_rejects_strided (itemsize : Nat) (stride : Int) (n 
 #print axioms genReentryAllowed_rejects_running
 #print axioms memviewIsCContiguous_exact
 #print axioms memviewIsCContiguous_rejects_strided
+#print axioms lenSsizeClassify_exact
+#print axioms lenSsizeClassify_neg_priority
 
 end PivotMetatheory
