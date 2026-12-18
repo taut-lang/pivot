@@ -1,25 +1,251 @@
-// tools/verify_lean4/main.taut — Pure-Taut Fail-Closed Lean 4 Proof Auditor for Pivot (backed by `taut_kit.verifykit`)
+// tools/verify_lean4/main.taut — Pure-Taut Fail-Closed Lean 4 & Anti-Theatre Spec Auditor for Pivot
 //
-// Executes the complete Tier-3 Lean 4 verification pipeline DIRECTLY on production Pivot code:
+// Executes the complete Tier-3 Lean 4 & DEF-232 anti-theatre verification pipeline DIRECTLY on production code:
 //   1. `taut check abi/core.taut --export-lean4 build/lean4_export/mod_0` (ZERO detached mirrors!)
 //   2. `taut verify-proofs build/lean4_export/mod_0 --solver lean4`
 //   3. Zero-drift Lake IDE/LSP workspace audit (`proofs/lean4/TautSpecDefs.lean` + `lake -d proofs/lean4 build`)
 //   4. Static comment-stripped forbidden-token scan + live `lean` kernel `#print axioms` audit on
-//      `proofs/lean4/PivotMetatheory.lean` (>= 102 audited theorems, standard axioms only, 0 sorry)
+//      `proofs/lean4/PivotMetatheory.lean` (>= 170 audited theorems, standard axioms only, 0 sorry)
+//   5. DEF-232 Anti-Theatre Spec-Sufficiency & Negative-Control Gate (also runnable standalone via `--anti-theatre-only`):
+//      - Verifies `taut check --audit-specs [--require-unique-or-spec] abi/core.taut` reports 0 `W0466` on all
+//        59 pure ABI kernels and 0 `non_unique_results`
+//      - Verifies degenerate mutations of LIVE `abi/core.taut` (const-0 byte check, const-0 version compare,
+//        `+4` Base64 length, const-0 struct offset bounds) are rejected fail-closed with `V1004`
+//      - Verifies zero 30-bit `& 0x3FFFFFFF` version-truncation masks remain in iterator version paths.
 
+import std.os.args
 import std.os.env
 import std.os.fs
 import std.os.io
 import taut_kit.verifykit as vk
 
-const MIN_AUDITED_THEOREMS Int = 166
+const MIN_AUDITED_THEOREMS Int = 170
+const MIN_UNIQUE_ABI_FNS   Int = 59
+
+fn parse_audit_metric(output Text, key Text) Option[Int] {
+    let lines = output.split("\n")
+    for _, raw_ln in lines {
+        let ln = raw_ln.trim()
+        if ln.starts_with(key) {
+            let parts = ln.split(":")
+            if len(parts) >= 2 {
+                let val_s = parts[1].trim()
+                match val_s.parse_int() {
+                    Ok(n) => { return Some(n) }
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    None
+}
+
+fn run_spec_uniqueness_audit(cwd Text, taut_bin Text) Result[Bool, Text] {
+    let help_out = vk.spawn_capture_in_dir(cwd, taut_bin, ["check", "--help"])?
+    let has_req_unique = help_out.stdout.contains("--require-unique-or-spec")
+        || help_out.stderr.contains("--require-unique-or-spec")
+
+    var audit_args List[Text] = ["check", "--audit-specs"]
+    if has_req_unique {
+        audit_args.push("--require-unique-or-spec")
+    }
+    audit_args.push("abi/core.taut")
+
+    let res = vk.spawn_capture_in_dir(cwd, taut_bin, audit_args)?
+    let combined = f"{res.stdout}\n{res.stderr}"
+    if res.exit_code != 0 {
+        return Err(f"FAIL [anti-theatre]: `taut check --audit-specs abi/core.taut` failed (exit={res.exit_code}):\n{combined}")
+    }
+
+    let uniq_cnt = match parse_audit_metric(combined, "unique_result proved") {
+        Some(n) => n
+        None => {
+            return Err("FAIL [anti-theatre]: missing `unique_result proved` summary in `--audit-specs` output")
+        }
+    }
+    let non_uniq = match parse_audit_metric(combined, "non_unique_results") {
+        Some(n) => n
+        None => {
+            return Err("FAIL [anti-theatre]: missing `non_unique_results` summary in `--audit-specs` output")
+        }
+    }
+    if non_uniq != 0 {
+        return Err(f"FAIL [anti-theatre]: expected 0 non_unique_results on `abi/core.taut`, got {non_uniq}")
+    }
+    if uniq_cnt < MIN_UNIQUE_ABI_FNS {
+        return Err(f"FAIL [anti-theatre]: expected >= {MIN_UNIQUE_ABI_FNS} `@verify.unique_result` ABI kernels proved, got {uniq_cnt}")
+    }
+
+    // Fail closed if ANY non-synthesized function in `abi/core.taut` emits `[W0466 | under_specified_result]`.
+    var user_w0466 = 0
+    var synth_w0466 = 0
+    var w0466_msgs = ""
+    let lines = combined.split("\n")
+    for _, raw_ln in lines {
+        let ln = raw_ln.trim()
+        if ln.starts_with("[W0466") {
+            let is_synth_enum_tag = ln.contains("::tag (") && ln.contains(":2):")
+            if is_synth_enum_tag {
+                synth_w0466 += 1
+            } else {
+                user_w0466 += 1
+                w0466_msgs = f"{w0466_msgs}\n  {ln}"
+            }
+        }
+    }
+    if user_w0466 > 0 {
+        return Err(f"FAIL [anti-theatre]: {user_w0466} user pure ABI function(s) emitted W0466:{w0466_msgs}")
+    }
+    match parse_audit_metric(combined, "under_specified_results") {
+        Some(total_u) => {
+            if total_u != synth_w0466 {
+                return Err(
+                    f"FAIL [anti-theatre]: summary under_specified_results={total_u} != synthesized enum tag count {synth_w0466}"
+                )
+            }
+        }
+        None => {}
+    }
+
+    let mode_lbl = if has_req_unique { "--audit-specs --require-unique-or-spec" } else { "--audit-specs" }
+    io.println(
+        f"[anti-theatre] PASS: `{mode_lbl} abi/core.taut` proved {uniq_cnt} `@verify.unique_result` ABI kernels (0 non-unique, 0 user W0466)"
+    )
+    Ok(true)
+}
+
+fn run_degenerate_negative_control(
+    cwd Text,
+    taut_bin Text,
+    orig_src Text,
+    scratch_dir Text,
+    label Text,
+    needle Text,
+    replacement Text,
+) Result[Bool, Text] {
+    if !orig_src.contains(needle) {
+        return Err(f"FAIL [anti-theatre:{label}]: live `abi/core.taut` does not contain expected target snippet (stale negative control!)")
+    }
+    let mutated = orig_src.replace_first(needle, replacement)
+    if mutated == orig_src {
+        return Err(f"FAIL [anti-theatre:{label}]: mutation produced identical source")
+    }
+    let tmp_path = f"{scratch_dir}/neg_{label}.taut"
+    match fs.write(tmp_path, mutated) {
+        Ok(_) => {}
+        Err(e) => { return Err(f"FAIL [anti-theatre:{label}]: cannot write `{tmp_path}`: {e.message()}") }
+    }
+    let res = vk.spawn_capture_in_dir(cwd, taut_bin, ["check", tmp_path])?
+    discard fs.remove_file(tmp_path)
+    let combined = f"{res.stdout}\n{res.stderr}"
+    if res.exit_code == 0 {
+        return Err(
+            f"FAIL [anti-theatre:{label}]: degenerate implementation PASSED `taut check` — contract is under-specified!"
+        )
+    }
+    if !combined.contains("V1004") {
+        return Err(
+            f"FAIL [anti-theatre:{label}]: rejected with exit={res.exit_code} but missing expected `V1004` ensures violation:\n{combined}"
+        )
+    }
+    io.println(f"[anti-theatre] PASS: degenerate `{label}` rejected fail-closed with `V1004`")
+    Ok(true)
+}
+
+fn verify_no_30bit_version_truncation(cwd Text) Result[Bool, Text] {
+    let files = ["runtime/iter_ops.taut", "runtime/builtins.taut"]
+    for _, rel in files {
+        let full = f"{cwd}/{rel}"
+        let src = match fs.read(full) {
+            Ok(s) => s
+            Err(e) => { return Err(f"FAIL [anti-theatre]: cannot read `{full}`: {e.message()}") }
+        }
+        if src.contains("0x3FFFFFFF") || src.contains("0x3fffffff") {
+            return Err(f"FAIL [anti-theatre]: 30-bit version truncation mask (`0x3FFFFFFF`) found in `{rel}`")
+        }
+    }
+    io.println("[anti-theatre] PASS: 0 30-bit version truncation masks in `runtime/iter_ops.taut` & `runtime/builtins.taut`")
+    Ok(true)
+}
+
+fn run_anti_theatre_suite(cwd Text) Result[Bool, Text] {
+    let taut_bin = vk.discover_tool_bin("taut")
+    run_spec_uniqueness_audit(cwd, taut_bin)?
+
+    let core_src = match fs.read(f"{cwd}/abi/core.taut") {
+        Ok(s) => s
+        Err(e) => { return Err(f"FAIL [anti-theatre]: cannot read `abi/core.taut`: {e.message()}") }
+    }
+    let scratch_dir = f"{cwd}/build/anti_theatre"
+    if !fs.mkdir_all(scratch_dir) {
+        return Err(f"FAIL [anti-theatre]: cannot create `{scratch_dir}`")
+    }
+
+    run_degenerate_negative_control(
+        cwd,
+        taut_bin,
+        core_src,
+        scratch_dir,
+        "byte_in_range_const0",
+        "{\n    if v >= 0 && v <= 255 { 1 } else { 0 }\n}",
+        "{\n    0\n}",
+    )?
+    run_degenerate_negative_control(
+        cwd,
+        taut_bin,
+        core_src,
+        scratch_dir,
+        "iter_version_valid_const0",
+        "{\n    if expected_ver == current_ver { 1 } else { 0 }\n}",
+        "{\n    0\n}",
+    )?
+    run_degenerate_negative_control(
+        cwd,
+        taut_bin,
+        core_src,
+        scratch_dir,
+        "b64_encoded_len_plus4",
+        "{\n    ((n + 2) / 3) * 4\n}",
+        "{\n    ((n + 2) / 3) * 4 + 4\n}",
+    )?
+    run_degenerate_negative_control(
+        cwd,
+        taut_bin,
+        core_src,
+        scratch_dir,
+        "struct_offset_in_bounds_const0",
+        "{\n    if offset < 0 || offset > buf_len { 0 }\n    else if item_size <= buf_len - offset { 1 }\n    else { 0 }\n}",
+        "{\n    0\n}",
+    )?
+    verify_no_30bit_version_truncation(cwd)?
+    Ok(true)
+}
 
 pub fn main() Int {
     let cwd = env.Env.cwd()
+    let argv = args.program_args()
+    var anti_theatre_only = false
+    for _, tok in argv {
+        if tok == "--anti-theatre-only" {
+            anti_theatre_only = true
+        }
+    }
+
     let meta_file = f"{cwd}/proofs/lean4/PivotMetatheory.lean"
     if !fs.is_file(f"{cwd}/abi/core.taut") || !fs.is_file(meta_file) {
         io.eprintln(f"ERROR: run from Pivot repo root (missing `abi/core.taut` or `{meta_file}`)")
         return 1
+    }
+
+    match run_anti_theatre_suite(cwd) {
+        Err(msg) => {
+            io.eprintln(msg)
+            return 1
+        }
+        Ok(_) => {}
+    }
+    if anti_theatre_only {
+        return 0
     }
 
     let export_dir = f"{cwd}/build/lean4_export"
