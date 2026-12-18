@@ -124,7 +124,7 @@ taut build cmd/pivot/main.taut --backend kova --opt O2 -o pivot
 taut check abi
 taut check runtime
 taut modelcheck proofs/nogil_protocols.taut
-taut run tools/verify_lean4/main.taut --backend kova
+taut build tools/verify_lean4/main.taut --backend kova --opt O2 -o build/verify_lean4 && ./build/verify_lean4
 taut verify-proofs --root . --pins verify/attr_pins.txt --scan abi --scan runtime --scan vm --scan compiler --scan jit --scan capi --scan cmd --strict-wired
 taut build tools/check_pins/main.taut --backend kova --opt O2 -o build/check_pins && ./build/check_pins && ./build/check_pins --self-test
 taut test tests/unit_test.taut --backend kova

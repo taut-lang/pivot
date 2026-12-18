@@ -854,6 +854,8 @@ theorem taut_obl_abi_qsbr_teardown_allowed_ensures_2 (lock_held : Int) (h_ref_lo
   dsimp only [abi_qsbr_teardown_allowed] at *
   repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
+-- Loop-invariant VC for `abi_qsbr_min_active_epoch` skipped fail-closed (loop body/contracts reference unmodeled FFI/raw-pointer/unsafe/imperative operation; verified by Taut L0/L1)
+
 -- Imperative/loop obligation `abi_qsbr_min_active_epoch::ensures_0` verified by Taut L0/L1 Hoare verifier (not exported as unconstrained result theorem)
 
 -- Imperative/loop obligation `abi_qsbr_min_active_epoch::ensures_1` verified by Taut L0/L1 Hoare verifier (not exported as unconstrained result theorem)
