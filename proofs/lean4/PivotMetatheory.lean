@@ -2258,6 +2258,290 @@ theorem lenSsizeClassify_neg_priority (exceedsSsize : Nat) :
   simp
 
 -- =========================================================================
+-- 20b. Phase 4.2b Single-Authority Comparison, Coercion & JIT Lowering Proofs
+-- =========================================================================
+
+def F64_EXACT_INT_MAX : Int := 9007199254740992  -- 2^53
+
+def cmpToRichcmp (cop : Nat) : Int :=
+  if cop == 3 then 0
+  else if cop == 4 then 1
+  else if cop == 1 then 2
+  else if cop == 2 then 3
+  else if cop == 5 then 4
+  else if cop == 6 then 5
+  else -1
+
+theorem cmpToRichcmp_bijective (cop : Nat) (h1 : 1 ≤ cop) (h2 : cop ≤ 10) :
+    (cop ≤ 6 → 0 ≤ cmpToRichcmp cop ∧ cmpToRichcmp cop ≤ 5) ∧
+    (cop > 6 → cmpToRichcmp cop = -1) ∧
+    (∀ cop2 : Nat, 1 ≤ cop2 → cop2 ≤ 6 → cop ≤ 6 →
+      cmpToRichcmp cop = cmpToRichcmp cop2 → cop = cop2) := by
+  have hc : cop = 1 ∨ cop = 2 ∨ cop = 3 ∨ cop = 4 ∨ cop = 5 ∨
+            cop = 6 ∨ cop = 7 ∨ cop = 8 ∨ cop = 9 ∨ cop = 10 := by omega
+  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  all_goals
+    refine ⟨by decide, by decide, ?_⟩
+    intro cop2 h2a h2b _ heq
+    have hc2 : cop2 = 1 ∨ cop2 = 2 ∨ cop2 = 3 ∨ cop2 = 4 ∨ cop2 = 5 ∨ cop2 = 6 := by omega
+    rcases hc2 with rfl | rfl | rfl | rfl | rfl | rfl <;> first | rfl | (simp [cmpToRichcmp] at heq)
+
+def intExactInF64 (n : Int) : Nat :=
+  if n ≥ -F64_EXACT_INT_MAX && n ≤ F64_EXACT_INT_MAX then 1 else 0
+
+theorem intExactInF64_exact (n : Int) :
+    intExactInF64 n = 1 ↔ (-9007199254740992 ≤ n ∧ n ≤ 9007199254740992) := by
+  unfold intExactInF64 F64_EXACT_INT_MAX
+  by_cases h : -9007199254740992 ≤ n ∧ n ≤ 9007199254740992
+  · simp [h]
+  · simp [h]
+
+theorem intExactInF64_rejects_2pow53_plus_1 :
+    intExactInF64 9007199254740993 = 0 ∧ intExactInF64 (-9007199254740993) = 0 := by
+  decide
+
+/-- Exact two's-complement 64-bit unsigned range-check identity used by `emit_guard_int_exact_f64`:
+    for all signed 64-bit `n ∈ [-2^63, 2^63)`, `(n + 2^53) mod 2^64 < 2^54 + 1 ↔ |n| ≤ 2^53`. -/
+theorem intExactInF64_unsigned_trick (n : Int)
+    (hlo : -9223372036854775808 ≤ n) (hhi : n < 9223372036854775808) :
+    ((n + 9007199254740992) % 18446744073709551616 < 18014398509481985) ↔
+    (-9007199254740992 ≤ n ∧ n ≤ 9007199254740992) := by
+  omega
+
+/-- IEEE-754 binary64 integer rounding projection on the `[0, 2^54]` boundary:
+    exact identity on `|n| ≤ 2^53`; rounds to even multiple of 2 on `2^53 < |n| ≤ 2^54`. -/
+def f64RoundInt (n : Int) : Int :=
+  if -9007199254740992 ≤ n ∧ n ≤ 9007199254740992 then n
+  else if n > 9007199254740992 then
+    if n % 2 == 0 then n
+    else if ((n - 1) / 2) % 2 == 0 then n - 1 else n + 1
+  else
+    if n % 2 == 0 then n
+    else if ((n + 1) / 2) % 2 == 0 then n + 1 else n - 1
+
+theorem f64RoundInt_injective_on_exact (a b : Int)
+    (ha : intExactInF64 a = 1) (hb : intExactInF64 b = 1)
+    (heq : f64RoundInt a = f64RoundInt b) : a = b := by
+  rw [intExactInF64_exact] at ha hb
+  unfold f64RoundInt at heq
+  simp [ha, hb] at heq
+  exact heq
+
+theorem f64RoundInt_collides_above_2pow53 :
+    f64RoundInt 9007199254740992 = f64RoundInt 9007199254740993 := by
+  decide
+
+def jitJtyIsNumeric (jty : Nat) : Nat :=
+  if jty == 1 || jty == 2 || jty == 17 then 1 else 0
+
+theorem jitJtyIsNumeric_exact (jty : Nat) :
+    jitJtyIsNumeric jty = 1 ↔ (jty = 1 ∨ jty = 2 ∨ jty = 17) := by
+  unfold jitJtyIsNumeric
+  by_cases h1 : jty = 1
+  · subst h1; decide
+  · by_cases h2 : jty = 2
+    · subst h2; decide
+    · by_cases h17 : jty = 17
+      · subst h17; decide
+      · simp [h1, h2, h17]
+
+theorem jitJtyIsNumeric_rejects_none_pyval_containers (jty : Nat)
+    (h : jty = 0 ∨ (3 ≤ jty ∧ jty ≤ 16)) :
+    jitJtyIsNumeric jty = 0 := by
+  unfold jitJtyIsNumeric
+  have hne : jty ≠ 1 ∧ jty ≠ 2 ∧ jty ≠ 17 := by omega
+  simp [hne.1, hne.2.1, hne.2.2]
+
+def jitCmpPlan (cop lhsJty rhsJty : Nat) : Nat :=
+  if cop < 1 || cop > 6 then 0
+  else if jitJtyIsNumeric lhsJty == 0 || jitJtyIsNumeric rhsJty == 0 then 0
+  else if lhsJty == 2 && rhsJty == 2 then 2
+  else if lhsJty != 2 && rhsJty == 2 then 3
+  else if lhsJty == 2 && rhsJty != 2 then 4
+  else 1
+
+theorem jitCmpPlan_sound (cop lhsJty rhsJty : Nat) :
+    jitCmpPlan cop lhsJty rhsJty ≤ 4 ∧
+    (jitCmpPlan cop lhsJty rhsJty ≠ 0 →
+      1 ≤ cop ∧ cop ≤ 6 ∧ jitJtyIsNumeric lhsJty = 1 ∧ jitJtyIsNumeric rhsJty = 1) ∧
+    ((lhsJty = 16 ∨ rhsJty = 16 ∨ lhsJty = 15 ∨ rhsJty = 15 ∨
+      lhsJty = 0 ∨ rhsJty = 0 ∨ (3 ≤ lhsJty ∧ lhsJty ≤ 14) ∨ (3 ≤ rhsJty ∧ rhsJty ≤ 14)) →
+      jitCmpPlan cop lhsJty rhsJty = 0) := by
+  unfold jitCmpPlan jitJtyIsNumeric
+  refine ⟨?_, ?_, ?_⟩
+  · repeat (split <;> try omega)
+  · intro hne
+    by_cases hcop : 1 ≤ cop ∧ cop ≤ 6
+    · by_cases hl : lhsJty = 1 ∨ lhsJty = 2 ∨ lhsJty = 17
+      · by_cases hr : rhsJty = 1 ∨ rhsJty = 2 ∨ rhsJty = 17
+        · refine ⟨hcop.1, hcop.2, ?_, ?_⟩
+          · rcases hl with rfl | rfl | rfl <;> decide
+          · rcases hr with rfl | rfl | rfl <;> decide
+        · have hne_r : rhsJty ≠ 1 ∧ rhsJty ≠ 2 ∧ rhsJty ≠ 17 := by omega
+          simp [hne_r.1, hne_r.2.1, hne_r.2.2] at hne
+      · have hne_l : lhsJty ≠ 1 ∧ lhsJty ≠ 2 ∧ lhsJty ≠ 17 := by omega
+        simp [hne_l.1, hne_l.2.1, hne_l.2.2] at hne
+    · have hbad : cop < 1 ∨ cop > 6 := by omega
+      rcases hbad with hlt | hgt
+      · have h0 : cop = 0 := by omega
+        subst h0; simp at hne
+      · simp [hgt] at hne
+  · intro hdisj
+    rcases hdisj with rfl | rfl | rfl | rfl | rfl | rfl | ⟨h3, h14⟩ | ⟨h3, h14⟩
+    all_goals
+      try (simp; done)
+    · have hne : lhsJty ≠ 1 ∧ lhsJty ≠ 2 ∧ lhsJty ≠ 17 := by omega
+      simp [hne.1, hne.2.1, hne.2.2]
+    · have hne : rhsJty ≠ 1 ∧ rhsJty ≠ 2 ∧ rhsJty ≠ 17 := by omega
+      simp [hne.1, hne.2.1, hne.2.2]
+
+def jitFcmpPred (cop : Nat) : Nat :=
+  if cop == 1 || cop == 2 then 0
+  else if cop == 3 then 2
+  else if cop == 4 then 3
+  else if cop == 5 then 4
+  else 5
+
+def jitFcmpInvert (cop : Nat) : Nat :=
+  if cop == 2 then 1 else 0
+
+theorem jitFcmpPred_never_one (cop : Nat) (h1 : 1 ≤ cop) (h2 : cop ≤ 6) :
+    jitFcmpPred cop ≤ 5 ∧ jitFcmpPred cop ≠ 1 := by
+  have hc : cop = 1 ∨ cop = 2 ∨ cop = 3 ∨ cop = 4 ∨ cop = 5 ∨ cop = 6 := by omega
+  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+
+/-- Exact IEEE-754 ordered/unordered float model (`nan` vs ordered exact values). -/
+inductive F64Val where
+  | nan : F64Val
+  | fin : Int → F64Val
+  deriving DecidableEq
+
+/-- Kova hardware ordered `FCMP` semantics (`0=OEQ, 1=ONE, 2=OLT, 3=OLE, 4=OGT, 5=OGE`).
+    Every ordered predicate evaluates to `false` if either operand is `nan`. -/
+def evalOrderedFcmp (pred : Nat) (a b : F64Val) : Bool :=
+  match a, b with
+  | .nan, _ => false
+  | _, .nan => false
+  | .fin x, .fin y =>
+    if pred == 0 then decide (x = y)
+    else if pred == 1 then decide (x ≠ y)
+    else if pred == 2 then decide (x < y)
+    else if pred == 3 then decide (x ≤ y)
+    else if pred == 4 then decide (x > y)
+    else decide (x ≥ y)
+
+/-- Canonical Python 3.14 / VM float comparison semantics (`1=EQ..6=GE`):
+    `NaN != x` and `NaN != NaN` are `true`; all other comparisons with `NaN` are `false`. -/
+def evalPyFloatCmp (cop : Nat) (a b : F64Val) : Bool :=
+  match a, b with
+  | .nan, _ => cop == 2
+  | _, .nan => cop == 2
+  | .fin x, .fin y =>
+    if cop == 1 then decide (x = y)
+    else if cop == 2 then decide (x ≠ y)
+    else if cop == 3 then decide (x < y)
+    else if cop == 4 then decide (x ≤ y)
+    else if cop == 5 then decide (x > y)
+    else decide (x ≥ y)
+
+def evalJitLoweredFcmp (cop : Nat) (a b : F64Val) : Bool :=
+  let raw := evalOrderedFcmp (jitFcmpPred cop) a b
+  if jitFcmpInvert cop == 1 then !raw else raw
+
+theorem jitFcmp_matches_python_ieee754 (cop : Nat) (h1 : 1 ≤ cop) (h2 : cop ≤ 6) (a b : F64Val) :
+    evalJitLoweredFcmp cop a b = evalPyFloatCmp cop a b := by
+  have hc : cop = 1 ∨ cop = 2 ∨ cop = 3 ∨ cop = 4 ∨ cop = 5 ∨ cop = 6 := by omega
+  cases a with
+  | nan =>
+    cases b with
+    | nan => rcases hc with rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+    | fin y => rcases hc with rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+  | fin x =>
+    cases b with
+    | nan => rcases hc with rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+    | fin y =>
+      rcases hc with rfl | rfl | rfl | rfl | rfl | rfl
+      all_goals
+        unfold evalJitLoweredFcmp jitFcmpPred jitFcmpInvert evalOrderedFcmp evalPyFloatCmp
+        simp
+
+theorem jitFcmp_nan_eq_false_ne_true :
+    evalJitLoweredFcmp 1 .nan .nan = false ∧
+    evalJitLoweredFcmp 2 .nan .nan = true ∧
+    evalJitLoweredFcmp 2 (.fin 0) .nan = true ∧
+    evalJitLoweredFcmp 3 .nan (.fin 0) = false := by
+  decide
+
+/-- Negative control: raw Kova `FCMP_ONE (1)` silently violates Python `NaN != NaN == True`! -/
+theorem fcmpOne_violates_python_nan_ne :
+    evalOrderedFcmp 1 .nan .nan = false ∧ evalPyFloatCmp 2 .nan .nan = true := by
+  decide
+
+def jitIcmpPred (cop : Nat) : Nat := cop - 1
+
+def evalSignedIcmp (pred : Nat) (x y : Int) : Bool :=
+  if pred == 0 then decide (x = y)
+  else if pred == 1 then decide (x ≠ y)
+  else if pred == 2 then decide (x < y)
+  else if pred == 3 then decide (x ≤ y)
+  else if pred == 4 then decide (x > y)
+  else decide (x ≥ y)
+
+theorem jitIcmpPred_exact (cop : Nat) (h1 : 1 ≤ cop) (h2 : cop ≤ 6) (x y : Int) :
+    jitIcmpPred cop ≤ 5 ∧
+    evalSignedIcmp (jitIcmpPred cop) x y = evalPyFloatCmp cop (.fin x) (.fin y) := by
+  have hc : cop = 1 ∨ cop = 2 ∨ cop = 3 ∨ cop = 4 ∨ cop = 5 ∨ cop = 6 := by omega
+  rcases hc with rfl | rfl | rfl | rfl | rfl | rfl
+  all_goals
+    unfold jitIcmpPred evalSignedIcmp evalPyFloatCmp
+    simp
+
+def jitTruthyPlan (jty : Nat) : Nat :=
+  if jty == 1 || jty == 17 then 1
+  else if jty == 2 then 2
+  else if jty == 16 then 3
+  else 0
+
+theorem jitTruthyPlan_sound (jty : Nat) :
+    jitTruthyPlan jty ≤ 3 ∧
+    (jitTruthyPlan jty = 1 ↔ (jty = 1 ∨ jty = 17)) ∧
+    (jitTruthyPlan jty = 2 ↔ jty = 2) ∧
+    (jitTruthyPlan jty = 3 ↔ jty = 16) ∧
+    ((jty = 0 ∨ (3 ≤ jty ∧ jty ≤ 15)) → jitTruthyPlan jty = 0) := by
+  unfold jitTruthyPlan
+  by_cases h1 : jty = 1
+  · subst h1; decide
+  · by_cases h17 : jty = 17
+    · subst h17; decide
+    · by_cases h2 : jty = 2
+      · subst h2; decide
+      · by_cases h16 : jty = 16
+        · subst h16; decide
+        · refine ⟨by simp [h1, h17, h2, h16], ?_, ?_, ?_, ?_⟩
+          · simp [h1, h17, h2, h16]
+          · simp [h1, h17, h2, h16]
+          · simp [h1, h17, h2, h16]
+          · intro _; simp [h1, h17, h2, h16]
+
+def pyFloatTruthy (a : F64Val) : Bool :=
+  match a with
+  | .nan => true
+  | .fin x => decide (x ≠ 0)
+
+theorem jitTruthyFloat_matches_python_ieee754 (a : F64Val) :
+    !(evalOrderedFcmp 0 a (.fin 0)) = pyFloatTruthy a := by
+  cases a with
+  | nan => decide
+  | fin x =>
+    unfold evalOrderedFcmp pyFloatTruthy
+    simp
+
+/-- Negative control: raw Kova `FCMP_ONE(NaN, 0.0)` silently violates Python `bool(NaN) == True`! -/
+theorem fcmpOne_violates_python_nan_truthy :
+    evalOrderedFcmp 1 .nan (.fin 0) = false ∧ pyFloatTruthy .nan = true := by
+  decide
+
+-- =========================================================================
 -- 21. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
 
@@ -2433,5 +2717,22 @@ theorem lenSsizeClassify_neg_priority (exceedsSsize : Nat) :
 #print axioms memviewIsCContiguous_rejects_strided
 #print axioms lenSsizeClassify_exact
 #print axioms lenSsizeClassify_neg_priority
+#print axioms cmpToRichcmp_bijective
+#print axioms intExactInF64_exact
+#print axioms intExactInF64_rejects_2pow53_plus_1
+#print axioms intExactInF64_unsigned_trick
+#print axioms f64RoundInt_injective_on_exact
+#print axioms f64RoundInt_collides_above_2pow53
+#print axioms jitJtyIsNumeric_exact
+#print axioms jitJtyIsNumeric_rejects_none_pyval_containers
+#print axioms jitCmpPlan_sound
+#print axioms jitFcmpPred_never_one
+#print axioms jitFcmp_matches_python_ieee754
+#print axioms jitFcmp_nan_eq_false_ne_true
+#print axioms fcmpOne_violates_python_nan_ne
+#print axioms jitIcmpPred_exact
+#print axioms jitTruthyPlan_sound
+#print axioms jitTruthyFloat_matches_python_ieee754
+#print axioms fcmpOne_violates_python_nan_truthy
 
 end PivotMetatheory
