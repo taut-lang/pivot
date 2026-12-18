@@ -2010,11 +2010,17 @@ def b64EncodedLen (n : Nat) : Nat :=
   ((n + 2) / 3) * 4
 
 theorem b64EncodedLen_exact (n : Nat) :
-    b64EncodedLen n % 4 = 0 ∧ n ≤ b64EncodedLen n := by
+    b64EncodedLen n = ((n + 2) / 3) * 4 ∧
+    b64EncodedLen n % 4 = 0 ∧
+    n ≤ b64EncodedLen n ∧
+    3 * (b64EncodedLen n / 4) < n + 3 := by
   unfold b64EncodedLen
-  constructor
-  · omega
-  · omega
+  omega
+
+theorem b64EncodedLen_rejects_plus4_bug (n : Nat) :
+    b64EncodedLen n ≠ ((n + 2) / 3) * 4 + 4 := by
+  unfold b64EncodedLen
+  omega
 
 theorem b64EncodedLen_monotone (a b : Nat) (h : a ≤ b) :
     b64EncodedLen a ≤ b64EncodedLen b := by
@@ -2037,19 +2043,44 @@ theorem mangleEligible_requires_prefix (nameLen : Nat) (startsDunder endsDunder 
   simp only [Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq] at hok
   exact ⟨hok.1.1, hok.1.2, hok.2⟩
 
-def iterVersionValid (expectedVer currentVer : Nat) : Bool :=
+/-- Lossless full-width 64-bit version projection matching `runtime/iter_ops.taut` & `runtime/builtins.taut` (DEF-232). -/
+def iterVersionProj (v : Int) : Int := v
+
+/-- Legacy buggy 30-bit mask projection (`v & 0x3FFFFFFF`) retained strictly as a negative-control witness. -/
+def iterVersionProjTrunc30 (v : Int) : Int := v % 1073741824
+
+def iterVersionValid (expectedVer currentVer : Int) : Bool :=
   decide (expectedVer = currentVer)
 
-theorem iterVersionValid_exact (expectedVer currentVer : Nat) :
+theorem iterVersionProj_injective (v1 v2 : Int)
+    (heq : iterVersionProj v1 = iterVersionProj v2) :
+    v1 = v2 := by
+  unfold iterVersionProj at heq
+  exact heq
+
+theorem iterVersionValid_exact (expectedVer currentVer : Int) :
     iterVersionValid expectedVer currentVer = true ↔ expectedVer = currentVer := by
   unfold iterVersionValid
   simp
 
-theorem iterVersionValid_rejects_mutated (expectedVer currentVer : Nat)
+theorem iterVersionValid_rejects_mutated (expectedVer currentVer : Int)
     (hmut : expectedVer ≠ currentVer) :
     iterVersionValid expectedVer currentVer = false := by
   unfold iterVersionValid
   exact decide_eq_false hmut
+
+theorem iterVersionValid_full64_sound (v1 v2 : Int) :
+    iterVersionValid (iterVersionProj v1) (iterVersionProj v2) = true ↔ v1 = v2 := by
+  unfold iterVersionProj iterVersionValid
+  simp
+
+/-- Negative-control collision witness (DEF-232): full-width `iterVersionValid` rejects `0` vs `2^30`,
+    whereas the retired 30-bit `& 0x3FFFFFFF` truncation aliased `0` and `1073741824` to the same value `0`. -/
+theorem iterVersionValid_no_2pow30_collision :
+    iterVersionValid 0 1073741824 = false ∧
+    (0 : Int) ≠ 1073741824 ∧
+    iterVersionProjTrunc30 0 = iterVersionProjTrunc30 1073741824 := by
+  decide
 
 def errnoOserrorSubclass (errNo : Int) : Nat :=
   if errNo = 2 then 1
@@ -2379,11 +2410,15 @@ theorem lenSsizeClassify_neg_priority (exceedsSsize : Nat) :
 #print axioms structOffsetInBounds_no_overflow
 #print axioms structOffsetInBounds_rejects_huge_offset
 #print axioms b64EncodedLen_exact
+#print axioms b64EncodedLen_rejects_plus4_bug
 #print axioms b64EncodedLen_monotone
 #print axioms mangleEligible_excludes_dunder
 #print axioms mangleEligible_requires_prefix
+#print axioms iterVersionProj_injective
 #print axioms iterVersionValid_exact
 #print axioms iterVersionValid_rejects_mutated
+#print axioms iterVersionValid_full64_sound
+#print axioms iterVersionValid_no_2pow30_collision
 #print axioms errnoOserrorSubclass_bounded
 #print axioms errnoOserrorSubclass_enoent_canonical
 #print axioms weakrefDerefState_sound
