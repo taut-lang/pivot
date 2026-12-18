@@ -19,8 +19,8 @@ import taut_kit.kova_kbc.{
     K_INTRIN_SMULH, K_INTRIN_V128_ADD_F64, K_INTRIN_V128_FMA_F64, K_INTRIN_V128_LOAD, K_INTRIN_V128_MUL_F64,
     K_INTRIN_V128_SPLAT_F64, K_INTRIN_V128_STORE, K_INTRIN_V128_SUB_F64, K_OP_ADD, K_OP_AND, K_OP_ASHR, K_OP_FADD,
     K_OP_FCMP, K_OP_FDIV, K_OP_FMUL, K_OP_FSUB, K_OP_ICMP, K_OP_INTRIN, K_OP_LSHR, K_OP_MUL, K_OP_OR, K_OP_PTR_ADD,
-    K_OP_SDIV, K_OP_SELECT, K_OP_SHL, K_OP_SITOFP, K_OP_SREM, K_OP_SUB, K_OP_XOR, K_TY_F64, K_TY_I1, K_TY_I64, K_TY_PTR,
-    K_TY_V128, K_TY_VOID, MK_A0_A1_VID, MK_A0_VID, MK_POOL_A0_A1,
+    K_OP_SDIV, K_OP_SELECT, K_OP_SHL, K_OP_SITOFP, K_OP_SREM, K_OP_SUB, K_OP_XOR, K_OP_ZEXT, K_TY_F64, K_TY_I1,
+    K_TY_I64, K_TY_PTR, K_TY_V128, K_TY_VOID, MK_A0_A1_VID, MK_A0_VID, MK_POOL_A0_A1,
 }
 
 /// Compute 64-bit signed Granlund-Montgomery magic multiplier `(mag_signed, shift, add_flag)`
@@ -250,6 +250,177 @@ impl KbcBuilder {
         let se = self.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sl, sh16, MK_A0_A1_VID)
         let fits = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, se, val_vid, MK_A0_A1_VID)
         self.emit_deopt_bail(env_vid, fits)
+    }
+
+    /// Fast 2-instruction unsigned range guard for exact IEEE-754 binary64 integer representability:
+    ///   `|iv| <= 2^53` <=> `(uint64)(iv + 2^53) < 2^54 + 1` (Lean 4 `intExactInF64_unsigned_trick`).
+    pub fn emit_guard_int_exact_f64(inout self, iv Int, env_vid Int) {
+        let bias = self.const_i64(abi.ABI_F64_EXACT_INT_MAX)
+        let shifted = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, iv, bias, MK_A0_A1_VID)
+        let lim = self.const_i64(abi.ABI_F64_EXACT_INT_MAX * 2 + 1)
+        let exact = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, shifted, lim, MK_A0_A1_VID)
+        self.emit_deopt_bail(env_vid, exact)
+    }
+
+    fn emit_to_f64_exact_cmp(inout self, jv JitVal, env_vid Int) Result[Int, Text] {
+        if jv.jty == JTY_FLOAT { return Ok(jv.vid) }
+        if jv.jty == JTY_BOOL { return Ok(self.to_f64_vid(jv)) }
+        if jv.special == 20 {
+            if abi.abi_int_exact_in_f64(jv.aux_a) == 1 {
+                return Ok(self.to_f64_vid(jv))
+            }
+            return Err("int constant exceeds exact f64 comparison range (|x| > 2^53) — falls back to VM")
+        }
+        self.emit_guard_int_exact_f64(jv.vid, env_vid)
+        Ok(self.to_f64_vid(jv))
+    }
+
+    /// Single-authority Python comparison lowering shared by BOTH Tier-2 JIT and OSR JIT.
+    /// Driven by Lean-4-proved `abi_jit_cmp_plan`, `abi_jit_fcmp_pred`, `abi_jit_fcmp_invert`,
+    /// `abi_jit_icmp_pred`, and `abi_int_exact_in_f64`:
+    ///   - Strictly rejects `JTY_NONE`, `JTY_PYVAL`, containers, and non-scalar stack items
+    ///   - Lowers float `!=` via `!FCMP_OEQ` (`NaN != NaN == True`, never `FCMP_ONE`)
+    ///   - Guards mixed `int`-vs-`float` comparisons with `|i| <= 2^53` (0 overhead on pure int/int or float/float).
+    pub fn emit_py_cmp(inout self, cop Int, a JitVal, b JitVal, env_vid Int) Result[JitVal, Text] {
+        if !a.is_scalar() || !b.is_scalar() || cop < 1 || cop > 10
+            || a.jty < 0 || a.jty > 17 || b.jty < 0 || b.jty > 17 {
+            return Err("non-scalar or invalid cmp falls back to VM")
+        }
+        let plan = abi.abi_jit_cmp_plan(cop, a.jty, b.jty)
+        if plan == abi.ABI_JIT_CMP_FALLBACK || cop > 6 {
+            return Err("unsupported or non-numeric cmp falls back to VM")
+        }
+        if plan == abi.ABI_JIT_CMP_INT {
+            let ip = abi.abi_jit_icmp_pred(cop)
+            let c1 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, ip, a.vid, b.vid, MK_A0_A1_VID)
+            return Ok(mk_jv(self.emit(K_OP_ZEXT, K_FLAG_NONE, K_TY_I64, 0, c1, 0, MK_A0_VID), JTY_BOOL))
+        }
+        let fa = if plan == abi.ABI_JIT_CMP_MIXED_LHS { self.emit_to_f64_exact_cmp(a, env_vid)? } else { a.vid }
+        let fbv = if plan == abi.ABI_JIT_CMP_MIXED_RHS { self.emit_to_f64_exact_cmp(b, env_vid)? } else { b.vid }
+        let fp = abi.abi_jit_fcmp_pred(cop)
+        let c1 = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, fp, fa, fbv, MK_A0_A1_VID)
+        let z64 = self.emit(K_OP_ZEXT, K_FLAG_NONE, K_TY_I64, 0, c1, 0, MK_A0_VID)
+        let res = if abi.abi_jit_fcmp_invert(cop) != 0 {
+            let one = self.const_i64(1)
+            self.emit(K_OP_XOR, K_FLAG_NONE, K_TY_I64, 0, z64, one, MK_A0_A1_VID)
+        } else {
+            z64
+        }
+        Ok(mk_jv(res, JTY_BOOL))
+    }
+
+    /// Single-authority Python truthiness conditional branch shared by BOTH Tier-2 JIT and OSR JIT.
+    /// Uses `FCMP_OEQ(x, 0.0)` inverted for `JTY_FLOAT` (`bool(NaN) == True`) and fails closed on `JTY_PYVAL`/containers.
+    pub fn emit_py_truthy_branch(
+        inout self,
+        c JitVal,
+        jump_if_true Bool,
+        tgt_bb Int,
+        fall_bb Int,
+    ) Result[Bool, Text] {
+        if !c.is_scalar() || c.jty < 0 || c.jty > 17 {
+            return Err("non-scalar truthiness falls back to VM")
+        }
+        let plan = abi.abi_jit_truthy_plan(c.jty)
+        if plan == abi.ABI_JIT_TRUTHY_FALLBACK {
+            return Err("PyVal/container truthiness falls back to VM")
+        }
+        if plan == abi.ABI_JIT_TRUTHY_ALWAYS_ZERO {
+            self.emit_jmp(if jump_if_true { fall_bb } else { tgt_bb })
+            return Ok(true)
+        }
+        if plan == abi.ABI_JIT_TRUTHY_FLOAT {
+            let zf = self.const_f64(0.0)
+            let is_zero = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OEQ, c.vid, zf, MK_A0_A1_VID)
+            if jump_if_true {
+                self.emit_br(is_zero, fall_bb, tgt_bb)
+            } else {
+                self.emit_br(is_zero, tgt_bb, fall_bb)
+            }
+            return Ok(true)
+        }
+        let zi = self.const_i64(0)
+        let nz = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, c.vid, zi, MK_A0_A1_VID)
+        if jump_if_true {
+            self.emit_br(nz, tgt_bb, fall_bb)
+        } else {
+            self.emit_br(nz, fall_bb, tgt_bb)
+        }
+        Ok(true)
+    }
+
+    /// Single-authority Python `not x` lowering shared by Tier-2 JIT and OSR JIT.
+    pub fn emit_py_unary_not(inout self, a JitVal) Result[JitVal, Text] {
+        if !a.is_scalar() || a.jty < 0 || a.jty > 17 {
+            return Err("non-scalar unary not falls back to VM")
+        }
+        let plan = abi.abi_jit_truthy_plan(a.jty)
+        if plan == abi.ABI_JIT_TRUTHY_FALLBACK {
+            return Err("PyVal/container unary not falls back to VM")
+        }
+        if plan == abi.ABI_JIT_TRUTHY_ALWAYS_ZERO {
+            return Ok(mk_jv(self.const_i64(1), JTY_BOOL))
+        }
+        if plan == abi.ABI_JIT_TRUTHY_FLOAT {
+            let zf = self.const_f64(0.0)
+            let c1 = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OEQ, a.vid, zf, MK_A0_A1_VID)
+            return Ok(mk_jv(self.emit(K_OP_ZEXT, K_FLAG_NONE, K_TY_I64, 0, c1, 0, MK_A0_VID), JTY_BOOL))
+        }
+        let zi = self.const_i64(0)
+        let c1 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, a.vid, zi, MK_A0_A1_VID)
+        Ok(mk_jv(self.emit(K_OP_ZEXT, K_FLAG_NONE, K_TY_I64, 0, c1, 0, MK_A0_VID), JTY_BOOL))
+    }
+
+    /// Single-authority Python numeric binary op lowering (`+`, `-`, `*`, `/`) shared by Tier-2 JIT and OSR JIT.
+    pub fn emit_py_binop_num(inout self, op Int, a JitVal, b JitVal, env_vid Int) Result[JitVal, Text] {
+        if !a.is_scalar() || !b.is_scalar() || !is_jty_numeric(a.jty) || !is_jty_numeric(b.jty) {
+            return Err("non-numeric binop falls back to VM")
+        }
+        let is_flt = op == compiler.OP_BIN_DIV || a.jty == JTY_FLOAT || b.jty == JTY_FLOAT
+        if is_flt {
+            let fa = self.to_f64_vid(a)
+            let fbv = self.to_f64_vid(b)
+            if op == compiler.OP_BIN_DIV {
+                return Ok(mk_jv(self.emit_checked_fdiv(fa, fbv, env_vid), JTY_FLOAT))
+            }
+            let kop = if op.match(compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT) {
+                K_OP_FADD
+            } else if op.match(compiler.OP_BIN_SUB | compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT) {
+                K_OP_FSUB
+            } else {
+                K_OP_FMUL
+            }
+            return Ok(mk_jv(self.emit(kop, K_FLAG_NONE, K_TY_F64, 0, fa, fbv, MK_A0_A1_VID), JTY_FLOAT))
+        }
+        let rv = if op == compiler.OP_BIN_ADD || op == compiler.OP_ADD_INT {
+            self.emit_checked_add_i64(a.vid, b.vid, env_vid)
+        } else if op == compiler.OP_BIN_SUB || op == compiler.OP_SUB_INT {
+            self.emit_checked_sub_i64(a.vid, b.vid, env_vid)
+        } else {
+            self.emit_checked_mul_i64(a.vid, b.vid, env_vid)
+        }
+        Ok(mk_jv(rv, JTY_INT))
+    }
+
+    /// Single-authority Python integer bitwise/shift op lowering shared by Tier-2 JIT and OSR JIT.
+    pub fn emit_py_bitop(inout self, op Int, a JitVal, b JitVal, env_vid Int) Result[JitVal, Text] {
+        if !a.is_scalar() || !b.is_scalar()
+            || (a.jty != JTY_INT && a.jty != JTY_BOOL)
+            || (b.jty != JTY_INT && b.jty != JTY_BOOL) {
+            return Err("non-int bitop falls back to VM")
+        }
+        if op == compiler.OP_BIN_LSHIFT {
+            return Ok(mk_jv(self.emit_checked_shl_i64(a.vid, b.vid, env_vid), JTY_INT))
+        }
+        let kop = match op {
+            compiler.OP_BIN_AND => K_OP_AND
+            compiler.OP_BIN_OR => K_OP_OR
+            compiler.OP_BIN_XOR => K_OP_XOR
+            _ => K_OP_ASHR
+        }
+        let rty = if op.match(compiler.OP_BIN_AND | compiler.OP_BIN_OR | compiler.OP_BIN_XOR)
+            && a.jty == JTY_BOOL && b.jty == JTY_BOOL { JTY_BOOL } else { JTY_INT }
+        Ok(mk_jv(self.emit(kop, K_FLAG_NONE, K_TY_I64, 0, a.vid, b.vid, MK_A0_A1_VID), rty))
     }
 }
 

@@ -449,6 +449,44 @@ def ABI_TAG_LINUX_X86_64 : Int := 3
 def ABI_TAG_LINUX_AARCH64 : Int := 4
 def ABI_TAG_WIN_AMD64 : Int := 5
 def ABI_TAG_WIN_ARM64 : Int := 6
+def ABI_CMP_EQ : Int := 1
+def ABI_CMP_NE : Int := 2
+def ABI_CMP_LT : Int := 3
+def ABI_CMP_LE : Int := 4
+def ABI_CMP_GT : Int := 5
+def ABI_CMP_GE : Int := 6
+def ABI_CMP_IS : Int := 7
+def ABI_CMP_IS_NOT : Int := 8
+def ABI_CMP_IN : Int := 9
+def ABI_CMP_NOT_IN : Int := 10
+def ABI_JTY_UNKNOWN : Int := 0
+def ABI_JTY_INT : Int := 1
+def ABI_JTY_FLOAT : Int := 2
+def ABI_JTY_LIST_F64 : Int := 3
+def ABI_JTY_LIST_I64 : Int := 4
+def ABI_JTY_BYTES : Int := 5
+def ABI_JTY_ARR_F64 : Int := 6
+def ABI_JTY_ARR_I64 : Int := 7
+def ABI_JTY_BYTEARRAY : Int := 8
+def ABI_JTY_STRUCT : Int := 9
+def ABI_JTY_STRUCT_ARR : Int := 10
+def ABI_JTY_INST : Int := 11
+def ABI_JTY_LIST_INST : Int := 12
+def ABI_JTY_DICT : Int := 13
+def ABI_JTY_LIST_ANY : Int := 14
+def ABI_JTY_PYVAL : Int := 15
+def ABI_JTY_NONE : Int := 16
+def ABI_JTY_BOOL : Int := 17
+def ABI_F64_EXACT_INT_MAX : Int := 9007199254740992
+def ABI_JIT_CMP_FALLBACK : Int := 0
+def ABI_JIT_CMP_INT : Int := 1
+def ABI_JIT_CMP_FLOAT : Int := 2
+def ABI_JIT_CMP_MIXED_LHS : Int := 3
+def ABI_JIT_CMP_MIXED_RHS : Int := 4
+def ABI_JIT_TRUTHY_FALLBACK : Int := 0
+def ABI_JIT_TRUTHY_INT : Int := 1
+def ABI_JIT_TRUTHY_FLOAT : Int := 2
+def ABI_JIT_TRUTHY_ALWAYS_ZERO : Int := 3
 def QsbrSlotIdx := { value : Int // ((0 ≤ value) ∧ (value < QSBR_SLOTS)) }
 def PyObjPtr := { value : Int // (value ≥ 0) }
 def TypeId := { value : Int // (value ≥ 0) }
@@ -1765,6 +1803,209 @@ theorem taut_obl_abi_len_ssize_classify_ensures_2 (is_neg : Int) (exceeds_ssize 
 -- Taut Obligation: abi_len_ssize_classify::ensures_3 [ensures] sha256=b1ca5015afe33860
 theorem taut_obl_abi_len_ssize_classify_ensures_3 (is_neg : Int) (exceeds_ssize : Int) (h_ref_is_neg : ((0 ≤ is_neg) ∧ (is_neg ≤ 1))) (h_ref_exceeds_ssize : ((0 ≤ exceeds_ssize) ∧ (exceeds_ssize ≤ 1))) : (let result := (abi_len_ssize_classify is_neg exceeds_ssize); ((¬ ((is_neg = 0) ∧ (exceeds_ssize = 0))) ∨ (result = 1))) := by
   dsimp only [abi_len_ssize_classify] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def abi_cmp_to_richcmp (cop : Int) : Int :=
+  (if (cop = 3) then 0 else (if (cop = 4) then 1 else (if (cop = 1) then 2 else (if (cop = 2) then 3 else (if (cop = 5) then 4 else (if (cop = 6) then 5 else (-1)))))))
+
+-- Taut Obligation: abi_cmp_to_richcmp::ensures_0 [ensures] sha256=b13fc8634c33dd29
+theorem taut_obl_abi_cmp_to_richcmp_ensures_0 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 10))) : (let result := (abi_cmp_to_richcmp cop); ((result ≥ (-1)) ∧ (result ≤ 5))) := by
+  dsimp only [abi_cmp_to_richcmp] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_cmp_to_richcmp::ensures_1 [ensures] sha256=6e1d15ca587d1e3a
+theorem taut_obl_abi_cmp_to_richcmp_ensures_1 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 10))) : (let result := (abi_cmp_to_richcmp cop); ((¬ (cop = 3)) ∨ (result = 0))) := by
+  dsimp only [abi_cmp_to_richcmp] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_cmp_to_richcmp::ensures_2 [ensures] sha256=66b18295601e7162
+theorem taut_obl_abi_cmp_to_richcmp_ensures_2 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 10))) : (let result := (abi_cmp_to_richcmp cop); ((¬ (cop = 4)) ∨ (result = 1))) := by
+  dsimp only [abi_cmp_to_richcmp] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_cmp_to_richcmp::ensures_3 [ensures] sha256=c0fccb3845155854
+theorem taut_obl_abi_cmp_to_richcmp_ensures_3 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 10))) : (let result := (abi_cmp_to_richcmp cop); ((¬ (cop = 1)) ∨ (result = 2))) := by
+  dsimp only [abi_cmp_to_richcmp] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_cmp_to_richcmp::ensures_4 [ensures] sha256=22d1afc305aed036
+theorem taut_obl_abi_cmp_to_richcmp_ensures_4 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 10))) : (let result := (abi_cmp_to_richcmp cop); ((¬ (cop = 2)) ∨ (result = 3))) := by
+  dsimp only [abi_cmp_to_richcmp] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_cmp_to_richcmp::ensures_5 [ensures] sha256=49aaa661fa715917
+theorem taut_obl_abi_cmp_to_richcmp_ensures_5 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 10))) : (let result := (abi_cmp_to_richcmp cop); ((¬ (cop = 5)) ∨ (result = 4))) := by
+  dsimp only [abi_cmp_to_richcmp] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_cmp_to_richcmp::ensures_6 [ensures] sha256=4549ad10334ca37d
+theorem taut_obl_abi_cmp_to_richcmp_ensures_6 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 10))) : (let result := (abi_cmp_to_richcmp cop); ((¬ (cop = 6)) ∨ (result = 5))) := by
+  dsimp only [abi_cmp_to_richcmp] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_cmp_to_richcmp::ensures_7 [ensures] sha256=39468f98ac9ba7c9
+theorem taut_obl_abi_cmp_to_richcmp_ensures_7 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 10))) : (let result := (abi_cmp_to_richcmp cop); ((¬ (cop > 6)) ∨ (result = (-1)))) := by
+  dsimp only [abi_cmp_to_richcmp] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def abi_int_exact_in_f64 (n : Int) : Int :=
+  (if ((n ≥ (-9007199254740992)) ∧ (n ≤ 9007199254740992)) then 1 else 0)
+
+-- Taut Obligation: abi_int_exact_in_f64::ensures_0 [ensures] sha256=23492a921c490cb9
+theorem taut_obl_abi_int_exact_in_f64_ensures_0 (n : Int) : (let result := (abi_int_exact_in_f64 n); ((result = 0) ∨ (result = 1))) := by
+  dsimp only [abi_int_exact_in_f64] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_int_exact_in_f64::ensures_1 [ensures] sha256=022fa82d673a0cc2
+theorem taut_obl_abi_int_exact_in_f64_ensures_1 (n : Int) : (let result := (abi_int_exact_in_f64 n); ((¬ ((n ≥ (-9007199254740992)) ∧ (n ≤ 9007199254740992))) ∨ (result = 1))) := by
+  dsimp only [abi_int_exact_in_f64] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_int_exact_in_f64::ensures_2 [ensures] sha256=9242ac573563e765
+theorem taut_obl_abi_int_exact_in_f64_ensures_2 (n : Int) : (let result := (abi_int_exact_in_f64 n); ((¬ ((n < (-9007199254740992)) ∨ (n > 9007199254740992))) ∨ (result = 0))) := by
+  dsimp only [abi_int_exact_in_f64] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def abi_jit_jty_is_numeric (jty : Int) : Int :=
+  (if (((jty = 1) ∨ (jty = 2)) ∨ (jty = 17)) then 1 else 0)
+
+-- Taut Obligation: abi_jit_jty_is_numeric::ensures_0 [ensures] sha256=0af4dc63346f1be8
+theorem taut_obl_abi_jit_jty_is_numeric_ensures_0 (jty : Int) (h_ref_jty : ((0 ≤ jty) ∧ (jty ≤ 17))) : (let result := (abi_jit_jty_is_numeric jty); ((result = 0) ∨ (result = 1))) := by
+  dsimp only [abi_jit_jty_is_numeric] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_jty_is_numeric::ensures_1 [ensures] sha256=383a1b0769ab966b
+theorem taut_obl_abi_jit_jty_is_numeric_ensures_1 (jty : Int) (h_ref_jty : ((0 ≤ jty) ∧ (jty ≤ 17))) : (let result := (abi_jit_jty_is_numeric jty); ((¬ (((jty = 1) ∨ (jty = 2)) ∨ (jty = 17))) ∨ (result = 1))) := by
+  dsimp only [abi_jit_jty_is_numeric] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_jty_is_numeric::ensures_2 [ensures] sha256=71238033af0cf559
+theorem taut_obl_abi_jit_jty_is_numeric_ensures_2 (jty : Int) (h_ref_jty : ((0 ≤ jty) ∧ (jty ≤ 17))) : (let result := (abi_jit_jty_is_numeric jty); ((¬ (((jty ≠ 1) ∧ (jty ≠ 2)) ∧ (jty ≠ 17))) ∨ (result = 0))) := by
+  dsimp only [abi_jit_jty_is_numeric] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def abi_jit_cmp_plan (cop : Int) (lhs_jty : Int) (rhs_jty : Int) : Int :=
+  (if (cop > 6) then 0 else (if ((((lhs_jty ≠ 1) ∧ (lhs_jty ≠ 2)) ∧ (lhs_jty ≠ 17)) ∨ (((rhs_jty ≠ 1) ∧ (rhs_jty ≠ 2)) ∧ (rhs_jty ≠ 17))) then 0 else (if ((lhs_jty = 2) ∧ (rhs_jty = 2)) then 2 else (if ((lhs_jty ≠ 2) ∧ (rhs_jty = 2)) then 3 else (if ((lhs_jty = 2) ∧ (rhs_jty ≠ 2)) then 4 else 1)))))
+
+-- Taut Obligation: abi_jit_cmp_plan::ensures_0 [ensures] sha256=c019f31197c9858c
+theorem taut_obl_abi_jit_cmp_plan_ensures_0 (cop : Int) (lhs_jty : Int) (rhs_jty : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 10))) (h_ref_lhs_jty : ((0 ≤ lhs_jty) ∧ (lhs_jty ≤ 17))) (h_ref_rhs_jty : ((0 ≤ rhs_jty) ∧ (rhs_jty ≤ 17))) : (let result := (abi_jit_cmp_plan cop lhs_jty rhs_jty); ((result ≥ 0) ∧ (result ≤ 4))) := by
+  dsimp only [abi_jit_cmp_plan] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_cmp_plan::ensures_1 [ensures] sha256=455090600eb2fde6
+theorem taut_obl_abi_jit_cmp_plan_ensures_1 (cop : Int) (lhs_jty : Int) (rhs_jty : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 10))) (h_ref_lhs_jty : ((0 ≤ lhs_jty) ∧ (lhs_jty ≤ 17))) (h_ref_rhs_jty : ((0 ≤ rhs_jty) ∧ (rhs_jty ≤ 17))) : (let result := (abi_jit_cmp_plan cop lhs_jty rhs_jty); ((¬ (((cop > 6) ∨ (((lhs_jty ≠ 1) ∧ (lhs_jty ≠ 2)) ∧ (lhs_jty ≠ 17))) ∨ (((rhs_jty ≠ 1) ∧ (rhs_jty ≠ 2)) ∧ (rhs_jty ≠ 17)))) ∨ (result = 0))) := by
+  dsimp only [abi_jit_cmp_plan] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_cmp_plan::ensures_2 [ensures] sha256=a878970f421304be
+theorem taut_obl_abi_jit_cmp_plan_ensures_2 (cop : Int) (lhs_jty : Int) (rhs_jty : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 10))) (h_ref_lhs_jty : ((0 ≤ lhs_jty) ∧ (lhs_jty ≤ 17))) (h_ref_rhs_jty : ((0 ≤ rhs_jty) ∧ (rhs_jty ≤ 17))) : (let result := (abi_jit_cmp_plan cop lhs_jty rhs_jty); ((¬ (((cop ≤ 6) ∧ ((lhs_jty = 1) ∨ (lhs_jty = 17))) ∧ ((rhs_jty = 1) ∨ (rhs_jty = 17)))) ∨ (result = 1))) := by
+  dsimp only [abi_jit_cmp_plan] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_cmp_plan::ensures_3 [ensures] sha256=c7d0e342dc6f4c28
+theorem taut_obl_abi_jit_cmp_plan_ensures_3 (cop : Int) (lhs_jty : Int) (rhs_jty : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 10))) (h_ref_lhs_jty : ((0 ≤ lhs_jty) ∧ (lhs_jty ≤ 17))) (h_ref_rhs_jty : ((0 ≤ rhs_jty) ∧ (rhs_jty ≤ 17))) : (let result := (abi_jit_cmp_plan cop lhs_jty rhs_jty); ((¬ (((cop ≤ 6) ∧ (lhs_jty = 2)) ∧ (rhs_jty = 2))) ∨ (result = 2))) := by
+  dsimp only [abi_jit_cmp_plan] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_cmp_plan::ensures_4 [ensures] sha256=217c72fb1cb9e6c7
+theorem taut_obl_abi_jit_cmp_plan_ensures_4 (cop : Int) (lhs_jty : Int) (rhs_jty : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 10))) (h_ref_lhs_jty : ((0 ≤ lhs_jty) ∧ (lhs_jty ≤ 17))) (h_ref_rhs_jty : ((0 ≤ rhs_jty) ∧ (rhs_jty ≤ 17))) : (let result := (abi_jit_cmp_plan cop lhs_jty rhs_jty); ((¬ (((cop ≤ 6) ∧ ((lhs_jty = 1) ∨ (lhs_jty = 17))) ∧ (rhs_jty = 2))) ∨ (result = 3))) := by
+  dsimp only [abi_jit_cmp_plan] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_cmp_plan::ensures_5 [ensures] sha256=4afaeb154b1af3cd
+theorem taut_obl_abi_jit_cmp_plan_ensures_5 (cop : Int) (lhs_jty : Int) (rhs_jty : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 10))) (h_ref_lhs_jty : ((0 ≤ lhs_jty) ∧ (lhs_jty ≤ 17))) (h_ref_rhs_jty : ((0 ≤ rhs_jty) ∧ (rhs_jty ≤ 17))) : (let result := (abi_jit_cmp_plan cop lhs_jty rhs_jty); ((¬ (((cop ≤ 6) ∧ (lhs_jty = 2)) ∧ ((rhs_jty = 1) ∨ (rhs_jty = 17)))) ∨ (result = 4))) := by
+  dsimp only [abi_jit_cmp_plan] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def abi_jit_fcmp_pred (cop : Int) : Int :=
+  (if ((cop = 1) ∨ (cop = 2)) then 0 else (if (cop = 3) then 2 else (if (cop = 4) then 3 else (if (cop = 5) then 4 else 5))))
+
+-- Taut Obligation: abi_jit_fcmp_pred::ensures_0 [ensures] sha256=bd1674761b40a996
+theorem taut_obl_abi_jit_fcmp_pred_ensures_0 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 6))) : (let result := (abi_jit_fcmp_pred cop); (((result ≥ 0) ∧ (result ≤ 5)) ∧ (result ≠ 1))) := by
+  dsimp only [abi_jit_fcmp_pred] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_fcmp_pred::ensures_1 [ensures] sha256=c62da80a02ecd42e
+theorem taut_obl_abi_jit_fcmp_pred_ensures_1 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 6))) : (let result := (abi_jit_fcmp_pred cop); ((¬ ((cop = 1) ∨ (cop = 2))) ∨ (result = 0))) := by
+  dsimp only [abi_jit_fcmp_pred] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_fcmp_pred::ensures_2 [ensures] sha256=c53c18936f08f005
+theorem taut_obl_abi_jit_fcmp_pred_ensures_2 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 6))) : (let result := (abi_jit_fcmp_pred cop); ((¬ (cop = 3)) ∨ (result = 2))) := by
+  dsimp only [abi_jit_fcmp_pred] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_fcmp_pred::ensures_3 [ensures] sha256=0a76e50d1500b991
+theorem taut_obl_abi_jit_fcmp_pred_ensures_3 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 6))) : (let result := (abi_jit_fcmp_pred cop); ((¬ (cop = 4)) ∨ (result = 3))) := by
+  dsimp only [abi_jit_fcmp_pred] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_fcmp_pred::ensures_4 [ensures] sha256=f11e994135fec47e
+theorem taut_obl_abi_jit_fcmp_pred_ensures_4 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 6))) : (let result := (abi_jit_fcmp_pred cop); ((¬ (cop = 5)) ∨ (result = 4))) := by
+  dsimp only [abi_jit_fcmp_pred] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_fcmp_pred::ensures_5 [ensures] sha256=6477109152563d15
+theorem taut_obl_abi_jit_fcmp_pred_ensures_5 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 6))) : (let result := (abi_jit_fcmp_pred cop); ((¬ (cop = 6)) ∨ (result = 5))) := by
+  dsimp only [abi_jit_fcmp_pred] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def abi_jit_fcmp_invert (cop : Int) : Int :=
+  (if (cop = 2) then 1 else 0)
+
+-- Taut Obligation: abi_jit_fcmp_invert::ensures_0 [ensures] sha256=cf842a88d81bd579
+theorem taut_obl_abi_jit_fcmp_invert_ensures_0 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 6))) : (let result := (abi_jit_fcmp_invert cop); ((result = 0) ∨ (result = 1))) := by
+  dsimp only [abi_jit_fcmp_invert] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_fcmp_invert::ensures_1 [ensures] sha256=b8094eb9bc660120
+theorem taut_obl_abi_jit_fcmp_invert_ensures_1 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 6))) : (let result := (abi_jit_fcmp_invert cop); ((¬ (cop = 2)) ∨ (result = 1))) := by
+  dsimp only [abi_jit_fcmp_invert] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_fcmp_invert::ensures_2 [ensures] sha256=bb953ee8efdfb633
+theorem taut_obl_abi_jit_fcmp_invert_ensures_2 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 6))) : (let result := (abi_jit_fcmp_invert cop); ((¬ (cop ≠ 2)) ∨ (result = 0))) := by
+  dsimp only [abi_jit_fcmp_invert] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def abi_jit_icmp_pred (cop : Int) : Int :=
+  (cop - 1)
+
+-- Taut Obligation: abi_jit_icmp_pred::ensures_0 [ensures] sha256=50390d1b09139aa6
+theorem taut_obl_abi_jit_icmp_pred_ensures_0 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 6))) : (let result := (abi_jit_icmp_pred cop); ((result ≥ 0) ∧ (result ≤ 5))) := by
+  dsimp only [abi_jit_icmp_pred] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_icmp_pred::ensures_1 [ensures] sha256=932d68df82447829
+theorem taut_obl_abi_jit_icmp_pred_ensures_1 (cop : Int) (h_ref_cop : ((1 ≤ cop) ∧ (cop ≤ 6))) : (let result := (abi_jit_icmp_pred cop); (result = (cop - 1))) := by
+  first | rfl | (dsimp only [abi_jit_icmp_pred]; rfl)
+
+def abi_jit_truthy_plan (jty : Int) : Int :=
+  (if ((jty = 1) ∨ (jty = 17)) then 1 else (if (jty = 2) then 2 else (if (jty = 16) then 3 else 0)))
+
+-- Taut Obligation: abi_jit_truthy_plan::ensures_0 [ensures] sha256=d3ba869f3512a33d
+theorem taut_obl_abi_jit_truthy_plan_ensures_0 (jty : Int) (h_ref_jty : ((0 ≤ jty) ∧ (jty ≤ 17))) : (let result := (abi_jit_truthy_plan jty); ((result ≥ 0) ∧ (result ≤ 3))) := by
+  dsimp only [abi_jit_truthy_plan] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_truthy_plan::ensures_1 [ensures] sha256=e93d3114e10b51bc
+theorem taut_obl_abi_jit_truthy_plan_ensures_1 (jty : Int) (h_ref_jty : ((0 ≤ jty) ∧ (jty ≤ 17))) : (let result := (abi_jit_truthy_plan jty); ((¬ ((jty = 1) ∨ (jty = 17))) ∨ (result = 1))) := by
+  dsimp only [abi_jit_truthy_plan] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_truthy_plan::ensures_2 [ensures] sha256=9d0e1f781f651e11
+theorem taut_obl_abi_jit_truthy_plan_ensures_2 (jty : Int) (h_ref_jty : ((0 ≤ jty) ∧ (jty ≤ 17))) : (let result := (abi_jit_truthy_plan jty); ((¬ (jty = 2)) ∨ (result = 2))) := by
+  dsimp only [abi_jit_truthy_plan] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_truthy_plan::ensures_3 [ensures] sha256=131875cc760e5f4e
+theorem taut_obl_abi_jit_truthy_plan_ensures_3 (jty : Int) (h_ref_jty : ((0 ≤ jty) ∧ (jty ≤ 17))) : (let result := (abi_jit_truthy_plan jty); ((¬ (jty = 16)) ∨ (result = 3))) := by
+  dsimp only [abi_jit_truthy_plan] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_truthy_plan::ensures_4 [ensures] sha256=72e4da950f80e61a
+theorem taut_obl_abi_jit_truthy_plan_ensures_4 (jty : Int) (h_ref_jty : ((0 ≤ jty) ∧ (jty ≤ 17))) : (let result := (abi_jit_truthy_plan jty); ((¬ ((((jty ≠ 1) ∧ (jty ≠ 2)) ∧ (jty ≠ 16)) ∧ (jty ≠ 17))) ∨ (result = 0))) := by
+  dsimp only [abi_jit_truthy_plan] at *
   repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
 def PyValBits_bits (self : Int) : Int :=
