@@ -1,0 +1,247 @@
+// runtime/weakref.taut — True Non-Owning Weak References (`weakref.ref` & `weakref.proxy`)
+//
+// Zero-overhead fast path when no weakrefs exist (`CTRL_WEAKREF_HEAD == 0`).
+// Non-owning: creating a `KIND_WEAKREF` NEVER increments the target's refcount, so
+// reference cycles referenced via `weakref.ref` are collected by `gc.collect()` and
+// callbacks are invoked automatically upon object destruction or cycle clearing.
+// Formally guarded by `abi.abi_weakref_deref_state` (`PivotMetatheory.weakrefDerefState_sound`).
+//
+// `KIND_WEAKREF` layout (72B):
+//   +40 target       (PyVal, non-owning; 0 when dead)
+//   +48 callback     (PyVal owned ref, or 0)
+//   +56 flags        (bit 0: is_proxy; bit 1: hash_cached)
+//   +64 cached_hash  (i64 cached target hash so dead weakrefs remain hashable in WeakSet/WeakDict)
+
+import std.sync
+import pivot.abi
+
+fn wr_lock(ctrl Int) {
+    var spins = 0
+    while !atomic_cas32(ctrl, CTRL_WEAKREF_LOCK, 0, 1) {
+        if spins >= 64 {
+            sync.sleep_ms(0)
+            spins = 0
+        } else {
+            spins += 1
+        }
+    }
+}
+
+fn wr_unlock(ctrl Int) {
+    atomic_store32(ctrl, CTRL_WEAKREF_LOCK, 0)
+}
+
+pub fn py_is_weakrefable(v Int) Bool {
+    if !val_is_ptr(v) { return false }
+    let k = obj_kind(val_as_ptr(v))
+    k == KIND_INSTANCE || k == KIND_CLASS || k == KIND_FUNC || k == KIND_SET || k == KIND_FROZENSET
+        || k == KIND_GENERATOR || k == KIND_COROUTINE || k == KIND_MODULE || k == KIND_STRINGIO
+        || k == KIND_BYTESIO || k == KIND_FILE || k == KIND_BOUND_METHOD || k == KIND_DEQUE
+        || k == KIND_CTX_GEN || k == KIND_PARTIAL || k == KIND_LRUCACHE || k == KIND_EXIT_STACK
+        || k == KIND_SINGLEDISP || k == KIND_GENERIC_ALIAS || k == KIND_THREAD || k == KIND_LOCK
+        || k == KIND_EVENT || k == KIND_ASYNC_QUEUE || k == KIND_DEFAULTDICT || k == KIND_ORDERED_DICT
+        || k == KIND_COUNTER || k == KIND_EXCEPTION || k == KIND_WEAKREF
+        || (k == KIND_BUILTIN && py_builtin_is_type(read_i64(val_as_ptr(v), 40)))
+}
+
+pub fn py_weakref_new_checked(target Int, cb Int, is_proxy Bool) Result[Int, Text] {
+    if !py_is_weakrefable(target) {
+        return Err(f"TypeError: cannot create weak reference to '{py_type_name(target)}' object")
+    }
+    let eff_cb = if cb == 0 || cb == VAL_NONE { 0 } else { cb }
+    let obj = obj_alloc(KIND_WEAKREF, 72)
+    if eff_cb != 0 { py_incref(eff_cb) }
+    write_i64(obj, 40, target)
+    write_i64(obj, 48, eff_cb)
+    write_i64(obj, 56, if is_proxy { 1 } else { 0 })
+    write_i64(obj, 64, 0)
+    let tgt_ptr = val_as_ptr(target)
+    let ctrl = rt_ctrl()
+    let node = mem_alloc(24)
+    write_i64(node, 0, tgt_ptr)
+    write_i64(node, 8, obj)
+    wr_lock(ctrl)
+    let prev = atomic_load64(ctrl, CTRL_WEAKREF_HEAD)
+    write_i64(node, 16, prev)
+    atomic_store64(ctrl, CTRL_WEAKREF_HEAD, node)
+    wr_unlock(ctrl)
+    Ok(val_ptr(obj))
+}
+
+pub fn py_weakref_new(target Int, cb Int, is_proxy Bool) Int {
+    match py_weakref_new_checked(target, cb, is_proxy) {
+        Ok(v) => v
+        Err(_) => {
+            let obj = obj_alloc(KIND_WEAKREF, 72)
+            write_i64(obj, 40, 0)
+            write_i64(obj, 48, 0)
+            write_i64(obj, 56, if is_proxy { 1 } else { 0 })
+            write_i64(obj, 64, 0)
+            val_ptr(obj)
+        }
+    }
+}
+
+pub fn py_weakref_deref(wr Int) Int {
+    if !val_is_ptr(wr) { return VAL_NONE }
+    let p = val_as_ptr(wr)
+    let ctrl = rt_ctrl()
+    wr_lock(ctrl)
+    let tgt = read_i64(p, 40)
+    let rc_raw = if tgt != 0 && val_is_ptr(tgt) { py_refcount_ptr(val_as_ptr(tgt)) } else { 0 }
+    let rc_c = if rc_raw < -1048576 { -1048576 } else if rc_raw > 1073741824 { 1073741824 } else { rc_raw }
+    if abi.abi_weakref_deref_state(tgt, rc_c) == 1 {
+        py_incref(tgt)
+        wr_unlock(ctrl)
+        return tgt
+    }
+    wr_unlock(ctrl)
+    VAL_NONE
+}
+
+pub fn py_weakref_hash_ptr(p Int) Int {
+    let fl = read_i64(p, 56)
+    if (fl & 2) != 0 {
+        return read_i64(p, 64)
+    }
+    let tgt = read_i64(p, 40)
+    if tgt != 0 {
+        let h = py_val_hash(tgt)
+        write_i64(p, 64, h)
+        write_i64(p, 56, fl | 2)
+        return h
+    }
+    p
+}
+
+pub fn py_weakref_raise_dead() Text {
+    let msg = "ReferenceError: weakly-referenced object no longer exists"
+    match py_dict_get_str(init_builtins_dict(), "ReferenceError") {
+        Some(cls_v) => {
+            if val_is_ptr(cls_v) && obj_kind(val_as_ptr(cls_v)) == KIND_CLASS {
+                let ev = py_exc_new_with_cls(
+                    EXC_RUNTIME_ERROR,
+                    cls_v,
+                    "ReferenceError",
+                    "weakly-referenced object no longer exists"
+                )
+                py_decref(cls_v)
+                exc_set(ev)
+                return msg
+            }
+            py_decref(cls_v)
+        }
+        None => {}
+    }
+    exc_set(py_exc_new(EXC_RUNTIME_ERROR, "weakly-referenced object no longer exists"))
+    msg
+}
+
+/// Invalidate all weakrefs pointing to `target_ptr` (called on object teardown & GC cycle clearing).
+/// Invokes registered callbacks strictly outside `CTRL_WEAKREF_LOCK`.
+pub fn py_weakref_invalidate_target(target_ptr Int) {
+    let ctrl = rt_ctrl()
+    if atomic_load64(ctrl, CTRL_WEAKREF_HEAD) == 0 { return }
+    var cbs_wr List[Int] = []
+    var cbs_fn List[Int] = []
+    wr_lock(ctrl)
+    var prev = 0
+    var cur = atomic_load64(ctrl, CTRL_WEAKREF_HEAD)
+    while cur != 0 {
+        let nxt = read_i64(cur, 16)
+        if read_i64(cur, 0) == target_ptr {
+            let wr_p = read_i64(cur, 8)
+            if prev == 0 {
+                atomic_store64(ctrl, CTRL_WEAKREF_HEAD, nxt)
+            } else {
+                write_i64(prev, 16, nxt)
+            }
+            mem_free(cur)
+            if wr_p != 0 {
+                write_i64(wr_p, 40, 0)
+                let cb = read_i64(wr_p, 48)
+                write_i64(wr_p, 48, 0)
+                if cb != 0 {
+                    py_incref_ptr(wr_p)
+                    cbs_wr.push(wr_p)
+                    cbs_fn.push(cb)
+                }
+            }
+        } else {
+            prev = cur
+        }
+        cur = nxt
+    }
+    wr_unlock(ctrl)
+    var i = 0
+    while i < len(cbs_fn) {
+        let wr_v = val_ptr(cbs_wr[i])
+        let cb = cbs_fn[i]
+        discard py_call_reentrant(cb, [wr_v], 0)
+        if exc_occurred() { exc_clear() }
+        py_decref(cb)
+        py_decref_ptr(cbs_wr[i])
+        i += 1
+    }
+}
+
+/// Remove the registry node for a `KIND_WEAKREF` when the weakref itself is destroyed.
+pub fn py_weakref_unregister_on_destroy(wr_ptr Int) {
+    let ctrl = rt_ctrl()
+    if atomic_load64(ctrl, CTRL_WEAKREF_HEAD) == 0 { return }
+    wr_lock(ctrl)
+    var prev = 0
+    var cur = atomic_load64(ctrl, CTRL_WEAKREF_HEAD)
+    while cur != 0 {
+        let nxt = read_i64(cur, 16)
+        if read_i64(cur, 8) == wr_ptr {
+            if prev == 0 {
+                atomic_store64(ctrl, CTRL_WEAKREF_HEAD, nxt)
+            } else {
+                write_i64(prev, 16, nxt)
+            }
+            mem_free(cur)
+            break
+        }
+        prev = cur
+        cur = nxt
+    }
+    wr_unlock(ctrl)
+}
+
+pub fn py_weakref_get_count(target Int) Int {
+    if !val_is_ptr(target) { return 0 }
+    let ctrl = rt_ctrl()
+    if atomic_load64(ctrl, CTRL_WEAKREF_HEAD) == 0 { return 0 }
+    let tp = val_as_ptr(target)
+    var cnt = 0
+    wr_lock(ctrl)
+    var cur = atomic_load64(ctrl, CTRL_WEAKREF_HEAD)
+    while cur != 0 {
+        if read_i64(cur, 0) == tp { cnt += 1 }
+        cur = read_i64(cur, 16)
+    }
+    wr_unlock(ctrl)
+    cnt
+}
+
+pub fn py_weakref_get_list(target Int) Int {
+    let out = py_list_new(4)
+    if !val_is_ptr(target) { return out }
+    let ctrl = rt_ctrl()
+    if atomic_load64(ctrl, CTRL_WEAKREF_HEAD) == 0 { return out }
+    let tp = val_as_ptr(target)
+    wr_lock(ctrl)
+    var cur = atomic_load64(ctrl, CTRL_WEAKREF_HEAD)
+    while cur != 0 {
+        if read_i64(cur, 0) == tp {
+            let wr_p = read_i64(cur, 8)
+            if wr_p != 0 && py_refcount_ptr(wr_p) > 0 {
+                py_list_append(out, val_ptr(wr_p))
+            }
+        }
+        cur = read_i64(cur, 16)
+    }
+    wr_unlock(ctrl)
+    out
+}

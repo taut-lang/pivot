@@ -1,0 +1,371 @@
+// vm/richcmp.taut — VM Rich Comparison Bridge, Subclass Sequence Ops,
+// PEP 560 `__mro_entries__` Resolution & Exact Context Manager Protocol (`BEFORE_WITH`)
+
+import pivot.compiler
+import pivot.front
+import pivot.runtime
+
+pub fn vm_compare_rich(cop Int, a Int, b Int) Result[Int, Text] {
+    if cop == front.CMP_IS { return Ok(runtime.val_bool(a == b)) }
+    if cop == front.CMP_IS_NOT { return Ok(runtime.val_bool(a != b)) }
+    if cop == front.CMP_IN { return Ok(runtime.val_bool(vm_contains(a, b)?)) }
+    if cop == front.CMP_NOT_IN { return Ok(runtime.val_bool(!vm_contains(a, b)?)) }
+    let op_idx = match cop {
+        front.CMP_LT => runtime.RICHCMP_LT
+        front.CMP_LE => runtime.RICHCMP_LE
+        front.CMP_EQ => runtime.RICHCMP_EQ
+        front.CMP_NE => runtime.RICHCMP_NE
+        front.CMP_GT => runtime.RICHCMP_GT
+        _ => runtime.RICHCMP_GE
+    }
+    runtime.py_richcmp_core(op_idx, a, b)
+}
+
+/// Fallback binary operations for builtin sequence subclasses (`list` / `tuple` subclasses like `NodeList`, `struct_time`)
+pub fn vm_binop_seq_sub_fallback(op Int, a Int, b Int) Option[Result[Int, Text]] {
+    let sa = if runtime.val_is_ptr(a) && runtime.obj_kind(runtime.val_as_ptr(a)) == runtime.KIND_INSTANCE {
+        runtime.py_unwrap_seq_inst(a)
+    } else {
+        0
+    }
+    let sb = if runtime.val_is_ptr(b) && runtime.obj_kind(runtime.val_as_ptr(b)) == runtime.KIND_INSTANCE {
+        runtime.py_unwrap_seq_inst(b)
+    } else {
+        0
+    }
+    if sa == 0 && sb == 0 { return None }
+    let la = if sa != 0 { sa } else { a }
+    let lb = if sb != 0 { sb } else { b }
+    if op == compiler.OP_BIN_ADD || op == compiler.OP_ADD_INT || op == compiler.OP_ADD_FLOAT {
+        if runtime.val_is_ptr(la) && runtime.val_is_ptr(lb) {
+            let ka = runtime.obj_kind(runtime.val_as_ptr(la))
+            let kb = runtime.obj_kind(runtime.val_as_ptr(lb))
+            if ka == runtime.KIND_LIST && kb == runtime.KIND_LIST {
+                let res = runtime.py_list_concat(la, lb)
+                if sa != 0 { runtime.py_decref(sa) }
+                if sb != 0 { runtime.py_decref(sb) }
+                return Some(Ok(res))
+            }
+            if ka == runtime.KIND_TUPLE && kb == runtime.KIND_TUPLE {
+                let na = runtime.py_tuple_len(la)
+                let nb = runtime.py_tuple_len(lb)
+                let out = runtime.py_tuple_new(na + nb)
+                var i = 0
+                while i < na {
+                    runtime.py_tuple_set_init(out, i, runtime.py_tuple_get_borrowed(la, i))
+                    i += 1
+                }
+                var j = 0
+                while j < nb {
+                    runtime.py_tuple_set_init(out, na + j, runtime.py_tuple_get_borrowed(lb, j))
+                    j += 1
+                }
+                if sa != 0 { runtime.py_decref(sa) }
+                if sb != 0 { runtime.py_decref(sb) }
+                return Some(Ok(out))
+            }
+        }
+    }
+    if op == compiler.OP_BIN_MUL || op == compiler.OP_MUL_INT || op == compiler.OP_MUL_FLOAT {
+        let (seq_v, cnt_v) = if sa != 0 { (sa, b) } else { (sb, a) }
+        match runtime.py_try_index(cnt_v) {
+            Some(cnt) => {
+                let sk = runtime.obj_kind(runtime.val_as_ptr(seq_v))
+                if sk == runtime.KIND_LIST {
+                    let res = runtime.py_list_repeat(seq_v, cnt)
+                    if sa != 0 { runtime.py_decref(sa) }
+                    if sb != 0 { runtime.py_decref(sb) }
+                    return Some(Ok(res))
+                }
+                if sk == runtime.KIND_TUPLE {
+                    let n = runtime.py_tuple_len(seq_v)
+                    let tot = if cnt <= 0 || n <= 0 { 0 } else { n * cnt }
+                    let out = runtime.py_tuple_new(tot)
+                    var r = 0
+                    while r < cnt {
+                        var k = 0
+                        while k < n {
+                            runtime.py_tuple_set_init(out, r * n + k, runtime.py_tuple_get_borrowed(seq_v, k))
+                            k += 1
+                        }
+                        r += 1
+                    }
+                    if sa != 0 { runtime.py_decref(sa) }
+                    if sb != 0 { runtime.py_decref(sb) }
+                    return Some(Ok(out))
+                }
+            }
+            None => {}
+        }
+    }
+    if sa != 0 { runtime.py_decref(sa) }
+    if sb != 0 { runtime.py_decref(sb) }
+    None
+}
+
+/// CPython 3.14 `BEFORE_WITH` strict context manager entry:
+/// resolves `__exit__` first, then `__enter__` (both on type for instances), raising exact `TypeError` hints!
+pub fn vm_enter_with_strict(ctx Int, ctrl Int, bdict Int) Int {
+    let tn = runtime.py_type_name(ctx)
+    let is_inst = runtime.val_is_ptr(ctx) && runtime.obj_kind(runtime.val_as_ptr(ctx)) == runtime.KIND_INSTANCE
+    // 1. Verify `__exit__` exists on type (or object for non-instance builtins/modules)
+    let exit_opt = if is_inst {
+        match runtime.lookup_type_special_bound(ctx, "__exit__") {
+            Ok(o) => o
+            Err(e) => {
+                if !runtime.exc_occurred() { vm_set_err(e) }
+                return runtime.VAL_UNBOUND
+            }
+        }
+    } else {
+        runtime.py_getattr_opt(ctx, "__exit__")
+    }
+    match exit_opt {
+        Some(em) => { runtime.py_decref(em) }
+        None => {
+            if runtime.exc_occurred() { return runtime.VAL_UNBOUND }
+            let has_aexit = match runtime.lookup_type_special_bound(ctx, "__aexit__") {
+                Ok(Some(ae)) => {
+                    runtime.py_decref(ae)
+                    true
+                }
+                _ => false
+            }
+            let suffix = if has_aexit {
+                " (missed __exit__ method) but it supports the asynchronous context manager protocol. Did you mean to use 'async with'?"
+            } else {
+                " (missed __exit__ method)"
+            }
+            vm_set_err(f"TypeError: '{tn}' object does not support the context manager protocol{suffix}")
+            return runtime.VAL_UNBOUND
+        }
+    }
+    // 2. Resolve `__enter__` and invoke it
+    let enter_opt = if is_inst {
+        match runtime.lookup_type_special_bound(ctx, "__enter__") {
+            Ok(o) => o
+            Err(e) => {
+                if !runtime.exc_occurred() { vm_set_err(e) }
+                return runtime.VAL_UNBOUND
+            }
+        }
+    } else {
+        runtime.py_getattr_opt(ctx, "__enter__")
+    }
+    match enter_opt {
+        Some(m) => {
+            let entered = vm_call_pos_raw(m, 0, 0, ctrl, bdict)
+            runtime.py_decref(m)
+            if entered == runtime.VAL_UNBOUND && !runtime.exc_occurred() {
+                vm_set_err("RuntimeError")
+            }
+            entered
+        }
+        None => {
+            if runtime.exc_occurred() { return runtime.VAL_UNBOUND }
+            let has_aenter = match runtime.lookup_type_special_bound(ctx, "__aenter__") {
+                Ok(Some(ae)) => {
+                    runtime.py_decref(ae)
+                    true
+                }
+                _ => false
+            }
+            let suffix = if has_aenter {
+                " (missed __enter__ method) but it supports the asynchronous context manager protocol. Did you mean to use 'async with'?"
+            } else {
+                " (missed __enter__ method)"
+            }
+            vm_set_err(f"TypeError: '{tn}' object does not support the context manager protocol{suffix}")
+            runtime.VAL_UNBOUND
+        }
+    }
+}
+
+/// PEP 560 `__mro_entries__` resolution on class bases tuple.
+/// Returns `(resolved_bases_tuple, changed_bool)`.
+pub fn vm_resolve_mro_entries(bases Int) Result[(Int, Bool), Text] {
+    if !runtime.val_is_ptr(bases) || runtime.obj_kind(runtime.val_as_ptr(bases)) != runtime.KIND_TUPLE {
+        runtime.py_incref(bases)
+        return Ok((bases, false))
+    }
+    let nb = runtime.py_tuple_len(bases)
+    var out List[Int] = []
+    var changed = false
+    var i = 0
+    while i < nb {
+        let bv = runtime.py_tuple_get_borrowed(bases, i)
+        let is_plain_type = runtime.val_is_ptr(bv) && (
+            runtime.obj_kind(runtime.val_as_ptr(bv)) == runtime.KIND_CLASS
+            || (runtime.obj_kind(runtime.val_as_ptr(bv)) == runtime.KIND_BUILTIN
+                && runtime.py_builtin_is_type(runtime.read_i64(runtime.val_as_ptr(bv), 40)))
+        )
+        if is_plain_type {
+            runtime.py_incref(bv)
+            out.push(bv)
+        } else {
+            match runtime.py_getattr_opt(bv, "__mro_entries__") {
+                Some(m) => {
+                    let res = vm_call_value(m, [bases], [], [])
+                    runtime.py_decref(m)
+                    match res {
+                        Ok(ent) => {
+                            if !runtime.val_is_ptr(ent)
+                                || runtime.obj_kind(runtime.val_as_ptr(ent)) != runtime.KIND_TUPLE {
+                                runtime.py_decref(ent)
+                                var k = 0
+                                while k < len(out) {
+                                    runtime.py_decref(out[k])
+                                    k += 1
+                                }
+                                return Err("TypeError: __mro_entries__ must return a tuple")
+                            }
+                            let en = runtime.py_tuple_len(ent)
+                            var j = 0
+                            while j < en {
+                                let ev = runtime.py_tuple_get_borrowed(ent, j)
+                                runtime.py_incref(ev)
+                                out.push(ev)
+                                j += 1
+                            }
+                            runtime.py_decref(ent)
+                            changed = true
+                        }
+                        Err(e) => {
+                            var k = 0
+                            while k < len(out) {
+                                runtime.py_decref(out[k])
+                                k += 1
+                            }
+                            return Err(e)
+                        }
+                    }
+                }
+                None => {
+                    runtime.py_incref(bv)
+                    out.push(bv)
+                }
+            }
+        }
+        i += 1
+    }
+    if !changed {
+        var k = 0
+        while k < len(out) {
+            runtime.py_decref(out[k])
+            k += 1
+        }
+        runtime.py_incref(bases)
+        return Ok((bases, false))
+    }
+    let nt = runtime.py_tuple_new(len(out))
+    var k = 0
+    while k < len(out) {
+        runtime.py_tuple_set_init(nt, k, out[k])
+        runtime.py_decref(out[k])
+        k += 1
+    }
+    Ok((nt, true))
+}
+
+/// Stack adapter for `OP_BUILD_CLASS`: handles normal bases, starred `*bases` (`aux & 128`), and `**kwargs` unpacking!
+pub fn vm_exec_build_class_stk(stk Int, base Int, arg Int, aux Int, gdict Int) Result[Int, Text] {
+    let bases_packed = (aux & 128) != 0
+    let nkw = aux & 127
+    let co_val = runtime.read_i64(stk, base * 8)
+    let nm_val = runtime.read_i64(stk, (base + 1) * 8)
+    let bases = if bases_packed && arg == 1 {
+        runtime.read_i64(stk, (base + 2) * 8)
+    } else {
+        let bt = runtime.py_tuple_new(arg)
+        var i = 0
+        while i < arg {
+            let bv = runtime.read_i64(stk, (base + 2 + i) * 8)
+            runtime.py_tuple_set_init(bt, i, bv)
+            runtime.py_decref(bv)
+            i += 1
+        }
+        bt
+    }
+    var ckwn List[Text] = []
+    var ckwv List[Int] = []
+    var ki = 0
+    while ki < nkw {
+        let kv_k = runtime.read_i64(stk, (base + 2 + arg + ki * 2) * 8)
+        let kv_v = runtime.read_i64(stk, (base + 2 + arg + ki * 2 + 1) * 8)
+        let ks = runtime.py_str_to_text(kv_k)
+        runtime.py_decref(kv_k)
+        if ks == "**" && runtime.val_is_ptr(kv_v) && runtime.obj_kind(runtime.val_as_ptr(kv_v)) == runtime.KIND_DICT {
+            let dks = runtime.py_dict_keys_list(kv_v)
+            var di = 0
+            let dn = runtime.py_list_len(dks)
+            while di < dn {
+                let dk = runtime.py_list_get(dks, di)?
+                let dks_s = runtime.py_str_to_text(dk)
+                match runtime.py_dict_get_opt(kv_v, dk) {
+                    Some(dv) => {
+                        ckwn.push(dks_s)
+                        ckwv.push(dv)
+                    }
+                    None => {}
+                }
+                runtime.py_decref(dk)
+                di += 1
+            }
+            runtime.py_decref(dks)
+            runtime.py_decref(kv_v)
+        } else {
+            ckwn.push(ks)
+            ckwv.push(kv_v)
+        }
+        ki += 1
+    }
+    var cls_co = 0
+    var cls_closure = 0
+    if runtime.val_is_ptr(co_val) && runtime.obj_kind(runtime.val_as_ptr(co_val)) == runtime.KIND_FUNC {
+        let fp = runtime.val_as_ptr(co_val)
+        cls_co = runtime.read_i64(fp, 40)
+        cls_closure = runtime.read_i64(fp, 64)
+    } else {
+        cls_co = runtime.py_as_int(co_val)
+    }
+    let cls_name = runtime.py_str_to_text(nm_val)
+    let br = vm_exec_build_class(cls_co, cls_closure, cls_name, bases, ckwn, ckwv, gdict)
+    match br {
+        Ok(cls_v) => {
+            if runtime.val_is_ptr(cls_v) && runtime.obj_kind(runtime.val_as_ptr(cls_v)) == runtime.KIND_CLASS {
+                let ns = runtime.read_i64(runtime.val_as_ptr(cls_v), 56)
+                let ks = runtime.py_dict_keys_list(ns)
+                let nks = runtime.py_list_len(ks)
+                var ki2 = 0
+                while ki2 < nks {
+                    let kk = runtime.py_list_get_fast(ks, ki2)
+                    match runtime.py_dict_get_opt(ns, kk) {
+                        Some(kv) => {
+                            if runtime.val_is_ptr(kv) && runtime.obj_kind(runtime.val_as_ptr(kv)) == runtime.KIND_FUNC {
+                                let fd = runtime.py_func_dict_ensure(runtime.val_as_ptr(kv))
+                                let fnm = runtime.py_str_to_text(runtime.read_i64(runtime.val_as_ptr(kv), 72))
+                                let qv = runtime.py_str_new(f"{cls_name}.{fnm}")
+                                runtime.py_dict_set_str(fd, "__qualname__", qv)
+                                runtime.py_decref(qv)
+                            }
+                            runtime.py_decref(kv)
+                        }
+                        None => {}
+                    }
+                    ki2 += 1
+                }
+                runtime.py_decref(ks)
+            }
+        }
+        Err(_) => {}
+    }
+    runtime.py_decref(co_val)
+    runtime.py_decref(nm_val)
+    var ci = 0
+    while ci < len(ckwv) {
+        runtime.py_decref(ckwv[ci])
+        ci += 1
+    }
+    runtime.py_decref(bases)
+    br
+}

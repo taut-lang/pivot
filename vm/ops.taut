@@ -4,6 +4,7 @@ import std.os.env
 import std.os.fs
 import std.os.process
 import std.text
+import pivot.abi
 import pivot.compiler
 import pivot.front
 import pivot.runtime
@@ -46,7 +47,8 @@ pub fn vm_binop(op Int, a_in Int, b_in Int) Result[Int, Text] {
     }
     if op.match(compiler.OP_BIN_SUB | compiler.OP_BIN_AND | compiler.OP_BIN_OR | compiler.OP_BIN_XOR)
         && runtime.val_is_ptr(a_in) && runtime.obj_kind(runtime.val_as_ptr(a_in)) == runtime.KIND_LIST
-        && (runtime.read_i64(runtime.val_as_ptr(a_in), runtime.OFF_OB_META) & 0x100000000) != 0 {
+        && (runtime.read_i64(runtime.val_as_ptr(a_in), runtime.OFF_OB_META) & runtime.LIST_META_DICT_VIEW) != 0
+        && ((runtime.read_i64(runtime.val_as_ptr(a_in), runtime.OFF_OB_META) >> runtime.LIST_META_VIEW_SHIFT) & 3) == 0 {
         let sa = runtime.call_core_builtin(runtime.B_SET, [a_in], [], [])?
         let sb = runtime.call_core_builtin(runtime.B_SET, [b_in], [], [])
         match sb {
@@ -59,6 +61,24 @@ pub fn vm_binop(op Int, a_in Int, b_in Int) Result[Int, Text] {
                 runtime.py_decref(sa)
                 return Err(e)
             }
+        }
+    }
+    if op == compiler.OP_BIN_OR && runtime.val_is_ptr(a_in) && runtime.val_is_ptr(b_in) {
+        let ka = runtime.obj_kind(runtime.val_as_ptr(a_in))
+        let kb = runtime.obj_kind(runtime.val_as_ptr(b_in))
+        if (ka == runtime.KIND_DEFAULTDICT && (kb == runtime.KIND_DEFAULTDICT || kb == runtime.KIND_DICT))
+            || (ka == runtime.KIND_DICT && kb == runtime.KIND_DEFAULTDICT) {
+            let res = if ka == runtime.KIND_DEFAULTDICT {
+                runtime.py_defaultdict_new(runtime.read_i64(runtime.val_as_ptr(a_in), 40))
+            } else {
+                runtime.py_defaultdict_new(runtime.read_i64(runtime.val_as_ptr(b_in), 40))
+            }
+            let dst = runtime.read_i64(runtime.val_as_ptr(res), 48)
+            let sa = if ka == runtime.KIND_DEFAULTDICT { runtime.read_i64(runtime.val_as_ptr(a_in), 48) } else { a_in }
+            let sb = if kb == runtime.KIND_DEFAULTDICT { runtime.read_i64(runtime.val_as_ptr(b_in), 48) } else { b_in }
+            discard runtime.py_dict_update_full(dst, [sa], [], [])?
+            discard runtime.py_dict_update_full(dst, [sb], [], [])?
+            return Ok(res)
         }
     }
     match vm_try_inst_sub_binop(op, a_in, b_in) {
@@ -164,6 +184,17 @@ pub fn vm_binop(op Int, a_in Int, b_in Int) Result[Int, Text] {
                 // Basic `%` printf formatting on strings
                 return Ok(runtime.py_str_new(str_percent_fmt(runtime.py_str_to_text(a), b)?))
             }
+        }
+        if (ka == runtime.KIND_BYTES || ka == runtime.KIND_BYTEARRAY) && op == compiler.OP_BIN_MOD {
+            let formatted = str_percent_fmt(runtime.py_str_to_text(a), b)?
+            if ka == runtime.KIND_BYTEARRAY {
+                let bs = runtime.py_bytes_from_text(formatted)
+                let bp = runtime.val_as_ptr(bs)
+                let ba = runtime.py_bytearray_from_raw(runtime.read_i64(bp, 48), runtime.read_i64(bp, runtime.OFF_OB_SIZE))
+                runtime.py_decref(bs)
+                return Ok(ba)
+            }
+            return Ok(runtime.py_bytes_from_text(formatted))
         }
         if ka == runtime.KIND_LIST {
             if op == compiler.OP_BIN_ADD && runtime.val_is_ptr(b)
@@ -403,6 +434,10 @@ pub fn vm_binop(op Int, a_in Int, b_in Int) Result[Int, Text] {
             None => {}
         }
     }
+    match vm_binop_seq_sub_fallback(op, a, b) {
+        Some(r) => { return r }
+        None => {}
+    }
     match vm_binop_extra_m10(op, a, b) {
         Some(r) => { return r }
         None => {}
@@ -552,47 +587,23 @@ pub fn vm_inplace_binop(bin_op Int, a_in Int, b_in Int) Result[Int, Text] {
                 return Ok(a_in)
             }
         }
-        if ka == runtime.KIND_DICT && bin_op == front.BIN_BITOR && runtime.val_is_ptr(b_in)
-            && runtime.obj_kind(runtime.val_as_ptr(b_in)) == runtime.KIND_DICT {
-            let bp = runtime.val_as_ptr(b_in)
-            // P1-12: snapshot owned entries under lock before mutating `a_in` (safe for `d |= d` and `__eq__` mutation!)
-            var snap_k List[Int] = []
-            var snap_v List[Int] = []
-            runtime.py_lock(bp)
-            let used = runtime.read_i64(bp, 56)
-            let ents = runtime.read_i64(bp, 48)
-            var i = 0
-            while i < used {
-                let ek = runtime.read_i64(ents, i * 24 + 8)
-                if ek != runtime.VAL_UNBOUND {
-                    let ev = runtime.read_i64(ents, i * 24 + 16)
-                    runtime.py_incref(ek)
-                    runtime.py_incref(ev)
-                    snap_k.push(ek)
-                    snap_v.push(ev)
-                }
-                i += 1
+        if (ka == runtime.KIND_DICT || ka == runtime.KIND_DEFAULTDICT || ka == runtime.KIND_ORDERED_DICT || ka == runtime.KIND_COUNTER)
+            && bin_op == front.BIN_BITOR {
+            let dst_d = if ka == runtime.KIND_DICT { a_in }
+            else if ka == runtime.KIND_DEFAULTDICT { runtime.read_i64(pa, 48) }
+            else { runtime.read_i64(pa, 40) }
+            if !runtime.val_is_ptr(b_in) {
+                return Err(f"TypeError: '{runtime.py_type_name(b_in)}' object is not iterable")
             }
-            runtime.py_unlock(bp)
-            var err_msg = ""
-            var had_err = false
-            i = 0
-            while i < len(snap_k) {
-                runtime.py_dict_set(a_in, snap_k[i], snap_v[i])
-                if runtime.exc_occurred() {
-                    had_err = true
-                    err_msg = runtime.py_exc_format(runtime.exc_get())
-                    break
-                }
-                i += 1
+            let b_upd = if runtime.obj_kind(runtime.val_as_ptr(b_in)) == runtime.KIND_DEFAULTDICT {
+                runtime.read_i64(runtime.val_as_ptr(b_in), 48)
+            } else if runtime.obj_kind(runtime.val_as_ptr(b_in)) == runtime.KIND_ORDERED_DICT
+                || runtime.obj_kind(runtime.val_as_ptr(b_in)) == runtime.KIND_COUNTER {
+                runtime.read_i64(runtime.val_as_ptr(b_in), 40)
+            } else {
+                b_in
             }
-            var ci = 0
-            while ci < len(snap_k) {
-                runtime.py_decref(snap_k[ci])
-                runtime.py_decref(snap_v[ci])
-                ci += 1
-            }
-            if had_err { return Err(err_msg) }
+            discard runtime.py_dict_update_full(dst_d, [b_upd], [], [])?
             runtime.py_incref(a_in)
             return Ok(a_in)
         }
@@ -715,6 +726,9 @@ pub fn vm_unary(op Int, a Int) Result[Int, Text] {
         return Err(f"TypeError: bad operand type for unary +: '{runtime.py_type_name(a)}'")
     }
     if op == compiler.OP_UNARY_INVERT {
+        if runtime.val_is_bool(a) {
+            discard runtime.py_emit_warning("Bitwise inversion '~' on bool is deprecated and will be removed in Python 3.16.", "DeprecationWarning")?
+        }
         if runtime.py_is_bigint_mp(a) { return Ok(runtime.py_bigint_invert(a)) }
         if runtime.py_is_int(a) { return Ok(runtime.py_int_val(~runtime.py_as_int(a))) }
         if runtime.val_is_ptr(a) && runtime.obj_kind(runtime.val_as_ptr(a)) == runtime.KIND_INSTANCE {
@@ -926,152 +940,7 @@ pub fn vm_contains(item Int, container Int) Result[Bool, Text] {
 }
 
 pub fn vm_compare(cop Int, a Int, b Int) Result[Int, Text] {
-    if cop == front.CMP_IS { return Ok(runtime.val_bool(a == b)) }
-    if cop == front.CMP_IS_NOT { return Ok(runtime.val_bool(a != b)) }
-    if cop == front.CMP_IN { return Ok(runtime.val_bool(vm_contains(a, b)?)) }
-    if cop == front.CMP_NOT_IN { return Ok(runtime.val_bool(!vm_contains(a, b)?)) }
-    if cop == front.CMP_EQ {
-        if runtime.val_is_ptr(a) && runtime.obj_kind(runtime.val_as_ptr(a)) == runtime.KIND_INSTANCE {
-            match runtime.py_lookup_special_method(a, "__eq__") {
-                Some(m) => {
-                    let r = vm_call_value(m, [b], [], [])?
-                    runtime.py_decref(m)
-                    if r != runtime.py_notimpl_val() { return Ok(r) }
-                    runtime.py_decref(r)
-                }
-                None => {}
-            }
-        }
-        if runtime.val_is_ptr(b) && runtime.obj_kind(runtime.val_as_ptr(b)) == runtime.KIND_INSTANCE {
-            match runtime.py_lookup_special_method(b, "__eq__") {
-                Some(m) => {
-                    let r = vm_call_value(m, [a], [], [])?
-                    runtime.py_decref(m)
-                    if r != runtime.py_notimpl_val() { return Ok(r) }
-                    runtime.py_decref(r)
-                }
-                None => {}
-            }
-        }
-        return Ok(runtime.val_bool(runtime.py_val_eq(a, b)))
-    }
-    if cop == front.CMP_NE {
-        if runtime.val_is_ptr(a) && runtime.obj_kind(runtime.val_as_ptr(a)) == runtime.KIND_INSTANCE {
-            match runtime.py_lookup_special_method(a, "__ne__") {
-                Some(m) => {
-                    let r = vm_call_value(m, [b], [], [])?
-                    runtime.py_decref(m)
-                    if r != runtime.py_notimpl_val() { return Ok(r) }
-                    runtime.py_decref(r)
-                }
-                None => {}
-            }
-        }
-        if runtime.val_is_ptr(b) && runtime.obj_kind(runtime.val_as_ptr(b)) == runtime.KIND_INSTANCE {
-            match runtime.py_lookup_special_method(b, "__ne__") {
-                Some(m) => {
-                    let r = vm_call_value(m, [a], [], [])?
-                    runtime.py_decref(m)
-                    if r != runtime.py_notimpl_val() { return Ok(r) }
-                    runtime.py_decref(r)
-                }
-                None => {}
-            }
-        }
-        return Ok(runtime.val_bool(!runtime.py_val_eq(a, b)))
-    }
-    // Set / frozenset subset & superset ordering (`<`, `<=`, `>`, `>=`)
-    if runtime.val_is_ptr(a) && runtime.val_is_ptr(b) {
-        let ka = runtime.obj_kind(runtime.val_as_ptr(a))
-        let kb = runtime.obj_kind(runtime.val_as_ptr(b))
-        if (ka == runtime.KIND_SET || ka == runtime.KIND_FROZENSET)
-            && (kb == runtime.KIND_SET || kb == runtime.KIND_FROZENSET) {
-            let la = runtime.read_i64(runtime.val_as_ptr(a), runtime.OFF_OB_SIZE)
-            let lb = runtime.read_i64(runtime.val_as_ptr(b), runtime.OFF_OB_SIZE)
-            if cop == front.CMP_LE || cop == front.CMP_LT {
-                if cop == front.CMP_LT && la >= lb { return Ok(runtime.VAL_FALSE) }
-                if la > lb { return Ok(runtime.VAL_FALSE) }
-                let ks = runtime.py_dict_keys_list(a)
-                var ok = true
-                var i = 0
-                while i < runtime.py_list_len(ks) {
-                    let k = runtime.py_list_get(ks, i)?
-                    if !runtime.py_dict_contains(b, k) { ok = false }
-                    runtime.py_decref(k)
-                    if !ok { break }
-                    i += 1
-                }
-                runtime.py_decref(ks)
-                return Ok(runtime.val_bool(ok))
-            }
-            if cop == front.CMP_GE || cop == front.CMP_GT {
-                if cop == front.CMP_GT && la <= lb { return Ok(runtime.VAL_FALSE) }
-                if la < lb { return Ok(runtime.VAL_FALSE) }
-                let ks = runtime.py_dict_keys_list(b)
-                var ok = true
-                var i = 0
-                while i < runtime.py_list_len(ks) {
-                    let k = runtime.py_list_get(ks, i)?
-                    if !runtime.py_dict_contains(a, k) { ok = false }
-                    runtime.py_decref(k)
-                    if !ok { break }
-                    i += 1
-                }
-                runtime.py_decref(ks)
-                return Ok(runtime.val_bool(ok))
-            }
-        }
-    }
-    let c = runtime.py_val_cmp(a, b)
-    if c == -2 {
-        let dunder = match cop {
-            front.CMP_LT => "__lt__"
-            front.CMP_LE => "__le__"
-            front.CMP_GT => "__gt__"
-            front.CMP_GE => "__ge__"
-            _ => ""
-        }
-        let rdunder = match cop {
-            front.CMP_LT => "__gt__"
-            front.CMP_LE => "__ge__"
-            front.CMP_GT => "__lt__"
-            front.CMP_GE => "__le__"
-            _ => ""
-        }
-        if !dunder.is_empty() && runtime.val_is_ptr(a)
-            && runtime.obj_kind(runtime.val_as_ptr(a)) == runtime.KIND_INSTANCE {
-            match runtime.py_lookup_special_method(a, dunder) {
-                Some(m) => {
-                    let r = vm_call_value(m, [b], [], [])?
-                    runtime.py_decref(m)
-                    if r != runtime.py_notimpl_val() { return Ok(r) }
-                    runtime.py_decref(r)
-                }
-                None => {}
-            }
-        }
-        if !rdunder.is_empty() && runtime.val_is_ptr(b)
-            && runtime.obj_kind(runtime.val_as_ptr(b)) == runtime.KIND_INSTANCE {
-            match runtime.py_lookup_special_method(b, rdunder) {
-                Some(m) => {
-                    let r = vm_call_value(m, [a], [], [])?
-                    runtime.py_decref(m)
-                    if r != runtime.py_notimpl_val() { return Ok(r) }
-                    runtime.py_decref(r)
-                }
-                None => {}
-            }
-        }
-        return Err(f"TypeError: '<' not supported between '{runtime.py_type_name(a)}' and '{runtime.py_type_name(b)}'")
-    }
-    let res = match cop {
-        front.CMP_LT => c < 0
-        front.CMP_LE => c <= 0
-        front.CMP_GT => c > 0
-        front.CMP_GE => c >= 0
-        _ => false
-    }
-    Ok(runtime.val_bool(res))
+    vm_compare_rich(cop, a, b)
 }
 
 pub fn vm_load_subscr(obj Int, idx Int) Result[Int, Text] {
@@ -1121,27 +990,10 @@ pub fn vm_load_subscr(obj Int, idx Int) Result[Int, Text] {
     if runtime.val_is_ptr(idx) && runtime.obj_kind(runtime.val_as_ptr(idx)) == runtime.KIND_SLICE {
         let sp = runtime.val_as_ptr(idx)
         if k == runtime.KIND_RANGE {
-            let rn = runtime.py_range_len(obj)
-            let (rlo, rhi, rstep) = runtime.adjust_slice_indices(
-                rn,
-                runtime.read_i64(sp, 40),
-                runtime.read_i64(sp, 48),
-                runtime.read_i64(sp, 56),
-                runtime.read_i64(sp, 64),
-            )
-            let orig_start = runtime.read_i64(p, 40)
-            let orig_step = runtime.read_i64(p, 56)
-            return Ok(runtime.py_range_new(orig_start + rlo * orig_step, orig_start + rhi * orig_step, orig_step * rstep))
+            return runtime.py_range_slice_full(obj, sp)
         }
         let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
-        let (lo, hi, step) = runtime.adjust_slice_indices(
-            n,
-            runtime.read_i64(sp, 40),
-            runtime.read_i64(sp, 48),
-            runtime.read_i64(sp, 56),
-            runtime.read_i64(sp, 64),
-        )
-        if step == 0 { return Err("ValueError: slice step cannot be zero") }
+        let (lo, hi, step) = runtime.py_slice_adjust(sp, n)?
         if k == runtime.KIND_LIST {
             let out = runtime.py_list_new(8)
             var i = lo
@@ -1177,10 +1029,23 @@ pub fn vm_load_subscr(obj Int, idx Int) Result[Int, Text] {
                     runtime.read_i64(sp, 64),
             ))
         }
-        if k == runtime.KIND_MEMVIEW && step == 1 {
-            return Ok(runtime.py_memview_subslice(obj, lo, hi))
+        if k == runtime.KIND_MEMVIEW {
+            if step == 1 { return Ok(runtime.py_memview_subslice(obj, lo, hi)) }
+            return Ok(runtime.py_memview_subslice_strided(obj, lo, hi, step))
         }
-        if k.match(runtime.KIND_BYTES | runtime.KIND_BYTEARRAY | runtime.KIND_MEMVIEW) {
+        if k == runtime.KIND_ARRAY {
+            let tc = runtime.read_i64(p, 64) & 255
+            let out = runtime.py_array_new(tc, 8)
+            var i = lo
+            while (step > 0 && i < hi) || (step < 0 && i > hi) {
+                let elem = runtime.py_array_get(obj, i)
+                runtime.py_array_append(out, elem)
+                runtime.py_decref(elem)
+                i += step
+            }
+            return Ok(out)
+        }
+        if k.match(runtime.KIND_BYTES | runtime.KIND_BYTEARRAY) {
             let dp = runtime.read_i64(p, 48)
             let ba = runtime.py_bytearray_new(0)
             var i = lo
@@ -1229,6 +1094,18 @@ pub fn vm_load_subscr(obj Int, idx Int) Result[Int, Text] {
         return runtime.call_m1_method(runtime.M_RE_M_GROUP, obj, [idx], [], [])
     }
     if k == runtime.KIND_CLASS {
+        // PEP 560: metaclass `__getitem__` takes precedence over `__class_getitem__`!
+        let meta = runtime.read_i64(p, 80)
+        if meta != 0 && runtime.val_is_ptr(meta) && runtime.obj_kind(runtime.val_as_ptr(meta)) == runtime.KIND_CLASS {
+            match runtime.py_class_lookup(meta, "__getitem__") {
+                Some(gm) => {
+                    let r = vm_call_value(gm, [obj, idx], [], [])
+                    runtime.py_decref(gm)
+                    return r
+                }
+                None => {}
+            }
+        }
         match runtime.py_dict_get_str(runtime.read_i64(p, 56), "_member_map_") {
             Some(mm) => {
                 let r = runtime.py_dict_get_opt(mm, idx)
@@ -1243,6 +1120,10 @@ pub fn vm_load_subscr(obj Int, idx Int) Result[Int, Text] {
         // Generic class subscript `Box[int]` (PEP 585 / PEP 695) -> GenericAlias (or custom __class_getitem__)
         match runtime.py_getattr_opt(obj, "__class_getitem__") {
             Some(m) => {
+                if m == runtime.VAL_NONE {
+                    let cn = runtime.py_str_to_text(runtime.read_i64(p, 40))
+                    return Err(f"TypeError: type '{cn}' is not subscriptable")
+                }
                 let r = vm_call_value(m, [idx], [], [])
                 runtime.py_decref(m)
                 return r
@@ -1264,6 +1145,9 @@ pub fn vm_load_subscr(obj Int, idx Int) Result[Int, Text] {
         return Ok(runtime.py_make_generic_subscript(obj, idx))
     }
     if k == runtime.KIND_RANGE {
+        if runtime.read_i64(p, 64) != 0 || runtime.py_is_bigint_mp(idx) {
+            return runtime.py_range_getitem_mp(obj, idx)
+        }
         let n = runtime.py_range_len(obj)
         let ii = if raw_idx < 0 { n + raw_idx } else { raw_idx }
         if ii < 0 || ii >= n { return Err("IndexError: range object index out of range") }
@@ -1368,6 +1252,93 @@ pub fn vm_store_subscr(val Int, obj Int, idx Int) Result[Int, Text] {
         return Ok(runtime.VAL_NONE)
     }
     if k == runtime.KIND_BYTEARRAY {
+        if runtime.val_is_ptr(idx) && runtime.obj_kind(runtime.val_as_ptr(idx)) == runtime.KIND_SLICE {
+            let sp = runtime.val_as_ptr(idx)
+            let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
+            let (lo, hi, step) = runtime.py_slice_adjust(sp, n)?
+            if !runtime.val_is_ptr(val) {
+                return Err(f"TypeError: can assign only bytes, buffers, or iterables of ints in range(0, 256)")
+            }
+            let vp = runtime.val_as_ptr(val)
+            let vk = runtime.obj_kind(vp)
+            var src_bs List[Int] = []
+            if vk == runtime.KIND_BYTES || vk == runtime.KIND_BYTEARRAY || vk == runtime.KIND_MEMVIEW {
+                let vn = runtime.read_i64(vp, runtime.OFF_OB_SIZE)
+                let vdp = runtime.read_i64(vp, 48)
+                var vi = 0
+                while vi < vn {
+                    src_bs.push(runtime.read_u8(vdp, vi))
+                    vi += 1
+                }
+            } else {
+                let it = runtime.py_iter_new(val)?
+                while true {
+                    match vm_iter_next(it) {
+                        Ok(Some(bv)) => {
+                            let bi = runtime.py_as_int(bv)
+                            runtime.py_decref(bv)
+                            if abi.abi_byte_in_range(bi) == 0 {
+                                runtime.py_decref(it)
+                                return Err("ValueError: byte must be in range(0, 256)")
+                            }
+                            src_bs.push(bi)
+                        }
+                        Ok(None) => { break }
+                        Err(e) => {
+                            runtime.py_decref(it)
+                            return Err(e)
+                        }
+                    }
+                }
+                runtime.py_decref(it)
+            }
+            let sn = len(src_bs)
+            if step == 1 {
+                let rlo = if lo < 0 { 0 } else if lo > n { n } else { lo }
+                let rhi = if hi < rlo { rlo } else if hi > n { n } else { hi }
+                let old_span = rhi - rlo
+                let new_n = n - old_span + sn
+                let old_buf = runtime.read_i64(p, 48)
+                let new_cap = if new_n + 16 > 16 { new_n + 16 } else { 16 }
+                let nb = runtime.mem_alloc(new_cap)
+                var i = 0
+                while i < rlo {
+                    runtime.write_u8(nb, i, runtime.read_u8(old_buf, i))
+                    i += 1
+                }
+                var si = 0
+                while si < sn {
+                    runtime.write_u8(nb, rlo + si, src_bs[si])
+                    si += 1
+                }
+                var ti = rhi
+                while ti < n {
+                    runtime.write_u8(nb, rlo + sn + (ti - rhi), runtime.read_u8(old_buf, ti))
+                    ti += 1
+                }
+                runtime.write_i64(p, 48, nb)
+                runtime.write_i64(p, 56, new_cap)
+                runtime.write_i64(p, runtime.OFF_OB_SIZE, new_n)
+                if old_buf != 0 { runtime.mem_free(old_buf) }
+                return Ok(runtime.VAL_NONE)
+            }
+            // Extended slice assignment (step != 1): lengths must match
+            var slen = 0
+            if step > 0 && lo < hi { slen = (hi - lo + step - 1) / step }
+            else if step < 0 && lo > hi { slen = (lo - hi + (-step) - 1) / (-step) }
+            if sn != slen {
+                return Err(f"ValueError: attempt to assign bytes of size {sn} to extended slice of size {slen}")
+            }
+            let dp = runtime.read_i64(p, 48)
+            var idx_cur = lo
+            var si = 0
+            while si < sn {
+                runtime.write_u8(dp, idx_cur, src_bs[si])
+                idx_cur += step
+                si += 1
+            }
+            return Ok(runtime.VAL_NONE)
+        }
         let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
         let raw_i = runtime.py_as_int(idx)
         let ii = if raw_i < 0 { n + raw_i } else { raw_i }

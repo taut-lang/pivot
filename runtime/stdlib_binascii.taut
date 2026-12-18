@@ -1,0 +1,647 @@
+// runtime/stdlib_binascii.taut — Pure-Taut CPython 3.14 `binascii` Accelerator
+//
+// SID range: 2360..2372 (within free 2300..2399 band).
+// Implements exact CPython 3.14 `b2a_base64(..., newline=True)`, `a2b_base64(..., strict_mode=False)`,
+// `hexlify`/`b2a_hex` (with `sep`, `bytes_per_sep`), `crc_hqx`, `a2b_qp`/`b2a_qp`, `a2b_uu`/`b2a_uu`.
+
+import std.text
+import pivot.abi
+
+pub const S_BIN_B2A_B64_EX Int = 2360
+pub const S_BIN_A2B_B64_EX Int = 2361
+pub const S_BIN_HEXLIFY_EX Int = 2362
+pub const S_BIN_CRC_HQX    Int = 2363
+pub const S_BIN_A2B_QP     Int = 2364
+pub const S_BIN_B2A_QP     Int = 2365
+pub const S_BIN_A2B_UU     Int = 2366
+pub const S_BIN_B2A_UU     Int = 2367
+pub const S_BIN_CRC32_EX   Int = 2368
+pub const S_BIN_UNHEX_EX   Int = 2369
+
+fn bin_raise_err(msg Text) Result[Int, Text] {
+    let mods = init_stdlib_modules()
+    match py_dict_get_str(mods, "binascii") {
+        Some(m) => {
+            match py_dict_get_str(py_module_dict(m), "Error") {
+                Some(cls) => {
+                    if val_is_ptr(cls) && obj_kind(val_as_ptr(cls)) == KIND_CLASS {
+                        let ev = py_exc_new_with_cls(EXC_VALUE_ERROR, cls, "Error", msg)
+                        exc_set(ev)
+                    }
+                    py_decref(cls)
+                }
+                None => {}
+            }
+            py_decref(m)
+        }
+        None => {}
+    }
+    Err(f"ValueError: {msg}")
+}
+
+fn bin_extract_bytes(v Int, allow_ascii_str Bool) Result[(Int, Int, Int), Text] {
+    // Returns (dp, n, owned_tmp_to_decref_or_0)
+    if !val_is_ptr(v) {
+        return Err(f"TypeError: a bytes-like object is required, not '{py_type_name(v)}'")
+    }
+    let p = val_as_ptr(v)
+    let k = obj_kind(p)
+    if k == KIND_BYTES || k == KIND_BYTEARRAY {
+        return Ok((read_i64(p, 48), read_len(p, OFF_OB_SIZE), 0))
+    }
+    if k == KIND_MEMVIEW {
+        let fl = read_i64(p, 64)
+        let isz0 = (fl >> 8) & 255
+        let isz = if isz0 >= 1 && isz0 <= 64 { isz0 } else { 1 }
+        let stride = if (fl & 4) != 0 { fl >> 32 } else { isz }
+        let bn = read_len(p, OFF_OB_SIZE)
+        let elem_n = bn / isz
+        let n_clamped = if elem_n < 0 { 0 } else if elem_n > 1073741824 { 1073741824 } else { elem_n }
+        let st_clamped = if stride < -1073741824 { -1073741824 } else if stride > 1073741824 { 1073741824 } else { stride }
+        if abi.abi_memview_is_c_contiguous(isz, st_clamped, n_clamped) == 0 {
+            return Err("BufferError: memoryview: underlying buffer is not C-contiguous")
+        }
+        return Ok((read_i64(p, 48), bn, 0))
+    }
+    if k == KIND_ARRAY {
+        let raw_isz = (read_i64(p, 64) >> 8) & 255
+        let n = read_len(p, OFF_OB_SIZE)
+        let eff_sz = if raw_isz >= 1 && raw_isz <= 8 { raw_isz } else { 1 }
+        return Ok((read_i64(p, 48), n * eff_sz, 0))
+    }
+    if allow_ascii_str && k == KIND_STR {
+        let dp = read_i64(p, 48)
+        let n = read_len(p, OFF_OB_SIZE)
+        var i = 0
+        while i < n {
+            if read_u8(dp, i) >= 128 {
+                return Err("ValueError: string argument should contain only ASCII characters")
+            }
+            i += 1
+        }
+        return Ok((dp, n, 0))
+    }
+    Err(f"TypeError: a bytes-like object is required, not '{py_type_name(v)}'")
+}
+
+pure fn b64_char_val(b Int) Int {
+    if b >= 65 && b <= 90 { b - 65 }
+    else if b >= 97 && b <= 122 { b - 71 }
+    else if b >= 48 && b <= 57 { b + 4 }
+    else if b == 43 { 62 }
+    else if b == 47 { 63 }
+    else { -1 }
+}
+
+fn bin_b2a_base64_impl(args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    if len(args) < 1 { return Err("TypeError: b2a_base64() takes at least 1 argument") }
+    var newline = true
+    var ki = 0
+    while ki < len(kw_names) && ki < len(kw_vals) {
+        if kw_names[ki] == "newline" { newline = py_val_truthy_fallible(kw_vals[ki])? }
+        else { return Err(f"TypeError: b2a_base64() got an unexpected keyword argument '{kw_names[ki]}'") }
+        ki += 1
+    }
+    let (dp, n, own) = bin_extract_bytes(args[0], false)?
+    let n_clamped = if n < 0 { 0 } else if n > 268435455 { 268435455 } else { n }
+    let enc_len = abi.abi_b64_encoded_len(n_clamped)
+    let out_len = enc_len + (if newline { 1 } else { 0 })
+    let out = mem_alloc(if out_len > 0 { out_len } else { 1 })
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    var i = 0
+    var o = 0
+    while i + 2 < n_clamped {
+        let b0 = read_u8(dp, i)
+        let b1 = read_u8(dp, i + 1)
+        let b2 = read_u8(dp, i + 2)
+        let w = (b0 << 16) | (b1 << 8) | b2
+        write_u8(out, o, alpha.byte_at((w >> 18) & 63))
+        write_u8(out, o + 1, alpha.byte_at((w >> 12) & 63))
+        write_u8(out, o + 2, alpha.byte_at((w >> 6) & 63))
+        write_u8(out, o + 3, alpha.byte_at(w & 63))
+        i += 3
+        o += 4
+    }
+    let rem = n_clamped - i
+    if rem == 1 {
+        let b0 = read_u8(dp, i)
+        write_u8(out, o, alpha.byte_at((b0 >> 2) & 63))
+        write_u8(out, o + 1, alpha.byte_at((b0 & 3) << 4))
+        write_u8(out, o + 2, 61)
+        write_u8(out, o + 3, 61)
+        o += 4
+    } else if rem == 2 {
+        let b0 = read_u8(dp, i)
+        let b1 = read_u8(dp, i + 1)
+        let w = (b0 << 8) | b1
+        write_u8(out, o, alpha.byte_at((w >> 10) & 63))
+        write_u8(out, o + 1, alpha.byte_at((w >> 4) & 63))
+        write_u8(out, o + 2, alpha.byte_at((w & 15) << 2))
+        write_u8(out, o + 3, 61)
+        o += 4
+    }
+    if newline {
+        write_u8(out, o, 10)
+        o += 1
+    }
+    if own != 0 { py_decref(own) }
+    let res = py_bytes_new_raw(out, o)
+    mem_free(out)
+    Ok(res)
+}
+
+fn bin_a2b_base64_impl(args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    if len(args) < 1 { return Err("TypeError: a2b_base64() takes at least 1 argument") }
+    var strict = false
+    var ki = 0
+    while ki < len(kw_names) && ki < len(kw_vals) {
+        if kw_names[ki] == "strict_mode" { strict = py_val_truthy_fallible(kw_vals[ki])? }
+        else { return Err(f"TypeError: a2b_base64() got an unexpected keyword argument '{kw_names[ki]}'") }
+        ki += 1
+    }
+    let (dp, n, own) = bin_extract_bytes(args[0], true)?
+    let ba = py_bytearray_new(0)
+    var quad_pos = 0
+    var acc = 0
+    var data_chars = 0
+    var trailing_eq = 0
+    var seen_pad = false
+    var pad_done = false
+    var i = 0
+    while i < n {
+        let b = read_u8(dp, i)
+        if b == 61 { // '='
+            if strict {
+                if seen_pad {
+                    if pad_done {
+                        py_decref(ba); if own != 0 { py_decref(own) }
+                        return bin_raise_err("Excess padding not allowed")
+                    }
+                    py_bytearray_append(ba, (acc >> 4) & 255)
+                    quad_pos = 0; acc = 0; pad_done = true
+                } else if quad_pos == 0 {
+                    py_decref(ba); if own != 0 { py_decref(own) }
+                    if data_chars == 0 {
+                        return bin_raise_err("Leading padding not allowed")
+                    }
+                    return bin_raise_err("Excess padding not allowed")
+                } else if quad_pos == 1 {
+                    py_decref(ba); if own != 0 { py_decref(own) }
+                    return bin_raise_err(f"Invalid base64-encoded string: number of data characters ({data_chars}) cannot be 1 more than a multiple of 4")
+                } else if quad_pos == 2 {
+                    seen_pad = true
+                } else if quad_pos == 3 {
+                    py_bytearray_append(ba, (acc >> 10) & 255)
+                    py_bytearray_append(ba, (acc >> 2) & 255)
+                    quad_pos = 0; acc = 0; seen_pad = true; pad_done = true
+                }
+            } else {
+                trailing_eq += 1
+            }
+            i += 1
+            continue
+        }
+        let v = b64_char_val(b)
+        if v < 0 {
+            if strict {
+                py_decref(ba); if own != 0 { py_decref(own) }
+                return bin_raise_err("Only base64 data is allowed")
+            }
+            i += 1
+            continue
+        }
+        if strict {
+            if pad_done {
+                py_decref(ba); if own != 0 { py_decref(own) }
+                return bin_raise_err("Excess data after padding")
+            }
+            if seen_pad {
+                py_decref(ba); if own != 0 { py_decref(own) }
+                return bin_raise_err("Discontinuous padding not allowed")
+            }
+        } else {
+            trailing_eq = 0
+        }
+        acc = (acc << 6) | v
+        quad_pos += 1
+        data_chars += 1
+        if quad_pos == 4 {
+            py_bytearray_append(ba, (acc >> 16) & 255)
+            py_bytearray_append(ba, (acc >> 8) & 255)
+            py_bytearray_append(ba, acc & 255)
+            quad_pos = 0
+            acc = 0
+        }
+        i += 1
+    }
+    if own != 0 { py_decref(own) }
+    if quad_pos == 1 {
+        py_decref(ba)
+        return bin_raise_err(f"Invalid base64-encoded string: number of data characters ({data_chars}) cannot be 1 more than a multiple of 4")
+    }
+    if quad_pos == 2 {
+        if strict || trailing_eq < 2 {
+            py_decref(ba)
+            return bin_raise_err("Incorrect padding")
+        }
+        py_bytearray_append(ba, (acc >> 4) & 255)
+    } else if quad_pos == 3 {
+        if strict || trailing_eq < 1 {
+            py_decref(ba)
+            return bin_raise_err("Incorrect padding")
+        }
+        py_bytearray_append(ba, (acc >> 10) & 255)
+        py_bytearray_append(ba, (acc >> 2) & 255)
+    }
+    let bp = val_as_ptr(ba)
+    let res = py_bytes_new_raw(read_i64(bp, 48), read_len(bp, OFF_OB_SIZE))
+    py_decref(ba)
+    Ok(res)
+}
+
+fn bin_hexlify_impl(args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    if len(args) < 1 { return Err("TypeError: hexlify() takes at least 1 argument") }
+    let (dp, n, own) = bin_extract_bytes(args[0], false)?
+    var has_sep = false
+    var sep_b = 0
+    var bps = 1
+    if len(args) >= 2 && args[1] != VAL_NONE {
+        has_sep = true
+        let sp = py_str_to_text(args[1])
+        if sp.len() != 1 {
+            if own != 0 { py_decref(own) }
+            return Err("ValueError: sep must be length 1.")
+        }
+        sep_b = sp.byte_at(0)
+    }
+    if len(args) >= 3 { bps = py_as_int(args[2]) }
+    var ki = 0
+    while ki < len(kw_names) && ki < len(kw_vals) {
+        if kw_names[ki] == "sep" && kw_vals[ki] != VAL_NONE {
+            has_sep = true
+            let sp = py_str_to_text(kw_vals[ki])
+            if sp.len() != 1 {
+                if own != 0 { py_decref(own) }
+                return Err("ValueError: sep must be length 1.")
+            }
+            sep_b = sp.byte_at(0)
+        } else if kw_names[ki] == "bytes_per_sep" {
+            bps = py_as_int(kw_vals[ki])
+        }
+        ki += 1
+    }
+    let hx = "0123456789abcdef"
+    var tb = text.TextBuilder.new()
+    var i = 0
+    let abps = if bps < 0 { -bps } else { bps }
+    while i < n {
+        if has_sep && i > 0 && abps > 0 {
+            let need_sep = if bps > 0 { (n - i) % abps == 0 } else { i % abps == 0 }
+            if need_sep { tb.push_byte(sep_b) }
+        }
+        let b = read_u8(dp, i)
+        tb.push_byte(hx.byte_at((b >> 4) & 15))
+        tb.push_byte(hx.byte_at(b & 15))
+        i += 1
+    }
+    if own != 0 { py_decref(own) }
+    Ok(py_bytes_from_text(tb.finish()))
+}
+
+fn bin_crc_hqx_impl(args List[Int]) Result[Int, Text] {
+    if len(args) != 2 { return Err("TypeError: crc_hqx() takes exactly 2 arguments") }
+    let (dp, n, own) = bin_extract_bytes(args[0], false)?
+    var crc = py_as_int(args[1]) & 0xFFFF
+    var i = 0
+    while i < n {
+        crc = crc ^ ((read_u8(dp, i) & 255) << 8)
+        var b = 0
+        while b < 8 {
+            if (crc & 0x8000) != 0 {
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            } else {
+                crc = (crc << 1) & 0xFFFF
+            }
+            b += 1
+        }
+        i += 1
+    }
+    if own != 0 { py_decref(own) }
+    Ok(py_int_val(crc))
+}
+
+fn bin_a2b_qp_impl(args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    var data_v = VAL_UNBOUND
+    if len(args) >= 1 { data_v = args[0] }
+    var header = false
+    if len(args) >= 2 { header = py_val_truthy(args[1]) }
+    var ki = 0
+    while ki < len(kw_names) && ki < len(kw_vals) {
+        if kw_names[ki] == "data" { data_v = kw_vals[ki] }
+        else if kw_names[ki] == "header" { header = py_val_truthy(kw_vals[ki]) }
+        ki += 1
+    }
+    if data_v == VAL_UNBOUND { return Err("TypeError: a2b_qp() missing required argument 'data'") }
+    let (dp, n, own) = bin_extract_bytes(data_v, true)?
+    let ba = py_bytearray_new(0)
+    var i = 0
+    while i < n {
+        let c = read_u8(dp, i)
+        if header && c == 95 { // '_' -> ' '
+            py_bytearray_append(ba, 32)
+            i += 1
+        } else if c == 61 { // '='
+            if i + 1 < n && read_u8(dp, i + 1) == 61 {
+                py_bytearray_append(ba, 61)
+                i += 2
+            } else if i + 1 < n && (read_u8(dp, i + 1) == 10 || read_u8(dp, i + 1) == 13) {
+                i += 1
+                while i < n && read_u8(dp, i) != 10 { i += 1 }
+                if i < n && read_u8(dp, i) == 10 { i += 1 }
+            } else if i + 2 < n {
+                let h1 = hex_nibble(read_u8(dp, i + 1))
+                let h2 = hex_nibble(read_u8(dp, i + 2))
+                if h1 >= 0 && h2 >= 0 {
+                    py_bytearray_append(ba, (h1 << 4) | h2)
+                    i += 3
+                } else {
+                    py_bytearray_append(ba, c)
+                    i += 1
+                }
+            } else {
+                if i + 1 == n { break }
+                py_bytearray_append(ba, c)
+                i += 1
+            }
+        } else {
+            py_bytearray_append(ba, c)
+            i += 1
+        }
+    }
+    if own != 0 { py_decref(own) }
+    let bp = val_as_ptr(ba)
+    let res = py_bytes_new_raw(read_i64(bp, 48), read_len(bp, OFF_OB_SIZE))
+    py_decref(ba)
+    Ok(res)
+}
+
+fn bin_b2a_qp_impl(args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    var data_v = VAL_UNBOUND
+    if len(args) >= 1 { data_v = args[0] }
+    var quotetabs = false
+    var istext = true
+    var header = false
+    if len(args) >= 2 { quotetabs = py_val_truthy(args[1]) }
+    if len(args) >= 3 { istext = py_val_truthy(args[2]) }
+    if len(args) >= 4 { header = py_val_truthy(args[3]) }
+    var ki = 0
+    while ki < len(kw_names) && ki < len(kw_vals) {
+        if kw_names[ki] == "data" { data_v = kw_vals[ki] }
+        else if kw_names[ki] == "quotetabs" { quotetabs = py_val_truthy(kw_vals[ki]) }
+        else if kw_names[ki] == "istext" { istext = py_val_truthy(kw_vals[ki]) }
+        else if kw_names[ki] == "header" { header = py_val_truthy(kw_vals[ki]) }
+        else { return Err(f"TypeError: b2a_qp() got an unexpected keyword argument '{kw_names[ki]}'") }
+        ki += 1
+    }
+    if data_v == VAL_UNBOUND { return Err("TypeError: b2a_qp() missing required argument 'data'") }
+    let (dp, n, own) = bin_extract_bytes(data_v, false)?
+    let hx = "0123456789ABCDEF"
+    let ba = py_bytearray_new(0)
+    var crlf = false
+    var ci = 0
+    while ci < n {
+        if read_u8(dp, ci) == 10 {
+            if ci > 0 && read_u8(dp, ci - 1) == 13 { crlf = true }
+            break
+        }
+        ci += 1
+    }
+    var linelen = 0
+    var i = 0
+    while i < n {
+        let c = read_u8(dp, i)
+        if istext && c == 10 {
+            if crlf { py_bytearray_append(ba, 13) }
+            py_bytearray_append(ba, 10)
+            linelen = 0
+            i += 1
+            continue
+        }
+        if istext && c == 13 && i + 1 < n && read_u8(dp, i + 1) == 10 {
+            py_bytearray_append(ba, 13)
+            py_bytearray_append(ba, 10)
+            linelen = 0
+            i += 2
+            continue
+        }
+        var is_lit = false
+        var lit_b = c
+        let at_end = (i + 1 == n) || (istext && (read_u8(dp, i + 1) == 10
+                || (read_u8(dp, i + 1) == 13 && i + 2 < n && read_u8(dp, i + 2) == 10)))
+        let dot_escape = c == 46 && linelen == 0
+            && (i + 1 == n || read_u8(dp, i + 1) == 10 || read_u8(dp, i + 1) == 13 || read_u8(dp, i + 1) == 0)
+        if header && c == 32 && !quotetabs && !at_end {
+            is_lit = true
+            lit_b = 95
+        } else if (c == 32 || c == 9) && !quotetabs && !at_end {
+            is_lit = true
+        } else if !dot_escape && ((c >= 33 && c <= 126 && c != 61 && !(header && c == 95)) || (istext && c == 13)) {
+            is_lit = true
+        }
+        if is_lit {
+            let at_eol = (i + 1 == n) || (istext && read_u8(dp, i + 1) == 10)
+            if linelen >= 75 && !at_eol {
+                py_bytearray_append(ba, 61)
+                if crlf { py_bytearray_append(ba, 13) }
+                py_bytearray_append(ba, 10)
+                linelen = 0
+            }
+            py_bytearray_append(ba, lit_b)
+            linelen += 1
+        } else {
+            if linelen >= 73 {
+                py_bytearray_append(ba, 61)
+                if crlf { py_bytearray_append(ba, 13) }
+                py_bytearray_append(ba, 10)
+                linelen = 0
+            }
+            py_bytearray_append(ba, 61)
+            py_bytearray_append(ba, hx.byte_at((c >> 4) & 15))
+            py_bytearray_append(ba, hx.byte_at(c & 15))
+            linelen += 3
+        }
+        i += 1
+    }
+    if own != 0 { py_decref(own) }
+    let bp = val_as_ptr(ba)
+    let res = py_bytes_new_raw(read_i64(bp, 48), read_len(bp, OFF_OB_SIZE))
+    py_decref(ba)
+    Ok(res)
+}
+
+fn bin_a2b_uu_impl(args List[Int]) Result[Int, Text] {
+    if len(args) != 1 { return Err("TypeError: a2b_uu() takes exactly 1 argument") }
+    let (dp, n, own) = bin_extract_bytes(args[0], true)?
+    if n == 0 {
+        if own != 0 { py_decref(own) }
+        return bin_raise_err("Missing length byte")
+    }
+    let out_len = (read_u8(dp, 0) - 32) & 63
+    let ba = py_bytearray_new(0)
+    var i = 1
+    var emitted = 0
+    while emitted < out_len {
+        var qs List[Int] = [0, 0, 0, 0]
+        var qi = 0
+        while qi < 4 {
+            if i < n {
+                let raw_c = read_u8(dp, i)
+                if raw_c == 10 || raw_c == 13 {
+                    // Truncated line: treat remainder of quad as zero
+                    i = n
+                } else if raw_c < 32 || raw_c > 96 {
+                    py_decref(ba); if own != 0 { py_decref(own) }
+                    return bin_raise_err("Illegal char")
+                } else {
+                    qs[qi] = (raw_c - 32) & 63
+                    i += 1
+                }
+            }
+            qi += 1
+        }
+        let c0 = qs[0]; let c1 = qs[1]; let c2 = qs[2]; let c3 = qs[3]
+        if emitted < out_len {
+            py_bytearray_append(ba, ((c0 << 2) | (c1 >> 4)) & 255)
+            emitted += 1
+        }
+        if emitted < out_len {
+            py_bytearray_append(ba, ((c1 << 4) | (c2 >> 2)) & 255); emitted += 1
+        } else if (c1 & 15) != 0 || c2 != 0 || c3 != 0 {
+            py_decref(ba); if own != 0 { py_decref(own) }
+            return bin_raise_err("Trailing garbage")
+        }
+        if emitted < out_len {
+            py_bytearray_append(ba, ((c2 << 6) | c3) & 255); emitted += 1
+        } else if emitted == out_len && ((c2 & 3) != 0 || c3 != 0) && out_len % 3 == 2 {
+            py_decref(ba); if own != 0 { py_decref(own) }
+            return bin_raise_err("Trailing garbage")
+        }
+    }
+    while i < n {
+        let rc = read_u8(dp, i)
+        if rc != 32 && rc != 96 && rc != 10 && rc != 13 {
+            py_decref(ba); if own != 0 { py_decref(own) }
+            return bin_raise_err("Trailing garbage")
+        }
+        i += 1
+    }
+    if own != 0 { py_decref(own) }
+    let bp = val_as_ptr(ba)
+    let res = py_bytes_new_raw(read_i64(bp, 48), read_len(bp, OFF_OB_SIZE))
+    py_decref(ba)
+    Ok(res)
+}
+
+fn bin_b2a_uu_impl(args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    if len(args) != 1 { return Err("TypeError: b2a_uu() takes exactly one argument") }
+    var backtick = false
+    var ki = 0
+    while ki < len(kw_names) && ki < len(kw_vals) {
+        if kw_names[ki] == "backtick" { backtick = py_val_truthy(kw_vals[ki]) }
+        ki += 1
+    }
+    let (dp, n, own) = bin_extract_bytes(args[0], false)?
+    if n > 45 {
+        if own != 0 { py_decref(own) }
+        return bin_raise_err("At most 45 bytes at once")
+    }
+    let ba = py_bytearray_new(0)
+    let zero_c = if backtick { 96 } else { 32 }
+    py_bytearray_append(ba, if n == 0 { zero_c } else { 32 + n })
+    var i = 0
+    while i < n {
+        let b0 = read_u8(dp, i)
+        let b1 = if i + 1 < n { read_u8(dp, i + 1) } else { 0 }
+        let b2 = if i + 2 < n { read_u8(dp, i + 2) } else { 0 }
+        let d0 = (b0 >> 2) & 63
+        let d1 = ((b0 << 4) | (b1 >> 4)) & 63
+        let d2 = ((b1 << 2) | (b2 >> 6)) & 63
+        let d3 = b2 & 63
+        py_bytearray_append(ba, if d0 == 0 { zero_c } else { 32 + d0 })
+        py_bytearray_append(ba, if d1 == 0 { zero_c } else { 32 + d1 })
+        py_bytearray_append(ba, if d2 == 0 { zero_c } else { 32 + d2 })
+        py_bytearray_append(ba, if d3 == 0 { zero_c } else { 32 + d3 })
+        i += 3
+    }
+    py_bytearray_append(ba, 10)
+    if own != 0 { py_decref(own) }
+    let bp = val_as_ptr(ba)
+    let res = py_bytes_new_raw(read_i64(bp, 48), read_len(bp, OFF_OB_SIZE))
+    py_decref(ba)
+    Ok(res)
+}
+
+fn bin_crc32_ex_impl(args List[Int]) Result[Int, Text] {
+    if len(args) < 1 || len(args) > 2 { return Err("TypeError: crc32() takes 1 or 2 arguments") }
+    let (dp, n, own) = bin_extract_bytes(args[0], false)?
+    var crc = if len(args) >= 2 { py_as_int(args[1]) & 0xFFFFFFFF } else { 0 }
+    crc = crc ^ 0xFFFFFFFF
+    var i = 0
+    while i < n {
+        crc = crc ^ (read_u8(dp, i) & 255)
+        var b = 0
+        while b < 8 {
+            if (crc & 1) != 0 {
+                crc = ((crc >> 1) & 0x7FFFFFFF) ^ 0xEDB88320
+            } else {
+                crc = (crc >> 1) & 0x7FFFFFFF
+            }
+            b += 1
+        }
+        i += 1
+    }
+    if own != 0 { py_decref(own) }
+    Ok(py_int_val((crc ^ 0xFFFFFFFF) & 0xFFFFFFFF))
+}
+
+fn bin_unhex_ex_impl(args List[Int]) Result[Int, Text] {
+    if len(args) != 1 { return Err("TypeError: unhexlify() takes exactly 1 argument") }
+    let (dp, n, own) = bin_extract_bytes(args[0], true)?
+    if (n & 1) != 0 {
+        if own != 0 { py_decref(own) }
+        return bin_raise_err("Odd-length string")
+    }
+    let out = mem_alloc(if n > 0 { n / 2 } else { 1 })
+    var i = 0
+    var o = 0
+    while i < n {
+        let h1 = hex_nibble(read_u8(dp, i))
+        let h2 = hex_nibble(read_u8(dp, i + 1))
+        if h1 < 0 || h2 < 0 {
+            mem_free(out)
+            if own != 0 { py_decref(own) }
+            return bin_raise_err("Non-hexadecimal digit found")
+        }
+        write_u8(out, o, (h1 << 4) | h2)
+        i += 2
+        o += 1
+    }
+    if own != 0 { py_decref(own) }
+    let res = py_bytes_new_raw(out, o)
+    mem_free(out)
+    Ok(res)
+}
+
+pub fn call_binascii_ext_fn(sid Int, args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    if sid == S_BIN_B2A_B64_EX { return bin_b2a_base64_impl(args, kw_names, kw_vals) }
+    if sid == S_BIN_A2B_B64_EX { return bin_a2b_base64_impl(args, kw_names, kw_vals) }
+    if sid == S_BIN_HEXLIFY_EX { return bin_hexlify_impl(args, kw_names, kw_vals) }
+    if sid == S_BIN_CRC_HQX { return bin_crc_hqx_impl(args) }
+    if sid == S_BIN_A2B_QP { return bin_a2b_qp_impl(args, kw_names, kw_vals) }
+    if sid == S_BIN_B2A_QP { return bin_b2a_qp_impl(args, kw_names, kw_vals) }
+    if sid == S_BIN_A2B_UU { return bin_a2b_uu_impl(args) }
+    if sid == S_BIN_B2A_UU { return bin_b2a_uu_impl(args, kw_names, kw_vals) }
+    if sid == S_BIN_CRC32_EX { return bin_crc32_ex_impl(args) }
+    if sid == S_BIN_UNHEX_EX { return bin_unhex_ex_impl(args) }
+    Err(f"RuntimeError: unknown binascii sid {sid}")
+}

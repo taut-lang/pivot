@@ -426,14 +426,39 @@ pub fn py_call_op_callable(
     }
     if tag == OPCALL_BYTES_HEX {
         let bp = val_as_ptr(arg1)
-        let n = read_i64(bp, OFF_OB_SIZE)
+        let n = read_len(bp, OFF_OB_SIZE)
         let dp = read_i64(bp, 48)
-        let sep = if len(args) >= 1 { py_str_to_text(args[0]) } else { "" }
+        var has_sep = false
+        var sep_b = 0
+        var bps = 1
+        if len(args) >= 1 && args[0] != VAL_NONE {
+            let sp_s = py_str_to_text(args[0])
+            if sp_s.len() != 1 { return Err("ValueError: sep must be length 1.") }
+            has_sep = true
+            sep_b = sp_s.byte_at(0)
+        }
+        if len(args) >= 2 { bps = py_as_int(args[1]) }
+        var ki = 0
+        while ki < len(kw_names) && ki < len(kw_vals) {
+            if kw_names[ki] == "sep" && kw_vals[ki] != VAL_NONE {
+                let sp_s = py_str_to_text(kw_vals[ki])
+                if sp_s.len() != 1 { return Err("ValueError: sep must be length 1.") }
+                has_sep = true
+                sep_b = sp_s.byte_at(0)
+            } else if kw_names[ki] == "bytes_per_sep" {
+                bps = py_as_int(kw_vals[ki])
+            }
+            ki += 1
+        }
         let hx = "0123456789abcdef"
         var tb = text.TextBuilder.new()
+        let abps = if bps < 0 { -bps } else { bps }
         var i = 0
         while i < n {
-            if i > 0 && !sep.is_empty() { tb.push(sep) }
+            if has_sep && i > 0 && abps > 0 {
+                let need_sep = if bps > 0 { (n - i) % abps == 0 } else { i % abps == 0 }
+                if need_sep { tb.push_byte(sep_b) }
+            }
             let b = read_u8(dp, i)
             tb.push_byte(hx.byte_at((b >> 4) & 15))
             tb.push_byte(hx.byte_at(b & 15))
@@ -452,7 +477,13 @@ pub fn py_call_op_callable(
             if kw_names[ki] == "signed" { is_signed = py_val_truthy(kw_vals[ki]) }
             ki += 1
         }
-        return py_bigint_from_bytes(args[0], bo == "little", is_signed)
+        let r = py_bigint_from_bytes(args[0], bo == "little", is_signed)?
+        if arg2 == 1 {
+            let b = val_bool(py_val_truthy(r))
+            py_decref(r)
+            return Ok(b)
+        }
+        return Ok(r)
     }
     if tag == OPCALL_INT_TOBYTES {
         var length = 1
@@ -535,12 +566,141 @@ pub fn py_call_op_callable(
     }
     if tag == OPCALL_SLICE_INDICES {
         if len(args) < 1 { return Err("TypeError: slice.indices() takes 1 argument") }
-        let n = py_as_int(args[0])
         let sp = val_as_ptr(arg1)
-        let fl = read_i64(sp, 64)
-        let step_v = if (fl & 4) != 0 { read_i64(sp, 56) } else { 1 }
-        if step_v == 0 { return Err("ValueError: slice step cannot be zero") }
-        let (start, stop, step) = adjust_slice_indices(n, read_i64(sp, 40), read_i64(sp, 48), step_v, fl)
+        let fl_raw = read_i64(sp, 64)
+        // BigInt `length` or BigInt slice component support (e.g. `slice(None, None, -2**100).indices(0)`)
+        let has_mp = py_is_bigint_mp(args[0]) || ((fl_raw & 8) != 0
+            && (py_is_bigint_mp(read_i64(sp, 40)) || py_is_bigint_mp(read_i64(sp, 48)) || py_is_bigint_mp(read_i64(sp, 56))))
+        if has_mp {
+            if !py_is_int(args[0]) {
+                match py_try_index(args[0]) {
+                    Some(iv) => { if iv < 0 { return Err("ValueError: length should not be negative") } }
+                    None => { return Err(f"TypeError: '{py_type_name(args[0])}' object cannot be interpreted as an integer") }
+                }
+            } else if py_bigint_cmp(args[0], py_int_val(0)) < 0 {
+                return Err("ValueError: length should not be negative")
+            }
+            let v1 = py_slice_get_val(sp, 0)
+            let v2 = py_slice_get_val(sp, 1)
+            let v3 = py_slice_get_val(sp, 2)
+            let st_v = if v3 == VAL_NONE { py_int_val(1) } else { py_incref(v3); v3 }
+            if !py_is_int(st_v) {
+                py_decref(v1); py_decref(v2); py_decref(v3); py_decref(st_v)
+                return Err("TypeError: slice indices must be integers or None or have an __index__ method")
+            }
+            if !py_bigint_truthy(st_v) {
+                py_decref(v1); py_decref(v2); py_decref(v3); py_decref(st_v)
+                return Err("ValueError: slice step cannot be zero")
+            }
+            let step_pos = py_bigint_cmp(st_v, py_int_val(0)) > 0
+            let zero_v = py_int_val(0)
+            let neg1_v = py_int_val(-1)
+            let len_v = args[0]
+            let lo = if v1 == VAL_NONE {
+                if step_pos { zero_v } else { py_bigint_sub(len_v, py_int_val(1)) }
+            } else {
+                var r = if py_bigint_cmp(v1, zero_v) < 0 { py_bigint_add(v1, len_v) } else { py_incref(v1); v1 }
+                if step_pos {
+                    if py_bigint_cmp(r, zero_v) < 0 {
+                        py_decref(r)
+                        r = zero_v
+                    }
+                    else if py_bigint_cmp(r, len_v) > 0 {
+                        py_decref(r)
+                        py_incref(len_v)
+                        r = len_v
+                    }
+                } else {
+                    if py_bigint_cmp(r, neg1_v) < 0 {
+                        py_decref(r)
+                        r = neg1_v
+                    }
+                    else if py_bigint_cmp(r, len_v) >= 0 {
+                        py_decref(r)
+                        r = py_bigint_sub(len_v, py_int_val(1))
+                    }
+                }
+                r
+            }
+            let hi = if v2 == VAL_NONE {
+                if step_pos { py_incref(len_v); len_v } else { neg1_v }
+            } else {
+                var r = if py_bigint_cmp(v2, zero_v) < 0 { py_bigint_add(v2, len_v) } else { py_incref(v2); v2 }
+                if step_pos {
+                    if py_bigint_cmp(r, zero_v) < 0 {
+                        py_decref(r)
+                        r = zero_v
+                    }
+                    else if py_bigint_cmp(r, len_v) > 0 {
+                        py_decref(r)
+                        py_incref(len_v)
+                        r = len_v
+                    }
+                } else {
+                    if py_bigint_cmp(r, neg1_v) < 0 {
+                        py_decref(r)
+                        r = neg1_v
+                    }
+                    else if py_bigint_cmp(r, len_v) >= 0 {
+                        py_decref(r)
+                        r = py_bigint_sub(len_v, py_int_val(1))
+                    }
+                }
+                r
+            }
+            let t = py_tuple_new(3)
+            py_tuple_set_init(t, 0, lo); py_tuple_set_init(t, 1, hi); py_tuple_set_init(t, 2, st_v)
+            py_decref(lo); py_decref(hi); py_decref(st_v); py_decref(v1); py_decref(v2); py_decref(v3)
+            return Ok(t)
+        }
+        let n = match py_try_index(args[0]) {
+            Some(iv) => iv
+            None => { return Err(f"TypeError: '{py_type_name(args[0])}' object cannot be interpreted as an integer") }
+        }
+        if n < 0 { return Err("ValueError: length should not be negative") }
+        var s1 = 0
+        var s2 = 0
+        var s3 = 1
+        var fl = fl_raw
+        if (fl_raw & 8) != 0 {
+            fl = 0
+            let v1 = read_i64(sp, 40)
+            let v2 = read_i64(sp, 48)
+            let v3 = read_i64(sp, 56)
+            if v1 != VAL_NONE {
+                match py_try_index(v1) {
+                    Some(iv) => {
+                        s1 = iv
+                        fl = fl | 1
+                    }
+                    None => { return Err("TypeError: slice indices must be integers or None or have an __index__ method") }
+                }
+            }
+            if v2 != VAL_NONE {
+                match py_try_index(v2) {
+                    Some(iv) => {
+                        s2 = iv
+                        fl = fl | 2
+                    }
+                    None => { return Err("TypeError: slice indices must be integers or None or have an __index__ method") }
+                }
+            }
+            if v3 != VAL_NONE {
+                match py_try_index(v3) {
+                    Some(iv) => {
+                        s3 = iv
+                        fl = fl | 4
+                    }
+                    None => { return Err("TypeError: slice indices must be integers or None or have an __index__ method") }
+                }
+            }
+        } else {
+            s1 = read_i64(sp, 40)
+            s2 = read_i64(sp, 48)
+            s3 = if (fl_raw & 4) != 0 { read_i64(sp, 56) } else { 1 }
+        }
+        if (fl & 4) != 0 && s3 == 0 { return Err("ValueError: slice step cannot be zero") }
+        let (start, stop, step) = adjust_slice_indices(n, s1, s2, s3, fl)
         let t = py_tuple_new(3)
         py_tuple_set_init(t, 0, py_int_val(start))
         py_tuple_set_init(t, 1, py_int_val(stop))
@@ -766,6 +926,14 @@ pub fn py_call_op_callable(
         if old_had != 0 { py_decref(old_cur) }
         return Ok(VAL_NONE)
     }
+    if tag == OPCALL_CODE_POS {
+        let co = if val_is_ptr(arg1) && obj_kind(val_as_ptr(arg1)) == KIND_CODE_VIEW {
+            read_i64(val_as_ptr(arg1), 40)
+        } else {
+            0
+        }
+        return Ok(py_code_positions_iter_for_co(co))
+    }
     if tag == OPCALL_CODE_REPLACE {
         py_incref(arg1)
         return Ok(arg1)
@@ -779,11 +947,11 @@ pub fn py_call_op_callable(
         return coro_step_raw(arg1, sv, 0)
     }
     if tag == OPCALL_BYTES_MKTRANS {
-        if len(args) < 2 { return Err("TypeError: maketrans() takes 2 bytes arguments") }
-        let p1 = val_as_ptr(args[0])
-        let p2 = val_as_ptr(args[1])
-        let n1 = read_i64(p1, OFF_OB_SIZE)
-        let n2 = read_i64(p2, OFF_OB_SIZE)
+        if len(args) != 2 { return Err("TypeError: maketrans() takes 2 bytes arguments") }
+        let (ok1, d1, n1, _, _) = py_get_buffer_info(args[0])
+        if !ok1 { return Err(f"TypeError: a bytes-like object is required, not '{py_type_name(args[0])}'") }
+        let (ok2, d2, n2, _, _) = py_get_buffer_info(args[1])
+        if !ok2 { return Err(f"TypeError: a bytes-like object is required, not '{py_type_name(args[1])}'") }
         if n1 != n2 { return Err("ValueError: maketrans arguments must have same length") }
         let raw = mem_alloc(256)
         var i = 0
@@ -791,8 +959,6 @@ pub fn py_call_op_callable(
             write_u8(raw, i, i)
             i += 1
         }
-        let d1 = read_i64(p1, 48)
-        let d2 = read_i64(p2, 48)
         i = 0
         while i < n1 {
             write_u8(raw, read_u8(d1, i), read_u8(d2, i))
@@ -804,6 +970,7 @@ pub fn py_call_op_callable(
     }
     if tag == OPCALL_BYTES_TRANS {
         let sp = val_as_ptr(arg1)
+        let is_ba = obj_kind(sp) == KIND_BYTEARRAY
         let sn = read_i64(sp, OFF_OB_SIZE)
         let sdp = read_i64(sp, 48)
         let tbl = if len(args) >= 1 && args[0] != VAL_NONE { args[0] } else { 0 }
@@ -813,19 +980,31 @@ pub fn py_call_op_callable(
             if kw_names[ki] == "delete" && kw_vals[ki] != VAL_NONE { del_b = kw_vals[ki] }
             ki += 1
         }
+        var tbl_dp = 0
+        if tbl != 0 {
+            let (ok_t, tdp, tn, _, _) = py_get_buffer_info(tbl)
+            if !ok_t { return Err(f"TypeError: a bytes-like object is required, not '{py_type_name(tbl)}'") }
+            if tn != 256 { return Err("ValueError: translation table must be 256 characters long") }
+            tbl_dp = tdp
+        }
+        var del_dp = 0
+        var del_n = 0
+        if del_b != 0 {
+            let (ok_d, ddp, dn, _, _) = py_get_buffer_info(del_b)
+            if !ok_d { return Err(f"TypeError: a bytes-like object is required, not '{py_type_name(del_b)}'") }
+            del_dp = ddp
+            del_n = dn
+        }
         let raw = mem_alloc(if sn > 0 { sn } else { 1 })
         var out_n = 0
         var i = 0
         while i < sn {
             let b = read_u8(sdp, i)
             var skip = false
-            if del_b != 0 && val_is_ptr(del_b) {
-                let dp = val_as_ptr(del_b)
-                let dn = read_i64(dp, OFF_OB_SIZE)
-                let ddp = read_i64(dp, 48)
+            if del_n > 0 {
                 var j = 0
-                while j < dn {
-                    if read_u8(ddp, j) == b {
+                while j < del_n {
+                    if read_u8(del_dp, j) == b {
                         skip = true
                         break
                     }
@@ -833,17 +1012,21 @@ pub fn py_call_op_callable(
                 }
             }
             if !skip {
-                var nb = b
-                if tbl != 0 && val_is_ptr(tbl) {
-                    let tp = val_as_ptr(tbl)
-                    if read_i64(tp, OFF_OB_SIZE) == 256 {
-                        nb = read_u8(read_i64(tp, 48), b)
-                    }
-                }
+                let nb = if tbl_dp != 0 { read_u8(tbl_dp, b) } else { b }
                 write_u8(raw, out_n, nb)
                 if out_n < 134217728 { out_n += 1 }
             }
             i += 1
+        }
+        if is_ba {
+            let ba = py_bytearray_new(0)
+            var bi = 0
+            while bi < out_n {
+                py_bytearray_append(ba, read_u8(raw, bi))
+                bi += 1
+            }
+            mem_free(raw)
+            return Ok(ba)
         }
         let res = py_bytes_new_raw(raw, out_n)
         mem_free(raw)
@@ -1023,6 +1206,12 @@ pub fn py_call_op_callable(
         py_incref(arg1)
         return Ok(arg1)
     }
+    if tag == OPCALL_ITER_LEN_HINT {
+        match py_iter_length_hint(arg1) {
+            Some(n) => { return Ok(py_int_val(n)) }
+            None => { return Ok(py_notimpl_val()) }
+        }
+    }
     if tag == OPCALL_FLOAT_GETFMT {
         return Ok(py_str_new("IEEE, little-endian"))
     }
@@ -1161,6 +1350,18 @@ fn py_getitem_simple(obj Int, k Int) Result[Int, Text] {
         match py_dict_get_opt(obj, k) {
             Some(v) => { return Ok(v) }
             None => { return Err(f"KeyError: {py_val_to_repr(k)}") }
+        }
+    }
+    if ok == KIND_DEFAULTDICT {
+        return py_defaultdict_getitem(obj, k)
+    }
+    if ok == KIND_ORDERED_DICT || ok == KIND_COUNTER {
+        match py_dict_get_opt(read_i64(p, 40), k) {
+            Some(v) => { return Ok(v) }
+            None => {
+                if ok == KIND_COUNTER { return Ok(py_int_val(0)) }
+                return Err(f"KeyError: {py_val_to_repr(k)}")
+            }
         }
     }
     if ok == KIND_STR {

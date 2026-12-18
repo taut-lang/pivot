@@ -1,6 +1,7 @@
 // runtime/fmt.taut — Equality, Hashing, Truthiness, String/Repr Formatting & String Methods
 
 import std.text
+import pivot.abi
 
 fn truthy_or_set_exc(v Int) Bool {
     match py_val_truthy_fallible(v) {
@@ -9,6 +10,7 @@ fn truthy_or_set_exc(v Int) Bool {
             if !exc_occurred() {
                 let eid = if msg.starts_with("ValueError:") { EXC_VALUE_ERROR }
                 else if msg.starts_with("OverflowError:") { EXC_OVERFLOW_ERROR }
+                else if msg.starts_with("AttributeError:") { EXC_ATTR_ERROR }
                 else { EXC_TYPE_ERROR }
                 exc_set(py_exc_new(eid, msg))
             }
@@ -58,39 +60,34 @@ pub fn py_val_truthy(v Int) Bool {
     false
 }
 
-pub fn lookup_type_special_bound(v Int, name Text) Result[Option[Int], Text] {
-    let cls = read_i64(val_as_ptr(v), 40)
-    match py_class_lookup(cls, name) {
-        Some(m) => {
-            if val_is_ptr(m) {
-                let mk = obj_kind(val_as_ptr(m))
-                if mk == KIND_FUNC {
-                    let bm = py_bound_method_new(m, v)
+/// Fallible Python truth testing (`bool(v)`, `if`, `while`, `not`) per Python data model (P1-16):
+/// looks up `__bool__` / `__len__` ONLY on the type MRO (never instance dict or `__getattr__`),
+/// binds descriptors via `__get__`, enforces exact `bool` return from `__bool__`, index-sized
+/// non-negative `int` from `__len__`, and propagates all exceptions!
+pub fn py_val_truthy_fallible(v Int) Result[Bool, Text] {
+    if val_is_ptr(v) {
+        let vp = val_as_ptr(v)
+        let vk = obj_kind(vp)
+        let has_meta = vk == KIND_CLASS && read_i64(vp, 80) != 0
+        if vk == KIND_INSTANCE || has_meta {
+            let (bool_opt, bool_attr_miss) = lookup_type_special_bound_or_attr_miss(v, "__bool__")?
+            match bool_opt {
+                Some(m) => {
+                    let r = py_call_reentrant_exc(m, [], 0)
                     py_decref(m)
-                    return Ok(Some(bm))
-                }
-                if mk == KIND_STATICMETHOD {
-                    let fn_v = read_i64(val_as_ptr(m), 40)
-                    py_incref(fn_v)
-                    py_decref(m)
-                    return Ok(Some(fn_v))
-                }
-                if mk == KIND_CLASSMETHOD {
-                    let fn_v = read_i64(val_as_ptr(m), 40)
-                    let bm = py_bound_method_new(fn_v, cls)
-                    py_decref(m)
-                    return Ok(Some(bm))
-                }
-                if mk == KIND_PROPERTY {
-                    let fget = read_i64(val_as_ptr(m), 40)
-                    if fget == 0 {
-                        py_decref(m)
-                        return Err("AttributeError: unreadable attribute")
-                    }
-                    let gr = py_call_reentrant_exc(fget, [v], 0)
-                    py_decref(m)
-                    match gr {
-                        Ok(gv) => { return Ok(Some(gv)) }
+                    match r {
+                        Ok(bv) => {
+                            let is_b = bv == VAL_TRUE || bv == VAL_FALSE
+                                || (val_is_ptr(bv) && obj_kind(val_as_ptr(bv)) == KIND_BOOL_BOX)
+                            if !is_b {
+                                let tn = py_type_name(bv)
+                                py_decref(bv)
+                                return Err(f"TypeError: __bool__ should return bool, returned {tn}")
+                            }
+                            let t = bv == VAL_TRUE || (val_is_ptr(bv) && read_i64(val_as_ptr(bv), 40) != 0)
+                            py_decref(bv)
+                            return Ok(t)
+                        }
                         Err(ev) => {
                             let msg = py_exc_format(ev)
                             exc_set(ev)
@@ -98,24 +95,23 @@ pub fn lookup_type_special_bound(v Int, name Text) Result[Option[Int], Text] {
                         }
                     }
                 }
-                if mk == KIND_INSTANCE {
-                    let dcls = read_i64(val_as_ptr(m), 40)
-                    match py_class_lookup(dcls, "__get__") {
-                        Some(gm) => {
-                            let gk = if val_is_ptr(gm) { obj_kind(val_as_ptr(gm)) } else { 0 }
-                            let gr = if gk == KIND_FUNC {
-                                py_call_reentrant_exc(gm, [m, v, cls], 0)
-                            } else if gk == KIND_STATICMETHOD {
-                                py_call_reentrant_exc(read_i64(val_as_ptr(gm), 40), [v, cls], 0)
-                            } else if gk == KIND_CLASSMETHOD {
-                                py_call_reentrant_exc(read_i64(val_as_ptr(gm), 40), [dcls, v, cls], 0)
-                            } else {
-                                py_call_reentrant_exc(gm, [v, cls], 0)
+                None => {
+                    if !bool_attr_miss && vk == KIND_INSTANCE {
+                        match py_int_enum_raw_val(v) {
+                            Some(iv) => {
+                                let nz = py_bigint_truthy(iv)
+                                py_decref(iv)
+                                return Ok(nz)
                             }
-                            py_decref(gm)
+                            None => {}
+                        }
+                    }
+                    match lookup_truthy_len_bound(v, bool_attr_miss)? {
+                        Some(m) => {
+                            let r = py_call_reentrant_exc(m, [], 0)
                             py_decref(m)
-                            match gr {
-                                Ok(gv) => { return Ok(Some(gv)) }
+                            match r {
+                                Ok(lv) => { return Ok(py_len_result_to_ssize(lv)? != 0) }
                                 Err(ev) => {
                                     let msg = py_exc_format(ev)
                                     exc_set(ev)
@@ -123,95 +119,16 @@ pub fn lookup_type_special_bound(v Int, name Text) Result[Option[Int], Text] {
                                 }
                             }
                         }
-                        None => {}
-                    }
-                }
-            }
-            Ok(Some(m))
-        }
-        None => Ok(None)
-    }
-}
-
-/// Fallible Python truth testing (`bool(v)`, `if`, `while`, `not`) per Python data model (P1-16):
-/// looks up `__bool__` / `__len__` ONLY on the type MRO (never instance dict or `__getattr__`),
-/// binds descriptors via `__get__`, enforces exact `bool` return from `__bool__`, index-sized
-/// non-negative `int` from `__len__`, and propagates all exceptions!
-pub fn py_val_truthy_fallible(v Int) Result[Bool, Text] {
-    if val_is_ptr(v) && obj_kind(val_as_ptr(v)) == KIND_INSTANCE {
-        match py_int_enum_value(v) {
-            Some(iv) => { return Ok(iv != 0) }
-            None => {}
-        }
-        match lookup_type_special_bound(v, "__bool__")? {
-            Some(m) => {
-                let r = py_call_reentrant_exc(m, [], 0)
-                py_decref(m)
-                match r {
-                    Ok(bv) => {
-                        let is_b = bv == VAL_TRUE || bv == VAL_FALSE
-                            || (val_is_ptr(bv) && obj_kind(val_as_ptr(bv)) == KIND_BOOL_BOX)
-                        if !is_b {
-                            let tn = py_type_name(bv)
-                            py_decref(bv)
-                            return Err(f"TypeError: __bool__ should return bool, returned {tn}")
-                        }
-                        let t = bv == VAL_TRUE || (val_is_ptr(bv) && read_i64(val_as_ptr(bv), 40) != 0)
-                        py_decref(bv)
-                        return Ok(t)
-                    }
-                    Err(ev) => {
-                        let msg = py_exc_format(ev)
-                        exc_set(ev)
-                        return Err(msg)
-                    }
-                }
-            }
-            None => {
-                match lookup_type_special_bound(v, "__len__")? {
-                    Some(m) => {
-                        let r = py_call_reentrant_exc(m, [], 0)
-                        py_decref(m)
-                        match r {
-                            Ok(lv) => {
-                                if !py_is_int(lv) {
-                                    let tn = py_type_name(lv)
-                                    py_decref(lv)
-                                    return Err(f"TypeError: '{tn}' object cannot be interpreted as an integer")
+                        None => {
+                            if vk == KIND_INSTANCE {
+                                match py_len_val(v) {
+                                    Ok(n) => { return Ok(n != 0) }
+                                    Err(_) => {}
                                 }
-                                if py_is_bigint_mp(lv) {
-                                    let neg = read_i64(val_as_ptr(lv), 48) != 0
-                                    if neg {
-                                        py_decref(lv)
-                                        return Err("ValueError: __len__() should return >= 0")
-                                    }
-                                    // CPython Py_ssize_t (i64::MAX) overflow check!
-                                    let max_v = py_int_val(9223372036854775807)
-                                    let too_big = py_bigint_cmp(lv, max_v) > 0
-                                    py_decref(max_v)
-                                    if too_big {
-                                        py_decref(lv)
-                                        return Err("OverflowError: cannot fit 'int' into an index-sized integer")
-                                    }
-                                    let nz = py_bigint_truthy(lv)
-                                    py_decref(lv)
-                                    return Ok(nz)
-                                }
-                                let iv = py_as_int(lv)
-                                py_decref(lv)
-                                if iv < 0 {
-                                    return Err("ValueError: __len__() should return >= 0")
-                                }
-                                return Ok(iv != 0)
                             }
-                            Err(ev) => {
-                                let msg = py_exc_format(ev)
-                                exc_set(ev)
-                                return Err(msg)
-                            }
+                            return Ok(true)
                         }
                     }
-                    None => { return Ok(true) }
                 }
             }
         }
@@ -288,6 +205,7 @@ pub fn py_val_hash(v Int) Int {
             return if h == 0 { 1 } else { h }
         }
         if k == KIND_SLICE { return py_slice_hash_ptr(p) }
+        if k == KIND_WEAKREF { return py_weakref_hash_ptr(p) }
         if k == KIND_INSTANCE {
             let idict = read_i64(p, 48)
             match py_dict_get_str(idict, "__int_val__") {
@@ -328,7 +246,7 @@ pub fn py_val_hash(v Int) Int {
             }
             match py_getattr_opt(v, "__hash__") {
                 Some(m) => {
-                    let r = py_call_reentrant(m, [], 0)
+                    let r = py_call_reentrant_exc(m, [], 0)
                     py_decref(m)
                     match r {
                         Ok(hv) => {
@@ -336,7 +254,10 @@ pub fn py_val_hash(v Int) Int {
                             py_decref(hv)
                             return h
                         }
-                        Err(_) => {}
+                        Err(ev) => {
+                            exc_set(ev)
+                            return -1
+                        }
                     }
                 }
                 None => {}
@@ -399,6 +320,12 @@ pub fn py_val_eq(a Int, b Int) Bool {
         let ka = obj_kind(pa)
         let kb = obj_kind(pb)
         if ka == KIND_STR && kb == KIND_STR { return py_str_eq_ptr(pa, pb) }
+        if ka == KIND_WEAKREF && kb == KIND_WEAKREF {
+            let ta = read_i64(pa, 40)
+            let tb = read_i64(pb, 40)
+            if ta == 0 || tb == 0 { return pa == pb }
+            return py_val_eq(ta, tb)
+        }
         if (ka == KIND_BYTES || ka == KIND_BYTEARRAY) && (kb == KIND_BYTES || kb == KIND_BYTEARRAY) {
             return py_str_eq_ptr(pa, pb)
         }
@@ -535,6 +462,18 @@ pub fn py_val_eq(a Int, b Int) Bool {
             return py_generic_alias_eq(a, b)
         }
         if ka == KIND_SLICE && kb == KIND_SLICE { return py_slice_eq_ptr(pa, pb) }
+        if ka == KIND_RANGE && kb == KIND_RANGE {
+            if read_i64(pa, 64) != 0 || read_i64(pb, 64) != 0 {
+                return py_range_eq_mp(a, b)
+            }
+            let la = py_range_len(a)
+            let lb = py_range_len(b)
+            if la != lb { return false }
+            if la == 0 { return true }
+            if read_i64(pa, 40) != read_i64(pb, 40) { return false }
+            if la == 1 { return true }
+            return read_i64(pa, 56) == read_i64(pb, 56)
+        }
         if ka == KIND_BUILTIN && kb == KIND_BUILTIN {
             return read_i64(pa, 40) == read_i64(pb, 40)
                 && read_i64(pa, 56) == read_i64(pb, 56)
@@ -604,22 +543,34 @@ pub fn py_val_eq(a Int, b Int) Bool {
     var ua = 0
     var ub = 0
     if val_is_ptr(a) && obj_kind(val_as_ptr(a)) == KIND_INSTANCE {
-        let id = read_i64(val_as_ptr(a), 48)
-        ua = py_dict_get_str(id, "__tuple_val__")
-            ?? (py_dict_get_str(id, "__str_val__")
-            ?? (py_dict_get_str(id, "__float_val__")
-                ?? (py_dict_get_str(id, "__pivot_list_base__")
-                    ?? (py_dict_get_str(id, "__pivot_dict_base__")
-                        ?? (py_dict_get_str(id, "__pivot_set_base__") ?? 0)))))
+        let pa = val_as_ptr(a)
+        let id = read_i64(pa, 48)
+        let b64 = read_i64(pa, 64)
+        if b64 != 0 {
+            py_incref(b64)
+            ua = b64
+        } else {
+            ua = py_dict_get_str(id, "__tuple_val__")
+                ?? (py_dict_get_str(id, "__str_val__")
+                ?? (py_dict_get_str(id, "__float_val__")
+                    ?? (py_dict_get_str(id, "__pivot_list_base__")
+                        ?? (py_dict_get_str(id, "__pivot_set_base__") ?? 0))))
+        }
     }
     if val_is_ptr(b) && obj_kind(val_as_ptr(b)) == KIND_INSTANCE {
-        let id = read_i64(val_as_ptr(b), 48)
-        ub = py_dict_get_str(id, "__tuple_val__")
-            ?? (py_dict_get_str(id, "__str_val__")
-            ?? (py_dict_get_str(id, "__float_val__")
-                ?? (py_dict_get_str(id, "__pivot_list_base__")
-                    ?? (py_dict_get_str(id, "__pivot_dict_base__")
-                        ?? (py_dict_get_str(id, "__pivot_set_base__") ?? 0)))))
+        let pb = val_as_ptr(b)
+        let id = read_i64(pb, 48)
+        let b64 = read_i64(pb, 64)
+        if b64 != 0 {
+            py_incref(b64)
+            ub = b64
+        } else {
+            ub = py_dict_get_str(id, "__tuple_val__")
+                ?? (py_dict_get_str(id, "__str_val__")
+                ?? (py_dict_get_str(id, "__float_val__")
+                    ?? (py_dict_get_str(id, "__pivot_list_base__")
+                        ?? (py_dict_get_str(id, "__pivot_set_base__") ?? 0))))
+        }
     }
     if ua != 0 || ub != 0 {
         let la = if ua != 0 { ua } else { a }
@@ -780,19 +731,26 @@ pub fn py_val_to_str(v Int) Text {
         if k == KIND_INSTANCE {
             match py_getattr_opt(v, "__str__") {
                 Some(m) => {
-                    let r = py_call_reentrant(m, [], 0)
-                    py_decref(m)
-                    match r {
-                        Ok(sv) => {
-                            let t = py_str_to_text(sv)
-                            py_decref(sv)
-                            return t
+                    let is_def = val_is_ptr(m) && obj_kind(val_as_ptr(m)) == KIND_OP_CALLABLE
+                        && read_i64(val_as_ptr(m), 40) == OPCALL_OBJ_STR
+                    if !is_def {
+                        let r = py_call_reentrant(m, [], 0)
+                        py_decref(m)
+                        match r {
+                            Ok(sv) => {
+                                let t = py_str_to_text(sv)
+                                py_decref(sv)
+                                return t
+                            }
+                            Err(_) => {}
                         }
-                        Err(_) => {}
+                    } else {
+                        py_decref(m)
                     }
                 }
                 None => {}
             }
+            return py_val_to_repr(v)
         }
         return py_val_to_repr(v)
     }
@@ -891,6 +849,7 @@ pub fn py_val_to_repr(v Int) Text {
         return tb.finish()
     }
     if k == KIND_LIST {
+        if !py_repr_enter(p) { return "[...]" }
         let n = read_len(p, OFF_OB_SIZE)
         let items = read_i64(p, 48)
         var tb = text.TextBuilder.new()
@@ -902,9 +861,11 @@ pub fn py_val_to_repr(v Int) Text {
             i += 1
         }
         tb.push("]")
+        py_repr_leave(p)
         return tb.finish()
     }
     if k == KIND_TUPLE {
+        if !py_repr_enter(p) { return "(...)" }
         let n = read_len(p, OFF_OB_SIZE)
         let items = read_i64(p, 48)
         var tb = text.TextBuilder.new()
@@ -917,9 +878,11 @@ pub fn py_val_to_repr(v Int) Text {
         }
         if n == 1 { tb.push(",") }
         tb.push(")")
+        py_repr_leave(p)
         return tb.finish()
     }
     if k == KIND_DICT {
+        if !py_repr_enter(p) { return "{...}" }
         let used = read_len(p, 56)
         let ents = read_i64(p, 48)
         var tb = text.TextBuilder.new()
@@ -931,13 +894,16 @@ pub fn py_val_to_repr(v Int) Text {
             if ek != VAL_UNBOUND {
                 if emitted > 0 { tb.push(", ") }
                 tb.push(py_val_to_repr(ek))
+                if exc_occurred() { break }
                 tb.push(": ")
                 tb.push(py_val_to_repr(read_i64(ents, i * 24 + 16)))
+                if exc_occurred() { break }
                 if emitted >= 0 && emitted < 134217728 { emitted += 1 }
             }
             i += 1
         }
         tb.push("}")
+        py_repr_leave(p)
         return tb.finish()
     }
     if k == KIND_SET {
@@ -972,6 +938,15 @@ pub fn py_val_to_repr(v Int) Text {
     if k == KIND_FUNC {
         return f"<function {py_str_to_text(read_i64(p, 72))}>"
     }
+    if k == KIND_GENERATOR {
+        let fv = read_i64(p, 40)
+        let gnm = if fv != 0 && val_is_ptr(fv) && obj_kind(val_as_ptr(fv)) == KIND_FUNC {
+            py_str_to_text(read_i64(val_as_ptr(fv), 72))
+        } else {
+            "<genexpr>"
+        }
+        return f"<generator object {gnm} at 0x{p:x}>"
+    }
     if k == KIND_CLASS {
         let cname = py_str_to_text(read_i64(p, 40))
         match py_dict_get_str(read_i64(p, 56), "__module__") {
@@ -993,34 +968,61 @@ pub fn py_val_to_repr(v Int) Text {
     if k == KIND_INSTANCE {
         match py_getattr_opt(v, "__repr__") {
             Some(m) => {
-                let r = py_call_reentrant(m, [], 0)
-                py_decref(m)
-                match r {
-                    Ok(sv) => {
-                        let t = py_str_to_text(sv)
-                        py_decref(sv)
-                        return t
+                let is_def = val_is_ptr(m) && obj_kind(val_as_ptr(m)) == KIND_OP_CALLABLE
+                    && read_i64(val_as_ptr(m), 40) == OPCALL_OBJ_REPR
+                if !is_def {
+                    let rd = ts_repr_depth_get()
+                    if rd >= 64 {
+                        py_decref(m)
+                        exc_set(py_exc_new(EXC_RECURSION_ERROR, "maximum recursion depth exceeded while getting the repr of an object"))
+                        return ""
                     }
-                    Err(_) => {}
+                    ts_repr_depth_set(rd + 1)
+                    let r = py_call_reentrant_exc(m, [], 0)
+                    ts_repr_depth_set(rd)
+                    py_decref(m)
+                    match r {
+                        Ok(sv) => {
+                            let t = py_str_to_text(sv)
+                            py_decref(sv)
+                            return t
+                        }
+                        Err(ev) => {
+                            exc_set(ev)
+                            return ""
+                        }
+                    }
+                } else {
+                    py_decref(m)
                 }
             }
             None => {}
         }
-        let cls = read_i64(p, 40)
-        let cname = py_str_to_text(read_i64(val_as_ptr(cls), 40))
-        return f"<{cname} object>"
+        return py_inst_default_repr(p)
     }
+    if k == KIND_BOUND_METHOD { return py_bound_method_repr(p) }
     if k == KIND_DEQUE {
+        if !py_repr_enter(p) { return "deque([...])" }
         let lst = py_deque_to_list(v)
         let s = py_val_to_repr(lst)
         py_decref(lst)
+        py_repr_leave(p)
         return f"deque({s})"
     }
     if k == KIND_COUNTER {
-        return f"Counter({py_val_to_repr(read_i64(p, 40))})"
+        if !py_repr_enter(p) { return "Counter({...})" }
+        let s = py_val_to_repr(read_i64(p, 40))
+        py_repr_leave(p)
+        return f"Counter({s})"
     }
     if k == KIND_DEFAULTDICT {
-        return f"defaultdict({py_val_to_repr(read_i64(p, 48))})"
+        if !py_repr_enter(p) { return "defaultdict(..., {...})" }
+        let fac = read_i64(p, 40)
+        let bd = read_i64(p, 48)
+        let fs = py_val_to_repr(fac)
+        let ds = py_val_to_repr(bd)
+        py_repr_leave(p)
+        return f"defaultdict({fs}, {ds})"
     }
     if k == KIND_PATH {
         return f"{path_class_name()}('{py_str_to_text(read_i64(p, 40))}')"
@@ -1143,7 +1145,11 @@ pub fn py_format_val(v Int, spec Text) Text {
             i += 1
         }
     }
-    if i < sn && (spec.byte_at(i) == 43 || spec.byte_at(i) == 45 || spec.byte_at(i) == 32) { i += 1 }
+    var sign_b = 0
+    if i < sn && (spec.byte_at(i) == 43 || spec.byte_at(i) == 45 || spec.byte_at(i) == 32) {
+        sign_b = spec.byte_at(i)
+        i += 1
+    }
     var alt = false
     if i < sn && spec.byte_at(i) == 35 {
         alt = true
@@ -1161,6 +1167,11 @@ pub fn py_format_val(v Int, spec Text) Text {
         if wb < 48 || wb > 57 { break }
         let wd = wb - 48
         if width >= 0 && width < 10000000 { width = width * 10 + wd }
+        i += 1
+    }
+    var group_b = 0
+    if i < sn && (spec.byte_at(i) == 95 || spec.byte_at(i) == 44) {
+        group_b = spec.byte_at(i)
         i += 1
     }
     var has_prec = false
@@ -1181,29 +1192,37 @@ pub fn py_format_val(v Int, spec Text) Text {
     var is_num = false
     if last_c == 102 || last_c == 70 { // 'f'/'F'
         is_num = true
-        body = format_float_fixed(py_as_float(v), if has_prec { prec } else { 6 })
+        body = py_format_apply_sign_float(format_float_fixed(py_as_float(v), if has_prec { prec } else { 6 }), sign_b)
+    } else if last_c == 103 || last_c == 71 { // 'g'/'G'
+        is_num = true
+        body = py_format_apply_sign_float(format_float_general(py_as_float(v), if has_prec { prec } else { 6 }, false, last_c == 71, alt), sign_b)
+    } else if last_c == 101 || last_c == 69 { // 'e'/'E'
+        is_num = true
+        body = py_format_apply_sign_float(format_float_general(py_as_float(v), if has_prec { prec } else { 6 }, true, last_c == 69, alt), sign_b)
     } else if last_c == 120 || last_c == 88 { // 'x'/'X'
         is_num = true
-        let s = format_int_base(py_as_int(v), 16, last_c == 88)
-        let pfx = if last_c == 88 { "0X" } else { "0x" }
-        body = if alt { f"{pfx}{s}" } else { s }
+        body = py_format_int_spec(v, 16, last_c == 88, alt, sign_b, group_b, width, zpad && align == 0)
     } else if last_c == 98 { // 'b'
         is_num = true
-        let s = format_int_base(py_as_int(v), 2, false)
-        body = if alt { f"0b{s}" } else { s }
+        body = py_format_int_spec(v, 2, false, alt, sign_b, group_b, width, zpad && align == 0)
     } else if last_c == 111 { // 'o'
         is_num = true
-        let s = format_int_base(py_as_int(v), 8, false)
-        body = if alt { f"0o{s}" } else { s }
+        body = py_format_int_spec(v, 8, false, alt, sign_b, group_b, width, zpad && align == 0)
     } else if last_c == 100 { // 'd'
         is_num = true
-        body = f"{py_as_int(v)}"
+        body = py_format_int_spec(v, 10, false, false, sign_b, group_b, width, zpad && align == 0)
     } else if last_c == 115 { // 's'
         body = py_val_to_str(v)
         if has_prec && prec < body.len() { body = body[0..prec] }
     } else {
-        body = py_val_to_str(v)
-        is_num = py_is_int(v) || py_is_float(v)
+        if py_is_int(v) && (sign_b != 0 || group_b != 0 || zpad) {
+            is_num = true
+            body = py_format_int_spec(v, 10, false, false, sign_b, group_b, width, zpad && align == 0)
+        } else {
+            body = py_val_to_str(v)
+            is_num = py_is_int(v) || py_is_float(v)
+            if is_num && sign_b != 0 { body = py_format_apply_sign_float(body, sign_b) }
+        }
     }
     if width <= body.len() { return body }
     let pad = width - body.len()

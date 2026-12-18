@@ -1,0 +1,493 @@
+// runtime/richcmp.taut — Unified CPython 3.14 Rich Comparison Engine (`PyObject_RichCompare`)
+//
+// Shared single source of truth for BOTH VM bytecode `OP_COMPARE` (`vm/richcmp.taut`)
+// and `_operator.{lt, le, eq, ne, gt, ge}` (`runtime/stdlib_accel_call.taut`).
+// Enforces:
+//   - Formally verified reflected-op involution (`abi.abi_richcmp_reflect_op`)
+//   - Formally verified bounded recursion guard (`abi.abi_recursion_depth_allowed`)
+//   - Subclass-first reflected dispatch (`PyType_IsSubtype(type(b), type(a))`)
+//   - Exact Python 3 `object.__ne__` delegation (direct `__eq__` without re-reflecting)
+//   - Explicit `__eq__ = None` / `__ne__ = None` blocking (`TypeError`)
+//   - Exact container recursive comparison (`list`/`tuple`) propagating `RecursionError` & user errors.
+
+import pivot.abi
+
+pub const RICHCMP_LT Int = 0
+pub const RICHCMP_LE Int = 1
+pub const RICHCMP_EQ Int = 2
+pub const RICHCMP_NE Int = 3
+pub const RICHCMP_GT Int = 4
+pub const RICHCMP_GE Int = 5
+
+pure fn richcmp_dunder(idx Int) Text {
+    if idx == 0 { return "__lt__" }
+    if idx == 1 { return "__le__" }
+    if idx == 2 { return "__eq__" }
+    if idx == 3 { return "__ne__" }
+    if idx == 4 { return "__gt__" }
+    "__ge__"
+}
+
+pure fn richcmp_sym(idx Int) Text {
+    if idx == 0 { return "<" }
+    if idx == 1 { return "<=" }
+    if idx == 2 { return "==" }
+    if idx == 3 { return "!=" }
+    if idx == 4 { return ">" }
+    ">="
+}
+
+fn richcmp_inst_cls(v Int) Int {
+    if val_is_ptr(v) && obj_kind(val_as_ptr(v)) == KIND_INSTANCE {
+        return read_i64(val_as_ptr(v), 40)
+    }
+    0
+}
+
+fn richcmp_is_proper_subclass(sub_cls Int, base_cls Int) Bool {
+    if sub_cls == 0 || base_cls == 0 || sub_cls == base_cls { return false }
+    if !val_is_ptr(sub_cls) || obj_kind(val_as_ptr(sub_cls)) != KIND_CLASS {
+        return false
+    }
+    let mro_tup = read_i64(val_as_ptr(sub_cls), 72)
+    if mro_tup != 0 && val_is_ptr(mro_tup) {
+        let n = py_tuple_len(mro_tup)
+        var i = 1
+        while i < n {
+            if py_tuple_get_borrowed(mro_tup, i) == base_cls { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+fn richcmp_cls_defines_distinct(sub_cls Int, base_cls Int, dunder Text) Bool {
+    let m_sub = py_class_lookup(sub_cls, dunder)
+    let m_base = py_class_lookup(base_cls, dunder)
+    match m_sub {
+        Some(vs) => {
+            let d = match m_base {
+                Some(vb) => {
+                    let r = vs != vb
+                    py_decref(vb)
+                    r
+                }
+                None => true
+            }
+            py_decref(vs)
+            d
+        }
+        None => {
+            match m_base {
+                Some(vb) => { py_decref(vb) }
+                None => {}
+            }
+            false
+        }
+    }
+}
+
+fn richcmp_has_dunder(target Int, dunder Text) Bool {
+    if !val_is_ptr(target) { return false }
+    let tp = val_as_ptr(target)
+    let tk = obj_kind(tp)
+    if tk == KIND_INSTANCE {
+        let cls = read_i64(tp, 40)
+        match py_class_lookup(cls, dunder) {
+            Some(v) => {
+                py_decref(v)
+                return true
+            }
+            None => { return false }
+        }
+    }
+    if tk == KIND_CLASS {
+        let meta = read_i64(tp, 80)
+        if meta != 0 && val_is_ptr(meta) && obj_kind(val_as_ptr(meta)) == KIND_CLASS {
+            match py_class_lookup(meta, dunder) {
+                Some(v) => {
+                    py_decref(v)
+                    return true
+                }
+                None => {}
+            }
+        }
+    }
+    false
+}
+
+fn richcmp_try_call(target Int, arg Int, dunder Text) Result[Option[Int], Text] {
+    if !val_is_ptr(target) { return Ok(None) }
+    let tp = val_as_ptr(target)
+    let tk = obj_kind(tp)
+    if tk == KIND_INSTANCE {
+        match py_lookup_special_method(target, dunder) {
+            Some(m) => {
+                if m == VAL_NONE {
+                    return Err("TypeError: 'NoneType' object is not callable")
+                }
+                let res = py_call_reentrant_exc(m, [arg], 0)
+                py_decref(m)
+                match res {
+                    Ok(r) => {
+                        if r != py_notimpl_val() { return Ok(Some(r)) }
+                        py_decref(r)
+                    }
+                    Err(ev) => {
+                        let msg = py_exc_format(ev)
+                        exc_set(ev)
+                        return Err(msg)
+                    }
+                }
+            }
+            None => {}
+        }
+    } else if tk == KIND_CLASS {
+        let meta = read_i64(tp, 80)
+        if meta != 0 && val_is_ptr(meta) && obj_kind(val_as_ptr(meta)) == KIND_CLASS {
+            match py_class_lookup(meta, dunder) {
+                Some(mf) => {
+                    if mf == VAL_NONE {
+                        return Err("TypeError: 'NoneType' object is not callable")
+                    }
+                    let res = py_call_reentrant_exc(mf, [target, arg], 0)
+                    py_decref(mf)
+                    match res {
+                        Ok(r) => {
+                            if r != py_notimpl_val() { return Ok(Some(r)) }
+                            py_decref(r)
+                        }
+                        Err(ev) => {
+                            let msg = py_exc_format(ev)
+                            exc_set(ev)
+                            return Err(msg)
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn richcmp_try_ne_side(target Int, arg Int) Result[Option[Int], Text] {
+    if richcmp_has_dunder(target, "__ne__") {
+        return richcmp_try_call(target, arg, "__ne__")
+    }
+    // Python 3 `object.__ne__`: calls `type(self).__eq__(self, other)` directly (no reflection), negates if not NotImplemented!
+    match richcmp_try_call(target, arg, "__eq__")? {
+        Some(eq_v) => {
+            let tb = py_val_truthy_fallible(eq_v)
+            py_decref(eq_v)
+            match tb {
+                Ok(b) => Ok(Some(val_bool(!b)))
+                Err(e) => Err(e)
+            }
+        }
+        None => Ok(None)
+    }
+}
+
+fn richcmp_seq_compare(op_idx Int, a Int, b Int, depth Int) Result[Int, Text] {
+    let pa = val_as_ptr(a)
+    let pb = val_as_ptr(b)
+    let na = read_len(pa, OFF_OB_SIZE)
+    let nb = read_len(pb, OFF_OB_SIZE)
+    let is_eq = op_idx == RICHCMP_EQ
+    let is_ne = op_idx == RICHCMP_NE
+    if (is_eq || is_ne) && na != nb {
+        return Ok(val_bool(is_ne))
+    }
+    let ita = read_i64(pa, 48)
+    let itb = read_i64(pb, 48)
+    let m = if na < nb { na } else { nb }
+    var i = 0
+    while i < m {
+        let ea = read_i64(ita, i * 8)
+        let eb = read_i64(itb, i * 8)
+        // Python sequence identity shortcut (`x is y` elements are equal in container equality/ordering)
+        if ea != eb {
+            let eq_v = py_richcmp_depth(RICHCMP_EQ, ea, eb, depth + 1)?
+            let eq_b = py_val_truthy_fallible(eq_v)
+            py_decref(eq_v)
+            let are_eq = match eq_b {
+                Ok(v) => v
+                Err(e) => { return Err(e) }
+            }
+            if !are_eq {
+                if is_eq { return Ok(VAL_FALSE) }
+                if is_ne { return Ok(VAL_TRUE) }
+                return py_richcmp_depth(op_idx, ea, eb, depth + 1)
+            }
+        }
+        i += 1
+    }
+    if is_eq { return Ok(val_bool(na == nb)) }
+    if is_ne { return Ok(val_bool(na != nb)) }
+    if op_idx == RICHCMP_LT { return Ok(val_bool(na < nb)) }
+    if op_idx == RICHCMP_LE { return Ok(val_bool(na <= nb)) }
+    if op_idx == RICHCMP_GT { return Ok(val_bool(na > nb)) }
+    Ok(val_bool(na >= nb))
+}
+
+fn richcmp_slice_compare(op_idx Int, a Int, b Int, depth Int) Result[Int, Text] {
+    if a == b {
+        if op_idx == RICHCMP_EQ || op_idx == RICHCMP_LE || op_idx == RICHCMP_GE { return Ok(VAL_TRUE) }
+        return Ok(VAL_FALSE)
+    }
+    let pa = val_as_ptr(a)
+    let pb = val_as_ptr(b)
+    let is_eq = op_idx == RICHCMP_EQ
+    let is_ne = op_idx == RICHCMP_NE
+    var i = 0
+    while i < 3 {
+        let ea = py_slice_get_val(pa, i)
+        let eb = py_slice_get_val(pb, i)
+        if ea != eb {
+            let eq_r = py_richcmp_depth(RICHCMP_EQ, ea, eb, depth + 1)
+            match eq_r {
+                Ok(eq_v) => {
+                    let tb = py_val_truthy_fallible(eq_v)
+                    py_decref(eq_v)
+                    match tb {
+                        Ok(are_eq) => {
+                            if !are_eq {
+                                if is_eq {
+                                    py_decref(ea)
+                                    py_decref(eb)
+                                    return Ok(VAL_FALSE)
+                                }
+                                if is_ne {
+                                    py_decref(ea)
+                                    py_decref(eb)
+                                    return Ok(VAL_TRUE)
+                                }
+                                let r = py_richcmp_depth(op_idx, ea, eb, depth + 1)
+                                py_decref(ea); py_decref(eb)
+                                return r
+                            }
+                        }
+                        Err(e) => {
+                            py_decref(ea)
+                            py_decref(eb)
+                            return Err(e)
+                        }
+                    }
+                }
+                Err(e) => {
+                    py_decref(ea)
+                    py_decref(eb)
+                    return Err(e)
+                }
+            }
+        }
+        py_decref(ea); py_decref(eb)
+        i += 1
+    }
+    if is_eq || op_idx == RICHCMP_LE || op_idx == RICHCMP_GE { return Ok(VAL_TRUE) }
+    Ok(VAL_FALSE)
+}
+
+fn richcmp_eq_ne_depth(is_ne Bool, a Int, b Int, depth Int) Result[Int, Text] {
+    let op_idx = if is_ne { RICHCMP_NE } else { RICHCMP_EQ }
+    let ref_idx = abi.abi_richcmp_reflect_op(op_idx)
+    let dunder = richcmp_dunder(op_idx)
+    let rdunder = richcmp_dunder(ref_idx)
+    let ca = richcmp_inst_cls(a)
+    let cb = richcmp_inst_cls(b)
+    let right_first = richcmp_is_proper_subclass(cb, ca) && richcmp_cls_defines_distinct(cb, ca, rdunder)
+
+    if is_ne {
+        if right_first {
+            match richcmp_try_ne_side(b, a)? {
+                Some(rv) => { return Ok(rv) }
+                None => {}
+            }
+        }
+        match richcmp_try_ne_side(a, b)? {
+            Some(rv) => { return Ok(rv) }
+            None => {}
+        }
+        if !right_first {
+            match richcmp_try_ne_side(b, a)? {
+                Some(rv) => { return Ok(rv) }
+                None => {}
+            }
+        }
+    } else {
+        if right_first {
+            match richcmp_try_call(b, a, rdunder)? {
+                Some(rv) => { return Ok(rv) }
+                None => {}
+            }
+        }
+        match richcmp_try_call(a, b, dunder)? {
+            Some(rv) => { return Ok(rv) }
+            None => {}
+        }
+        if !right_first {
+            match richcmp_try_call(b, a, rdunder)? {
+                Some(rv) => { return Ok(rv) }
+                None => {}
+            }
+        }
+    }
+
+    // Builtin structural equality / inequality fallback (never re-invokes user dunders on top-level!)
+    if ca != 0 || cb != 0 {
+        let (ua, un_a) = py_unwrap_num_sub(a)
+        let (ub, un_b) = py_unwrap_num_sub(b)
+        if un_a || un_b {
+            let eq = py_val_eq(ua, ub)
+            if un_a { py_decref(ua) }
+            if un_b { py_decref(ub) }
+            return Ok(val_bool(if is_ne { !eq } else { eq }))
+        }
+        let sa = if ca != 0 { py_unwrap_seq_inst(a) } else { 0 }
+        let sb = if cb != 0 { py_unwrap_seq_inst(b) } else { 0 }
+        if sa != 0 || sb != 0 {
+            let la = if sa != 0 { sa } else { a }
+            let lb = if sb != 0 { sb } else { b }
+            let eq = if val_is_ptr(la) && val_is_ptr(lb)
+                && obj_kind(val_as_ptr(la)) == obj_kind(val_as_ptr(lb))
+                && (obj_kind(val_as_ptr(la)) == KIND_LIST || obj_kind(val_as_ptr(la)) == KIND_TUPLE) {
+                let r = richcmp_seq_compare(op_idx, la, lb, depth)
+                if sa != 0 { py_decref(sa) }
+                if sb != 0 { py_decref(sb) }
+                return r
+            } else {
+                py_val_eq(la, lb)
+            }
+            if sa != 0 { py_decref(sa) }
+            if sb != 0 { py_decref(sb) }
+            return Ok(val_bool(if is_ne { !eq } else { eq }))
+        }
+        return Ok(val_bool(if is_ne { a != b } else { a == b }))
+    }
+
+    if val_is_ptr(a) && val_is_ptr(b) {
+        let ka = obj_kind(val_as_ptr(a))
+        let kb = obj_kind(val_as_ptr(b))
+        if (ka == KIND_LIST && kb == KIND_LIST) || (ka == KIND_TUPLE && kb == KIND_TUPLE) {
+            return richcmp_seq_compare(op_idx, a, b, depth)
+        }
+        if ka == KIND_SLICE && kb == KIND_SLICE {
+            return richcmp_slice_compare(op_idx, a, b, depth)
+        }
+    }
+    let eq = py_val_eq(a, b)
+    Ok(val_bool(if is_ne { !eq } else { eq }))
+}
+
+fn py_richcmp_depth(op_idx_in Int, a Int, b Int, depth Int) Result[Int, Text] {
+    let op_idx = if op_idx_in < 0 || op_idx_in > 5 { RICHCMP_EQ } else { op_idx_in }
+    let d_clamped = if depth < 0 { 0 } else if depth > 1048576 { 1048576 } else { depth }
+    if abi.abi_recursion_depth_allowed(d_clamped, 80) == 0 {
+        let msg = "RecursionError: maximum recursion depth exceeded in comparison"
+        exc_set(py_exc_new(EXC_RECURSION_ERROR, "maximum recursion depth exceeded in comparison"))
+        return Err(msg)
+    }
+    if op_idx == RICHCMP_EQ { return richcmp_eq_ne_depth(false, a, b, d_clamped) }
+    if op_idx == RICHCMP_NE { return richcmp_eq_ne_depth(true, a, b, d_clamped) }
+
+    let ref_idx = abi.abi_richcmp_reflect_op(op_idx)
+    let dunder = richcmp_dunder(op_idx)
+    let rdunder = richcmp_dunder(ref_idx)
+    let ca = richcmp_inst_cls(a)
+    let cb = richcmp_inst_cls(b)
+    let right_first = richcmp_is_proper_subclass(cb, ca) && richcmp_cls_defines_distinct(cb, ca, rdunder)
+
+    if right_first {
+        match richcmp_try_call(b, a, rdunder)? {
+            Some(rv) => { return Ok(rv) }
+            None => {}
+        }
+    }
+    match richcmp_try_call(a, b, dunder)? {
+        Some(rv) => { return Ok(rv) }
+        None => {}
+    }
+    if !right_first {
+        match richcmp_try_call(b, a, rdunder)? {
+            Some(rv) => { return Ok(rv) }
+            None => {}
+        }
+    }
+
+    if val_is_ptr(a) && val_is_ptr(b) {
+        let ka = obj_kind(val_as_ptr(a))
+        let kb = obj_kind(val_as_ptr(b))
+        if (ka == KIND_LIST && kb == KIND_LIST) || (ka == KIND_TUPLE && kb == KIND_TUPLE) {
+            return richcmp_seq_compare(op_idx, a, b, d_clamped)
+        }
+        if ka == KIND_SLICE && kb == KIND_SLICE {
+            return richcmp_slice_compare(op_idx, a, b, d_clamped)
+        }
+        if (ka == KIND_SET || ka == KIND_FROZENSET) && (kb == KIND_SET || kb == KIND_FROZENSET) {
+            let la = read_i64(val_as_ptr(a), OFF_OB_SIZE)
+            let lb = read_i64(val_as_ptr(b), OFF_OB_SIZE)
+            if op_idx == RICHCMP_LE || op_idx == RICHCMP_LT {
+                if op_idx == RICHCMP_LT && la >= lb { return Ok(VAL_FALSE) }
+                if la > lb { return Ok(VAL_FALSE) }
+                let ks = py_dict_keys_list(a)
+                var ok = true
+                var i = 0
+                while i < py_list_len(ks) {
+                    let k = py_list_get(ks, i)?
+                    if !py_dict_contains(b, k) { ok = false }
+                    py_decref(k)
+                    if !ok { break }
+                    i += 1
+                }
+                py_decref(ks)
+                return Ok(val_bool(ok))
+            }
+            if op_idx == RICHCMP_GE || op_idx == RICHCMP_GT {
+                if op_idx == RICHCMP_GT && la <= lb { return Ok(VAL_FALSE) }
+                if la < lb { return Ok(VAL_FALSE) }
+                let ks = py_dict_keys_list(b)
+                var ok = true
+                var i = 0
+                while i < py_list_len(ks) {
+                    let k = py_list_get(ks, i)?
+                    if !py_dict_contains(a, k) { ok = false }
+                    py_decref(k)
+                    if !ok { break }
+                    i += 1
+                }
+                py_decref(ks)
+                return Ok(val_bool(ok))
+            }
+        }
+    }
+
+    // Builtin ordering comparison (NEVER re-invokes user `__lt__` for `<=`/`>`/`>=`!)
+    let c = py_val_cmp_core(a, b, false)
+    if c == -3 { return Ok(VAL_FALSE) }
+    if c == -2 {
+        let sym = richcmp_sym(op_idx)
+        return Err(f"TypeError: '{sym}' not supported between instances of '{py_type_name(a)}' and '{py_type_name(b)}'")
+    }
+    if op_idx == RICHCMP_LT { return Ok(val_bool(c < 0)) }
+    if op_idx == RICHCMP_LE { return Ok(val_bool(c <= 0)) }
+    if op_idx == RICHCMP_GT { return Ok(val_bool(c > 0)) }
+    Ok(val_bool(c >= 0))
+}
+
+/// Public entry point for CPython 3.14 `PyObject_RichCompare`.
+/// Uses the zero-GIL per-thread recursion counter (`ts_richcmp_depth_*`) so Python <-> builtin
+/// mutual recursion is caught fail-closed with zero cross-thread contention!
+pub fn py_richcmp_core(op_idx Int, a Int, b Int) Result[Int, Text] {
+    let cur = ts_richcmp_depth_get()
+    let d_clamped = if cur < 0 { 0 } else if cur > 1048576 { 1048576 } else { cur }
+    if abi.abi_recursion_depth_allowed(d_clamped, 80) == 0 {
+        let msg = "RecursionError: maximum recursion depth exceeded in comparison"
+        exc_set(py_exc_new(EXC_RECURSION_ERROR, "maximum recursion depth exceeded in comparison"))
+        return Err(msg)
+    }
+    ts_richcmp_depth_set(d_clamped + 1)
+    let r = py_richcmp_depth(op_idx, a, b, d_clamped)
+    ts_richcmp_depth_set(d_clamped)
+    r
+}

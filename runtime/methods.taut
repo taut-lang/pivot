@@ -3,6 +3,7 @@
 import std.sync
 import std.text
 import std.time as stime
+import pivot.abi
 
 // Method ID ranges:
 //   100..139 : str methods
@@ -69,6 +70,8 @@ pub const M_ARR_APPEND     Int = 226
 pub const M_ARR_TOLIST     Int = 227
 pub const M_ARR_TOBYTES    Int = 228
 pub const M_MV_CAST        Int = 229
+pub const M_MV_ENTER       Int = 230
+pub const M_MV_EXIT        Int = 231
 
 pub const M_THREAD_START   Int = 240
 pub const M_THREAD_JOIN    Int = 241
@@ -145,6 +148,7 @@ pub fn lookup_builtin_method(obj_val Int, attr Text) Option[Int] {
             _ => -1
         }
         if mid >= 0 { return Some(py_builtin_new(mid, attr, obj_val)) }
+        if attr == "fromkeys" { return Some(py_op_callable_new(OPCALL_DICT_FROMKEYS, 0, 0, "fromkeys")) }
         return lookup_m10_method(obj_val, k, attr)
     }
     if k == KIND_SET || k == KIND_FROZENSET {
@@ -160,6 +164,9 @@ pub fn lookup_builtin_method(obj_val Int, attr Text) Option[Int] {
             _ => -1
         }
         if mid >= 0 { return Some(py_builtin_new(mid, attr, obj_val)) }
+        if attr == "__reduce__" || attr == "__reduce_ex__" {
+            return Some(py_op_callable_new(OPCALL_OBJ_REDUCE, obj_val, 1, attr))
+        }
         return lookup_m10_method(obj_val, k, attr)
     }
     if k == KIND_BYTES {
@@ -181,6 +188,8 @@ pub fn lookup_builtin_method(obj_val Int, attr Text) Option[Int] {
         if attr == "tolist" { return Some(py_builtin_new(M_MV_TOLIST, attr, obj_val)) }
         if attr == "release" { return Some(py_builtin_new(M_MV_RELEASE, attr, obj_val)) }
         if attr == "cast" { return Some(py_builtin_new(M_MV_CAST, attr, obj_val)) }
+        if attr == "__enter__" { return Some(py_builtin_new(M_MV_ENTER, attr, obj_val)) }
+        if attr == "__exit__" { return Some(py_builtin_new(M_MV_EXIT, attr, obj_val)) }
         if attr == "nbytes" { return Some(py_int_val(read_i64(p, OFF_OB_SIZE))) }
         if attr == "readonly" { return Some(val_bool((read_i64(p, 64) & 1) != 0)) }
         if attr == "itemsize" {
@@ -202,13 +211,24 @@ pub fn lookup_builtin_method(obj_val Int, attr Text) Option[Int] {
             return Some(t)
         }
         if attr == "strides" {
-            let isz = (read_i64(p, 64) >> 8) & 255
+            let fl = read_i64(p, 64)
+            let isz0 = (fl >> 8) & 255
+            let isz = if isz0 > 0 { isz0 } else { 1 }
+            let st_enc = fl >> 32
+            let stride = if (fl & 4) != 0 { st_enc } else { isz }
             let t = py_tuple_new(1)
-            py_tuple_set_init(t, 0, py_int_val(if isz > 0 { isz } else { 1 }))
+            py_tuple_set_init(t, 0, py_int_val(stride))
             return Some(t)
         }
         if attr.match("c_contiguous" | "f_contiguous" | "contiguous") {
-            return Some(VAL_TRUE)
+            let fl = read_i64(p, 64)
+            let isz0 = (fl >> 8) & 255
+            let isz = if isz0 >= 1 && isz0 <= 64 { isz0 } else { 1 }
+            let stride = if (fl & 4) != 0 { fl >> 32 } else { isz }
+            let raw_n = read_len(p, OFF_OB_SIZE) / isz
+            let n_clamped = if raw_n < 0 { 0 } else if raw_n > 1073741824 { 1073741824 } else { raw_n }
+            let st_clamped = if stride < -1073741824 { -1073741824 } else if stride > 1073741824 { 1073741824 } else { stride }
+            return Some(val_bool(abi.abi_memview_is_c_contiguous(isz, st_clamped, n_clamped) != 0))
         }
         if attr == "obj" {
             let ov = read_i64(p, 56)
@@ -465,6 +485,7 @@ pub fn call_builtin_method(
         }
         if mid == M_STR_JOIN {
             if len(args) < 1 { return Err("TypeError: str.join() takes exactly one argument") }
+            discard py_check_length_hint_propagates(args[0])?
             let it = py_iter_new(args[0])?
             var tb = text.TextBuilder.new()
             var first = true
@@ -632,14 +653,20 @@ pub fn call_builtin_method(
         }
         if mid == M_LIST_EXTEND {
             if len(args) != 1 { return Err("TypeError: list.extend() takes exactly one argument") }
+            discard py_check_length_hint_propagates(args[0])?
+            discard py_check_length_hint_propagates(args[0])?
             let it = py_iter_new(args[0])?
             while true {
-                match py_iter_next_builtin(it) {
-                    Some(v) => {
+                match py_iter_next_fallible(it) {
+                    Ok(Some(v)) => {
                         py_list_append(self_val, v)
                         py_decref(v)
                     }
-                    None => { break }
+                    Ok(None) => { break }
+                    Err(e) => {
+                        py_decref(it)
+                        return Err(e)
+                    }
                 }
             }
             py_decref(it)
@@ -714,7 +741,9 @@ pub fn call_builtin_method(
     // --- dict methods ---
     if mid >= 170 && mid < 200 {
         if mid == M_DICT_GET {
-            if len(args) < 1 { return Err("TypeError: dict.get() expects at least 1 argument") }
+            if len(args) < 1 || len(args) > 2 || len(kw_names) > 0 {
+                return Err("TypeError: dict.get() takes 1 or 2 positional arguments")
+            }
             if !py_is_hashable(args[0]) {
                 return Err(f"TypeError: unhashable type: '{py_type_name(args[0])}'")
             }
@@ -722,27 +751,35 @@ pub fn call_builtin_method(
             match py_dict_get_opt(self_val, args[0]) {
                 Some(v) => { return Ok(v) }
                 None => {
+                    if exc_occurred() { return Err(py_exc_format(exc_get())) }
                     py_incref(def_v)
                     return Ok(def_v)
                 }
             }
         }
         if mid == M_DICT_KEYS {
-            let kl = py_dict_keys_list(self_val)
-            let kp = val_as_ptr(kl)
-            write_i64(kp, OFF_OB_META, read_i64(kp, OFF_OB_META) | 0x100000000)
-            return Ok(kl)
+            if len(args) != 0 || len(kw_names) != 0 { return Err("TypeError: dict.keys() takes no arguments") }
+            return Ok(py_dict_view_list_new(self_val, 0))
         }
-        if mid == M_DICT_VALUES { return Ok(py_dict_values_list(self_val)) }
-        if mid == M_DICT_ITEMS { return Ok(py_dict_items_list(self_val)) }
+        if mid == M_DICT_VALUES {
+            if len(args) != 0 || len(kw_names) != 0 { return Err("TypeError: dict.values() takes no arguments") }
+            return Ok(py_dict_view_list_new(self_val, 1))
+        }
+        if mid == M_DICT_ITEMS {
+            if len(args) != 0 || len(kw_names) != 0 { return Err("TypeError: dict.items() takes no arguments") }
+            return Ok(py_dict_view_list_new(self_val, 2))
+        }
         if mid == M_DICT_POP {
-            if len(args) < 1 { return Err("TypeError: dict.pop() expects at least 1 argument") }
+            if len(args) < 1 || len(args) > 2 || len(kw_names) > 0 {
+                return Err("TypeError: dict.pop() takes 1 or 2 positional arguments")
+            }
             if !py_is_hashable(args[0]) {
                 return Err(f"TypeError: unhashable type: '{py_type_name(args[0])}'")
             }
             match py_dict_del(self_val, args[0]) {
                 Some(v) => { return Ok(v) }
                 None => {
+                    if exc_occurred() { return Err(py_exc_format(exc_get())) }
                     if len(args) >= 2 {
                         py_incref(args[1])
                         return Ok(args[1])
@@ -755,15 +792,19 @@ pub fn call_builtin_method(
             return py_dict_update_full(self_val, args, kw_names, kw_vals)
         }
         if mid == M_DICT_SETDEF {
-            if len(args) < 1 { return Err("TypeError: dict.setdefault() expects at least 1 arg") }
+            if len(args) < 1 || len(args) > 2 || len(kw_names) > 0 {
+                return Err("TypeError: dict.setdefault() takes 1 or 2 positional arguments")
+            }
             if !py_is_hashable(args[0]) {
                 return Err(f"TypeError: unhashable type: '{py_type_name(args[0])}'")
             }
             match py_dict_get_opt(self_val, args[0]) {
                 Some(v) => { return Ok(v) }
                 None => {
+                    if exc_occurred() { return Err(py_exc_format(exc_get())) }
                     let dv = if len(args) >= 2 { args[1] } else { VAL_NONE }
                     py_dict_set(self_val, args[0], dv)
+                    if exc_occurred() { return Err(py_exc_format(exc_get())) }
                     py_incref(dv)
                     return Ok(dv)
                 }
@@ -871,6 +912,7 @@ pub fn call_builtin_method(
                 return Ok(VAL_NONE)
             }
         }
+        discard py_check_length_hint_propagates(args[0])?
         let it = py_iter_new(args[0])?
         while true {
             match py_iter_next_fallible(it) {
@@ -889,6 +931,8 @@ pub fn call_builtin_method(
         return Ok(VAL_NONE)
     }
     if mid == M_MV_CAST {
+        let p = val_as_ptr(self_val)
+        if (read_i64(p, 64) & 2) != 0 { return Err("ValueError: operation forbidden on released memoryview object") }
         if len(args) < 1 { return Err("TypeError: memoryview.cast() expects format") }
         let fmt = py_str_to_text(args[0])
         let fc = if fmt.len() > 0 { fmt.byte_at(fmt.len() - 1) } else { 66 }
@@ -896,7 +940,6 @@ pub fn call_builtin_method(
         else if fc.match(102 | 105 | 73) { 4 }
         else if fc == 104 || fc == 72 { 2 }
         else { 1 }
-        let p = val_as_ptr(self_val)
         let nbytes = read_i64(p, OFF_OB_SIZE)
         let dp = read_i64(p, 48)
         let owner = read_i64(p, 56)
@@ -911,10 +954,12 @@ pub fn call_builtin_method(
     }
     if mid == M_MV_TOBYTES {
         let p = val_as_ptr(self_val)
+        if (read_i64(p, 64) & 2) != 0 { return Err("ValueError: operation forbidden on released memoryview object") }
         return Ok(py_bytes_new_raw(read_i64(p, 48), read_i64(p, OFF_OB_SIZE)))
     }
     if mid == M_MV_TOLIST {
         let p = val_as_ptr(self_val)
+        if (read_i64(p, 64) & 2) != 0 { return Err("ValueError: operation forbidden on released memoryview object") }
         let nbytes = read_len(p, OFF_OB_SIZE)
         let dp = read_i64(p, 48)
         let fl = read_i64(p, 64)
@@ -941,9 +986,24 @@ pub fn call_builtin_method(
         }
         return Ok(out)
     }
-    if mid == M_MV_RELEASE {
+    if mid == M_MV_ENTER {
         let p = val_as_ptr(self_val)
-        write_i64(p, OFF_OB_SIZE, 0)
+        if (read_i64(p, 64) & 2) != 0 { return Err("ValueError: operation forbidden on released memoryview object") }
+        py_incref(self_val)
+        return Ok(self_val)
+    }
+    if mid == M_MV_RELEASE || mid == M_MV_EXIT {
+        let p = val_as_ptr(self_val)
+        let fl = read_i64(p, 64)
+        if (fl & 2) == 0 {
+            write_i64(p, 64, fl | 2)
+            write_i64(p, OFF_OB_SIZE, 0)
+            let owner = read_i64(p, 56)
+            if owner != 0 {
+                write_i64(p, 56, 0)
+                py_decref_ptr(owner)
+            }
+        }
         return Ok(VAL_NONE)
     }
     if mid == M_ARR_APPEND {

@@ -18,6 +18,7 @@ import std.os.env
 import std.os.fs
 import std.os.io
 import std.os.process
+import std.sync
 import std.text
 
 enum ConfVerdict {
@@ -319,55 +320,167 @@ fn run_single_libtest(pivot_bin Text, stdlib Text, suite Text, scratch_dir Text)
     }
 }
 
-fn run_phase1_stdlib_matrix(pivot_bin Text, stdlib Text, py314 Text) Int {
+fn run_phase1_stdlib_matrix(pivot_bin Text, stdlib Text, py314 Text, scratch_dir Text, n_jobs Int) Int {
     let mods = target_stdlib_modules()
-    io.println(f"=== Phase 1: Official Unmodified CPython 3.14 Lib/*.py Strict Mount ({len(mods)} modules) ===")
+    let n_mods = len(mods)
+    io.println(f"=== Phase 1: Official Unmodified CPython 3.14 Lib/*.py Strict Mount ({n_mods} modules) ===")
+    let p1_dir = f"{scratch_dir}/p1"
+    discard fs.mkdir_all(p1_dir)
+    let workers = if n_jobs < 1 { 1 } else if n_jobs > 8 { 8 } else { n_jobs }
+
+    let next_m = AtomicInt.new(0)
+    var m_scope = sync.TaskScope.new()
+    var wi = 0
+    while wi < workers {
+        m_scope.spawn(|| {
+                while true {
+                    let idx = next_m.fetch_add(1, sync.ORDER_SEQ_CST)
+                    if idx >= n_mods { break }
+                    let m = mods[idx]
+                    let code = f"import {m} as _m; f = getattr(_m, '__file__', ''); assert f.startswith('{stdlib}'), f'shadowed: {{f}}'; print('OK', f)"
+                    let r = process.Process.spawn_capture(pivot_bin, ["--stdlib", stdlib, "--stdlib-strict", "-c", code])
+                    let ok_m = r.exit_code == 0 && r.stdout.contains("OK ")
+                    let out_txt = if ok_m {
+                        "OK"
+                    } else {
+                        f"FAIL|exit={r.exit_code} {r.stderr.trim()} {r.stdout.trim()}"
+                    }
+                    discard fs.write(f"{p1_dir}/m_{idx}.txt", out_txt)
+                }
+                0
+        })
+        wi += 1
+    }
+    discard m_scope.join_all()
+
     var failures = 0
     var loaded = 0
     var i = 0
-    while i < len(mods) {
+    while i < n_mods {
         let m = mods[i]
-        let code = f"import {m} as _m; f = getattr(_m, '__file__', ''); assert f.startswith('{stdlib}'), f'shadowed: {{f}}'; print('OK', f)"
-        let r = process.Process.spawn_capture(pivot_bin, ["--stdlib", stdlib, "--stdlib-strict", "-c", code])
-        if r.exit_code == 0 && r.stdout.contains("OK ") {
+        let txt = match fs.read(f"{p1_dir}/m_{i}.txt") {
+            Ok(s) => s
+            Err(_) => "FAIL|missing worker result"
+        }
+        if txt == "OK" {
             loaded += 1
         } else {
-            io.println(f"  [FAIL] strict mount {m}: exit={r.exit_code} {r.stderr.trim()} {r.stdout.trim()}")
+            let tlen = txt.len()
+            let msg = if txt.starts_with("FAIL|") && tlen >= 5 { txt.slice(5, tlen) } else { txt }
+            io.println(f"  [FAIL] strict mount {m}: {msg}")
             failures += 1
         }
         i += 1
     }
-    io.println(f"  Strict mount import parity: {loaded}/{len(mods)} unmodified Lib/*.py modules verified (ZERO shadowing)")
+    io.println(f"  Strict mount import parity: {loaded}/{n_mods} unmodified Lib/*.py modules verified (ZERO shadowing)")
 
     let probes = parity_probes()
+    let n_probes = len(probes)
+    let next_p = AtomicInt.new(0)
+    var p_scope = sync.TaskScope.new()
+    wi = 0
+    while wi < workers {
+        p_scope.spawn(|| {
+                while true {
+                    let idx = next_p.fetch_add(1, sync.ORDER_SEQ_CST)
+                    if idx >= n_probes { break }
+                    let pr = probes[idx]
+                    let rp = process.Process.spawn_capture(pivot_bin, ["--stdlib", stdlib, "--stdlib-strict", "-c", pr.code])
+                    let out_p = rp.stdout.replace_all("\r", "")
+                    var ok = rp.exit_code == 0
+                    var msg = ""
+                    if !ok {
+                        msg = f"pivot exit={rp.exit_code}: {rp.stderr.trim()}"
+                    } else if !py314.is_empty() {
+                        let rc = process.Process.spawn_capture(py314, ["-c", pr.code])
+                        let out_c = rc.stdout.replace_all("\r", "")
+                        if rc.exit_code != 0 || out_p != out_c {
+                            ok = false
+                            msg = f"diff vs {py314}: pivot={out_p.trim()} cpython={out_c.trim()}"
+                        }
+                    }
+                    let out_txt = if ok { "OK" } else { f"FAIL|{msg}" }
+                    discard fs.write(f"{p1_dir}/p_{idx}.txt", out_txt)
+                }
+                0
+        })
+        wi += 1
+    }
+    discard p_scope.join_all()
+
     var parity_ok = 0
     var pi = 0
-    while pi < len(probes) {
+    while pi < n_probes {
         let pr = probes[pi]
-        let rp = process.Process.spawn_capture(pivot_bin, ["--stdlib", stdlib, "--stdlib-strict", "-c", pr.code])
-        let out_p = rp.stdout.replace_all("\r", "")
-        var ok = rp.exit_code == 0
-        var msg = ""
-        if !ok {
-            msg = f"pivot exit={rp.exit_code}: {rp.stderr.trim()}"
-        } else if !py314.is_empty() {
-            let rc = process.Process.spawn_capture(py314, ["-c", pr.code])
-            let out_c = rc.stdout.replace_all("\r", "")
-            if rc.exit_code != 0 || out_p != out_c {
-                ok = false
-                msg = f"diff vs {py314}: pivot={out_p.trim()} cpython={out_c.trim()}"
-            }
+        let txt = match fs.read(f"{p1_dir}/p_{pi}.txt") {
+            Ok(s) => s
+            Err(_) => "FAIL|missing worker result"
         }
-        if ok {
+        if txt == "OK" {
             parity_ok += 1
         } else {
+            let tlen = txt.len()
+            let msg = if txt.starts_with("FAIL|") && tlen >= 5 { txt.slice(5, tlen) } else { txt }
             io.println(f"  [FAIL] functional parity {pr.name}: {msg}")
             failures += 1
         }
         pi += 1
     }
-    io.println(f"  Functional differential parity: {parity_ok}/{len(probes)} probes matched CPython 3.14 (0-byte diff)")
+    io.println(f"  Functional differential parity: {parity_ok}/{n_probes} probes matched CPython 3.14 (0-byte diff)")
     failures
+}
+
+fn serialize_suite_outcome(res SuiteOutcome) Text {
+    let v_tag = match res.verdict {
+        ConfVerdict.Pass => "PASS"
+        ConfVerdict.Fail => "FAIL"
+        ConfVerdict.XFail => "XFAIL"
+        ConfVerdict.NotApplicable => "NA"
+        ConfVerdict.XPass => "XPASS"
+    }
+    f"{v_tag}\n{res.ran}\n{res.failed}\n{res.errored}\n{res.skipped}\n{res.detail}\n{res.trace}"
+}
+
+fn parse_suite_outcome(raw Text) SuiteOutcome {
+    let lines = raw.split("\n")
+    if len(lines) < 6 {
+        return SuiteOutcome {
+            verdict = ConfVerdict.Fail,
+            ran = 0,
+            failed = 0,
+            errored = 1,
+            skipped = 0,
+            detail = "missing worker outcome file",
+            trace = "",
+        }
+    }
+    let v = match lines[0] {
+        "PASS" => ConfVerdict.Pass
+        "XFAIL" => ConfVerdict.XFail
+        "NA" => ConfVerdict.NotApplicable
+        "XPASS" => ConfVerdict.XPass
+        _ => ConfVerdict.Fail
+    }
+    var tb = text.TextBuilder.new()
+    var k = 6
+    while k < len(lines) {
+        if k > 6 { tb.push("\n") }
+        tb.push(lines[k])
+        k += 1
+    }
+    SuiteOutcome {
+        verdict = v,
+        ran = parse_int_simple(lines[1]),
+        failed = parse_int_simple(lines[2]),
+        errored = parse_int_simple(lines[3]),
+        skipped = parse_int_simple(lines[4]),
+        detail = lines[5],
+        trace = tb.finish(),
+    }
+}
+
+fn is_heavy_suite(s Text) Bool {
+    s.match("test_json" | "test_pow" | "test_userdict" | "test_strtod" | "test_urlparse" | "test_glob")
 }
 
 fn main() Int {
@@ -377,6 +490,8 @@ fn main() Int {
     var check_xfail = false
     var optional_stdlib = false
     var only_suite = ""
+    let hw = sync.hw_concurrency()
+    var n_jobs = if hw >= 4 { 4 } else if hw >= 2 { 2 } else { 1 }
     var ai = 1
     while ai < len(args) {
         if args[ai] == "--stdlib" && ai + 1 < len(args) {
@@ -391,10 +506,15 @@ fn main() Int {
         } else if args[ai] == "--suite" && ai + 1 < len(args) {
             only_suite = args[ai + 1]
             ai += 2
+        } else if args[ai] == "--jobs" && ai + 1 < len(args) {
+            let parsed = parse_int_simple(args[ai + 1])
+            if parsed >= 1 && parsed <= 8 { n_jobs = parsed }
+            ai += 2
         } else {
             ai += 1
         }
     }
+    if !only_suite.is_empty() { n_jobs = 1 }
 
     let pivot_bin = find_pivot_bin(cwd)
     let py314 = find_python314()
@@ -421,9 +541,11 @@ fn main() Int {
         }
     }
 
+    let scratch_dir = "/tmp/pivot-libtest-scratch"
+    discard fs.mkdir_all(scratch_dir)
     var total_errors = 0
     if only_suite.is_empty() {
-        total_errors += run_phase1_stdlib_matrix(pivot_bin, stdlib, py314)
+        total_errors += run_phase1_stdlib_matrix(pivot_bin, stdlib, py314, scratch_dir, n_jobs)
     }
 
     let na_map = match parse_yaml_suites(f"{cwd}/tests/conformance/notapplicable.yaml") {
@@ -486,7 +608,7 @@ fn main() Int {
         sort_i += 1
     }
 
-    io.println(f"=== Phase 2: Official CPython 3.14 Lib/test Conformance ({len(suites)} suites discovered) ===")
+    io.println(f"=== Phase 2: Official CPython 3.14 Lib/test Conformance ({len(suites)} suites discovered, jobs={n_jobs}) ===")
     var n_pass = 0
     var n_fail = 0
     var n_xfail = 0
@@ -495,8 +617,15 @@ fn main() Int {
     var methods_run = 0
     var methods_pass = 0
 
-    let scratch_dir = "/tmp/pivot-libtest-scratch"
-    discard fs.mkdir_all(scratch_dir)
+    let p2_dir = f"{scratch_dir}/p2"
+    discard fs.mkdir_all(p2_dir)
+
+    // Partition runnable suites: schedule heavy suites first for optimal worker load balancing,
+    // while keeping strict alphabetical output order when reporting results.
+    var run_indices List[Int] = []
+    var run_is_xf List[Bool] = []
+    var heavy_order List[Int] = []
+    var normal_order List[Int] = []
     var si = 0
     while si < len(suites) {
         let s = suites[si]
@@ -504,18 +633,74 @@ fn main() Int {
             n_na += 1
         } else if xf_map.get(s).is_some() {
             if check_xfail || !only_suite.is_empty() {
-                let res = run_single_libtest(pivot_bin, stdlib, s, scratch_dir)
-                if res.verdict == ConfVerdict.Pass {
-                    io.println(f"  [{ConfVerdict.XPass.display()}] {s} ({res.detail}) — promote out of xfail.yaml!")
-                    n_xpass += 1
-                } else {
-                    n_xfail += 1
-                }
+                let r_pos = len(run_indices)
+                run_indices.push(si)
+                run_is_xf.push(true)
+                if is_heavy_suite(s) { heavy_order.push(r_pos) } else { normal_order.push(r_pos) }
             } else {
                 n_xfail += 1
             }
         } else {
-            let res = run_single_libtest(pivot_bin, stdlib, s, scratch_dir)
+            let r_pos = len(run_indices)
+            run_indices.push(si)
+            run_is_xf.push(false)
+            if is_heavy_suite(s) { heavy_order.push(r_pos) } else { normal_order.push(r_pos) }
+        }
+        si += 1
+    }
+    var sched List[Int] = []
+    var hi = 0
+    while hi < len(heavy_order) {
+        sched.push(heavy_order[hi])
+        hi += 1
+    }
+    var ni = 0
+    while ni < len(normal_order) {
+        sched.push(normal_order[ni])
+        ni += 1
+    }
+
+    let n_sched = len(sched)
+    if n_sched > 0 {
+        let p2_workers = if n_jobs < n_sched { n_jobs } else { n_sched }
+        let next_job = AtomicInt.new(0)
+        var p2_scope = sync.TaskScope.new()
+        var wi = 0
+        while wi < p2_workers {
+            p2_scope.spawn(|| {
+                    while true {
+                        let q = next_job.fetch_add(1, sync.ORDER_SEQ_CST)
+                        if q >= n_sched { break }
+                        let r_pos = sched[q]
+                        let s = suites[run_indices[r_pos]]
+                        let wdir = f"{p2_dir}/w_{r_pos}"
+                        discard fs.mkdir_all(wdir)
+                        let res = run_single_libtest(pivot_bin, stdlib, s, wdir)
+                        discard fs.write(f"{p2_dir}/r_{r_pos}.txt", serialize_suite_outcome(res))
+                    }
+                    0
+            })
+            wi += 1
+        }
+        discard p2_scope.join_all()
+    }
+
+    var ri = 0
+    while ri < len(run_indices) {
+        let s = suites[run_indices[ri]]
+        let raw = match fs.read(f"{p2_dir}/r_{ri}.txt") {
+            Ok(t) => t
+            Err(_) => ""
+        }
+        let res = parse_suite_outcome(raw)
+        if run_is_xf[ri] {
+            if res.verdict == ConfVerdict.Pass {
+                io.println(f"  [{ConfVerdict.XPass.display()}] {s} ({res.detail}) — promote out of xfail.yaml!")
+                n_xpass += 1
+            } else {
+                n_xfail += 1
+            }
+        } else {
             methods_run += res.ran
             if res.verdict == ConfVerdict.Pass {
                 methods_pass += res.ran - res.skipped
@@ -529,7 +714,7 @@ fn main() Int {
                 n_fail += 1
             }
         }
-        si += 1
+        ri += 1
     }
     // Clean isolated scratch directory (including any read-only dirs from test_stat/test_genericpath)
     let clean_py = f"import os, shutil\nfor root, dirs, files in os.walk('{scratch_dir}', topdown=False):\n    for f in files:\n        try: os.chmod(os.path.join(root, f), 0o700)\n        except OSError: pass\n    for d in dirs:\n        try: os.chmod(os.path.join(root, d), 0o700)\n        except OSError: pass\nshutil.rmtree('{scratch_dir}', ignore_errors=True)"

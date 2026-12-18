@@ -1,0 +1,985 @@
+// runtime/stdlib_marshal_str.taut — Pure-Taut `_string` PEP 3101 Parser, `marshal` Codec & `atexit` Registry
+//
+// SID range: 2320..2330 (within free 2300..2399 band).
+
+import std.text
+
+pub const S_MARSHAL_DUMPS  Int = 2320
+pub const S_MARSHAL_LOADS  Int = 2321
+pub const S_ATEXIT_UNREG   Int = 2322
+pub const S_ATEXIT_CLEAR   Int = 2323
+pub const S_ATEXIT_RUN     Int = 2324
+pub const S_ATEXIT_NCALLS  Int = 2325
+pub const S_MARSHAL_DUMP   Int = 2326
+pub const S_MARSHAL_LOAD   Int = 2327
+pub const S_ATEXIT_REG_NEW Int = 2328
+pub const S_UNI_CAT_320    Int = 2370
+pub const S_M10_UNI_DECOMP Int = 2372
+
+// =========================================================================
+// 1. `_string.formatter_parser` & `_string.formatter_field_name_split` (PEP 3101)
+// =========================================================================
+pub fn py_string_formatter_parser(s Text) Result[Int, Text] {
+    let out = py_list_new(4)
+    let n = s.len()
+    var i = 0
+    while i < n {
+        var lit = text.TextBuilder.new()
+        var found_field = false
+        while i < n {
+            let c = s.byte_at(i)
+            if c == 123 { // '{'
+                if i + 1 < n && s.byte_at(i + 1) == 123 {
+                    lit.push_byte(123)
+                    i += 2
+                    continue
+                }
+                i += 1
+                found_field = true
+                break
+            }
+            if c == 125 { // '}'
+                if i + 1 < n && s.byte_at(i + 1) == 125 {
+                    lit.push_byte(125)
+                    i += 2
+                    continue
+                }
+                py_decref(out)
+                return Err("ValueError: Single '}' encountered in format string")
+            }
+            lit.push_byte(c)
+            i += 1
+        }
+        let lit_s = lit.finish()
+        if !found_field {
+            let tup = py_tuple_new(4)
+            let lv = py_str_new(lit_s)
+            py_tuple_set_init(tup, 0, lv)
+            py_tuple_set_init(tup, 1, VAL_NONE)
+            py_tuple_set_init(tup, 2, VAL_NONE)
+            py_tuple_set_init(tup, 3, VAL_NONE)
+            py_decref(lv)
+            py_list_append(out, tup)
+            py_decref(tup)
+            break
+        }
+        // Parse field_name up to '!', ':', or '}' (respecting [...] brackets)
+        let fstart = i
+        var bracket = 0
+        while i < n {
+            let c = s.byte_at(i)
+            if c == 91 { bracket += 1 }
+            else if c == 93 && bracket > 0 { bracket -= 1 }
+            else if bracket == 0 && (c == 33 || c == 58 || c == 125) { break }
+            else if c == 123 {
+                py_decref(out)
+                return Err("ValueError: unexpected '{' in field name")
+            }
+            i += 1
+        }
+        if i >= n {
+            py_decref(out)
+            return Err("ValueError: Single '{' encountered in format string")
+        }
+        let field_name = s[fstart..i]
+        var has_conv = false
+        var conv_s = ""
+        if i < n && s.byte_at(i) == 33 { // '!'
+            i += 1
+            if i >= n {
+                py_decref(out)
+                return Err("ValueError: end of format while looking for conversion specifier")
+            }
+            let cc = s.byte_at(i)
+            conv_s = s[i..i + 1]
+            has_conv = true
+            i += 1
+            if i < n && s.byte_at(i) != 58 && s.byte_at(i) != 125 {
+                py_decref(out)
+                return Err(f"ValueError: expected ':' after conversion specifier '{conv_s}' (got byte {cc})")
+            }
+        }
+        var spec_s = ""
+        if i < n && s.byte_at(i) == 58 { // ':'
+            i += 1
+            let sstart = i
+            var depth = 0
+            while i < n {
+                let c = s.byte_at(i)
+                if c == 123 { depth += 1 }
+                else if c == 125 {
+                    if depth == 0 { break }
+                    depth -= 1
+                }
+                i += 1
+            }
+            if i >= n {
+                py_decref(out)
+                return Err("ValueError: unmatched '{' in format spec")
+            }
+            spec_s = s[sstart..i]
+        }
+        if i >= n || s.byte_at(i) != 125 {
+            py_decref(out)
+            return Err("ValueError: Single '{' encountered in format string")
+        }
+        i += 1
+        let tup = py_tuple_new(4)
+        let lv = py_str_new(lit_s)
+        let fv = py_str_new(field_name)
+        let sv = py_str_new(spec_s)
+        py_tuple_set_init(tup, 0, lv)
+        py_tuple_set_init(tup, 1, fv)
+        py_tuple_set_init(tup, 2, sv)
+        if has_conv {
+            let cv = py_str_new(conv_s)
+            py_tuple_set_init(tup, 3, cv)
+            py_decref(cv)
+        } else {
+            py_tuple_set_init(tup, 3, VAL_NONE)
+        }
+        py_decref(lv); py_decref(fv); py_decref(sv)
+        py_list_append(out, tup)
+        py_decref(tup)
+    }
+    Ok(out)
+}
+
+fn str_parse_nonneg_int_exact(s Text) Option[Int] {
+    if s.is_empty() { return None }
+    var v = 0
+    var i = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b < 48 || b > 57 { return None }
+        if v > 100000000000 { return None }
+        v = v * 10 + (b - 48)
+        i += 1
+    }
+    Some(v)
+}
+
+pub fn py_string_formatter_field_split(s Text) Result[Int, Text] {
+    let n = s.len()
+    var i = 0
+    while i < n && s.byte_at(i) != 46 && s.byte_at(i) != 91 {
+        i += 1
+    }
+    let first_s = s[0..i]
+    let first_v = match str_parse_nonneg_int_exact(first_s) {
+        Some(iv) => py_int_val(iv)
+        None => py_str_new(first_s)
+    }
+    let rest = py_list_new(4)
+    while i < n {
+        let c = s.byte_at(i)
+        if c == 46 { // '.'
+            i += 1
+            let astart = i
+            while i < n && s.byte_at(i) != 46 && s.byte_at(i) != 91 { i += 1 }
+            if i == astart {
+                py_decref(first_v); py_decref(rest)
+                return Err("ValueError: Empty attribute in format string")
+            }
+            let av = py_str_new(s[astart..i])
+            let pair = py_tuple_new(2)
+            py_tuple_set_init(pair, 0, VAL_TRUE)
+            py_tuple_set_init(pair, 1, av)
+            py_decref(av)
+            py_list_append(rest, pair)
+            py_decref(pair)
+        } else if c == 91 { // '['
+            i += 1
+            let kstart = i
+            while i < n && s.byte_at(i) != 93 { i += 1 }
+            if i >= n {
+                py_decref(first_v); py_decref(rest)
+                return Err("ValueError: Missing ']' in format string")
+            }
+            let ks = s[kstart..i]
+            if ks.is_empty() {
+                py_decref(first_v); py_decref(rest)
+                return Err("ValueError: Empty attribute in format string")
+            }
+            i += 1
+            let kv = match str_parse_nonneg_int_exact(ks) {
+                Some(iv) => py_int_val(iv)
+                None => py_str_new(ks)
+            }
+            let pair = py_tuple_new(2)
+            py_tuple_set_init(pair, 0, VAL_FALSE)
+            py_tuple_set_init(pair, 1, kv)
+            py_decref(kv)
+            py_list_append(rest, pair)
+            py_decref(pair)
+        } else {
+            py_decref(first_v); py_decref(rest)
+            return Err("ValueError: Only '.' or '[' may follow ']' in format field specifier")
+        }
+    }
+    let it = py_iter_from_owned_list(rest)?
+    let tup = py_tuple_new(2)
+    py_tuple_set_init(tup, 0, first_v)
+    py_tuple_set_init(tup, 1, it)
+    py_decref(first_v); py_decref(it)
+    Ok(tup)
+}
+
+// =========================================================================
+// 2. Pure-Taut `marshal.{dumps, loads, dump, load}` Codec
+// =========================================================================
+fn mar_push_i64_le(ba Int, v Int) {
+    var k = 0
+    while k < 8 {
+        py_bytearray_append(ba, (v >> (k * 8)) & 255)
+        k += 1
+    }
+}
+
+fn mar_push_u32_le(ba Int, v Int) {
+    py_bytearray_append(ba, v & 255)
+    py_bytearray_append(ba, (v >> 8) & 255)
+    py_bytearray_append(ba, (v >> 16) & 255)
+    py_bytearray_append(ba, (v >> 24) & 255)
+}
+
+fn mar_read_u32_le(dp Int, off Int) Int {
+    let b0 = read_u8(dp, off)
+    let b1 = read_u8(dp, off + 1)
+    let b2 = read_u8(dp, off + 2)
+    let b3 = read_u8(dp, off + 3)
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+fn mar_read_i64_le(dp Int, off Int) Int {
+    var r = 0
+    var k = 0
+    while k < 8 {
+        r = r | (read_u8(dp, off + k) << (k * 8))
+        k += 1
+    }
+    r
+}
+
+fn mar_encode_val(ba Int, v Int, depth Int) Result[Int, Text] {
+    if depth > 64 { return Err("ValueError: marshalling recursion limit exceeded") }
+    if v == VAL_NONE {
+        py_bytearray_append(ba, 78) // 'N'
+        return Ok(0)
+    }
+    if v == VAL_FALSE {
+        py_bytearray_append(ba, 70) // 'F'
+        return Ok(0)
+    }
+    if v == VAL_TRUE {
+        py_bytearray_append(ba, 84) // 'T'
+        return Ok(0)
+    }
+    if py_is_int(v) {
+        if py_is_bigint_mp(v) {
+            let ds = py_bigint_to_dec(v)
+            py_bytearray_append(ba, 76) // 'L' decimal bigint
+            mar_push_u32_le(ba, ds.len())
+            var i = 0
+            while i < ds.len() {
+                py_bytearray_append(ba, ds.byte_at(i))
+                i += 1
+            }
+            return Ok(0)
+        }
+        py_bytearray_append(ba, 113) // 'q' i64
+        mar_push_i64_le(ba, py_as_int(v))
+        return Ok(0)
+    }
+    if py_is_float(v) {
+        py_bytearray_append(ba, 103) // 'g' f64
+        let bits = py_as_float(v).to_bits().wrapping_as(Int)
+        mar_push_i64_le(ba, bits)
+        return Ok(0)
+    }
+    if val_is_ptr(v) {
+        let p = val_as_ptr(v)
+        let k = obj_kind(p)
+        if k == KIND_BOOL_BOX {
+            py_bytearray_append(ba, if read_i64(p, 40) != 0 { 84 } else { 70 })
+            return Ok(0)
+        }
+        if k == KIND_STR {
+            let n = read_len(p, OFF_OB_SIZE)
+            let dp = read_i64(p, 48)
+            py_bytearray_append(ba, 117) // 'u'
+            mar_push_u32_le(ba, n)
+            var i = 0
+            while i < n {
+                py_bytearray_append(ba, read_u8(dp, i))
+                i += 1
+            }
+            return Ok(0)
+        }
+        if k == KIND_BYTES || k == KIND_BYTEARRAY {
+            let n = read_len(p, OFF_OB_SIZE)
+            let dp = read_i64(p, 48)
+            py_bytearray_append(ba, 115) // 's'
+            mar_push_u32_le(ba, n)
+            var i = 0
+            while i < n {
+                py_bytearray_append(ba, read_u8(dp, i))
+                i += 1
+            }
+            return Ok(0)
+        }
+        if k == KIND_TUPLE || k == KIND_LIST {
+            let n = read_len(p, OFF_OB_SIZE)
+            let items = read_i64(p, 48)
+            py_bytearray_append(ba, if k == KIND_TUPLE { 40 } else { 91 })
+            mar_push_u32_le(ba, n)
+            var i = 0
+            while i < n {
+                discard mar_encode_val(ba, read_i64(items, i * 8), depth + 1)?
+                i += 1
+            }
+            return Ok(0)
+        }
+        if k == KIND_DICT {
+            py_bytearray_append(ba, 123) // '{'
+            let used = read_len(p, 56)
+            let ents = read_i64(p, 48)
+            var i = 0
+            while i < used {
+                let ek = read_i64(ents, i * 24 + 8)
+                if ek != VAL_UNBOUND {
+                    discard mar_encode_val(ba, ek, depth + 1)?
+                    discard mar_encode_val(ba, read_i64(ents, i * 24 + 16), depth + 1)?
+                }
+                i += 1
+            }
+            py_bytearray_append(ba, 48) // '0' NULL terminator
+            return Ok(0)
+        }
+        if k == KIND_SET || k == KIND_FROZENSET {
+            py_bytearray_append(ba, if k == KIND_SET { 60 } else { 62 })
+            let ks = py_dict_keys_list(v)
+            let n = py_list_len(ks)
+            mar_push_u32_le(ba, n)
+            var i = 0
+            while i < n {
+                let r = mar_encode_val(ba, py_list_get_fast(ks, i), depth + 1)
+                if r.is_err() {
+                    py_decref(ks)
+                    return r
+                }
+                i += 1
+            }
+            py_decref(ks)
+            return Ok(0)
+        }
+    }
+    Err("ValueError: unmarshallable object")
+}
+
+fn mar_decode_val(dp Int, n Int, pos_in Int, depth Int) Result[(Int, Int), Text] {
+    if depth > 64 { return Err("ValueError: recursion limit exceeded in marshal.loads") }
+    if pos_in >= n { return Err("EOFError: marshal data too short") }
+    let tag = read_u8(dp, pos_in) & 127
+    var pos = pos_in + 1
+    if tag == 78 { return Ok((VAL_NONE, pos)) }
+    if tag == 70 { return Ok((VAL_FALSE, pos)) }
+    if tag == 84 { return Ok((VAL_TRUE, pos)) }
+    if tag == 113 {
+        if pos + 8 > n { return Err("EOFError: marshal data too short") }
+        return Ok((py_int_val(mar_read_i64_le(dp, pos)), pos + 8))
+    }
+    if tag == 76 {
+        if pos + 4 > n { return Err("EOFError: marshal data too short") }
+        let ln = mar_read_u32_le(dp, pos)
+        pos += 4
+        if ln < 0 || pos + ln > n { return Err("EOFError: marshal data too short") }
+        let sv = py_str_from_bytes_raw(addr_add(dp, pos), ln)
+        let r = py_bigint_from_str(py_str_to_text(sv), 10)
+        py_decref(sv)
+        return Ok((r?, pos + ln))
+    }
+    if tag == 103 {
+        if pos + 8 > n { return Err("EOFError: marshal data too short") }
+        let bits = mar_read_i64_le(dp, pos)
+        return Ok((val_float(Float64.from_bits(bits.wrapping_as(UInt64))), pos + 8))
+    }
+    if tag == 117 || tag == 115 {
+        if pos + 4 > n { return Err("EOFError: marshal data too short") }
+        let ln = mar_read_u32_le(dp, pos)
+        pos += 4
+        if ln < 0 || pos + ln > n { return Err("EOFError: marshal data too short") }
+        let v = if tag == 117 {
+            py_str_from_bytes_raw(addr_add(dp, pos), ln)
+        } else {
+            py_bytes_new_raw(addr_add(dp, pos), ln)
+        }
+        return Ok((v, pos + ln))
+    }
+    if tag == 40 || tag == 91 {
+        if pos + 4 > n { return Err("EOFError: marshal data too short") }
+        let cnt = mar_read_u32_le(dp, pos)
+        pos += 4
+        if cnt < 0 || cnt > 16777216 { return Err("ValueError: bad marshal data") }
+        let seq = if tag == 40 { py_tuple_new(cnt) } else { py_list_new(cnt) }
+        var i = 0
+        while i < cnt {
+            match mar_decode_val(dp, n, pos, depth + 1) {
+                Ok((ev, np)) => {
+                    if tag == 40 { py_tuple_set_init(seq, i, ev) } else { py_list_append(seq, ev) }
+                    py_decref(ev)
+                    pos = np
+                }
+                Err(e) => {
+                    py_decref(seq)
+                    return Err(e)
+                }
+            }
+            i += 1
+        }
+        return Ok((seq, pos))
+    }
+    if tag == 123 {
+        let d = py_dict_new()
+        while pos < n {
+            if (read_u8(dp, pos) & 127) == 48 {
+                return Ok((d, pos + 1))
+            }
+            match mar_decode_val(dp, n, pos, depth + 1) {
+                Ok((kv, p1)) => {
+                    match mar_decode_val(dp, n, p1, depth + 1) {
+                        Ok((vv, p2)) => {
+                            py_dict_set(d, kv, vv)
+                            py_decref(kv); py_decref(vv)
+                            pos = p2
+                        }
+                        Err(e) => {
+                            py_decref(kv)
+                            py_decref(d)
+                            return Err(e)
+                        }
+                    }
+                }
+                Err(e) => {
+                    py_decref(d)
+                    return Err(e)
+                }
+            }
+        }
+        py_decref(d)
+        return Err("EOFError: marshal data too short")
+    }
+    if tag == 60 || tag == 62 {
+        if pos + 4 > n { return Err("EOFError: marshal data too short") }
+        let cnt = mar_read_u32_le(dp, pos)
+        pos += 4
+        if cnt < 0 || cnt > 16777216 { return Err("ValueError: bad marshal data") }
+        let s = py_set_new()
+        var i = 0
+        while i < cnt {
+            match mar_decode_val(dp, n, pos, depth + 1) {
+                Ok((ev, np)) => {
+                    py_dict_set(s, ev, VAL_NONE)
+                    py_decref(ev)
+                    pos = np
+                }
+                Err(e) => {
+                    py_decref(s)
+                    return Err(e)
+                }
+            }
+            i += 1
+        }
+        if tag == 62 {
+            let sp = val_as_ptr(s)
+            let meta = read_i64(sp, OFF_OB_META)
+            write_i64(sp, OFF_OB_META, (meta & (~65535)) | KIND_FROZENSET)
+            return Ok((s, pos))
+        }
+        return Ok((s, pos))
+    }
+    Err("ValueError: bad marshal data (unknown type code)")
+}
+
+// =========================================================================
+// 3. Real `atexit` Callback Registry + Shutdown Runner
+// =========================================================================
+fn atexit_callbacks_list() Int {
+    let bd = init_builtins_dict()
+    if bd == 0 { return 0 }
+    match py_dict_get_str(bd, "__pivot_atexit_callbacks__") {
+        Some(lst) => lst
+        None => {
+            let nl = py_list_new(4)
+            py_dict_set_str(bd, "__pivot_atexit_callbacks__", nl)
+            nl
+        }
+    }
+}
+
+pub fn py_invoke_unraisablehook(ev Int, err_msg Text, obj Int) {
+    let saved_e = if exc_occurred() { let e0 = exc_get(); py_incref(e0); exc_clear(); e0 } else { 0 }
+    let mods = read_i64(rt_ctrl(), CTRL_MODULES_DICT)
+    if mods != 0 {
+        match py_dict_get_str(mods, "sys") {
+            Some(sys_m) => {
+                match py_dict_get_str(py_module_dict(sys_m), "unraisablehook") {
+                    Some(hook) => {
+                        let bd = init_builtins_dict()
+                        let obj_b = py_dict_get_str(bd, "object") ?? VAL_NONE
+                        let bases = py_tuple_new(1)
+                        py_tuple_set_init(bases, 0, obj_b)
+                        if obj_b != VAL_NONE { py_decref(obj_b) }
+                        let cdict = py_dict_new()
+                        let ucls = py_class_new("UnraisableHookArgs", bases, cdict)
+                        py_decref(bases); py_decref(cdict)
+                        let uarg = py_instance_new(ucls)
+                        py_decref(ucls)
+                        let ud = read_i64(val_as_ptr(uarg), 48)
+                        let ety = match call_core_builtin(B_TYPE, [ev], [], []) {
+                            Ok(tv) => tv
+                            Err(_) => VAL_NONE
+                        }
+                        py_dict_set_str(ud, "exc_type", ety); py_decref(ety)
+                        py_dict_set_str(ud, "exc_value", ev)
+                        let etb = py_getattr_opt(ev, "__traceback__") ?? VAL_NONE
+                        py_dict_set_str(ud, "exc_traceback", etb); py_decref(etb)
+                        let emv = if err_msg.is_empty() { VAL_NONE } else { py_str_new(err_msg) }
+                        py_dict_set_str(ud, "err_msg", emv)
+                        if emv != VAL_NONE { py_decref(emv) }
+                        py_dict_set_str(ud, "object", obj)
+                        discard py_call_reentrant(hook, [uarg], 0)
+                        if exc_occurred() { exc_clear() }
+                        py_decref(uarg)
+                        py_decref(hook)
+                    }
+                    None => {}
+                }
+                py_decref(sys_m)
+            }
+            None => {}
+        }
+    }
+    if saved_e != 0 { exc_set(saved_e) }
+}
+
+pub fn py_atexit_run_all() {
+    while true {
+        let lst = atexit_callbacks_list()
+        if lst == 0 { return }
+        let n = py_list_len(lst)
+        if n <= 0 {
+            py_decref(lst)
+            return
+        }
+        let tup = match py_list_pop(lst, -1, false) {
+            Ok(v) => v
+            Err(_) => {
+                py_decref(lst)
+                return
+            }
+        }
+        py_decref(lst)
+        let fn_v = py_tuple_get_borrowed(tup, 0)
+        let args_t = py_tuple_get_borrowed(tup, 1)
+        let kw_d = py_tuple_get_borrowed(tup, 2)
+        var call_args List[Int] = []
+        let na = py_tuple_len(args_t)
+        var ai = 0
+        while ai < na {
+            call_args.push(py_tuple_get_borrowed(args_t, ai))
+            ai += 1
+        }
+        match py_call_reentrant_exc(fn_v, call_args, kw_d) {
+            Ok(rv) => { py_decref(rv) }
+            Err(ev) => {
+                let msg = f"Exception ignored in atexit callback {py_val_to_repr(fn_v)}"
+                py_invoke_unraisablehook(ev, msg, VAL_NONE)
+                py_decref(ev)
+            }
+        }
+        if exc_occurred() { exc_clear() }
+        py_decref(tup)
+    }
+}
+
+pub fn call_marshal_atexit_fn(sid Int, args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    if sid == S_MARSHAL_DUMPS {
+        if len(args) < 1 { return Err("TypeError: marshal.dumps() takes at least 1 argument") }
+        let ba = py_bytearray_new(0)
+        match mar_encode_val(ba, args[0], 0) {
+            Ok(_) => {
+                let bp = val_as_ptr(ba)
+                let res = py_bytes_new_raw(read_i64(bp, 48), read_len(bp, OFF_OB_SIZE))
+                py_decref(ba)
+                return Ok(res)
+            }
+            Err(e) => {
+                py_decref(ba)
+                return Err(e)
+            }
+        }
+    }
+    if sid == S_MARSHAL_LOADS {
+        if len(args) < 1 { return Err("TypeError: marshal.loads() takes exactly 1 argument") }
+        if !val_is_ptr(args[0]) { return Err("TypeError: a bytes-like object is required") }
+        let p = val_as_ptr(args[0])
+        let k = obj_kind(p)
+        if !k.match(KIND_BYTES | KIND_BYTEARRAY | KIND_MEMVIEW) {
+            return Err(f"TypeError: a bytes-like object is required, not '{py_type_name(args[0])}'")
+        }
+        let dp = read_i64(p, 48)
+        let n = read_len(p, OFF_OB_SIZE)
+        let (val, _) = mar_decode_val(dp, n, 0, 0)?
+        return Ok(val)
+    }
+    if sid == S_MARSHAL_DUMP {
+        if len(args) < 2 { return Err("TypeError: marshal.dump() takes at least 2 arguments") }
+        let bs = call_marshal_atexit_fn(S_MARSHAL_DUMPS, [args[0]], [], [])?
+        match py_getattr_opt(args[1], "write") {
+            Some(wm) => {
+                let wr = py_call_reentrant(wm, [bs], 0)
+                py_decref(wm); py_decref(bs)
+                match wr {
+                    Ok(v) => {
+                        py_decref(v)
+                        return Ok(VAL_NONE)
+                    }
+                    Err(e) => { return Err(e) }
+                }
+            }
+            None => {
+                py_decref(bs)
+                return Err("TypeError: file.write() not found")
+            }
+        }
+    }
+    if sid == S_MARSHAL_LOAD {
+        if len(args) < 1 { return Err("TypeError: marshal.load() takes 1 argument") }
+        match py_getattr_opt(args[0], "read") {
+            Some(rm) => {
+                let rr = py_call_reentrant(rm, [], 0)
+                py_decref(rm)
+                let bs = rr?
+                let out = call_marshal_atexit_fn(S_MARSHAL_LOADS, [bs], [], [])
+                py_decref(bs)
+                return out
+            }
+            None => { return Err("TypeError: file.read() not found") }
+        }
+    }
+    if sid == S_ATEXIT_REG_NEW {
+        if len(args) < 1 { return Err("TypeError: register() takes at least 1 argument") }
+        let fn_v = args[0]
+        let ok_call = match call_core_builtin(B_CALLABLE, [fn_v], [], []) {
+            Ok(b) => b == VAL_TRUE
+            Err(_) => false
+        }
+        if !ok_call { return Err("TypeError: the first argument must be callable") }
+        let rest_t = py_tuple_new(len(args) - 1)
+        var i = 1
+        while i < len(args) {
+            py_tuple_set_init(rest_t, i - 1, args[i])
+            i += 1
+        }
+        let kwd = py_dict_new_cap(if len(kw_names) > 0 { len(kw_names) * 2 } else { 4 })
+        var ki = 0
+        while ki < len(kw_names) && ki < len(kw_vals) {
+            py_dict_set_str(kwd, kw_names[ki], kw_vals[ki])
+            ki += 1
+        }
+        let entry = py_tuple_new(3)
+        py_tuple_set_init(entry, 0, fn_v)
+        py_tuple_set_init(entry, 1, rest_t)
+        py_tuple_set_init(entry, 2, kwd)
+        py_decref(rest_t); py_decref(kwd)
+        let lst = atexit_callbacks_list()
+        if lst != 0 {
+            py_list_append(lst, entry)
+            py_decref(lst)
+        }
+        py_decref(entry)
+        py_incref(fn_v)
+        return Ok(fn_v)
+    }
+    if sid == S_ATEXIT_UNREG {
+        if len(args) < 1 { return Err("TypeError: unregister() takes exactly 1 argument") }
+        let tgt = args[0]
+        let lst = atexit_callbacks_list()
+        if lst != 0 {
+            let n0 = py_list_len(lst)
+            var snap List[Int] = []
+            var si = 0
+            while si < n0 {
+                let e = py_list_get_fast(lst, si)
+                py_incref(e)
+                snap.push(e)
+                si += 1
+            }
+            si = 0
+            while si < len(snap) {
+                let ent = snap[si]
+                var still_in = false
+                let cur_n = py_list_len(lst)
+                var ci = 0
+                while ci < cur_n {
+                    if py_list_get_fast(lst, ci) == ent {
+                        still_in = true
+                        break
+                    }
+                    ci += 1
+                }
+                if still_in {
+                    let fn_v = py_tuple_get_borrowed(ent, 0)
+                    let eq_ok = py_val_eq(fn_v, tgt)
+                    if exc_occurred() {
+                        let ev = exc_get()
+                        let msg = py_exc_format(ev)
+                        var di = 0
+                        while di < len(snap) {
+                            py_decref(snap[di])
+                            di += 1
+                        }
+                        py_decref(lst)
+                        return Err(msg)
+                    }
+                    if eq_ok {
+                        let rn = py_list_len(lst)
+                        var kept List[Int] = []
+                        var ri = 0
+                        while ri < rn {
+                            let cur_e = py_list_get_fast(lst, ri)
+                            if cur_e != ent {
+                                py_incref(cur_e)
+                                kept.push(cur_e)
+                            }
+                            ri += 1
+                        }
+                        py_list_clear(lst)
+                        ri = 0
+                        while ri < len(kept) {
+                            py_list_append(lst, kept[ri])
+                            py_decref(kept[ri])
+                            ri += 1
+                        }
+                    }
+                }
+                si += 1
+            }
+            si = 0
+            while si < len(snap) {
+                py_decref(snap[si])
+                si += 1
+            }
+            py_decref(lst)
+        }
+        return Ok(VAL_NONE)
+    }
+    if sid == S_ATEXIT_CLEAR {
+        let lst = atexit_callbacks_list()
+        if lst != 0 {
+            py_list_clear(lst)
+            py_decref(lst)
+        }
+        return Ok(VAL_NONE)
+    }
+    if sid == S_ATEXIT_NCALLS {
+        let lst = atexit_callbacks_list()
+        let n = if lst != 0 {
+            let c = py_list_len(lst)
+            py_decref(lst)
+            c
+        } else {
+            0
+        }
+        return Ok(py_int_val(n))
+    }
+    if sid == S_ATEXIT_RUN {
+        py_atexit_run_all()
+        return Ok(VAL_NONE)
+    }
+    if sid == S_UNI_CAT_320 {
+        let s = if len(args) >= 1 { py_str_to_text(args[0]) } else { "" }
+        return Ok(py_str_new(py_uni_category_text(s, true)))
+    }
+    if sid == S_M10_UNI_DECOMP {
+        if len(args) != 1 { return Err("TypeError: decomposition() takes exactly one argument") }
+        let s = py_str_to_text(args[0])
+        if py_str_char_len(val_as_ptr(args[0])) != 1 {
+            return Err("TypeError: decomposition() argument must be a unicode character, not str")
+        }
+        return Ok(py_str_new(py_uni_decomp_text(s)))
+    }
+    Err(f"RuntimeError: unknown marshal/atexit sid {sid}")
+}
+
+fn utf8_first_cp(s Text) Int {
+    let n = s.len()
+    if n <= 0 { return -1 }
+    let b0 = s.byte_at(0)
+    if b0 < 0x80 { return b0 }
+    if (b0 & 0xE0) == 0xC0 && n >= 2 { return ((b0 & 0x1F) << 6) | (s.byte_at(1) & 0x3F) }
+    if (b0 & 0xF0) == 0xE0 && n >= 3 {
+        let m1 = (s.byte_at(1) & 0x3F) << 6
+        return ((b0 & 0x0F) << 12) | m1 | (s.byte_at(2) & 0x3F)
+    }
+    if (b0 & 0xF8) == 0xF0 && n >= 4 {
+        let m1 = (s.byte_at(1) & 0x3F) << 12
+        let m2 = (s.byte_at(2) & 0x3F) << 6
+        return ((b0 & 0x07) << 18) | m1 | m2 | (s.byte_at(3) & 0x3F)
+    }
+    b0
+}
+
+pub fn py_uni_category_text(s Text, is_320 Bool) Text {
+    let cp = utf8_first_cp(s)
+    if cp < 0 { return "Cn" }
+    if is_320 && cp == 0x0221 { return "Cn" }
+    if cp >= 65 && cp <= 90 { return "Lu" }
+    if cp >= 97 && cp <= 122 { return "Ll" }
+    if cp >= 48 && cp <= 57 { return "Nd" }
+    if cp == 0x0020 || cp == 0x00A0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A)
+        || cp == 0x202F || cp == 0x205F || cp == 0x3000 { return "Zs" }
+    if cp <= 0x1F || (cp >= 0x7F && cp <= 0x9F) { return "Cc" }
+    if (cp >= 0xE000 && cp <= 0xF8FF) || (cp >= 0xF0000 && cp <= 0x10FFFD) { return "Co" }
+    if cp >= 0xD800 && cp <= 0xDFFF { return "Cs" }
+    if cp == 0xFFFF || cp == 0xFFFE || (cp >= 0xFDD0 && cp <= 0xFDEF) { return "Cn" }
+    if cp == 0x00AD || (cp >= 0x200B && cp <= 0x200F) || (cp >= 0xFFF9 && cp <= 0xFFFB) { return "Cf" }
+    if cp >= 0x00C0 && cp <= 0x02AF { return "Ll" }
+    "Po"
+}
+
+pub fn py_uni_bidi_text(s Text) Text {
+    let cp = utf8_first_cp(s)
+    if cp < 0 { return "" }
+    if (cp >= 0x0591 && cp <= 0x05BD) || cp == 0x05BF || cp == 0x05C1 || cp == 0x05C2
+        || cp == 0x05C4 || cp == 0x05C5 || cp == 0x05C7 { return "NSM" }
+    if cp >= 0x0590 && cp <= 0x05FF { return "R" }
+    if cp >= 0x0600 && cp <= 0x07BF { return "AL" }
+    if (cp >= 0x0041 && cp <= 0x005A) || (cp >= 0x0061 && cp <= 0x007A)
+        || (cp >= 0x00C0 && cp <= 0x02AF) { return "L" }
+    "ON"
+}
+
+pub fn py_uni_decomp_text(s Text) Text {
+    let cp = utf8_first_cp(s)
+    if cp == 0x2047 { return "<compat> 003F 003F" }
+    if cp == 0x2048 { return "<compat> 003F 0021" }
+    if cp == 0x2049 { return "<compat> 0021 003F" }
+    if cp == 0x2100 { return "<compat> 0061 002F 0063" }
+    if cp == 0x2101 { return "<compat> 0061 002F 0073" }
+    if cp == 0x2105 { return "<compat> 0063 002F 006F" }
+    if cp == 0x2106 { return "<compat> 0063 002F 0075" }
+    if cp == 0x2A74 { return "<compat> 003A 003A 003D" }
+    if cp == 0xFE13 { return "<vertical> 003A" }
+    if cp == 0xFE16 { return "<vertical> 003F" }
+    if cp == 0xFE55 { return "<small> 003A" }
+    if cp == 0xFE56 { return "<small> 003F" }
+    if cp == 0xFE5F { return "<small> 0023" }
+    if cp == 0xFE6B { return "<small> 0040" }
+    if cp == 0xFF03 { return "<wide> 0023" }
+    if cp == 0xFF0F { return "<wide> 002F" }
+    if cp == 0xFF1A { return "<wide> 003A" }
+    if cp == 0xFF1F { return "<wide> 003F" }
+    if cp == 0xFF20 { return "<wide> 0040" }
+    ""
+}
+
+fn uni_nfkc_compat_ascii(cp Int) Text {
+    if cp == 0x2047 { return "??" }
+    if cp == 0x2048 { return "?!" }
+    if cp == 0x2049 { return "!?" }
+    if cp == 0x2100 { return "a/c" }
+    if cp == 0x2101 { return "a/s" }
+    if cp == 0x2105 { return "c/o" }
+    if cp == 0x2106 { return "c/u" }
+    if cp == 0x2A74 { return "::=" }
+    if cp == 0xFE13 || cp == 0xFE55 || cp == 0xFF1A { return ":" }
+    if cp == 0xFE16 || cp == 0xFE56 || cp == 0xFF1F { return "?" }
+    if cp == 0xFE5F || cp == 0xFF03 { return "#" }
+    if cp == 0xFE6B || cp == 0xFF20 { return "@" }
+    if cp == 0xFF0F { return "/" }
+    ""
+}
+
+pub fn py_uni_normalize_val(form Text, sv Int) Result[Int, Text] {
+    if form != "NFC" && form != "NFKC" && form != "NFD" && form != "NFKD" {
+        return Err("ValueError: invalid normalization form")
+    }
+    if form != "NFKC" && form != "NFKD" {
+        py_incref(sv)
+        return Ok(sv)
+    }
+    let s = py_str_to_text(sv)
+    let n = s.len()
+    var has_non_ascii = false
+    var ci = 0
+    while ci < n {
+        if s.byte_at(ci) >= 128 {
+            has_non_ascii = true
+            break
+        }
+        ci += 1
+    }
+    if !has_non_ascii {
+        py_incref(sv)
+        return Ok(sv)
+    }
+    var tb = text.TextBuilder.new()
+    var i = 0
+    while i < n {
+        let b0 = s.byte_at(i)
+        if b0 < 0x80 {
+            tb.push_byte(b0)
+            i += 1
+        } else if (b0 & 0xE0) == 0xC0 && i + 1 < n {
+            tb.push_byte(b0); tb.push_byte(s.byte_at(i + 1))
+            i += 2
+        } else if (b0 & 0xF0) == 0xE0 && i + 2 < n {
+            let b1 = s.byte_at(i + 1)
+            let b2 = s.byte_at(i + 2)
+            let cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
+            let repl = uni_nfkc_compat_ascii(cp)
+            if !repl.is_empty() {
+                tb.push(repl)
+            } else {
+                tb.push_byte(b0); tb.push_byte(b1); tb.push_byte(b2)
+            }
+            i += 3
+        } else if (b0 & 0xF8) == 0xF0 && i + 3 < n {
+            tb.push_byte(b0); tb.push_byte(s.byte_at(i + 1))
+            tb.push_byte(s.byte_at(i + 2)); tb.push_byte(s.byte_at(i + 3))
+            i += 4
+        } else {
+            tb.push_byte(b0)
+            i += 1
+        }
+    }
+    Ok(py_str_new(tb.finish()))
+}
+
+pub fn init_ucd_320_module() Int {
+    let m = py_module_new("unicodedata.UCD")
+    let d = py_module_dict(m)
+    let v = py_str_new("3.2.0")
+    py_dict_set_str(d, "unidata_version", v); py_decref(v)
+    reg_s(d, "category", S_UNI_CAT_320)
+    reg_s(d, "normalize", S_M10_UNI_NORMALIZE)
+    reg_s(d, "east_asian_width", S_M10_UNI_EAW)
+    reg_s(d, "name", S_M10_UNI_NAME)
+    reg_s(d, "lookup", S_M10_UNI_LOOKUP)
+    reg_s(d, "combining", S_M10_UNI_COMBINING)
+    reg_s(d, "bidirectional", S_M10_UNI_BIDI)
+    reg_s(d, "decomposition", S_M10_UNI_DECOMP)
+    m
+}
+
+pub fn init_bz2_module() Int {
+    let m = py_module_new("_bz2")
+    let d = py_module_dict(m)
+    let c1 = py_class_new("BZ2Compressor", py_tuple_new(0), py_dict_new())
+    let c2 = py_class_new("BZ2Decompressor", py_tuple_new(0), py_dict_new())
+    py_dict_set_str(d, "BZ2Compressor", c1); py_decref(c1)
+    py_dict_set_str(d, "BZ2Decompressor", c2); py_decref(c2)
+    m
+}

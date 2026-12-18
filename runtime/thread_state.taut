@@ -112,6 +112,7 @@ pub fn tid_slot_test_unregister(tid Int) {
     brc_lock(ctrl)
     let s_addr = tid_slot_find_active(ctrl, tid)
     if s_addr != 0 && atomic_load32(s_addr, 8) == st_active && atomic_load64(s_addr, 0) == tid {
+        atomic_store64(s_addr, 56, 0)
         atomic_store64(s_addr, 32, 0)
         atomic_store64(s_addr, 0, 0)
         atomic_store32(s_addr, 8, st_empty)
@@ -211,7 +212,7 @@ fn exc_free_handled_stack(head_in Int) {
 
 // =========================================================================
 // Thread-Local Execution Frame Stack for `locals()` / `vars()` / `globals()` (P1-28)
-// Frame node layout (72B):
+// Frame node layout (80B):
 //   +0  prev_frame
 //   +8  co (CodeObj pointer)
 //   +16 lbuf (fast locals buffer)
@@ -221,6 +222,7 @@ fn exc_free_handled_stack(head_in Int) {
 //   +48 cells_len
 //   +56 depth
 //   +64 saved_exc_head
+//   +72 cur_pc (exact bytecode PC of active instruction for `tb_lineno` / `f_lineno`)
 // =========================================================================
 pub fn vm_frame_push(co Int, lbuf Int, nlocals Int, gdict Int, cells_buf Int, cells_len Int) Int {
     let ctrl = rt_ctrl()
@@ -234,7 +236,7 @@ pub fn vm_frame_push(co Int, lbuf Int, nlocals Int, gdict Int, cells_buf Int, ce
         1
     }
     let saved_exc = atomic_load64(s_addr, 24)
-    let node = mem_alloc(72)
+    let node = mem_alloc(88)
     write_i64(node, 0, prev)
     write_i64(node, 8, co)
     write_i64(node, 16, lbuf)
@@ -244,8 +246,115 @@ pub fn vm_frame_push(co Int, lbuf Int, nlocals Int, gdict Int, cells_buf Int, ce
     write_i64(node, 48, cells_len)
     write_i64(node, 56, depth)
     write_i64(node, 64, saved_exc)
+    write_i64(node, 72, 0)
+    write_i64(node, 80, 0)
     atomic_store64(s_addr, 48, node)
     node
+}
+
+pub fn vm_frame_set_pc(node Int, pc Int) {
+    if node != 0 { write_i64(node, 72, pc) }
+}
+
+pub fn vm_frame_get_pc(node Int) Int {
+    if node == 0 { return 0 }
+    read_i64(node, 72)
+}
+
+/// Zero-GIL per-thread recursion depth slot (`ThreadSlot + 56`):
+///   low  32 bits: `richcmp_depth`
+///   high 32 bits: `repr_depth`
+pub fn ts_richcmp_depth_get() Int
+    ensures result >= 0 && result <= 1048576
+{
+    let s_addr = tid_slot_addr_c(rt_ctrl(), current_tid())
+    if s_addr == 0 { return 0 }
+    let d = atomic_load64(s_addr, 56) & 0xFFFFFFFF
+    if d < 0 { 0 } else if d > 1048576 { 1048576 } else { d }
+}
+
+pub fn ts_richcmp_depth_set(d Int) {
+    let s_addr = tid_slot_addr_c(rt_ctrl(), current_tid())
+    if s_addr == 0 { return }
+    let cur = atomic_load64(s_addr, 56)
+    let clamped = if d < 0 { 0 } else if d > 1048576 { 1048576 } else { d }
+    let next = (cur & (-4294967296)) | clamped
+    atomic_store64(s_addr, 56, next)
+}
+
+pub fn ts_repr_depth_get() Int
+    ensures result >= 0 && result <= 1048576
+{
+    let s_addr = tid_slot_addr_c(rt_ctrl(), current_tid())
+    if s_addr == 0 { return 0 }
+    let d = (atomic_load64(s_addr, 56) >> 32) & 0xFFFFFFFF
+    if d < 0 { 0 } else if d > 1048576 { 1048576 } else { d }
+}
+
+pub fn ts_repr_depth_set(d Int) {
+    let s_addr = tid_slot_addr_c(rt_ctrl(), current_tid())
+    if s_addr == 0 { return }
+    let cur = atomic_load64(s_addr, 56)
+    let clamped = if d < 0 { 0 } else if d > 1048576 { 1048576 } else { d }
+    let next = (cur & 0xFFFFFFFF) | (clamped << 32)
+    atomic_store64(s_addr, 56, next)
+}
+
+fn repr_lock(ctrl Int) {
+    var spins = 0
+    while !atomic_cas32(ctrl, CTRL_REPR_LOCK, 0, 1) {
+        if spins >= 64 { sync.sleep_ms(0); spins = 0 } else { spins += 1 }
+    }
+}
+
+fn repr_unlock(ctrl Int) {
+    atomic_store32(ctrl, CTRL_REPR_LOCK, 0)
+}
+
+/// CPython-compatible per-thread `Py_ReprEnter`: returns `true` if `obj_ptr` was NOT already
+/// active on this thread's repr stack (and pushes it), or `false` on immediate cycle re-entry!
+pub fn py_repr_enter(obj_ptr Int) Bool {
+    let ctrl = rt_ctrl()
+    let tid = current_tid()
+    repr_lock(ctrl)
+    var cur = atomic_load64(ctrl, CTRL_REPR_HEAD)
+    while cur != 0 {
+        if read_i64(cur, 0) == tid && read_i64(cur, 8) == obj_ptr {
+            repr_unlock(ctrl)
+            return false
+        }
+        cur = read_i64(cur, 16)
+    }
+    let node = mem_alloc(24)
+    write_i64(node, 0, tid)
+    write_i64(node, 8, obj_ptr)
+    write_i64(node, 16, atomic_load64(ctrl, CTRL_REPR_HEAD))
+    atomic_store64(ctrl, CTRL_REPR_HEAD, node)
+    repr_unlock(ctrl)
+    true
+}
+
+pub fn py_repr_leave(obj_ptr Int) {
+    let ctrl = rt_ctrl()
+    let tid = current_tid()
+    repr_lock(ctrl)
+    var prev = 0
+    var cur = atomic_load64(ctrl, CTRL_REPR_HEAD)
+    while cur != 0 {
+        let nxt = read_i64(cur, 16)
+        if read_i64(cur, 0) == tid && read_i64(cur, 8) == obj_ptr {
+            if prev == 0 {
+                atomic_store64(ctrl, CTRL_REPR_HEAD, nxt)
+            } else {
+                write_i64(prev, 16, nxt)
+            }
+            mem_free(cur)
+            break
+        }
+        prev = cur
+        cur = nxt
+    }
+    repr_unlock(ctrl)
 }
 
 pub fn vm_frame_depth(node Int) Int {
@@ -287,10 +396,12 @@ pub fn vm_frame_pop_unwind(node Int, unwind_exc Bool) {
     let s_addr = tid_slot_addr_c(ctrl, current_tid())
     let prev = read_i64(node, 0)
     let saved_exc = read_i64(node, 64)
+    let cached_fm = read_i64(node, 80)
     if s_addr != 0 {
         atomic_store64(s_addr, 48, prev)
     }
     mem_free(node)
+    if cached_fm != 0 { py_decref(cached_fm) }
     if unwind_exc {
         exc_unwind_handled_to(saved_exc)
     }
@@ -314,4 +425,21 @@ pub fn vm_current_gdict() Int {
         if g != 0 { return g }
     }
     read_i64(rt_ctrl(), CTRL_CUR_GDICT)
+}
+
+/// Pop the top of the thread-local handled-exception stack and restore it as the active exception
+/// (used at the end of an exceptional `finally:` block before re-raising).
+pub fn exc_restore_from_handled() {
+    let ctrl = rt_ctrl()
+    let s_addr = tid_slot_addr_c(ctrl, current_tid())
+    if s_addr == 0 { return }
+    let head = atomic_load64(s_addr, 24)
+    if head == 0 { return }
+    let ev = read_i64(head, 0)
+    let prev_head = read_i64(head, 8)
+    atomic_store64(s_addr, 24, prev_head)
+    mem_free(head)
+    if ev != 0 {
+        exc_set_c(ctrl, ev)
+    }
 }

@@ -2,11 +2,270 @@
 
 import std.os.fs
 import std.text
+import pivot.abi
 
 // =========================================================================
 // Extra M10 Builtin Functions & Registration (`frozenset`, `complex`, `slice`,
 // `eval`, `exec`, `compile`, `open`, `globals`, `locals`, `vars`, `format`, `ascii`, `__import__`, `__build_class__`)
 // =========================================================================
+fn py_decode_text_bytes(bs Bytes, enc_in Text, errs_in Text, univ_nl Bool) Result[Text, Text] {
+    let enc = to_ascii_lower(enc_in).replace_all("_", "-")
+    let errs = if errs_in.is_empty() { "strict" } else { to_ascii_lower(errs_in) }
+    let n = len(bs)
+    var tb = text.TextBuilder.new()
+    var i = 0
+    if enc == "latin-1" || enc == "latin1" || enc == "iso-8859-1" || enc == "iso8859-1" {
+        while i < n {
+            let b = bs[i].as(Int)
+            if univ_nl && b == 13 {
+                tb.push_byte(10)
+                if i + 1 < n && bs[i + 1].as(Int) == 10 { i += 2 } else { i += 1 }
+                continue
+            }
+            if b < 128 {
+                tb.push_byte(b)
+            } else {
+                tb.push_byte(0xC0 | (b >> 6))
+                tb.push_byte(0x80 | (b & 0x3F))
+            }
+            i += 1
+        }
+        return Ok(tb.finish())
+    }
+    if enc == "utf-7" || enc == "utf7" || enc == "u7" {
+        return py_decode_utf7_bytes(bs, univ_nl)
+    }
+    let is_ascii = enc == "ascii" || enc == "us-ascii"
+    while i < n {
+        let b0 = bs[i].as(Int)
+        if b0 < 128 {
+            if univ_nl && b0 == 13 {
+                tb.push_byte(10)
+                if i + 1 < n && bs[i + 1].as(Int) == 10 { i += 2 } else { i += 1 }
+                continue
+            }
+            tb.push_byte(b0)
+            i += 1
+            continue
+        }
+        if !is_ascii {
+            var seq = 0
+            if (b0 & 0xE0) == 0xC0 && i + 1 < n && (bs[i + 1].as(Int) & 0xC0) == 0x80 && b0 >= 0xC2 {
+                seq = 2
+            } else if (b0 & 0xF0) == 0xE0 && i + 2 < n
+                && (bs[i + 1].as(Int) & 0xC0) == 0x80 && (bs[i + 2].as(Int) & 0xC0) == 0x80 {
+                let cp = ((b0 & 0x0F) << 12) | ((bs[i + 1].as(Int) & 0x3F) << 6) | (bs[i + 2].as(Int) & 0x3F)
+                if cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF) { seq = 3 }
+            } else if (b0 & 0xF8) == 0xF0 && i + 3 < n
+                && (bs[i + 1].as(Int) & 0xC0) == 0x80 && (bs[i + 2].as(Int) & 0xC0) == 0x80
+                && (bs[i + 3].as(Int) & 0xC0) == 0x80 {
+                let cp = ((b0 & 0x07) << 18) | ((bs[i + 1].as(Int) & 0x3F) << 12) | ((bs[i + 2].as(Int) & 0x3F) << 6) | (bs[i + 3].as(Int) & 0x3F)
+                if cp >= 0x10000 && cp <= 0x10FFFF { seq = 4 }
+            }
+            if seq > 0 {
+                var j = 0
+                while j < seq {
+                    tb.push_byte(bs[i + j].as(Int))
+                    j += 1
+                }
+                i += seq
+                continue
+            }
+        }
+        if errs == "ignore" {
+            i += 1
+        } else if errs == "replace" {
+            tb.push_byte(0xEF); tb.push_byte(0xBF); tb.push_byte(0xBD)
+            i += 1
+        } else if errs == "surrogateescape" {
+            let scp = 0xDC00 + b0
+            tb.push_byte(0xE0 | (scp >> 12))
+            tb.push_byte(0x80 | ((scp >> 6) & 0x3F))
+            tb.push_byte(0x80 | (scp & 0x3F))
+            i += 1
+        } else if errs == "backslashreplace" {
+            let hx = "0123456789abcdef"
+            tb.push_byte(92); tb.push_byte(120)
+            tb.push_byte(hx.byte_at((b0 >> 4) & 15))
+            tb.push_byte(hx.byte_at(b0 & 15))
+            i += 1
+        } else {
+            return Err(f"UnicodeDecodeError: '{enc}' codec can't decode byte 0x{b0:02x} in position {i}")
+        }
+    }
+    Ok(tb.finish())
+}
+
+fn py_decode_utf7_bytes(bs Bytes, univ_nl Bool) Result[Text, Text] {
+    let n = len(bs)
+    var tb = text.TextBuilder.new()
+    var i = 0
+    while i < n {
+        let b = bs[i].as(Int)
+        if b == 43 { // '+'
+            i += 1
+            if i < n && bs[i].as(Int) == 45 { // '+-' -> '+'
+                tb.push_byte(43); i += 1; continue
+            }
+            var bitbuf = 0
+            var bits = 0
+            while i < n {
+                let c = bs[i].as(Int)
+                let v = if c >= 65 && c <= 90 { c - 65 }
+                else if c >= 97 && c <= 122 { c - 71 }
+                else if c >= 48 && c <= 57 { c + 4 }
+                else if c == 43 { 62 }
+                else if c == 47 { 63 }
+                else { -1 }
+                if v < 0 {
+                    if c == 45 { i += 1 }
+                    break
+                }
+                bitbuf = (bitbuf << 6) | v
+                bits += 6
+                if bits >= 16 {
+                    bits -= 16
+                    let cp = (bitbuf >> bits) & 0xFFFF
+                    if cp < 0x80 { tb.push_byte(cp) }
+                    else if cp < 0x800 {
+                        tb.push_byte(0xC0 | (cp >> 6)); tb.push_byte(0x80 | (cp & 0x3F))
+                    } else {
+                        tb.push_byte(0xE0 | (cp >> 12))
+                        tb.push_byte(0x80 | ((cp >> 6) & 0x3F))
+                        tb.push_byte(0x80 | (cp & 0x3F))
+                    }
+                }
+                i += 1
+            }
+            continue
+        }
+        if univ_nl && b == 13 {
+            tb.push_byte(10)
+            if i + 1 < n && bs[i + 1].as(Int) == 10 { i += 2 } else { i += 1 }
+            continue
+        }
+        tb.push_byte(b)
+        i += 1
+    }
+    Ok(tb.finish())
+}
+
+pub fn py_sio_set_codec(sio Int, enc Text, errs Text) {
+    if !val_is_ptr(sio) { return }
+    let p = val_as_ptr(sio)
+    let ev = py_str_new(enc)
+    let rv = py_str_new(errs)
+    write_i64(p, 96, ev)
+    write_i64(p, 104, rv)
+}
+
+pub fn py_sio_check_pending_err(p Int) Result[Int, Text] {
+    let pe = read_i64(p, 112)
+    if pe != 0 {
+        let msg = py_str_to_text(pe)
+        write_i64(p, 112, 0)
+        py_decref(pe)
+        return Err(msg)
+    }
+    Ok(0)
+}
+
+pub fn py_flush_text_encoded(path_s Text, txt Text, enc_v Int, err_v Int) {
+    let enc = if enc_v != 0 && val_is_ptr(enc_v) { py_str_to_text(enc_v) } else { "utf-8" }
+    let errs = if err_v != 0 && val_is_ptr(err_v) { py_str_to_text(err_v) } else { "strict" }
+    let enc_l = to_ascii_lower(enc).replace_all("_", "-")
+    if (enc_l == "utf-8" || enc_l == "utf8") && errs == "strict" {
+        discard fs.write(path_s, txt)
+        return
+    }
+    match py_str_encode_codec(txt, enc, errs) {
+        Ok(bv) => {
+            let bp = val_as_ptr(bv)
+            let bn = read_len(bp, OFF_OB_SIZE)
+            let bdp = read_i64(bp, 48)
+            var bs = Bytes.new(0)
+            var i = 0
+            while i < bn {
+                bs.push(read_u8(bdp, i).as(UInt8))
+                i += 1
+            }
+            py_decref(bv)
+            discard fs.write_bytes(path_s, bs)
+        }
+        Err(_) => {
+            discard fs.write(path_s, txt)
+        }
+    }
+}
+
+pub fn py_type_of_stdlib_kind(ak Int) Option[Int] {
+    var mod_name = ""
+    var attr_name = ""
+    if ak == KIND_DEFAULTDICT {
+        mod_name = "_collections"
+        attr_name = "defaultdict"
+    }
+    else if ak == KIND_DEQUE {
+        mod_name = "_collections"
+        attr_name = "deque"
+    }
+    else if ak == KIND_ORDERED_DICT {
+        mod_name = "_collections"
+        attr_name = "OrderedDict"
+    }
+    else if ak == KIND_COUNTER {
+        mod_name = "collections"
+        attr_name = "Counter"
+    }
+    else if ak == KIND_TEMPLATE {
+        mod_name = "string.templatelib"
+        attr_name = "Template"
+    }
+    else if ak == KIND_INTERP {
+        mod_name = "string.templatelib"
+        attr_name = "Interpolation"
+    }
+    else if ak == KIND_WEAKREF {
+        mod_name = "_weakref"
+        attr_name = "ref"
+    }
+    else { return None }
+    let mods = read_i64(rt_ctrl(), CTRL_MODULES_DICT)
+    if mods != 0 {
+        match py_dict_get_str(mods, mod_name) {
+            Some(m) => {
+                let r = py_dict_get_str(py_module_dict(m), attr_name)
+                py_decref(m)
+                if r.is_some() { return r }
+            }
+            None => {}
+        }
+    }
+    let smods = init_stdlib_modules()
+    match py_dict_get_str(smods, mod_name) {
+        Some(m) => {
+            let r = py_dict_get_str(py_module_dict(m), attr_name)
+            py_decref(m)
+            return r
+        }
+        None => None
+    }
+}
+
+pub fn py_make_exc_subclass(name Text, mod_name Text, base Int) Int {
+    let bs = py_tuple_new(1)
+    py_tuple_set_init(bs, 0, base)
+    let cd = py_dict_new()
+    let mv = py_str_new(mod_name)
+    py_dict_set_str(cd, "__module__", mv)
+    py_decref(mv)
+    let cls = py_class_new(name, bs, cd)
+    obj_set_immortal(val_as_ptr(cls))
+    py_decref(cd)
+    py_decref(bs)
+    cls
+}
+
 pub fn register_m10_builtins(d Int) {
     reg_b(d, "frozenset", B_FROZENSET)
     reg_b(d, "complex", B_COMPLEX)
@@ -60,26 +319,26 @@ pub fn register_m10_builtins(d Int) {
         None => { reg_b(d, "UnboundLocalError", B_EXC_BASE + EXC_NAME_ERROR) }
     }
     reg_b(d, "EOFError", B_EXC_BASE + EXC_RUNTIME_ERROR)
-    reg_b(d, "ReferenceError", B_EXC_BASE + EXC_RUNTIME_ERROR)
+    reg_exc_subclass(d, "Exception", "ReferenceError")
     reg_b(d, "UnicodeError", B_EXC_BASE + EXC_UNICODE_ERROR)
-    reg_b(d, "UnicodeDecodeError", B_EXC_BASE + EXC_UNICODE_ERROR)
-    reg_b(d, "UnicodeEncodeError", B_EXC_BASE + EXC_UNICODE_ERROR)
-    reg_b(d, "UnicodeTranslateError", B_EXC_BASE + EXC_UNICODE_ERROR)
-    reg_b(d, "FileNotFoundError", B_EXC_BASE + EXC_OS_ERROR)
-    reg_b(d, "FileExistsError", B_EXC_BASE + EXC_OS_ERROR)
-    reg_b(d, "IsADirectoryError", B_EXC_BASE + EXC_OS_ERROR)
-    reg_b(d, "NotADirectoryError", B_EXC_BASE + EXC_OS_ERROR)
-    reg_b(d, "PermissionError", B_EXC_BASE + EXC_OS_ERROR)
-    reg_b(d, "ProcessLookupError", B_EXC_BASE + EXC_OS_ERROR)
-    reg_b(d, "TimeoutError", B_EXC_BASE + EXC_OS_ERROR)
-    reg_b(d, "BlockingIOError", B_EXC_BASE + EXC_OS_ERROR)
-    reg_b(d, "ChildProcessError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_exc_subclass(d, "UnicodeError", "UnicodeDecodeError")
+    reg_exc_subclass(d, "UnicodeError", "UnicodeEncodeError")
+    reg_exc_subclass(d, "UnicodeError", "UnicodeTranslateError")
+    reg_exc_subclass(d, "OSError", "FileNotFoundError")
+    reg_exc_subclass(d, "OSError", "FileExistsError")
+    reg_exc_subclass(d, "OSError", "IsADirectoryError")
+    reg_exc_subclass(d, "OSError", "NotADirectoryError")
+    reg_exc_subclass(d, "OSError", "PermissionError")
+    reg_exc_subclass(d, "OSError", "ProcessLookupError")
+    reg_exc_subclass(d, "OSError", "TimeoutError")
+    reg_exc_subclass(d, "OSError", "BlockingIOError")
+    reg_exc_subclass(d, "OSError", "ChildProcessError")
     reg_b(d, "ConnectionError", B_EXC_BASE + EXC_CONNECTION_ERROR)
-    reg_b(d, "BrokenPipeError", B_EXC_BASE + EXC_CONNECTION_ERROR)
-    reg_b(d, "ConnectionAbortedError", B_EXC_BASE + EXC_CONNECTION_ERROR)
-    reg_b(d, "ConnectionRefusedError", B_EXC_BASE + EXC_CONNECTION_ERROR)
-    reg_b(d, "ConnectionResetError", B_EXC_BASE + EXC_CONNECTION_ERROR)
-    reg_b(d, "InterruptedError", B_EXC_BASE + EXC_OS_ERROR)
+    reg_exc_subclass(d, "ConnectionError", "BrokenPipeError")
+    reg_exc_subclass(d, "ConnectionError", "ConnectionAbortedError")
+    reg_exc_subclass(d, "ConnectionError", "ConnectionRefusedError")
+    reg_exc_subclass(d, "ConnectionError", "ConnectionResetError")
+    reg_exc_subclass(d, "OSError", "InterruptedError")
     match py_dict_get_str(d, "OSError") {
         Some(ose) => {
             py_dict_set_str(d, "IOError", ose)
@@ -89,17 +348,54 @@ pub fn register_m10_builtins(d Int) {
         None => {}
     }
     reg_b(d, "Warning", B_EXC_BASE + EXC_WARNING)
-    reg_b(d, "UserWarning", B_EXC_BASE + EXC_WARNING)
-    reg_b(d, "DeprecationWarning", B_EXC_BASE + EXC_WARNING)
-    reg_b(d, "PendingDeprecationWarning", B_EXC_BASE + EXC_WARNING)
-    reg_b(d, "SyntaxWarning", B_EXC_BASE + EXC_WARNING)
-    reg_b(d, "RuntimeWarning", B_EXC_BASE + EXC_WARNING)
-    reg_b(d, "FutureWarning", B_EXC_BASE + EXC_WARNING)
-    reg_b(d, "ImportWarning", B_EXC_BASE + EXC_WARNING)
-    reg_b(d, "UnicodeWarning", B_EXC_BASE + EXC_WARNING)
-    reg_b(d, "BytesWarning", B_EXC_BASE + EXC_WARNING)
-    reg_b(d, "EncodingWarning", B_EXC_BASE + EXC_WARNING)
-    reg_b(d, "ResourceWarning", B_EXC_BASE + EXC_WARNING)
+    reg_exc_subclass(d, "Warning", "UserWarning")
+    reg_exc_subclass(d, "Warning", "DeprecationWarning")
+    reg_exc_subclass(d, "Warning", "PendingDeprecationWarning")
+    reg_exc_subclass(d, "Warning", "SyntaxWarning")
+    reg_exc_subclass(d, "Warning", "RuntimeWarning")
+    reg_exc_subclass(d, "Warning", "FutureWarning")
+    reg_exc_subclass(d, "Warning", "ImportWarning")
+    reg_exc_subclass(d, "Warning", "UnicodeWarning")
+    reg_exc_subclass(d, "Warning", "BytesWarning")
+    reg_exc_subclass(d, "Warning", "EncodingWarning")
+    reg_exc_subclass(d, "Warning", "ResourceWarning")
+}
+
+/// Emit a Python warning via `sys.modules["warnings"].warn(msg, category)` if `warnings` is loaded.
+/// Propagates exceptions if the active filter elevates the warning to an error (`-Werror`).
+pub fn py_emit_warning(msg Text, cat_name Text) Result[Int, Text] {
+    let mods = read_i64(rt_ctrl(), CTRL_MODULES_DICT)
+    if mods == 0 { return Ok(VAL_NONE) }
+    match py_dict_get_str(mods, "warnings") {
+        Some(wm) => {
+            let warn_fn = py_dict_get_str(py_module_dict(wm), "warn")
+            py_decref(wm)
+            match warn_fn {
+                Some(wf) => {
+                    let mv = py_str_new(msg)
+                    let cat_v = py_dict_get_str(init_builtins_dict(), cat_name) ?? VAL_NONE
+                    let r = py_call_reentrant_exc(wf, [mv, cat_v], 0)
+                    py_decref(mv)
+                    if cat_v != VAL_NONE { py_decref(cat_v) }
+                    py_decref(wf)
+                    match r {
+                        Ok(rv) => {
+                            py_decref(rv)
+                            return Ok(VAL_NONE)
+                        }
+                        Err(ev) => {
+                            let em = py_exc_format(ev)
+                            exc_set(ev)
+                            return Err(em)
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    Ok(VAL_NONE)
 }
 
 pub fn call_m10_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
@@ -189,32 +485,24 @@ pub fn call_m10_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals Li
         if len(args) < 1 || len(args) > 3 {
             return Err("TypeError: slice expected 1 to 3 arguments")
         }
-        if len(args) == 1 {
-            let f2 = if args[0] != VAL_NONE { 2 } else { 0 }
-            return Ok(py_slice_new(0, if f2 != 0 { py_as_int(args[0]) } else { 0 }, 1, f2))
-        }
-        if len(args) == 2 {
-            let f1 = if args[0] != VAL_NONE { 1 } else { 0 }
-            let f2 = if args[1] != VAL_NONE { 2 } else { 0 }
+        let s1 = if len(args) == 1 { VAL_NONE } else { args[0] }
+        let s2 = if len(args) == 1 { args[0] } else { args[1] }
+        let s3 = if len(args) >= 3 { args[2] } else { VAL_NONE }
+        let ok1 = s1 == VAL_NONE || val_is_small_int(s1)
+        let ok2 = s2 == VAL_NONE || val_is_small_int(s2)
+        let ok3 = s3 == VAL_NONE || val_is_small_int(s3)
+        if ok1 && ok2 && ok3 {
+            let f1 = if s1 != VAL_NONE { 1 } else { 0 }
+            let f2 = if s2 != VAL_NONE { 2 } else { 0 }
+            let f3 = if s3 != VAL_NONE { 4 } else { 0 }
             return Ok(py_slice_new(
-                    if f1 != 0 { py_as_int(args[0]) } else { 0 },
-                    if f2 != 0 { py_as_int(args[1]) } else { 0 },
-                    1,
-                    f1 | f2,
-            ))
-        }
-        if len(args) >= 3 {
-            let f1 = if args[0] != VAL_NONE { 1 } else { 0 }
-            let f2 = if args[1] != VAL_NONE { 2 } else { 0 }
-            let f3 = if args[2] != VAL_NONE { 4 } else { 0 }
-            return Ok(py_slice_new(
-                    if f1 != 0 { py_as_int(args[0]) } else { 0 },
-                    if f2 != 0 { py_as_int(args[1]) } else { 0 },
-                    if f3 != 0 { py_as_int(args[2]) } else { 1 },
+                    if f1 != 0 { val_as_small_int(s1) } else { 0 },
+                    if f2 != 0 { val_as_small_int(s2) } else { 0 },
+                    if f3 != 0 { val_as_small_int(s3) } else { 1 },
                     f1 | f2 | f3,
             ))
         }
-        return Err("TypeError: slice expected at least 1 argument")
+        return Ok(py_slice_new_vals(s1, s2, s3))
     }
     if bid == B_FORMAT {
         if len(args) < 1 { return Err("TypeError: format() takes at least 1 argument") }
@@ -235,7 +523,51 @@ pub fn call_m10_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals Li
     }
     if bid == B_ASCII {
         if len(args) < 1 { return Err("TypeError: ascii() takes exactly one argument") }
-        return Ok(py_str_new(py_val_to_repr(args[0])))
+        let raw = py_val_to_repr(args[0])
+        let hx = "0123456789abcdef"
+        var tb = text.TextBuilder.new()
+        let n = raw.len()
+        var i = 0
+        while i < n {
+            let b0 = raw.byte_at(i)
+            if b0 < 128 {
+                tb.push_byte(b0)
+                i += 1
+            } else {
+                var cp = b0
+                var step = 1
+                if b0 >= 0xF0 && i + 4 <= n {
+                    cp = ((b0 & 7) << 18) | ((raw.byte_at(i + 1) & 63) << 12) | ((raw.byte_at(i + 2) & 63) << 6) | (raw.byte_at(i + 3) & 63)
+                    step = 4
+                } else if b0 >= 0xE0 && i + 3 <= n {
+                    cp = ((b0 & 15) << 12) | ((raw.byte_at(i + 1) & 63) << 6) | (raw.byte_at(i + 2) & 63)
+                    step = 3
+                } else if b0 >= 0xC0 && i + 2 <= n {
+                    cp = ((b0 & 31) << 6) | (raw.byte_at(i + 1) & 63)
+                    step = 2
+                }
+                if cp <= 0xFF {
+                    tb.push("\\x")
+                    tb.push_byte(hx.byte_at((cp >> 4) & 15))
+                    tb.push_byte(hx.byte_at(cp & 15))
+                } else if cp <= 0xFFFF {
+                    tb.push("\\u")
+                    tb.push_byte(hx.byte_at((cp >> 12) & 15))
+                    tb.push_byte(hx.byte_at((cp >> 8) & 15))
+                    tb.push_byte(hx.byte_at((cp >> 4) & 15))
+                    tb.push_byte(hx.byte_at(cp & 15))
+                } else {
+                    tb.push("\\U")
+                    var sh = 28
+                    while sh >= 0 {
+                        tb.push_byte(hx.byte_at((cp >> sh) & 15))
+                        sh -= 4
+                    }
+                }
+                i += step
+            }
+        }
+        return Ok(py_str_new(tb.finish()))
     }
     if bid == B_EVAL {
         if len(args) < 1 { return Err("TypeError: eval expected at least 1 argument") }
@@ -245,6 +577,7 @@ pub fn call_m10_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals Li
         let has_g = len(args) >= 2 && args[1] != VAL_NONE
         let has_l = len(args) >= 3 && args[2] != VAL_NONE
         let g = if has_g { args[1] } else { vm_current_gdict() }
+        let own_g = false
         var l = if has_l { args[2] } else { g }
         var own_l = false
         if !has_g && !has_l {
@@ -256,6 +589,7 @@ pub fn call_m10_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals Li
         }
         let rv = unsafe { c_call_ptr(hook, args[0], g, l) }
         if own_l { py_decref(l) }
+        if own_g { py_decref(g) }
         if rv == VAL_UNBOUND {
             if exc_occurred() { return Err(py_exc_format(exc_get())) }
             return Err("RuntimeError: eval failed")
@@ -270,6 +604,7 @@ pub fn call_m10_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals Li
         let has_g = len(args) >= 2 && args[1] != VAL_NONE
         let has_l = len(args) >= 3 && args[2] != VAL_NONE
         let g = if has_g { args[1] } else { vm_current_gdict() }
+        let own_g = false
         var l = if has_l { args[2] } else { g }
         var own_l = false
         if !has_g && !has_l {
@@ -281,6 +616,7 @@ pub fn call_m10_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals Li
         }
         let rv = unsafe { c_call_ptr(hook, args[0], g, l) }
         if own_l { py_decref(l) }
+        if own_g { py_decref(g) }
         if rv == VAL_UNBOUND {
             if exc_occurred() { return Err(py_exc_format(exc_get())) }
             return Err("RuntimeError: exec failed")
@@ -336,6 +672,8 @@ pub fn call_m10_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals Li
                     return Err("TypeError: argument for compile() given by name ('optimize') and position (6)")
                 }
                 has_opt = true; opt_v = kv
+            } else if kn == "_feature_version" {
+                discard kv
             } else {
                 return Err(f"TypeError: '{kn}' is an invalid keyword argument for compile()")
             }
@@ -373,14 +711,37 @@ pub fn call_m10_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals Li
     if bid == B_OPEN {
         if len(args) < 1 { return Err("TypeError: open() missing required argument 'file'") }
         var mode = if len(args) >= 2 && args[1] != VAL_NONE { py_str_to_text(args[1]) } else { "r" }
+        var has_enc_arg = len(args) >= 4 && args[3] != VAL_NONE
+        var has_err_arg = len(args) >= 5 && args[4] != VAL_NONE
+        var has_nl_arg = len(args) >= 6 && args[5] != VAL_NONE
+        var encoding = if has_enc_arg { py_str_to_text(args[3]) } else { "utf-8" }
+        var errors = if has_err_arg { py_str_to_text(args[4]) } else { "strict" }
+        var univ_nl = !has_nl_arg
         var opener_fn = 0
         var closefd = true
         var ki = 0
         while ki < len(kw_names) {
             if kw_names[ki] == "mode" && kw_vals[ki] != VAL_NONE { mode = py_str_to_text(kw_vals[ki]) }
+            if kw_names[ki] == "encoding" && kw_vals[ki] != VAL_NONE {
+                has_enc_arg = true
+                encoding = py_str_to_text(kw_vals[ki])
+            }
+            if kw_names[ki] == "errors" && kw_vals[ki] != VAL_NONE {
+                has_err_arg = true
+                errors = py_str_to_text(kw_vals[ki])
+            }
+            if kw_names[ki] == "newline" && kw_vals[ki] != VAL_NONE {
+                has_nl_arg = true
+                univ_nl = false
+            }
             if kw_names[ki] == "opener" && kw_vals[ki] != VAL_NONE { opener_fn = kw_vals[ki] }
             if kw_names[ki] == "closefd" { closefd = py_val_truthy(kw_vals[ki]) }
             ki += 1
+        }
+        if mode.contains("b") {
+            if has_enc_arg { return Err("ValueError: binary mode doesn't take an encoding argument") }
+            if has_err_arg { return Err("ValueError: binary mode doesn't take an errors argument") }
+            if has_nl_arg { return Err("ValueError: binary mode doesn't take a newline argument") }
         }
         var path_s = ""
         if opener_fn != 0 {
@@ -399,7 +760,9 @@ pub fn call_m10_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals Li
                     if fd_i >= 0 {
                         let is_b = mode.contains("b")
                         let is_w = mode.contains("w") || mode.contains("a") || mode.contains("x") || mode.contains("+")
-                        return Ok(py_io_open_os_fd(fd_i, is_b, is_w, closefd))
+                        let io_v = py_io_open_os_fd(fd_i, is_b, is_w, closefd)
+                        if !is_b { py_sio_set_codec(io_v, encoding, errors) }
+                        return Ok(io_v)
                     }
                     return Err("ValueError: negative file descriptor")
                 }
@@ -410,10 +773,16 @@ pub fn call_m10_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals Li
         if text_has_nul(path_s) { return Err("ValueError: embedded null byte") }
         let nm_v = py_str_new(path_s)
         if mode.contains("b") {
+            if mode.contains("x") && !path_s.is_empty() && fs.exists(path_s) {
+                py_decref(nm_v)
+                return Err(f"FileExistsError: [Errno 17] File exists: '{path_s}'")
+            }
             if mode.contains("w") || mode.contains("a") || mode.contains("x") || mode.contains("+") {
                 if mode.contains("w") && !path_s.is_empty() { discard fs.write(path_s, "") }
                 var bio = py_bytesio_new(0, 0)
-                if mode.contains("a") && !path_s.is_empty() {
+                let load_existing = (mode.contains("a") || mode.contains("r")) && !mode.contains("w")
+                    && !path_s.is_empty()
+                if load_existing {
                     match fs.read_bytes(path_s) {
                         Ok(bs) => {
                             let n = len(bs)
@@ -427,10 +796,16 @@ pub fn call_m10_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals Li
                                 py_decref(bio)
                                 bio = py_bytesio_new(raw, n)
                                 mem_free(raw)
-                                write_i64(val_as_ptr(bio), 64, n)
+                                if mode.contains("a") { write_i64(val_as_ptr(bio), 64, n) }
                             }
                         }
-                        Err(_) => {}
+                        Err(e) => {
+                            if mode.contains("r") {
+                                py_decref(bio)
+                                py_decref(nm_v)
+                                return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path_s}'")
+                            }
+                        }
                     }
                 }
                 py_io_set_disk_path(bio, nm_v, true)
@@ -454,31 +829,73 @@ pub fn call_m10_builtin(bid Int, args List[Int], kw_names List[Text], kw_vals Li
                 }
                 Err(e) => {
                     py_decref(nm_v)
-                    return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path_s}': {e.message()}")
+                    return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path_s}'")
                 }
             }
         }
+        if mode.contains("x") && !path_s.is_empty() && fs.exists(path_s) {
+            py_decref(nm_v)
+            return Err(f"FileExistsError: [Errno 17] File exists: '{path_s}'")
+        }
         if mode.contains("w") || mode.contains("a") || mode.contains("x") || mode.contains("+") {
             if mode.contains("w") && !path_s.is_empty() { discard fs.write(path_s, "") }
-            let init_s = if mode.contains("a") && !path_s.is_empty() {
-                match fs.read(path_s) { Ok(s) => s Err(_) => "" }
-            } else { "" }
+            var init_s = ""
+            if (mode.contains("a") || mode.contains("r")) && !mode.contains("w") && !path_s.is_empty() {
+                match fs.read(path_s) {
+                    Ok(s) => { init_s = s }
+                    Err(e) => {
+                        if mode.contains("r") {
+                            py_decref(nm_v)
+                            return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path_s}'")
+                        }
+                    }
+                }
+            }
             let sio = py_stringio_new(init_s)
             if mode.contains("a") { write_i64(val_as_ptr(sio), 64, init_s.len()) }
+            py_sio_set_codec(sio, encoding, errors)
             py_io_set_disk_path(sio, nm_v, true)
             py_decref(nm_v)
             return Ok(sio)
         }
-        match fs.read(path_s) {
-            Ok(s) => {
-                let sio = py_stringio_new(s)
-                py_io_set_disk_path(sio, nm_v, false)
-                py_decref(nm_v)
-                return Ok(sio)
+        match fs.read_bytes(path_s) {
+            Ok(bs) => {
+                match py_decode_text_bytes(bs, encoding, errors, univ_nl) {
+                    Ok(s) => {
+                        let sio = py_stringio_new(s)
+                        py_io_set_disk_path(sio, nm_v, false)
+                        py_decref(nm_v)
+                        return Ok(sio)
+                    }
+                    Err(e) => {
+                        // Chunked TextIOWrapper semantics: if error lies past first 8KB chunk,
+                        // decode valid prefix lines and defer UnicodeDecodeError until cursor reaches it.
+                        if len(bs) > 8192 {
+                            var pref = Bytes.new(0)
+                            var pi = 0
+                            while pi < 4096 {
+                                pref.push(bs[pi])
+                                pi += 1
+                            }
+                            match py_decode_text_bytes(pref, encoding, errors, univ_nl) {
+                                Ok(ps) => {
+                                    let sio = py_stringio_new(ps)
+                                    write_i64(val_as_ptr(sio), 112, py_str_new(e))
+                                    py_io_set_disk_path(sio, nm_v, false)
+                                    py_decref(nm_v)
+                                    return Ok(sio)
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        py_decref(nm_v)
+                        return Err(e)
+                    }
+                }
             }
             Err(e) => {
                 py_decref(nm_v)
-                return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path_s}': {e.message()}")
+                return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path_s}'")
             }
         }
     }
@@ -691,4 +1108,135 @@ pub fn call_m10_float_builtin(args List[Int]) Result[Int, Text] {
         }
     }
     Err("TypeError: float() argument must be a string or a number")
+}
+
+fn reg_exc_subclass(d Int, parent_name Text, name Text) {
+    match py_dict_get_str(d, parent_name) {
+        Some(pb) => {
+            let bs = py_tuple_new(1)
+            py_tuple_set_init(bs, 0, pb)
+            let ns = py_dict_new()
+            let cls = py_class_new(name, bs, ns)
+            obj_set_immortal(val_as_ptr(cls))
+            py_dict_set_str(d, name, cls)
+            py_decref(ns)
+            py_decref(bs)
+            py_decref(pb)
+        }
+        None => { reg_b(d, name, B_EXC_BASE + EXC_OS_ERROR) }
+    }
+}
+
+pure fn oserror_sub_name_by_tag(tag Int) Text {
+    match tag {
+        1 => "FileNotFoundError"
+        2 => "FileExistsError"
+        3 => "IsADirectoryError"
+        4 => "NotADirectoryError"
+        5 => "PermissionError"
+        6 => "BlockingIOError"
+        7 => "TimeoutError"
+        8 => "BrokenPipeError"
+        9 => "ConnectionRefusedError"
+        10 => "ConnectionResetError"
+        11 => "ConnectionAbortedError"
+        12 => "ChildProcessError"
+        13 => "InterruptedError"
+        14 => "ProcessLookupError"
+        _ => ""
+    }
+}
+
+pub fn py_exc_init_builtin_attrs(ex Int, exc_base_id Int, cname Text, args List[Int]) {
+    if exc_base_id == EXC_STOP_ITER && len(args) > 0 {
+        py_incref(args[0])
+        write_i64(val_as_ptr(ex), 72, args[0])
+        return
+    }
+    if exc_base_id == EXC_OS_ERROR || exc_base_id == EXC_CONNECTION_ERROR {
+        let ed = py_exc_get_dict(ex, true)
+        if ed == 0 { return }
+        let n = len(args)
+        if n >= 2 && n <= 5 {
+            py_dict_set_str(ed, "errno", args[0])
+            py_dict_set_str(ed, "strerror", args[1])
+            let is_blk = cname == "BlockingIOError"
+            if is_blk && n >= 3 && py_is_int(args[2]) {
+                py_dict_set_str(ed, "characters_written", args[2])
+                let at = py_tuple_new(2)
+                py_tuple_set_init(at, 0, args[0])
+                py_tuple_set_init(at, 1, args[1])
+                py_dict_set_str(ed, "__pivot_args__", at)
+                py_decref(at)
+            } else {
+                if n >= 3 {
+                    py_dict_set_str(ed, "filename", args[2])
+                    let at = py_tuple_new(2)
+                    py_tuple_set_init(at, 0, args[0])
+                    py_tuple_set_init(at, 1, args[1])
+                    py_dict_set_str(ed, "__pivot_args__", at)
+                    py_decref(at)
+                }
+                if n >= 5 {
+                    py_dict_set_str(ed, "filename2", args[4])
+                }
+            }
+        } else {
+            py_dict_set_str(ed, "errno", VAL_NONE)
+            py_dict_set_str(ed, "strerror", VAL_NONE)
+            py_dict_set_str(ed, "filename", VAL_NONE)
+        }
+    }
+}
+
+pub fn py_oserror_ctor_pep3151(args List[Int]) Result[Int, Text] {
+    var sub_name = ""
+    if len(args) >= 2 && len(args) <= 5 && py_is_int(args[0]) {
+        let eno_raw = py_as_int(args[0])
+        let eno = if eno_raw < -1024 { -1024 } else if eno_raw > 1024 { 1024 } else { eno_raw }
+        let tag = abi.abi_errno_oserror_subclass(eno)
+        // On Darwin/macOS errno 11 is EDEADLK (not EAGAIN=35), so keep plain OSError for 11 on Darwin.
+        if !(eno == 11 && host_platform_name() == "darwin") {
+            sub_name = oserror_sub_name_by_tag(tag)
+        }
+    }
+    let msg = if len(args) >= 2 && py_is_int(args[0]) {
+        f"[Errno {py_as_int(args[0])}] {py_val_to_str(args[1])}"
+    } else if len(args) >= 1 {
+        py_val_to_str(args[0])
+    } else {
+        ""
+    }
+    var ex = 0
+    if !sub_name.is_empty() {
+        match py_dict_get_str(init_builtins_dict(), sub_name) {
+            Some(cls_v) => {
+                if val_is_ptr(cls_v) && obj_kind(val_as_ptr(cls_v)) == KIND_CLASS {
+                    let eid = if sub_name.match("BrokenPipeError" | "ConnectionRefusedError" | "ConnectionResetError" |
+                        "ConnectionAbortedError") {
+                        EXC_CONNECTION_ERROR
+                    } else {
+                        EXC_OS_ERROR
+                    }
+                    ex = py_exc_new_with_cls(eid, cls_v, sub_name, msg)
+                }
+                py_decref(cls_v)
+            }
+            None => {}
+        }
+    }
+    if ex == 0 {
+        ex = py_exc_new(EXC_OS_ERROR, msg)
+    }
+    let tup = py_tuple_new(len(args))
+    var ai = 0
+    while ai < len(args) {
+        py_tuple_set_init(tup, ai, args[ai])
+        ai += 1
+    }
+    let ed = py_exc_get_dict(ex, true)
+    if ed != 0 { py_dict_set_str(ed, "__pivot_args__", tup) }
+    py_decref(tup)
+    py_exc_init_builtin_attrs(ex, EXC_OS_ERROR, if sub_name.is_empty() { "OSError" } else { sub_name }, args)
+    Ok(ex)
 }
