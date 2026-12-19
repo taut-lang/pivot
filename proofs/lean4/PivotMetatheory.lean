@@ -2542,6 +2542,59 @@ theorem fcmpOne_violates_python_nan_truthy :
   decide
 
 -- =========================================================================
+-- 20b. Phase 4.3 Pre-Mutation 2D Affine Index Bounds & No-Overflow Soundness
+-- =========================================================================
+
+def jitAffine2dBoundsSafe (nRows nCols stride bufLen : Nat) : Bool :=
+  decide (nRows = 0 ∨ nCols = 0) || (decide (nCols ≤ stride) && decide (nRows * stride ≤ bufLen))
+
+theorem jitAffine2dBoundsSafe_elem_safe (nRows nCols stride bufLen i j : Nat)
+    (hok : jitAffine2dBoundsSafe nRows nCols stride bufLen = true)
+    (hi : i < nRows) (hj : j < nCols) :
+    i * stride + j < bufLen := by
+  unfold jitAffine2dBoundsSafe at hok
+  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hok
+  rcases hok with hemp | ⟨hcs, hprod⟩
+  · omega
+  · have hstep : (i + 1) * stride ≤ nRows * stride := Nat.mul_le_mul_right stride hi
+    have hmul : i * stride + stride = (i + 1) * stride := by rw [Nat.add_mul, Nat.one_mul]
+    omega
+
+theorem jitAffine2dBoundsSafe_no_i64_overflow (nRows stride : Nat)
+    (hr : nRows ≤ 1073741824) (hs : stride ≤ 1073741824) :
+    nRows * stride ≤ 1152921504606846976 := by
+  have h1 : nRows * stride ≤ 1073741824 * stride := Nat.mul_le_mul_right stride hr
+  have h2 : 1073741824 * stride ≤ 1073741824 * 1073741824 := Nat.mul_le_mul_left 1073741824 hs
+  omega
+
+theorem jitAffine2dBoundsSafe_rejects_short_buf (nRows nCols stride bufLen : Nat)
+    (hr : 0 < nRows) (hc : 0 < nCols) (hshort : nRows * stride > bufLen) :
+    jitAffine2dBoundsSafe nRows nCols stride bufLen = false := by
+  unfold jitAffine2dBoundsSafe
+  have h1 : decide (nRows = 0 ∨ nCols = 0) = false := decide_eq_false (by omega)
+  have h2 : decide (nRows * stride ≤ bufLen) = false := decide_eq_false (by omega)
+  simp [h1, h2]
+
+theorem jitAffine2dBoundsSafe_rejects_col_gt_stride (nRows nCols stride bufLen : Nat)
+    (hr : 0 < nRows) (hc : 0 < nCols) (hgt : nCols > stride) :
+    jitAffine2dBoundsSafe nRows nCols stride bufLen = false := by
+  unfold jitAffine2dBoundsSafe
+  have h1 : decide (nRows = 0 ∨ nCols = 0) = false := decide_eq_false (by omega)
+  have h2 : decide (nCols ≤ stride) = false := decide_eq_false (by omega)
+  simp [h1, h2]
+
+theorem jitAffine2dBoundsSafe_last_elem_safe (nRows stride bufLen : Nat)
+    (hr : 0 < nRows) (hs : 0 < stride)
+    (hok : jitAffine2dBoundsSafe nRows stride stride bufLen = true) :
+    nRows * stride - 1 < bufLen := by
+  unfold jitAffine2dBoundsSafe at hok
+  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hok
+  rcases hok with hemp | ⟨_, hprod⟩
+  · omega
+  · have hpos : 0 < nRows * stride := Nat.mul_pos hr hs
+    omega
+
+-- =========================================================================
 -- 21. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
 
@@ -2734,5 +2787,10 @@ theorem fcmpOne_violates_python_nan_truthy :
 #print axioms jitTruthyPlan_sound
 #print axioms jitTruthyFloat_matches_python_ieee754
 #print axioms fcmpOne_violates_python_nan_truthy
+#print axioms jitAffine2dBoundsSafe_elem_safe
+#print axioms jitAffine2dBoundsSafe_no_i64_overflow
+#print axioms jitAffine2dBoundsSafe_rejects_short_buf
+#print axioms jitAffine2dBoundsSafe_rejects_col_gt_stride
+#print axioms jitAffine2dBoundsSafe_last_elem_safe
 
 end PivotMetatheory

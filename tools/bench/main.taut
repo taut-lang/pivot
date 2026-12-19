@@ -161,6 +161,46 @@ fn fmt_ratio(base Float64, fast Float64) Text {
     f"{whole}.{frac}x"
 }
 
+fn parse_jit_stat_int(stderr Text, key Text) Int {
+    let prefix = f"{key}="
+    let lines = stderr.replace_all("\r", "").split("\n")
+    for _, raw_ln in lines {
+        let ln = raw_ln.trim()
+        if ln.starts_with("[pivot-jit]") {
+            let toks = ln.split(" ")
+            for _, t in toks {
+                if t.starts_with(prefix) {
+                    match t[prefix.len()..t.len()].parse_int() {
+                        Ok(v) => { return v }
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
+    -1
+}
+
+fn verify_matmul_tier_gate(pivot_bin Text, label Text, code Text) Bool {
+    let out = process.Process.spawn_capture(pivot_bin, ["--jit-stats", "-c", code])
+    if out.exit_code != 0 {
+        io.eprintln(f"  [TIER-GATE FAIL] {label}: exit={out.exit_code}: {out.stderr.trim()}")
+        return false
+    }
+    if !out.stderr.contains("libkova=yes") { return true }
+    let comp = parse_jit_stat_int(out.stderr, "compiled_fns")
+    let fails = parse_jit_stat_int(out.stderr, "compile_fails")
+    let calls = parse_jit_stat_int(out.stderr, "jit_calls")
+    let deopts = parse_jit_stat_int(out.stderr, "jit_deopts")
+    if comp < 1 || fails != 0 || calls < 1 || deopts != 0 {
+        io.eprintln(
+            f"  [TIER-GATE FAIL] {label}: expected compiled_fns>=1 compile_fails=0 jit_calls>=1 jit_deopts=0, got: {out.stderr.trim()}"
+        )
+        return false
+    }
+    true
+}
+
 fn bench_workload(name Text, pivot_bin Text, py_bin Text, code Text, run_interp Bool, runs Int) {
     let (ok_jit, rv_jit, ms_jit) = run_median(pivot_bin, ["-c", code], runs)
     var ms_int = -1.0
@@ -426,12 +466,17 @@ fn main() Int {
     bench_workload("nbody(5b, 200k)", pivot_bin, py_bin, code_nbody, true, runs)
 
     // 6. matmul_256 — Automatic 0-annotation Tier-2 JIT on plain Python list[float]
-    let code_mm = "import time\ndef matmul(a, b, c, n):\n    for i in range(n):\n        row = i * n\n        for k in range(n):\n            aik = a[row + k]\n            brow = k * n\n            for j in range(n):\n                c[row + j] = c[row + j] + aik * b[brow + j]\n    return c[0] + c[n * n - 1]\nn = 256\na = [float((i * 7 + 3) % 13) * 0.1 for i in range(n * n)]\nb = [float((i * 11 + 5) % 17) * 0.1 for i in range(n * n)]\nc = [0.0] * (n * n)\n_ = matmul([1.0, 2.0, 3.0, 4.0], [1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0], 2)\nt0 = time.monotonic()\nr = matmul(a, b, c, n)\nt1 = time.monotonic()\nprint('BENCH', f'RESULT={round(r, 3)}', f'MS={(t1 - t0) * 1000.0:.4f}')\n"
+    // Uses exact dyadic 0.125 inputs & verifies ALL 65,536 elements against independent integer oracle!
+    let code_mm = "import time\ndef matmul(a, b, c, n):\n    for i in range(n):\n        row = i * n\n        for k in range(n):\n            aik = a[row + k]\n            brow = k * n\n            for j in range(n):\n                c[row + j] = c[row + j] + aik * b[brow + j]\n    return c[0] + c[n * n - 1]\nn = 256\na = [float((i * 7 + 3) % 13) * 0.125 for i in range(n * n)]\nb = [float((i * 11 + 5) % 17) * 0.125 for i in range(n * n)]\nc = [0.0] * (n * n)\n_ = matmul([1.0, 2.0, 3.0, 4.0], [1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0], 2)\nt0 = time.monotonic()\n_ = matmul(a, b, c, n)\nt1 = time.monotonic()\ntile = [[sum(((7 * (i * n + k) + 3) % 13) * ((11 * (k * n + j) + 5) % 17) for k in range(n)) for j in range(17)] for i in range(13)]\nok = True\ntot = 0\nfor i in range(n):\n    ti = tile[i % 13]\n    row = i * n\n    for j in range(n):\n        sc = c[row + j] * 64.0\n        iv = int(sc)\n        if sc != float(iv) or iv != ti[j % 17]:\n            ok = False\n        tot += iv\ntag = f'EXACT65536:{tot}' if ok else 'BAD_MATRIX'\nprint('BENCH', f'RESULT={tag}', f'MS={(t1 - t0) * 1000.0:.4f}')\n"
     bench_workload("matmul_256 (0-annot)", pivot_bin, py_bin, code_mm, false, runs)
+    var tier_gate_ok = verify_matmul_tier_gate(pivot_bin, "matmul_256 (0-annot)", code_mm)
 
     // 7. matmul_256 — `@pivot.kernel` + unboxed `pivot.f64_buffer` (zero NaN-box guards!)
-    let code_mm_k = "import pivot, time\n@pivot.kernel\ndef matmul_k(a, b, c, n):\n    for i in range(n):\n        row = i * n\n        for k in range(n):\n            aik = a[row + k]\n            brow = k * n\n            for j in range(n):\n                c[row + j] = c[row + j] + aik * b[brow + j]\n    return c[0] + c[n * n - 1]\nn = 256\na = pivot.f64_buffer(n * n)\nb = pivot.f64_buffer(n * n)\nc = pivot.f64_buffer(n * n)\nfor i in range(n * n):\n    a[i] = float((i * 7 + 3) % 13) * 0.1\n    b[i] = float((i * 11 + 5) % 17) * 0.1\nt0 = time.monotonic()\nr = matmul_k(a, b, c, n)\nt1 = time.monotonic()\nprint('BENCH', f'RESULT={round(r, 3)}', f'MS={(t1 - t0) * 1000.0:.4f}')\n"
+    let code_mm_k = "import pivot, time\n@pivot.kernel\ndef matmul_k(a, b, c, n):\n    for i in range(n):\n        row = i * n\n        for k in range(n):\n            aik = a[row + k]\n            brow = k * n\n            for j in range(n):\n                c[row + j] = c[row + j] + aik * b[brow + j]\n    return c[0] + c[n * n - 1]\nn = 256\na = pivot.f64_buffer(n * n)\nb = pivot.f64_buffer(n * n)\nc = pivot.f64_buffer(n * n)\nfor i in range(n * n):\n    a[i] = float((i * 7 + 3) % 13) * 0.125\n    b[i] = float((i * 11 + 5) % 17) * 0.125\nwa = pivot.f64_buffer(4); wb = pivot.f64_buffer(4); wc = pivot.f64_buffer(4)\nwa[0] = 1.0; wb[0] = 1.0\n_ = matmul_k(wa, wb, wc, 2)\nt0 = time.monotonic()\n_ = matmul_k(a, b, c, n)\nt1 = time.monotonic()\ntile = [[sum(((7 * (i * n + k) + 3) % 13) * ((11 * (k * n + j) + 5) % 17) for k in range(n)) for j in range(17)] for i in range(13)]\nok = True\ntot = 0\nfor i in range(n):\n    ti = tile[i % 13]\n    row = i * n\n    for j in range(n):\n        sc = c[row + j] * 64.0\n        iv = int(sc)\n        if sc != float(iv) or iv != ti[j % 17]:\n            ok = False\n        tot += iv\ntag = f'EXACT65536:{tot}' if ok else 'BAD_MATRIX'\nprint('BENCH', f'RESULT={tag}', f'MS={(t1 - t0) * 1000.0:.4f}')\n"
     bench_pivot_vs_py("matmul_256 (@kernel)", pivot_bin, py_bin, code_mm_k, code_mm, runs)
+    if !verify_matmul_tier_gate(pivot_bin, "matmul_256 (@kernel)", code_mm_k) {
+        tier_gate_ok = false
+    }
 
     // 8. Multi-threaded parallel CPU work: 1T (4*20M) vs 4T (4 threads x 20M each!)
     let code_mt_1t = "import time\ndef kernel(n):\n    acc = 0\n    for i in range(n):\n        acc = (acc + i * 7 + 3) % 1000000007\n    return acc\n_ = kernel(100)\nt0 = time.monotonic()\ns = 0\nfor _ in range(4):\n    s += kernel(20000000)\nt1 = time.monotonic()\nprint('BENCH', f'RESULT={s}', f'MS={(t1 - t0) * 1000.0:.4f}')\n"
@@ -472,5 +517,6 @@ fn main() Int {
     // 17-18. M10: C-API 2D strided `ndarray_ext` + Zero-copy DLPack `auto_vec.matmul_f64` (256×256)!
     bench_m10_ndarray_and_taut_matmul(cwd, pivot_bin, py_bin, runs)
 
+    if !tier_gate_ok { return 1 }
     0
 }
