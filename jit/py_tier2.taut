@@ -5,10 +5,22 @@
 // unboxed `list[float]`/`list[int]`/`array.array('d'|'q')`/`bytearray`/`memoryview`, and
 // `@pivot.struct` / `StructArray` / `@pivot.kernel`!) into native Kova -O3 machine code.
 
+import std.os.env
+import std.os.io
 import pivot.abi
 import pivot.compiler
 import pivot.front
 import pivot.runtime
+
+fn jit_trace_enabled() Bool {
+    env.Env.get("PIVOT_JIT_TRACE").unwrap_or("") == "1"
+}
+
+fn jit_trace_log(msg Text) {
+    if jit_trace_enabled() {
+        io.eprintln(f"[pivot-jit-trace] {msg}")
+    }
+}
 
 pub const JTY_UNKNOWN    Int = abi.ABI_JTY_UNKNOWN
 pub const JTY_INT        Int = abi.ABI_JTY_INT
@@ -52,7 +64,8 @@ pub pure fn is_jty_numeric(jt Int) Bool {
 //   +328 : expected_math_ver  (Int — `py_dict_ver(math.__dict__)` snapshot for P1-04)
 //   +336 : deps_buf           (Int — C-heap serialized JitSpecDep table, 32B/entry)
 //   +344 : dep_count          (Int — number of exact specialization dependencies)
-const JMETA_SIZE Int = 352
+//   +352 : mut_list_f64_mask  (Int — bitmask of JTY_LIST_F64 params written by native code, for post-exit NaN canonicalization)
+const JMETA_SIZE Int = 360
 
 pub record JitVal {
     vid     Int
@@ -244,6 +257,10 @@ pub fn try_call_jit(co Int, gdict Int, args List[Int], has_kwargs Bool) (Bool, I
     while i < argc {
         let (jt, meta) = classify_arg_val(args[i])
         if jt == JTY_UNKNOWN {
+            if jit_trace_enabled() {
+                let fn_name = runtime.py_str_to_text(runtime.read_i64(co, compiler.CODE_OFF_NAME))
+                jit_trace_log(f"tier2 SKIP {fn_name}: arg[{i}] unsupported runtime type")
+            }
             runtime.write_i64(co, compiler.CODE_OFF_FLAGS, flags | compiler.CODE_FLAG_NO_JIT)
             return (false, 0)
         }
@@ -256,9 +273,19 @@ pub fn try_call_jit(co Int, gdict Int, args List[Int], has_kwargs Bool) (Bool, I
         Ok(jmeta) => {
             runtime.atomic_store64(co, compiler.CODE_OFF_JIT_ENTRY, jmeta)
             discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_COMPILED, 1)
+            if jit_trace_enabled() {
+                let fn_name = runtime.py_str_to_text(runtime.read_i64(co, compiler.CODE_OFF_NAME))
+                let mode = runtime.read_i64(jmeta, 8)
+                jit_trace_log(f"tier2 OK {fn_name}: mode={mode} argc={argc}")
+            }
             return invoke_compiled_jit(jmeta, gdict, args)
         }
-        Err(_) => {
+        Err(reason) => {
+            discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_FAILS, 1)
+            if jit_trace_enabled() {
+                let fn_name = runtime.py_str_to_text(runtime.read_i64(co, compiler.CODE_OFF_NAME))
+                jit_trace_log(f"tier2 FAIL {fn_name}: {reason}")
+            }
             runtime.write_i64(co, compiler.CODE_OFF_FLAGS, flags | compiler.CODE_FLAG_NO_JIT)
             return (false, 0)
         }
@@ -503,6 +530,28 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) (Bool, Int) {
         discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.CTRL_JIT_DEOPTS, 1)
         return (false, 0)
     }
+    // Canonicalize any negative/payload NaN written to a `list[float]` so raw f64 bits
+    // >= 0xFFF8_0000_0000_0000 can never alias `VAL_NONE` / `TAG_INT` / `TAG_PTR`!
+    let mut_f64_mask = runtime.read_i64(jmeta, 352)
+    if mut_f64_mask != 0 {
+        var mi = 0
+        while mi < argc && mi < 16 {
+            if (mut_f64_mask & (1 << mi)) != 0 {
+                let lp = runtime.val_as_ptr(args[mi])
+                let ln = runtime.read_i64(lp, runtime.OFF_OB_SIZE)
+                let items = runtime.read_i64(lp, 48)
+                var ei = 0
+                while ei < ln {
+                    let ev = runtime.read_i64(items, ei * 8)
+                    if !runtime.val_is_float(ev) {
+                        runtime.write_i64(items, ei * 8, runtime.QNAN_CANON_BITS)
+                    }
+                    ei += 1
+                }
+            }
+            mi += 1
+        }
+    }
     (true, box_jit_return(ret_jty, res_raw))
 }
 
@@ -530,8 +579,8 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
     let root_r = lower_code_to_kbc_fn(
         co, gdict, "pivot_jit_fn", 0, use_direct, p_jtys, p_metas, helpers, deps,
     )
-    let (root_fb, ret_jty) = match root_r {
-        Ok(pair) => pair
+    let (root_fb, ret_jty, mut_f64_mask) = match root_r {
+        Ok(triple) => triple
         Err(e) => {
             if mdict0 != 0 { runtime.py_decref(mdict0) }
             return Err(e)
@@ -561,8 +610,8 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
             helpers,
             deps,
         )
-        let (h_fb, _) = match hr {
-            Ok(pair) => pair
+        let (h_fb, _, _) = match hr {
+            Ok(triple) => triple
             Err(e) => {
                 if mdict0 != 0 { runtime.py_decref(mdict0) }
                 return Err(e)
@@ -646,5 +695,6 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
     runtime.write_i64(jmeta, 328, if has_deps && mdict != 0 { mver0 } else { 0 })
     runtime.write_i64(jmeta, 336, deps_buf)
     runtime.write_i64(jmeta, 344, dep_count)
+    runtime.write_i64(jmeta, 352, mut_f64_mask)
     Ok(jmeta)
 }

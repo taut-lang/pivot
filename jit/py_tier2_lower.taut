@@ -401,7 +401,7 @@ pub fn lower_code_to_kbc_fn(
     p_metas List[Int],
     inout helpers List[JitHelperSpec],
     inout deps List[JitSpecDep],
-) Result[(KbcBuilder, Int), Text] {
+) Result[(KbcBuilder, Int, Int), Text] {
     let ins_ptr = runtime.read_i64(co, compiler.CODE_OFF_INS_PTR)
     let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
     let consts_ptr = runtime.read_i64(co, compiler.CODE_OFF_CONSTS_PTR)
@@ -485,6 +485,7 @@ pub fn lower_code_to_kbc_fn(
         ii += 1
     }
     let simd_k_slot = fb.stack_slot8()
+    let simd_tmp16 = fb.stack_slot16()
 
     // Initialize parameters into local slots
     var pi = 0
@@ -530,6 +531,18 @@ pub fn lower_code_to_kbc_fn(
         if is_bb_start[pc] && (pc >= len(reachable) || reachable[pc]) { pc_to_bb[pc] = fb.new_block() }
         pc += 1
     }
+    let precheck = if !use_direct && env_vid >= 0 {
+        analyze_tier2_precheck(co, gdict, argc, local_tys, reachable, is_bb_start)
+    } else {
+        Tier2PrecheckPlan {
+            safe_arith_pc = [],
+            safe_subscr_pc = [],
+            mut_list_f64_mask = 0,
+            dim_reqs = [],
+            len_guards = [],
+        }
+    }
+    precheck.emit_entry_guards(fb, env_vid, local_slots, local_len_slots)
     fb.emit_jmp(pc_to_bb[0])
 
     var stk List[JitVal] = []
@@ -679,7 +692,20 @@ pub fn lower_code_to_kbc_fn(
             compiler.OP_MUL_FLOAT | compiler.OP_BIN_DIV) {
             if len(stk) < 2 { return Err("stack underflow in binop") }
             let b = pop_jv(stk); let a = pop_jv(stk)
-            stk.push(fb.emit_py_binop_num(op, a, b, env_vid)?)
+            if op != compiler.OP_BIN_DIV && pc < len(precheck.safe_arith_pc) && precheck.safe_arith_pc[pc]
+                && a.is_scalar() && b.is_scalar()
+                && (a.jty == JTY_INT || a.jty == JTY_BOOL) && (b.jty == JTY_INT || b.jty == JTY_BOOL) {
+                let kop = if op == compiler.OP_BIN_ADD || op == compiler.OP_ADD_INT {
+                    K_OP_ADD
+                } else if op == compiler.OP_BIN_SUB || op == compiler.OP_SUB_INT {
+                    K_OP_SUB
+                } else {
+                    K_OP_MUL
+                }
+                stk.push(mk_jv(fb.emit(kop, K_FLAG_WRAP, K_TY_I64, 0, a.vid, b.vid, MK_A0_A1_VID), JTY_INT))
+            } else {
+                stk.push(fb.emit_py_binop_num(op, a, b, env_vid)?)
+            }
         } else if op == compiler.OP_BIN_POW {
             if len(stk) < 2 { return Err("stack underflow in pow") }
             let b = pop_jv(stk); let a = pop_jv(stk)
@@ -750,9 +776,13 @@ pub fn lower_code_to_kbc_fn(
             }
             let lslot = cont.aux_a
             let dp = fb.load_ty(local_slots[lslot], K_TY_PTR, 8)
-            let lv = fb.load_ty(local_len_slots[lslot], K_TY_I64, 8)
-            let inb = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, idx.vid, lv, MK_A0_A1_VID)
-            fb.emit_deopt_bail(env_vid, inb)
+            let bce_proven = pc < len(precheck.safe_subscr_pc) && precheck.safe_subscr_pc[pc]
+                && is_entry_proven_cont_jty(cont.jty)
+            if !bce_proven {
+                let lv = fb.load_ty(local_len_slots[lslot], K_TY_I64, 8)
+                let inb = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, idx.vid, lv, MK_A0_A1_VID)
+                fb.emit_deopt_bail(env_vid, inb)
+            }
             if cont.jty == JTY_LIST_F64 || cont.jty == JTY_ARR_F64 {
                 // Entry-proven unboxed `list[float]` / `f64_buffer` / `array('d')` direct `f64` load!
                 let sh3 = fb.const_i64(3)
@@ -806,9 +836,13 @@ pub fn lower_code_to_kbc_fn(
             }
             let lslot = cont.aux_a
             let dp = fb.load_ty(local_slots[lslot], K_TY_PTR, 8)
-            let lv = fb.load_ty(local_len_slots[lslot], K_TY_I64, 8)
-            let inb = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, idx.vid, lv, MK_A0_A1_VID)
-            fb.emit_deopt_bail(env_vid, inb)
+            let bce_proven = pc < len(precheck.safe_subscr_pc) && precheck.safe_subscr_pc[pc]
+                && is_entry_proven_cont_jty(cont.jty)
+            if !bce_proven {
+                let lv = fb.load_ty(local_len_slots[lslot], K_TY_I64, 8)
+                let inb = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, idx.vid, lv, MK_A0_A1_VID)
+                fb.emit_deopt_bail(env_vid, inb)
+            }
             if cont.jty == JTY_LIST_F64 || cont.jty == JTY_ARR_F64 {
                 // Entry-proven unboxed `list[float]` / `f64_buffer` / `array('d')` direct `f64` store!
                 let fv = fb.to_f64_vid(val)
@@ -1146,7 +1180,7 @@ pub fn lower_code_to_kbc_fn(
             if loop_iter_cont[pc] < 0 && env_vid >= 0 {
                 if fb.try_emit_simd_f64_saxpy_loop(ins_ptr, ins_len, pc, arg, slot,
                     iter_cur_slots, iter_stop_slots, iter_step_slots,
-                    local_slots, local_len_slots, local_tys, simd_k_slot, pc_to_bb[arg],
+                    local_slots, local_len_slots, local_tys, simd_k_slot, simd_tmp16, pc_to_bb[arg],
                 ) {
                     pc_to_bb[pc] = fb.cur_block().index()
                 }
@@ -1261,5 +1295,5 @@ pub fn lower_code_to_kbc_fn(
         pc += 1
     }
 
-    Ok((fb, ret_jty))
+    Ok((fb, ret_jty, precheck.mut_list_f64_mask))
 }
