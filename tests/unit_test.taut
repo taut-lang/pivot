@@ -1945,3 +1945,99 @@ fn test_phase43_matmul_precheck_tier_and_exactness() {
     }
     assert adv_jit == adv_int
 }
+
+@test
+fn test_phase44_gemm_2d_simd_osr_and_memview_soundness() {
+    // 1. Formally verified GEMM tile & contiguous memoryview ABI kernels
+    assert abi.abi_jit_gemm_tile_bounds_safe(1, 1, 1, 0, 0) == 1
+    assert abi.abi_jit_gemm_tile_bounds_safe(0, 1, 1, 0, 0) == 0
+    assert abi.abi_jit_gemm_tile_bounds_safe(1, 0, 1, 0, 0) == 0
+    assert abi.abi_jit_gemm_tile_bounds_safe(1, 1, 0, 0, 0) == 0
+    assert abi.abi_jit_gemm_tile_bounds_safe(1, 1, 1, 1, 0) == 0
+    assert abi.abi_jit_gemm_tile_bounds_safe(1, 1, 1, 0, 1) == 0
+    assert abi.abi_jit_memview_contig_u8_safe(0, 0, 1) == 1
+    assert abi.abi_jit_memview_contig_u8_safe(1, 0, 1) == 0
+    assert abi.abi_jit_memview_contig_u8_safe(0, 1, 1) == 0
+    assert abi.abi_jit_memview_contig_u8_safe(0, 0, 8) == 0
+
+    // 2. Negative-control JIT IR verifier tests:
+    //    (a) CFG edge type mismatch passing `K_TY_I64` to a `K_TY_V128` block param MUST fail closed!
+    var fb_bad_v128 = jit.KbcBuilder.new("neg_v128_bparam", [kkbc.K_TY_PTR], [kkbc.K_TY_I64])
+    let env0 = fb_bad_v128.param_vid(0)
+    let hdr_bb = fb_bad_v128.new_block()
+    let pv = fb_bad_v128.add_block_param(hdr_bb, kkbc.K_TY_V128)
+    let bad_i64 = fb_bad_v128.const_i64(0)
+    fb_bad_v128.emit_jmp_args(hdr_bb, [bad_i64])
+    fb_bad_v128.switch_to(hdr_bb)
+    discard pv
+    let z_ret = fb_bad_v128.const_i64(0)
+    fb_bad_v128.emit_ret1(z_ret)
+    assert fb_bad_v128.verify_jit_soundness(env0, false, []).is_err()
+
+    //    (b) Deopt bail reachable after `K_INTRIN_V128_STORE` to external memory MUST fail closed (P0-05)!
+    var fb_bad_mut = jit.KbcBuilder.new("neg_v128_postmut_deopt", [kkbc.K_TY_PTR], [kkbc.K_TY_I64])
+    let env1 = fb_bad_mut.param_vid(0)
+    let env1_p8 = fb_bad_mut.ptr_add_off(env1, 8)
+    let dst_p = fb_bad_mut.load_ty(env1_p8, kkbc.K_TY_PTR, 8)
+    let f_one = fb_bad_mut.const_f64(1.0)
+    let p_splat = fb_bad_mut.push_pool([f_one])
+    let v1 = fb_bad_mut.emit(
+        kkbc.K_OP_INTRIN,
+        kkbc.K_FLAG_NONE,
+        kkbc.K_TY_V128,
+        kkbc.K_INTRIN_V128_SPLAT_F64,
+        p_splat,
+        1,
+        kkbc.MK_POOL_A0_A1,
+    )
+    let p_st = fb_bad_mut.push_pool([dst_p, v1])
+    discard fb_bad_mut.emit(
+        kkbc.K_OP_INTRIN,
+        kkbc.K_FLAG_NONE,
+        kkbc.K_TY_VOID,
+        kkbc.K_INTRIN_V128_STORE,
+        p_st,
+        2,
+        kkbc.MK_POOL_A0_A1,
+    )
+    let c0 = fb_bad_mut.const_i64(0)
+    let cond = fb_bad_mut.emit(
+        kkbc.K_OP_ICMP,
+        kkbc.K_FLAG_NONE,
+        kkbc.K_TY_I1,
+        kkbc.K_ICMP_EQ,
+        c0,
+        c0,
+        kkbc.MK_A0_A1_VID
+    )
+    let ok_bb = fb_bad_mut.new_block()
+    let bail_bb = fb_bad_mut.new_block()
+    fb_bad_mut.emit_br(cond, ok_bb, bail_bb)
+    fb_bad_mut.switch_to(bail_bb)
+    let c1 = fb_bad_mut.const_i64(1)
+    fb_bad_mut.store_ty(env1, c1, 8)
+    fb_bad_mut.emit_ret1(c0)
+    fb_bad_mut.switch_to(ok_bb)
+    fb_bad_mut.emit_ret1(c0)
+    assert fb_bad_mut.verify_jit_soundness(env1, false, []).is_err()
+
+    // 3. Bit-exact IEEE-754 parity on `+=`, inline `i*n+j`, rectangular `MxKxN`, `-=`, post-loop vars,
+    //    `LIST_META_ALL_FLOAT` mutation invalidation, top-level OSR SIMD, and released/strided `memoryview`!
+    let src = "import struct\ndef hx(xs): return [struct.pack('<d', x).hex() for x in xs]\n\ndef mm_iadd(a, b, c, n):\n    aik = 0.0\n    for i in range(n):\n        row = i * n\n        for k in range(n):\n            aik = a[row + k]\n            brow = k * n\n            for j in range(n):\n                c[row + j] += aik * b[brow + j]\n    return c[0] + c[n * n - 1] + aik\n\ndef mm_inline(a, b, c, n):\n    for i in range(n):\n        for k in range(n):\n            aik = a[i * n + k]\n            for j in range(n):\n                c[i * n + j] += aik * b[k * n + j]\n    return c[0] + c[n * n - 1]\n\ndef mm_rect_sub(a, b, c, m, K, n):\n    for i in range(m):\n        row = i * n\n        arow = i * K\n        for k in range(K):\n            aik = a[arow + k]\n            brow = k * n\n            for j in range(n):\n                c[row + j] -= aik * b[brow + j]\n    return c[0] + c[m * n - 1]\n\ndef saxpy_iadd(y, x, alpha, n):\n    for i in range(n):\n        y[i] += alpha * x[i]\n    return y[0]\n\ndef sum_mv(mv, n):\n    s = 0\n    for i in range(n):\n        s += mv[i]\n    return s\n\n# Odd + even bit-exact 0.1 parity (exercises 2x8, 1x8, 1x2, 1x1 GEMM tails + post-loop aik restore)\nout = []\nfor n in [1, 2, 3, 5, 9, 16]:\n    a = [float((t * 7 + 3) % 13) * 0.1 for t in range(n * n)]\n    b = [float((t * 11 + 5) % 17) * 0.1 for t in range(n * n)]\n    c1 = [0.0] * (n * n); s1 = mm_iadd(a, b, c1, n)\n    c2 = [0.0] * (n * n); _ = mm_inline(a, b, c2, n)\n    out.append((n, struct.pack('<d', s1).hex(), hx(c1) == hx(c2), hx(c1)[-1]))\n\n# Rectangular M=7, K=11, N=13 subtraction GEMM\nra = [float((t * 7 + 3) % 13) * 0.1 for t in range(7 * 11)]\nrb = [float((t * 11 + 5) % 17) * 0.1 for t in range(11 * 13)]\nrc = [1.5] * (7 * 13)\n_ = mm_rect_sub(ra, rb, rc, 7, 11, 13)\nout.append(('rect', hx(rc)[0], hx(rc)[-1]))\n\n# Aliasing with 2D GEMM (`a == b` safe; `c == a` falls back cleanly)\naa = [float((t * 7 + 3) % 13) * 0.1 for t in range(81)]\nc_aa = [0.0] * 81; _ = mm_iadd(aa, aa, c_aa, 9)\naa2 = [float((t * 7 + 3) % 13) * 0.1 for t in range(81)]\nbb2 = [float((t * 11 + 5) % 17) * 0.1 for t in range(81)]\n_ = mm_iadd(aa2, bb2, aa2, 9)\nout.append(('alias', hx(c_aa)[40], hx(aa2)[40]))\n\n# LIST_META_ALL_FLOAT invalidation guard on Python mutation\nsy = [1.0, 2.0, 3.0, 4.0]\nsx = [0.5, 1.5, 2.5, 3.5]\n_ = saxpy_iadd(sy, sx, 2.0, 4)\n_ = saxpy_iadd(sy, sx, 2.0, 4)\nsy[2] = 'bad'\nsax_err = False\ntry:\n    saxpy_iadd(sy, sx, 2.0, 4)\nexcept TypeError:\n    sax_err = True\nout.append(('inval', sax_err, sy[0], sy[2]))\n\n# Top-level OSR SIMD SAXPY (`> 64` iters -> promotes to OSR native SIMD!)\non = 100\noa = [float((t * 7 + 3) % 13) * 0.1 for t in range(on)]\nob = [float((t * 11 + 5) % 17) * 0.1 for t in range(on)]\noc = [0.25] * on\noscale = 0.75\nfor oj in range(on):\n    oc[oj] += oscale * ob[oj]\nout.append(('osr', hx(oc)[0], hx(oc)[99]))\n\n# Memoryview soundness: compile Tier-2 first, then released raises ValueError, strided matches CPython!\nmv1 = memoryview(bytearray([1, 2, 3, 4]))\n_ = sum_mv(mv1, 4)\ns_ok = sum_mv(mv1, 4)\nmv1.release()\nrel_err = False\ntry:\n    sum_mv(mv1, 4)\nexcept ValueError:\n    rel_err = True\nmv_str = memoryview(bytearray([10, 20, 30, 40, 50, 60]))[::2]\ns_str = sum_mv(mv_str, 3)\nout.append(('mv', s_ok, rel_err, s_str))\n\nRESULT = str(out)\n"
+    let Ok((_, out_int)) = run_py_capture(src, false) else {
+        assert false
+        return
+    }
+    let ctrl = runtime.rt_ctrl()
+    let comp0 = runtime.atomic_load64(ctrl, runtime.CTRL_JIT_COMPILED)
+    let osr0 = runtime.atomic_load64(ctrl, runtime.CTRL_OSR_COMPILED)
+    let Ok((_, out_jit)) = run_py_capture(src, true) else {
+        assert false
+        return
+    }
+    if jit.kova_jit_available() {
+        assert runtime.atomic_load64(ctrl, runtime.CTRL_JIT_COMPILED) >= comp0 + 5
+        assert runtime.atomic_load64(ctrl, runtime.CTRL_OSR_COMPILED) >= osr0 + 1
+    }
+    assert out_jit == out_int
+}

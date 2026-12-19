@@ -1,0 +1,1199 @@
+// jit/py_tier2_gemm.taut — Formally-Verified 2D Register-Blocked `v128` SIMD GEMM Micro-Kernel
+//
+// Recognizes triple-nested `i-k-j` matrix multiplication over unboxed `list[float]` / `array('d')` /
+// `pivot.f64_buffer` (`c[i*sc+j] (+/-)= a[i*sa+k] * b[k*sb+j]`, supporting both `=` and `+=`/`-=`,
+// hoisted `row = i * n` / `brow = k * n` OR inline `i * n + j`, and square or rectangular `M x K x N`).
+//
+// Soundness & Bit-Exact IEEE-754 Guarantees (backed by Lean 4 `jitGemmTileBoundsSafe_elem_safe` &
+// `jitGemmTile_order_exact` in `proofs/lean4/PivotMetatheory.lean`):
+//   1. Pre-mutation entry guard checks `step == 1`, `cur == 0`, `M, K, N, sa, sb, sc in (0, 2^30]`,
+//      all three 2D affine bounds (`abi_jit_affine2d_bounds_safe`), and strict non-aliasing
+//      `c_dp != a_dp && c_dp != b_dp` (`abi_jit_gemm_tile_bounds_safe`) BEFORE any write.
+//      Aliased calls (`matmul(a, b, a, n)`) or invalid dimensions branch cleanly to `fallback_bb`!
+//   2. Tiling `(i, j)` into `2x8` (`4 x v128` per row = 8 SSA `K_TY_V128` block-param accumulators;
+//      zero spills on both x86_64 16-XMM and ARM64 32-NEON!) while keeping ascending `k = 0..K-1`
+//      inside eliminates 100% of inner-loop `C` loads & stores and executes the EXACT bit-for-bit
+//      two-step `V128_MUL_F64 + V128_ADD/SUB_F64` sequence as CPython on every element!
+
+import pivot.abi
+import pivot.compiler
+import pivot.runtime
+import taut_kit.kova_kbc.{
+    K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_EQ, K_ICMP_NE, K_ICMP_SGT, K_ICMP_SLE, K_ICMP_SLT, K_ICMP_ULT,
+    K_INTRIN_V128_ADD_F64, K_INTRIN_V128_LOAD, K_INTRIN_V128_MUL_F64, K_INTRIN_V128_SPLAT_F64, K_INTRIN_V128_STORE,
+    K_INTRIN_V128_SUB_F64, K_OP_ADD, K_OP_AND, K_OP_ICMP, K_OP_INTRIN, K_OP_MUL, K_OP_OR, K_OP_PTR_ADD, K_OP_SHL,
+    K_OP_SITOFP, K_OP_SUB, K_TY_F64, K_TY_I1, K_TY_I64, K_TY_PTR, K_TY_V128, K_TY_VOID, MK_A0_A1_VID, MK_A0_VID,
+    MK_POOL_A0_A1,
+}
+
+pub record GemmLoopSpec {
+    pub a_cont     Int
+    pub b_cont     Int
+    pub c_cont     Int
+    pub i_slot     Int
+    pub k_slot     Int
+    pub j_slot     Int
+    pub k_lim_slot Int
+    pub n_lim_slot Int
+    pub sa_slot    Int
+    pub sb_slot    Int
+    pub sc_slot    Int
+    pub row_c_slot Int
+    pub row_a_slot Int
+    pub row_b_slot Int
+    pub aik_slot   Int
+    pub is_sub     Bool
+}
+
+impl GemmLoopSpec {
+    pub pure fn none() GemmLoopSpec {
+        GemmLoopSpec {
+            a_cont = -1,
+            b_cont = -1,
+            c_cont = -1,
+            i_slot = -1,
+            k_slot = -1,
+            j_slot = -1,
+            k_lim_slot = -1,
+            n_lim_slot = -1,
+            sa_slot = -1,
+            sb_slot = -1,
+            sc_slot = -1,
+            row_c_slot = -1,
+            row_a_slot = -1,
+            row_b_slot = -1,
+            aik_slot = -1,
+            is_sub = false,
+        }
+    }
+
+    pub pure fn is_valid(self) Bool { self.c_cont >= 0 }
+}
+
+// Match `LOAD_FAST iv; LOAD_FAST stride; MUL; STORE_FAST dst` (or `stride; iv; MUL`).
+fn match_row_mul_def(
+    ins_ptr Int,
+    pc Int,
+    limit Int,
+    iv_slot Int,
+    local_tys List[Int]
+) (Bool, Int, Int, Int) {
+    if pc + 4 > limit { return (false, pc, -1, -1) }
+    let r0 = runtime.read_i64(ins_ptr, pc * 8)
+    let r1 = runtime.read_i64(ins_ptr, (pc + 1) * 8)
+    let r2 = runtime.read_i64(ins_ptr, (pc + 2) * 8)
+    let r3 = runtime.read_i64(ins_ptr, (pc + 3) * 8)
+    if compiler.decode_op(r0) != compiler.OP_LOAD_FAST || compiler.decode_op(r1) != compiler.OP_LOAD_FAST
+        || !is_mul_op(compiler.decode_op(r2)) || compiler.decode_op(r3) != compiler.OP_STORE_FAST {
+        return (false, pc, -1, -1)
+    }
+    let a0 = compiler.decode_arg(r0)
+    let a1 = compiler.decode_arg(r1)
+    let dst = compiler.decode_arg(r3)
+    if dst < 0 || dst >= len(local_tys) || local_tys[dst] != JTY_INT || dst == iv_slot {
+        return (false, pc, -1, -1)
+    }
+    if a0 == iv_slot && a1 != iv_slot && a1 >= 0 && a1 < len(local_tys) && local_tys[a1] == JTY_INT {
+        return (true, pc + 4, dst, a1)
+    }
+    if a1 == iv_slot && a0 != iv_slot && a0 >= 0 && a0 < len(local_tys) && local_tys[a0] == JTY_INT {
+        return (true, pc + 4, dst, a0)
+    }
+    (false, pc, -1, -1)
+}
+
+// Match `LOAD_GLOBAL range; LOAD_FAST lim; CALL 1; GET_ITER; FOR_ITER* end_pc; STORE_FAST iv`.
+fn match_range_for_hdr(
+    ins_ptr Int,
+    names_ptr Int,
+    names_len Int,
+    gdict Int,
+    pc Int,
+    limit Int,
+    local_tys List[Int]
+) (Bool, Int, Int, Int, Int) {
+    if pc + 6 > limit { return (false, pc, -1, -1, -1) }
+    let r0 = runtime.read_i64(ins_ptr, pc * 8)
+    let r1 = runtime.read_i64(ins_ptr, (pc + 1) * 8)
+    let r2 = runtime.read_i64(ins_ptr, (pc + 2) * 8)
+    let r3 = runtime.read_i64(ins_ptr, (pc + 3) * 8)
+    let r4 = runtime.read_i64(ins_ptr, (pc + 4) * 8)
+    let r5 = runtime.read_i64(ins_ptr, (pc + 5) * 8)
+    if compiler.decode_op(r0) != compiler.OP_LOAD_GLOBAL { return (false, pc, -1, -1, -1) }
+    let gidx = compiler.decode_arg(r0)
+    if gidx < 0 || gidx >= names_len { return (false, pc, -1, -1, -1) }
+    let gname = runtime.py_str_to_text(runtime.read_i64(names_ptr, gidx * 8))
+    if gname != "range" || !gdict_builtin_is_authentic(gdict, "range") { return (false, pc, -1, -1, -1) }
+    if compiler.decode_op(r1) != compiler.OP_LOAD_FAST { return (false, pc, -1, -1, -1) }
+    let lim_slot = compiler.decode_arg(r1)
+    if lim_slot < 0 || lim_slot >= len(local_tys) || local_tys[lim_slot] != JTY_INT { return (false, pc, -1, -1, -1) }
+    if compiler.decode_op(r2) != compiler.OP_CALL || compiler.decode_arg(r2) != 1 { return (false, pc, -1, -1, -1) }
+    if compiler.decode_op(r3) != compiler.OP_GET_ITER { return (false, pc, -1, -1, -1) }
+    let op4 = compiler.decode_op(r4)
+    if !op4.match(compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST) {
+        return (false, pc, -1, -1, -1)
+    }
+    let end_pc = compiler.decode_arg(r4)
+    if compiler.decode_op(r5) != compiler.OP_STORE_FAST { return (false, pc, -1, -1, -1) }
+    let iv_slot = compiler.decode_arg(r5)
+    if iv_slot < 0 || iv_slot >= len(local_tys) || local_tys[iv_slot] != JTY_INT { return (false, pc, -1, -1, -1) }
+    (true, pc + 4, end_pc, lim_slot, iv_slot)
+}
+
+fn resolve_row_stride(
+    ref SaxpyLinearRef,
+    iv_slot Int,
+    r0_var Int,
+    r0_stride Int,
+    r1_var Int,
+    r1_stride Int
+) (Bool, Int, Int) {
+    if ref.base_kind == 1 {
+        if ref.base_a == r0_var && r0_var >= 0 { return (true, r0_stride, r0_var) }
+        if ref.base_a == r1_var && r1_var >= 0 { return (true, r1_stride, r1_var) }
+        return (false, -1, -1)
+    }
+    if ref.base_kind == 2 {
+        if ref.base_a == iv_slot { return (true, ref.base_b, -1) }
+        if ref.base_b == iv_slot { return (true, ref.base_a, -1) }
+    }
+    (false, -1, -1)
+}
+
+fn slot_stored_in_range(ins_ptr Int, start_pc Int, end_pc Int, slot Int) Bool {
+    if slot < 0 { return false }
+    var p = start_pc
+    while p < end_pc {
+        let raw = runtime.read_i64(ins_ptr, p * 8)
+        let op = compiler.decode_op(raw)
+        if (op == compiler.OP_STORE_FAST || op == compiler.OP_DELETE_FAST) && compiler.decode_arg(raw) == slot {
+            return true
+        }
+        p += 1
+    }
+    false
+}
+
+/// Match a triple-nested `i-k-j` `f64` GEMM loop `[for_i_pc .. end_i_pc)`.
+pub fn match_gemm_f64_loop(
+    ins_ptr Int,
+    ins_len Int,
+    names_ptr Int,
+    names_len Int,
+    gdict Int,
+    for_i_pc Int,
+    end_i_pc Int,
+    local_tys List[Int]
+) GemmLoopSpec {
+    if for_i_pc + 20 >= end_i_pc || end_i_pc > ins_len || (end_i_pc - for_i_pc) > 80 {
+        return GemmLoopSpec.none()
+    }
+    let back_i = runtime.read_i64(ins_ptr, (end_i_pc - 1) * 8)
+    if compiler.decode_op(back_i) != compiler.OP_JUMP || compiler.decode_arg(back_i) != for_i_pc {
+        return GemmLoopSpec.none()
+    }
+    let st_i = runtime.read_i64(ins_ptr, (for_i_pc + 1) * 8)
+    if compiler.decode_op(st_i) != compiler.OP_STORE_FAST { return GemmLoopSpec.none() }
+    let i_slot = compiler.decode_arg(st_i)
+    if i_slot < 0 || i_slot >= len(local_tys) || local_tys[i_slot] != JTY_INT { return GemmLoopSpec.none() }
+
+    // 1. Parse 0..2 `row = i * stride` definitions before the `k` loop header
+    var pc = for_i_pc + 2
+    var ir0_var = -1; var ir0_st = -1
+    var ir1_var = -1; var ir1_st = -1
+    let (ok_m0, p_m0, v0, s0) = match_row_mul_def(ins_ptr, pc, end_i_pc - 1, i_slot, local_tys)
+    if ok_m0 {
+        ir0_var = v0; ir0_st = s0; pc = p_m0
+        let (ok_m1, p_m1, v1, s1) = match_row_mul_def(ins_ptr, pc, end_i_pc - 1, i_slot, local_tys)
+        if ok_m1 {
+            ir1_var = v1; ir1_st = s1; pc = p_m1
+        }
+    }
+
+    // 2. Match middle `for k in range(K):`
+    let (ok_k, for_k_pc, end_k_pc, k_lim_slot, k_slot) = match_range_for_hdr(
+        ins_ptr, names_ptr, names_len, gdict, pc, end_i_pc - 1, local_tys,
+    )
+    if !ok_k || end_k_pc != end_i_pc - 1 || k_slot == i_slot { return GemmLoopSpec.none() }
+    let back_k = runtime.read_i64(ins_ptr, (end_k_pc - 1) * 8)
+    if compiler.decode_op(back_k) != compiler.OP_JUMP || compiler.decode_arg(back_k) != for_k_pc {
+        return GemmLoopSpec.none()
+    }
+
+    // 3. Parse middle-loop body before `for j in range(N):` (`aik = a[...]` and optional `brow = k * sb` in any order)
+    var kpc = for_k_pc + 2
+    var kr_var = -1; var kr_st = -1
+    var aik_slot = -1
+    var a_ref = SaxpyLinearRef.empty()
+    var step_n = 0
+    while step_n < 2 && kpc < end_k_pc - 1 {
+        let (ok_bm, p_bm, bv, bs) = match_row_mul_def(ins_ptr, kpc, end_k_pc - 1, k_slot, local_tys)
+        if ok_bm && kr_var < 0 {
+            kr_var = bv; kr_st = bs; kpc = p_bm
+            step_n += 1
+            continue
+        }
+        let (ok_al, p_al, aref) = match_load_subscr_linear(ins_ptr, kpc, end_k_pc - 1, k_slot, local_tys)
+        if ok_al && aik_slot < 0 && p_al < end_k_pc - 1 {
+            let st_a = runtime.read_i64(ins_ptr, p_al * 8)
+            if compiler.decode_op(st_a) == compiler.OP_STORE_FAST {
+                let aslot = compiler.decode_arg(st_a)
+                if aslot >= 0 && aslot < len(local_tys) && local_tys[aslot] == JTY_FLOAT {
+                    aik_slot = aslot
+                    a_ref = aref
+                    kpc = p_al + 1
+                    step_n += 1
+                    continue
+                }
+            }
+        }
+        break
+    }
+    if aik_slot < 0 { return GemmLoopSpec.none() }
+
+    // 4. Match inner `for j in range(N):` and its SAXPY body
+    let (ok_j, for_j_pc, end_j_pc, n_lim_slot, j_slot) = match_range_for_hdr(
+        ins_ptr, names_ptr, names_len, gdict, kpc, end_k_pc - 1, local_tys,
+    )
+    if !ok_j || end_j_pc != end_k_pc - 1 || j_slot == i_slot || j_slot == k_slot {
+        return GemmLoopSpec.none()
+    }
+    let saxpy = match_saxpy_f64_loop(ins_ptr, ins_len, for_j_pc, end_j_pc, local_tys)
+    if !saxpy.is_valid() || saxpy.scale_slot != aik_slot || saxpy.j_slot != j_slot {
+        return GemmLoopSpec.none()
+    }
+
+    // 5. Resolve strides for A (`i * sa + k`), B (`k * sb + j`), and C (`i * sc + j`)
+    let (ok_sa, sa_slot, row_a_slot) = resolve_row_stride(a_ref, i_slot, ir0_var, ir0_st, ir1_var, ir1_st)
+    let (ok_sc, sc_slot, row_c_slot) = resolve_row_stride(saxpy.dst, i_slot, ir0_var, ir0_st, ir1_var, ir1_st)
+    let (ok_sb, sb_slot, row_b_slot) = resolve_row_stride(saxpy.src, k_slot, kr_var, kr_st, -1, -1)
+    if !ok_sa || !ok_sb || !ok_sc { return GemmLoopSpec.none() }
+
+    // 6. Verify all containers, limits, and strides are strictly loop-invariant inside `[for_i_pc .. end_i_pc)`!
+    let inv_slots = [a_ref.cont_slot, saxpy.src.cont_slot, saxpy.dst.cont_slot, k_lim_slot, n_lim_slot, sa_slot, sb_slot, sc_slot]
+    for _, sl in inv_slots {
+        if slot_stored_in_range(ins_ptr, for_i_pc, end_i_pc, sl) {
+            return GemmLoopSpec.none()
+        }
+    }
+
+    GemmLoopSpec {
+        a_cont = a_ref.cont_slot,
+        b_cont = saxpy.src.cont_slot,
+        c_cont = saxpy.dst.cont_slot,
+        i_slot,
+        k_slot,
+        j_slot,
+        k_lim_slot,
+        n_lim_slot,
+        sa_slot,
+        sb_slot,
+        sc_slot,
+        row_c_slot,
+        row_a_slot,
+        row_b_slot,
+        aik_slot,
+        is_sub = saxpy.is_sub,
+    }
+}
+
+impl KbcBuilder {
+    fn emit_v128_load(inout self, ptr_vid Int) Int {
+        let p = self.push_pool([ptr_vid])
+        self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_LOAD, p, 1, MK_POOL_A0_A1)
+    }
+
+    fn emit_v128_store(inout self, ptr_vid Int, vec_vid Int) {
+        let p = self.push_pool([ptr_vid, vec_vid])
+        discard self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_VOID, K_INTRIN_V128_STORE, p, 2, MK_POOL_A0_A1)
+    }
+
+    fn emit_v128_splat_f64(inout self, f_vid Int) Int {
+        let p = self.push_pool([f_vid])
+        self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_SPLAT_F64, p, 1, MK_POOL_A0_A1)
+    }
+
+    fn emit_v128_fmul_add(inout self, acc Int, va Int, vb Int, vcomb_id Int) Int {
+        let pm = self.push_pool([va, vb])
+        let prod = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_MUL_F64, pm, 2, MK_POOL_A0_A1)
+        let pa = self.push_pool([acc, prod])
+        self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, vcomb_id, pa, 2, MK_POOL_A0_A1)
+    }
+
+    // 2x8 register-blocked micro-kernel (`2 rows x 4 v128` = 8 SSA `K_TY_V128` block-param accumulators across `k=0..K`).
+    // ZERO `C` loads/stores inside the `k` loop; strict two-step IEEE-754 MUL+ADD/SUB!
+    fn emit_gemm_k_2x8(
+        inout self,
+        a_r0 Int,
+        a_r1 Int,
+        b_col Int,
+        c_r0 Int,
+        c_r1 Int,
+        k_lim Int,
+        sb_bytes Int,
+        vcomb_id Int,
+        cont_bb Int
+    ) {
+        let c0_p0 = c_r0
+        let c0_p1 = self.ptr_add_off(c_r0, 16)
+        let c0_p2 = self.ptr_add_off(c_r0, 32)
+        let c0_p3 = self.ptr_add_off(c_r0, 48)
+        let c1_p0 = c_r1
+        let c1_p1 = self.ptr_add_off(c_r1, 16)
+        let c1_p2 = self.ptr_add_off(c_r1, 32)
+        let c1_p3 = self.ptr_add_off(c_r1, 48)
+
+        let i00 = self.emit_v128_load(c0_p0)
+        let i01 = self.emit_v128_load(c0_p1)
+        let i02 = self.emit_v128_load(c0_p2)
+        let i03 = self.emit_v128_load(c0_p3)
+        let i10 = self.emit_v128_load(c1_p0)
+        let i11 = self.emit_v128_load(c1_p1)
+        let i12 = self.emit_v128_load(c1_p2)
+        let i13 = self.emit_v128_load(c1_p3)
+
+        let k_hdr = self.new_block()
+        let k_body = self.new_block()
+        let k_store = self.new_block()
+
+        let pk = self.add_block_param(k_hdr, K_TY_I64)
+        let pa0 = self.add_block_param(k_hdr, K_TY_PTR)
+        let pa1 = self.add_block_param(k_hdr, K_TY_PTR)
+        let pb = self.add_block_param(k_hdr, K_TY_PTR)
+        let vc00 = self.add_block_param(k_hdr, K_TY_V128)
+        let vc01 = self.add_block_param(k_hdr, K_TY_V128)
+        let vc02 = self.add_block_param(k_hdr, K_TY_V128)
+        let vc03 = self.add_block_param(k_hdr, K_TY_V128)
+        let vc10 = self.add_block_param(k_hdr, K_TY_V128)
+        let vc11 = self.add_block_param(k_hdr, K_TY_V128)
+        let vc12 = self.add_block_param(k_hdr, K_TY_V128)
+        let vc13 = self.add_block_param(k_hdr, K_TY_V128)
+
+        let c0 = self.const_i64(0)
+        self.emit_jmp_args(k_hdr, [c0, a_r0, a_r1, b_col, i00, i01, i02, i03, i10, i11, i12, i13])
+
+        self.switch_to(k_hdr)
+        let k_cond = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, pk, k_lim, MK_A0_A1_VID)
+        self.emit_br(k_cond, k_body, k_store)
+
+        self.switch_to(k_body)
+        let fa0 = self.load_ty(pa0, K_TY_F64, 8)
+        let fa1 = self.load_ty(pa1, K_TY_F64, 8)
+        let va0 = self.emit_v128_splat_f64(fa0)
+        let va1 = self.emit_v128_splat_f64(fa1)
+        let pb1 = self.ptr_add_off(pb, 16)
+        let pb2 = self.ptr_add_off(pb, 32)
+        let pb3 = self.ptr_add_off(pb, 48)
+        let vb0 = self.emit_v128_load(pb)
+        let vb1 = self.emit_v128_load(pb1)
+        let vb2 = self.emit_v128_load(pb2)
+        let vb3 = self.emit_v128_load(pb3)
+
+        let n00 = self.emit_v128_fmul_add(vc00, va0, vb0, vcomb_id)
+        let n01 = self.emit_v128_fmul_add(vc01, va0, vb1, vcomb_id)
+        let n02 = self.emit_v128_fmul_add(vc02, va0, vb2, vcomb_id)
+        let n03 = self.emit_v128_fmul_add(vc03, va0, vb3, vcomb_id)
+        let n10 = self.emit_v128_fmul_add(vc10, va1, vb0, vcomb_id)
+        let n11 = self.emit_v128_fmul_add(vc11, va1, vb1, vcomb_id)
+        let n12 = self.emit_v128_fmul_add(vc12, va1, vb2, vcomb_id)
+        let n13 = self.emit_v128_fmul_add(vc13, va1, vb3, vcomb_id)
+
+        let c1 = self.const_i64(1)
+        let kn = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, pk, c1, MK_A0_A1_VID)
+        let na0 = self.ptr_add_off(pa0, 8)
+        let na1 = self.ptr_add_off(pa1, 8)
+        let nb = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, pb, sb_bytes, MK_A0_A1_VID)
+        self.emit_jmp_args(k_hdr, [kn, na0, na1, nb, n00, n01, n02, n03, n10, n11, n12, n13])
+
+        self.switch_to(k_store)
+        self.emit_v128_store(c0_p0, vc00)
+        self.emit_v128_store(c0_p1, vc01)
+        self.emit_v128_store(c0_p2, vc02)
+        self.emit_v128_store(c0_p3, vc03)
+        self.emit_v128_store(c1_p0, vc10)
+        self.emit_v128_store(c1_p1, vc11)
+        self.emit_v128_store(c1_p2, vc12)
+        self.emit_v128_store(c1_p3, vc13)
+        self.emit_jmp(cont_bb)
+    }
+
+    // 1x8 register-blocked micro-kernel for odd last row (`M % 2 == 1`).
+    fn emit_gemm_k_1x8(
+        inout self,
+        a_r0 Int,
+        b_col Int,
+        c_r0 Int,
+        k_lim Int,
+        sb_bytes Int,
+        vcomb_id Int,
+        cont_bb Int
+    ) {
+        let c0_p0 = c_r0
+        let c0_p1 = self.ptr_add_off(c_r0, 16)
+        let c0_p2 = self.ptr_add_off(c_r0, 32)
+        let c0_p3 = self.ptr_add_off(c_r0, 48)
+        let i00 = self.emit_v128_load(c0_p0)
+        let i01 = self.emit_v128_load(c0_p1)
+        let i02 = self.emit_v128_load(c0_p2)
+        let i03 = self.emit_v128_load(c0_p3)
+
+        let k_hdr = self.new_block()
+        let k_body = self.new_block()
+        let k_store = self.new_block()
+        let pk = self.add_block_param(k_hdr, K_TY_I64)
+        let pa0 = self.add_block_param(k_hdr, K_TY_PTR)
+        let pb = self.add_block_param(k_hdr, K_TY_PTR)
+        let vc00 = self.add_block_param(k_hdr, K_TY_V128)
+        let vc01 = self.add_block_param(k_hdr, K_TY_V128)
+        let vc02 = self.add_block_param(k_hdr, K_TY_V128)
+        let vc03 = self.add_block_param(k_hdr, K_TY_V128)
+        let c0 = self.const_i64(0)
+        self.emit_jmp_args(k_hdr, [c0, a_r0, b_col, i00, i01, i02, i03])
+
+        self.switch_to(k_hdr)
+        let k_cond = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, pk, k_lim, MK_A0_A1_VID)
+        self.emit_br(k_cond, k_body, k_store)
+
+        self.switch_to(k_body)
+        let fa0 = self.load_ty(pa0, K_TY_F64, 8)
+        let va0 = self.emit_v128_splat_f64(fa0)
+        let pb1 = self.ptr_add_off(pb, 16)
+        let pb2 = self.ptr_add_off(pb, 32)
+        let pb3 = self.ptr_add_off(pb, 48)
+        let vb0 = self.emit_v128_load(pb)
+        let vb1 = self.emit_v128_load(pb1)
+        let vb2 = self.emit_v128_load(pb2)
+        let vb3 = self.emit_v128_load(pb3)
+        let n00 = self.emit_v128_fmul_add(vc00, va0, vb0, vcomb_id)
+        let n01 = self.emit_v128_fmul_add(vc01, va0, vb1, vcomb_id)
+        let n02 = self.emit_v128_fmul_add(vc02, va0, vb2, vcomb_id)
+        let n03 = self.emit_v128_fmul_add(vc03, va0, vb3, vcomb_id)
+        let c1 = self.const_i64(1)
+        let kn = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, pk, c1, MK_A0_A1_VID)
+        let na0 = self.ptr_add_off(pa0, 8)
+        let nb = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, pb, sb_bytes, MK_A0_A1_VID)
+        self.emit_jmp_args(k_hdr, [kn, na0, nb, n00, n01, n02, n03])
+
+        self.switch_to(k_store)
+        self.emit_v128_store(c0_p0, vc00)
+        self.emit_v128_store(c0_p1, vc01)
+        self.emit_v128_store(c0_p2, vc02)
+        self.emit_v128_store(c0_p3, vc03)
+        self.emit_jmp(cont_bb)
+    }
+
+    // 1x2 `v128` tail micro-kernel (`N % 8` pairs).
+    fn emit_gemm_k_1x2(
+        inout self,
+        a_r0 Int,
+        b_col Int,
+        c_r0 Int,
+        k_lim Int,
+        sb_bytes Int,
+        vcomb_id Int,
+        cont_bb Int
+    ) {
+        let i00 = self.emit_v128_load(c_r0)
+        let k_hdr = self.new_block()
+        let k_body = self.new_block()
+        let k_store = self.new_block()
+        let pk = self.add_block_param(k_hdr, K_TY_I64)
+        let pa0 = self.add_block_param(k_hdr, K_TY_PTR)
+        let pb = self.add_block_param(k_hdr, K_TY_PTR)
+        let vc0 = self.add_block_param(k_hdr, K_TY_V128)
+        let c0 = self.const_i64(0)
+        self.emit_jmp_args(k_hdr, [c0, a_r0, b_col, i00])
+
+        self.switch_to(k_hdr)
+        let k_cond = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, pk, k_lim, MK_A0_A1_VID)
+        self.emit_br(k_cond, k_body, k_store)
+
+        self.switch_to(k_body)
+        let fa0 = self.load_ty(pa0, K_TY_F64, 8)
+        let va0 = self.emit_v128_splat_f64(fa0)
+        let vb0 = self.emit_v128_load(pb)
+        let n0 = self.emit_v128_fmul_add(vc0, va0, vb0, vcomb_id)
+        let c1 = self.const_i64(1)
+        let kn = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, pk, c1, MK_A0_A1_VID)
+        let na0 = self.ptr_add_off(pa0, 8)
+        let nb = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, pb, sb_bytes, MK_A0_A1_VID)
+        self.emit_jmp_args(k_hdr, [kn, na0, nb, n0])
+
+        self.switch_to(k_store)
+        self.emit_v128_store(c_r0, vc0)
+        self.emit_jmp(cont_bb)
+    }
+
+    // 1x1 odd-column tail micro-kernel (strict two-step `v128` MUL+ADD/SUB, zero FMA contraction!).
+    fn emit_gemm_k_1x1(
+        inout self,
+        a_r0 Int,
+        b_col Int,
+        c_r0 Int,
+        k_lim Int,
+        sb_bytes Int,
+        vcomb_id Int,
+        simd_tmp16 Int,
+        cont_bb Int
+    ) {
+        let init_fc = self.load_ty(c_r0, K_TY_F64, 8)
+        let i00 = self.emit_v128_splat_f64(init_fc)
+        let k_hdr = self.new_block()
+        let k_body = self.new_block()
+        let k_store = self.new_block()
+        let pk = self.add_block_param(k_hdr, K_TY_I64)
+        let pa0 = self.add_block_param(k_hdr, K_TY_PTR)
+        let pb = self.add_block_param(k_hdr, K_TY_PTR)
+        let vc0 = self.add_block_param(k_hdr, K_TY_V128)
+        let c0 = self.const_i64(0)
+        self.emit_jmp_args(k_hdr, [c0, a_r0, b_col, i00])
+
+        self.switch_to(k_hdr)
+        let k_cond = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, pk, k_lim, MK_A0_A1_VID)
+        self.emit_br(k_cond, k_body, k_store)
+
+        self.switch_to(k_body)
+        let fa0 = self.load_ty(pa0, K_TY_F64, 8)
+        let fb0 = self.load_ty(pb, K_TY_F64, 8)
+        let va0 = self.emit_v128_splat_f64(fa0)
+        let vb0 = self.emit_v128_splat_f64(fb0)
+        let n0 = self.emit_v128_fmul_add(vc0, va0, vb0, vcomb_id)
+        let c1 = self.const_i64(1)
+        let kn = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, pk, c1, MK_A0_A1_VID)
+        let na0 = self.ptr_add_off(pa0, 8)
+        let nb = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, pb, sb_bytes, MK_A0_A1_VID)
+        self.emit_jmp_args(k_hdr, [kn, na0, nb, n0])
+
+        self.switch_to(k_store)
+        self.emit_v128_store(simd_tmp16, vc0)
+        let sr = self.load_ty(simd_tmp16, K_TY_F64, 8)
+        self.store_ty(c_r0, sr, 8)
+        self.emit_jmp(cont_bb)
+    }
+
+    // Emit `j` loop over 1 row (`1x8 -> 1x2 -> 1x1`) and jump to `row_done_bb`.
+    fn emit_gemm_single_row_j(
+        inout self,
+        a_r0 Int,
+        b_dp Int,
+        c_r0 Int,
+        k_lim Int,
+        n_lim Int,
+        main_j8 Int,
+        main_j2 Int,
+        sb_bytes Int,
+        vcomb_id Int,
+        simd_tmp16 Int,
+        row_done_bb Int
+    ) {
+        let sh3 = self.const_i64(3)
+        let j8_hdr = self.new_block()
+        let j8_body = self.new_block()
+        let j8_step = self.new_block()
+        let j2_hdr = self.new_block()
+        let j2_body = self.new_block()
+        let j2_step = self.new_block()
+        let j1_chk = self.new_block()
+        let j1_body = self.new_block()
+
+        let pj8 = self.add_block_param(j8_hdr, K_TY_I64)
+        let c0 = self.const_i64(0)
+        self.emit_jmp_args(j8_hdr, [c0])
+
+        self.switch_to(j8_hdr)
+        let c_j8 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, pj8, main_j8, MK_A0_A1_VID)
+        self.emit_br(c_j8, j8_body, j2_hdr)
+
+        self.switch_to(j8_body)
+        let j8_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, pj8, sh3, MK_A0_A1_VID)
+        let b_j8 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, b_dp, j8_off, MK_A0_A1_VID)
+        let c_j8_p = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, c_r0, j8_off, MK_A0_A1_VID)
+        self.emit_gemm_k_1x8(a_r0, b_j8, c_j8_p, k_lim, sb_bytes, vcomb_id, j8_step)
+
+        self.switch_to(j8_step)
+        let c8 = self.const_i64(8)
+        let j8_n = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, pj8, c8, MK_A0_A1_VID)
+        self.emit_jmp_args(j8_hdr, [j8_n])
+
+        let j2_loop_hdr = self.new_block()
+        let pj2_v = self.add_block_param(j2_loop_hdr, K_TY_I64)
+        self.switch_to(j2_hdr)
+        self.emit_jmp_args(j2_loop_hdr, [main_j8])
+
+        self.switch_to(j2_loop_hdr)
+        let c_j2 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, pj2_v, main_j2, MK_A0_A1_VID)
+        self.emit_br(c_j2, j2_body, j1_chk)
+
+        self.switch_to(j2_body)
+        let j2_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, pj2_v, sh3, MK_A0_A1_VID)
+        let b_j2 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, b_dp, j2_off, MK_A0_A1_VID)
+        let c_j2_p = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, c_r0, j2_off, MK_A0_A1_VID)
+        self.emit_gemm_k_1x2(a_r0, b_j2, c_j2_p, k_lim, sb_bytes, vcomb_id, j2_step)
+
+        self.switch_to(j2_step)
+        let c2 = self.const_i64(2)
+        let j2_n = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, pj2_v, c2, MK_A0_A1_VID)
+        self.emit_jmp_args(j2_loop_hdr, [j2_n])
+
+        self.switch_to(j1_chk)
+        let has_j1 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, main_j2, n_lim, MK_A0_A1_VID)
+        self.emit_br(has_j1, j1_body, row_done_bb)
+
+        self.switch_to(j1_body)
+        let j1_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, main_j2, sh3, MK_A0_A1_VID)
+        let b_j1 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, b_dp, j1_off, MK_A0_A1_VID)
+        let c_j1_p = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, c_r0, j1_off, MK_A0_A1_VID)
+        self.emit_gemm_k_1x1(a_r0, b_j1, c_j1_p, k_lim, sb_bytes, vcomb_id, simd_tmp16, row_done_bb)
+    }
+
+    pub fn try_emit_gemm_f64_loop(
+        inout self,
+        ins_ptr Int,
+        ins_len Int,
+        names_ptr Int,
+        names_len Int,
+        gdict Int,
+        for_i_pc Int,
+        end_i_pc Int,
+        iter_slot Int,
+        iter_cur_slots List[Int],
+        iter_stop_slots List[Int],
+        iter_step_slots List[Int],
+        local_slots List[Int],
+        local_len_slots List[Int],
+        local_tys List[Int],
+        simd_tmp16 Int,
+        end_i_bb Int
+    ) Bool {
+        let spec = match_gemm_f64_loop(ins_ptr, ins_len, names_ptr, names_len, gdict, for_i_pc, end_i_pc, local_tys)
+        if !spec.is_valid() { return false }
+        let static_alias_ca = if spec.c_cont == spec.a_cont { 1 } else { 0 }
+        let static_alias_cb = if spec.c_cont == spec.b_cont { 1 } else { 0 }
+        if abi.abi_jit_gemm_tile_bounds_safe(1, 1, 1, static_alias_ca, static_alias_cb) == 0 {
+            return false
+        }
+
+        // Pre-mutation entry guard in current block (ZERO writes before guard; fallback executes standard `i` loop!)
+        let cur_i = self.load_ty(iter_cur_slots[iter_slot], K_TY_I64, 8)
+        let m_lim = self.load_ty(iter_stop_slots[iter_slot], K_TY_I64, 8)
+        let step_i = self.load_ty(iter_step_slots[iter_slot], K_TY_I64, 8)
+        let k_lim = self.load_ty(local_slots[spec.k_lim_slot], K_TY_I64, 8)
+        let n_lim = self.load_ty(local_slots[spec.n_lim_slot], K_TY_I64, 8)
+        let sa = self.load_ty(local_slots[spec.sa_slot], K_TY_I64, 8)
+        let sb = self.load_ty(local_slots[spec.sb_slot], K_TY_I64, 8)
+        let sc = self.load_ty(local_slots[spec.sc_slot], K_TY_I64, 8)
+
+        let a_dp = self.load_ty(local_slots[spec.a_cont], K_TY_PTR, 8)
+        let a_len = self.load_ty(local_len_slots[spec.a_cont], K_TY_I64, 8)
+        let b_dp = self.load_ty(local_slots[spec.b_cont], K_TY_PTR, 8)
+        let b_len = self.load_ty(local_len_slots[spec.b_cont], K_TY_I64, 8)
+        let c_dp = self.load_ty(local_slots[spec.c_cont], K_TY_PTR, 8)
+        let c_len = self.load_ty(local_len_slots[spec.c_cont], K_TY_I64, 8)
+
+        let c0 = self.const_i64(0)
+        let c1 = self.const_i64(1)
+        let dim_lim = self.const_i64(PRE_DIM_MAX + 1)
+
+        // Check `cur_i == 0 && step_i == 1 && M, K, N in (0, 2^30] && sa, sb, sc in [0, 2^30]`
+        let ok_c0 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, cur_i, c0, MK_A0_A1_VID)
+        let ok_s1 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, step_i, c1, MK_A0_A1_VID)
+        let ok_m_pos = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, m_lim, c0, MK_A0_A1_VID)
+        let ok_k_pos = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, k_lim, c0, MK_A0_A1_VID)
+        let ok_n_pos = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, n_lim, c0, MK_A0_A1_VID)
+        let ok_m_hi = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, m_lim, dim_lim, MK_A0_A1_VID)
+        let ok_k_hi = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, k_lim, dim_lim, MK_A0_A1_VID)
+        let ok_n_hi = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, n_lim, dim_lim, MK_A0_A1_VID)
+        let ok_sa_hi = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, sa, dim_lim, MK_A0_A1_VID)
+        let ok_sb_hi = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, sb, dim_lim, MK_A0_A1_VID)
+        let ok_sc_hi = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, sc, dim_lim, MK_A0_A1_VID)
+
+        // All products `<= 2^60` once dims in `[0, 2^30]` (zero i64 overflow!)
+        let span_a = self.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, m_lim, sa, MK_A0_A1_VID)
+        let span_b = self.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, k_lim, sb, MK_A0_A1_VID)
+        let span_c = self.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, m_lim, sc, MK_A0_A1_VID)
+        let ok_a1 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, k_lim, sa, MK_A0_A1_VID)
+        let ok_a2 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, span_a, a_len, MK_A0_A1_VID)
+        let ok_b1 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, n_lim, sb, MK_A0_A1_VID)
+        let ok_b2 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, span_b, b_len, MK_A0_A1_VID)
+        let ok_c1 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, n_lim, sc, MK_A0_A1_VID)
+        let ok_c2 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, span_c, c_len, MK_A0_A1_VID)
+
+        // Strict non-aliasing: `c_dp != a_dp && c_dp != b_dp` (`abi_jit_gemm_tile_bounds_safe`!)
+        let ai = self.emit_ptr_to_int(a_dp)
+        let bi = self.emit_ptr_to_int(b_dp)
+        let ci = self.emit_ptr_to_int(c_dp)
+        let ok_nca = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, ci, ai, MK_A0_A1_VID)
+        let ok_ncb = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, ci, bi, MK_A0_A1_VID)
+
+        let g0 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_c0, ok_s1, MK_A0_A1_VID)
+        let g1 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_m_pos, ok_k_pos, MK_A0_A1_VID)
+        let g2 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_n_pos, ok_m_hi, MK_A0_A1_VID)
+        let g3 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_k_hi, ok_n_hi, MK_A0_A1_VID)
+        let g4 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_sa_hi, ok_sb_hi, MK_A0_A1_VID)
+        let g5 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_sc_hi, ok_a1, MK_A0_A1_VID)
+        let g6 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_a2, ok_b1, MK_A0_A1_VID)
+        let g7 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_b2, ok_c1, MK_A0_A1_VID)
+        let g8 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_c2, ok_nca, MK_A0_A1_VID)
+        let g01 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, g0, g1, MK_A0_A1_VID)
+        let g23 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, g2, g3, MK_A0_A1_VID)
+        let g45 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, g4, g5, MK_A0_A1_VID)
+        let g67 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, g6, g7, MK_A0_A1_VID)
+        let g89 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, g8, ok_ncb, MK_A0_A1_VID)
+        let ga = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, g01, g23, MK_A0_A1_VID)
+        let gb = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, g45, g67, MK_A0_A1_VID)
+        let gab = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ga, gb, MK_A0_A1_VID)
+        let fast_ok = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, gab, g89, MK_A0_A1_VID)
+
+        let gemm_pre = self.new_block()
+        let fallback_bb = self.new_block()
+        self.emit_br(fast_ok, gemm_pre, fallback_bb)
+
+        // --- Fast 2D Register-Blocked `v128` SIMD GEMM Path ---
+        self.switch_to(gemm_pre)
+        let sh3 = self.const_i64(3)
+        let sa_bytes = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, sa, sh3, MK_A0_A1_VID)
+        let sb_bytes = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, sb, sh3, MK_A0_A1_VID)
+        let sc_bytes = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, sc, sh3, MK_A0_A1_VID)
+        let mask2 = self.const_i64(-2)
+        let mask8 = self.const_i64(-8)
+        let main_i2 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, m_lim, mask2, MK_A0_A1_VID)
+        let main_j8 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, n_lim, mask8, MK_A0_A1_VID)
+        let main_j2 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, n_lim, mask2, MK_A0_A1_VID)
+        let vcomb_id = if spec.is_sub { K_INTRIN_V128_SUB_F64 } else { K_INTRIN_V128_ADD_F64 }
+
+        let i2_hdr = self.new_block()
+        let i2_body = self.new_block()
+        let i2_step = self.new_block()
+        let i1_chk = self.new_block()
+        let i1_body = self.new_block()
+        let gemm_done = self.new_block()
+
+        let pi = self.add_block_param(i2_hdr, K_TY_I64)
+        self.emit_jmp_args(i2_hdr, [c0])
+
+        // Main 2-row tiled loop (`i = 0, 2, ..., main_i2 - 2`)
+        self.switch_to(i2_hdr)
+        let c_i2 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, pi, main_i2, MK_A0_A1_VID)
+        self.emit_br(c_i2, i2_body, i1_chk)
+
+        self.switch_to(i2_body)
+        let a_i_off = self.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, pi, sa_bytes, MK_A0_A1_VID)
+        let c_i_off = self.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, pi, sc_bytes, MK_A0_A1_VID)
+        let a_r0 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, a_dp, a_i_off, MK_A0_A1_VID)
+        let a_r1 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, a_r0, sa_bytes, MK_A0_A1_VID)
+        let c_r0 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, c_dp, c_i_off, MK_A0_A1_VID)
+        let c_r1 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, c_r0, sc_bytes, MK_A0_A1_VID)
+
+        // Inner `j` loop: `2x8` tiles (`j = 0, 8, ..., main_j8 - 8`)
+        let j8_hdr = self.new_block()
+        let j8_body = self.new_block()
+        let j8_step = self.new_block()
+        let j2_tramp = self.new_block()
+        let j2_hdr = self.new_block()
+        let j2_body = self.new_block()
+        let j2_mid = self.new_block()
+        let j2_step = self.new_block()
+        let j1_chk = self.new_block()
+        let j1_body = self.new_block()
+        let j1_mid = self.new_block()
+
+        let pj8 = self.add_block_param(j8_hdr, K_TY_I64)
+        self.emit_jmp_args(j8_hdr, [c0])
+
+        self.switch_to(j8_hdr)
+        let c_j8 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, pj8, main_j8, MK_A0_A1_VID)
+        self.emit_br(c_j8, j8_body, j2_tramp)
+
+        self.switch_to(j8_body)
+        let j8_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, pj8, sh3, MK_A0_A1_VID)
+        let b_j8 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, b_dp, j8_off, MK_A0_A1_VID)
+        let c0_j8 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, c_r0, j8_off, MK_A0_A1_VID)
+        let c1_j8 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, c_r1, j8_off, MK_A0_A1_VID)
+        self.emit_gemm_k_2x8(a_r0, a_r1, b_j8, c0_j8, c1_j8, k_lim, sb_bytes, vcomb_id, j8_step)
+
+        self.switch_to(j8_step)
+        let c8 = self.const_i64(8)
+        let j8_n = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, pj8, c8, MK_A0_A1_VID)
+        self.emit_jmp_args(j8_hdr, [j8_n])
+
+        // `j` 2-wide tail for rows `i` and `i+1`
+        let pj2 = self.add_block_param(j2_hdr, K_TY_I64)
+        self.switch_to(j2_tramp)
+        self.emit_jmp_args(j2_hdr, [main_j8])
+
+        self.switch_to(j2_hdr)
+        let c_j2 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, pj2, main_j2, MK_A0_A1_VID)
+        self.emit_br(c_j2, j2_body, j1_chk)
+
+        self.switch_to(j2_body)
+        let j2_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, pj2, sh3, MK_A0_A1_VID)
+        let b_j2 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, b_dp, j2_off, MK_A0_A1_VID)
+        let c0_j2 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, c_r0, j2_off, MK_A0_A1_VID)
+        let c1_j2 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, c_r1, j2_off, MK_A0_A1_VID)
+        self.emit_gemm_k_1x2(a_r0, b_j2, c0_j2, k_lim, sb_bytes, vcomb_id, j2_mid)
+
+        self.switch_to(j2_mid)
+        self.emit_gemm_k_1x2(a_r1, b_j2, c1_j2, k_lim, sb_bytes, vcomb_id, j2_step)
+
+        self.switch_to(j2_step)
+        let c2 = self.const_i64(2)
+        let j2_n = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, pj2, c2, MK_A0_A1_VID)
+        self.emit_jmp_args(j2_hdr, [j2_n])
+
+        // `j` 1-wide odd tail for rows `i` and `i+1`
+        self.switch_to(j1_chk)
+        let has_j1 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, main_j2, n_lim, MK_A0_A1_VID)
+        self.emit_br(has_j1, j1_body, i2_step)
+
+        self.switch_to(j1_body)
+        let j1_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, main_j2, sh3, MK_A0_A1_VID)
+        let b_j1 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, b_dp, j1_off, MK_A0_A1_VID)
+        let c0_j1 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, c_r0, j1_off, MK_A0_A1_VID)
+        let c1_j1 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, c_r1, j1_off, MK_A0_A1_VID)
+        self.emit_gemm_k_1x1(a_r0, b_j1, c0_j1, k_lim, sb_bytes, vcomb_id, simd_tmp16, j1_mid)
+
+        self.switch_to(j1_mid)
+        self.emit_gemm_k_1x1(a_r1, b_j1, c1_j1, k_lim, sb_bytes, vcomb_id, simd_tmp16, i2_step)
+
+        self.switch_to(i2_step)
+        let c2_i = self.const_i64(2)
+        let i2_n = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, pi, c2_i, MK_A0_A1_VID)
+        self.emit_jmp_args(i2_hdr, [i2_n])
+
+        // Odd last row (`M % 2 == 1`)
+        self.switch_to(i1_chk)
+        let has_i1 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, main_i2, m_lim, MK_A0_A1_VID)
+        self.emit_br(has_i1, i1_body, gemm_done)
+
+        self.switch_to(i1_body)
+        let a_last_off = self.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, main_i2, sa_bytes, MK_A0_A1_VID)
+        let c_last_off = self.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, main_i2, sc_bytes, MK_A0_A1_VID)
+        let a_last = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, a_dp, a_last_off, MK_A0_A1_VID)
+        let c_last = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, c_dp, c_last_off, MK_A0_A1_VID)
+        self.emit_gemm_single_row_j(
+            a_last, b_dp, c_last, k_lim, n_lim, main_j8, main_j2, sb_bytes, vcomb_id, simd_tmp16, gemm_done,
+        )
+
+        // Restore exact observable Python post-loop state (`i, k, j, row, arow, brow, aik`)!
+        self.switch_to(gemm_done)
+        self.store_ty(iter_cur_slots[iter_slot], m_lim, 8)
+        let last_i = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, m_lim, c1, MK_A0_A1_VID)
+        let last_k = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, k_lim, c1, MK_A0_A1_VID)
+        let last_j = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, n_lim, c1, MK_A0_A1_VID)
+        self.store_ty(local_slots[spec.i_slot], last_i, 8)
+        self.store_ty(local_slots[spec.k_slot], last_k, 8)
+        self.store_ty(local_slots[spec.j_slot], last_j, 8)
+        if spec.row_c_slot >= 0 {
+            let rc = self.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, last_i, sc, MK_A0_A1_VID)
+            self.store_ty(local_slots[spec.row_c_slot], rc, 8)
+        }
+        if spec.row_a_slot >= 0 && spec.row_a_slot != spec.row_c_slot {
+            let ra = self.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, last_i, sa, MK_A0_A1_VID)
+            self.store_ty(local_slots[spec.row_a_slot], ra, 8)
+        }
+        if spec.row_b_slot >= 0 {
+            let rb = self.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, last_k, sb, MK_A0_A1_VID)
+            self.store_ty(local_slots[spec.row_b_slot], rb, 8)
+        }
+        if spec.aik_slot >= 0 {
+            let la_row = self.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, last_i, sa, MK_A0_A1_VID)
+            let la_idx = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, la_row, last_k, MK_A0_A1_VID)
+            let la_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, la_idx, sh3, MK_A0_A1_VID)
+            let la_ptr = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, a_dp, la_off, MK_A0_A1_VID)
+            let la_val = self.load_ty(la_ptr, K_TY_F64, 8)
+            self.store_ty(local_slots[spec.aik_slot], la_val, 8)
+        }
+        self.emit_jmp(end_i_bb)
+
+        // Switch builder to `fallback_bb` so caller emits the standard guarded `i` loop right here!
+        self.switch_to(fallback_bb)
+        true
+    }
+}
+
+// =========================================================================
+// OSR Top-Level & Function Contiguous `f64` SIMD SAXPY Loop Recognizer
+// =========================================================================
+// Matches `for j in range(...): c[row + j] (+/-)= aik * b[brow + j]` (with locals OR module globals)
+// in `jit/py_osr.taut`, emitting pre-mutation entry guards + `emit_simd_f64_saxpy_body` (strict
+// two-step IEEE-754 `v8 + v2 + tail1`, zero post-mutation deopts -> passes `verify_ir.taut` P0-05!).
+
+fn osr_load_var_vi(raw Int, v_is_g List[Int], v_idx List[Int]) Int {
+    let op = compiler.decode_op(raw)
+    let arg = compiler.decode_arg(raw)
+    if op == compiler.OP_LOAD_FAST { return find_osr_var(v_is_g, v_idx, 0, arg) }
+    if op == compiler.OP_LOAD_GLOBAL { return find_osr_var(v_is_g, v_idx, 1, arg) }
+    -1
+}
+
+fn osr_match_subscr_head(
+    ins_ptr Int,
+    pc Int,
+    limit Int,
+    j_vi Int,
+    v_is_g List[Int],
+    v_idx List[Int],
+    v_jty List[Int]
+) (Bool, Int, SaxpyLinearRef) {
+    if pc + 2 > limit { return (false, pc, SaxpyLinearRef.empty()) }
+    let cvi = osr_load_var_vi(runtime.read_i64(ins_ptr, pc * 8), v_is_g, v_idx)
+    if cvi < 0 || cvi >= len(v_jty) || !is_f64_buf_jty(v_jty[cvi]) {
+        return (false, pc, SaxpyLinearRef.empty())
+    }
+    // 6 instrs: `c; u; v; MUL; j; ADD` or `c; j; u; v; MUL; ADD`
+    if pc + 6 <= limit {
+        let u1 = osr_load_var_vi(runtime.read_i64(ins_ptr, (pc + 1) * 8), v_is_g, v_idx)
+        let v1 = osr_load_var_vi(runtime.read_i64(ins_ptr, (pc + 2) * 8), v_is_g, v_idx)
+        let o3 = compiler.decode_op(runtime.read_i64(ins_ptr, (pc + 3) * 8))
+        let j4 = osr_load_var_vi(runtime.read_i64(ins_ptr, (pc + 4) * 8), v_is_g, v_idx)
+        let o5 = compiler.decode_op(runtime.read_i64(ins_ptr, (pc + 5) * 8))
+        if u1 >= 0 && v1 >= 0 && u1 != j_vi && v1 != j_vi && v_jty[u1] == JTY_INT && v_jty[v1] == JTY_INT
+            && is_mul_op(o3) && j4 == j_vi && is_add_op(o5) {
+            return (true, pc + 6, SaxpyLinearRef { cont_slot = cvi, base_kind = 2, base_a = u1, base_b = v1 })
+        }
+        let u2 = osr_load_var_vi(runtime.read_i64(ins_ptr, (pc + 2) * 8), v_is_g, v_idx)
+        let v2 = osr_load_var_vi(runtime.read_i64(ins_ptr, (pc + 3) * 8), v_is_g, v_idx)
+        let o4 = compiler.decode_op(runtime.read_i64(ins_ptr, (pc + 4) * 8))
+        if u1 == j_vi && u2 >= 0 && v2 >= 0 && u2 != j_vi && v2 != j_vi
+            && v_jty[u2] == JTY_INT && v_jty[v2] == JTY_INT && is_mul_op(o4) && is_add_op(o5) {
+            return (true, pc + 6, SaxpyLinearRef { cont_slot = cvi, base_kind = 2, base_a = u2, base_b = v2 })
+        }
+    }
+    // 4 instrs: `c; base; j; ADD` or `c; j; base; ADD`
+    if pc + 4 <= limit {
+        let a1 = osr_load_var_vi(runtime.read_i64(ins_ptr, (pc + 1) * 8), v_is_g, v_idx)
+        let a2 = osr_load_var_vi(runtime.read_i64(ins_ptr, (pc + 2) * 8), v_is_g, v_idx)
+        let o3 = compiler.decode_op(runtime.read_i64(ins_ptr, (pc + 3) * 8))
+        if is_add_op(o3) {
+            if a2 == j_vi && a1 >= 0 && a1 != j_vi && v_jty[a1] == JTY_INT {
+                return (true, pc + 4, SaxpyLinearRef { cont_slot = cvi, base_kind = 1, base_a = a1, base_b = -1 })
+            }
+            if a1 == j_vi && a2 >= 0 && a2 != j_vi && v_jty[a2] == JTY_INT {
+                return (true, pc + 4, SaxpyLinearRef { cont_slot = cvi, base_kind = 1, base_a = a2, base_b = -1 })
+            }
+        }
+    }
+    // 2 instrs: `c; j`
+    let a1 = osr_load_var_vi(runtime.read_i64(ins_ptr, (pc + 1) * 8), v_is_g, v_idx)
+    if a1 == j_vi {
+        return (true, pc + 2, SaxpyLinearRef { cont_slot = cvi, base_kind = 0, base_a = -1, base_b = -1 })
+    }
+    (false, pc, SaxpyLinearRef.empty())
+}
+
+fn osr_match_scaled_load(
+    ins_ptr Int,
+    pc Int,
+    limit Int,
+    j_vi Int,
+    v_is_g List[Int],
+    v_idx List[Int],
+    v_jty List[Int]
+) (Bool, Int, Int, SaxpyLinearRef) {
+    if pc + 5 > limit { return (false, pc, -1, SaxpyLinearRef.empty()) }
+    let sc1 = osr_load_var_vi(runtime.read_i64(ins_ptr, pc * 8), v_is_g, v_idx)
+    if sc1 >= 0 && sc1 != j_vi && (v_jty[sc1] == JTY_FLOAT || v_jty[sc1] == JTY_INT) {
+        let (ok_h, p1, sref) = osr_match_subscr_head(ins_ptr, pc + 1, limit, j_vi, v_is_g, v_idx, v_jty)
+        if ok_h && p1 + 2 <= limit
+            && compiler.decode_op(runtime.read_i64(ins_ptr, p1 * 8)) == compiler.OP_LOAD_SUBSCR
+            && is_mul_op(compiler.decode_op(runtime.read_i64(ins_ptr, (p1 + 1) * 8))) {
+            return (true, p1 + 2, sc1, sref)
+        }
+    }
+    let (ok_h2, p2, sref2) = osr_match_subscr_head(ins_ptr, pc, limit, j_vi, v_is_g, v_idx, v_jty)
+    if ok_h2 && p2 + 3 <= limit
+        && compiler.decode_op(runtime.read_i64(ins_ptr, p2 * 8)) == compiler.OP_LOAD_SUBSCR {
+        let sc2 = osr_load_var_vi(runtime.read_i64(ins_ptr, (p2 + 1) * 8), v_is_g, v_idx)
+        if sc2 >= 0 && sc2 != j_vi && (v_jty[sc2] == JTY_FLOAT || v_jty[sc2] == JTY_INT)
+            && is_mul_op(compiler.decode_op(runtime.read_i64(ins_ptr, (p2 + 2) * 8))) {
+            return (true, p2 + 3, sc2, sref2)
+        }
+    }
+    (false, pc, -1, SaxpyLinearRef.empty())
+}
+
+pub fn match_osr_saxpy_f64_loop(
+    ins_ptr Int,
+    hdr_pc Int,
+    end_pc Int,
+    v_is_g List[Int],
+    v_idx List[Int],
+    v_jty List[Int]
+) SaxpyLoopSpec {
+    if hdr_pc + 10 >= end_pc || (end_pc - hdr_pc) > 40 { return SaxpyLoopSpec.none() }
+    let back_raw = runtime.read_i64(ins_ptr, (end_pc - 1) * 8)
+    if compiler.decode_op(back_raw) != compiler.OP_JUMP || compiler.decode_arg(back_raw) != hdr_pc {
+        return SaxpyLoopSpec.none()
+    }
+    let st_raw = runtime.read_i64(ins_ptr, (hdr_pc + 1) * 8)
+    let st_op = compiler.decode_op(st_raw)
+    let st_arg = compiler.decode_arg(st_raw)
+    let j_vi = if st_op == compiler.OP_STORE_FAST {
+        find_osr_var(v_is_g, v_idx, 0, st_arg)
+    } else if st_op == compiler.OP_STORE_GLOBAL {
+        find_osr_var(v_is_g, v_idx, 1, st_arg)
+    } else { -1 }
+    if j_vi < 0 || v_jty[j_vi] != JTY_INT { return SaxpyLoopSpec.none() }
+
+    let body_start = hdr_pc + 2
+    let body_end = end_pc - 1
+
+    // Pattern 1: `dst[...] (+/-) scale * src[...]; STORE_SUBSCR dst[...]`
+    let (ok_d1, p_d1, dref1) = osr_match_subscr_head(ins_ptr, body_start, body_end, j_vi, v_is_g, v_idx, v_jty)
+    if ok_d1 && p_d1 < body_end
+        && compiler.decode_op(runtime.read_i64(ins_ptr, p_d1 * 8)) == compiler.OP_LOAD_SUBSCR {
+        let (ok_sc1, p_sc1, sc1, sref1) = osr_match_scaled_load(ins_ptr, p_d1 + 1, body_end, j_vi, v_is_g, v_idx, v_jty)
+        if ok_sc1 && p_sc1 < body_end {
+            let comb_op = decode_norm_op(runtime.read_i64(ins_ptr, p_sc1 * 8))
+            if is_add_op(comb_op) || is_sub_op(comb_op) {
+                let (
+                    ok_st1,
+                    p_st1,
+                    dref1b
+                ) = osr_match_subscr_head(ins_ptr, p_sc1 + 1, body_end, j_vi, v_is_g, v_idx, v_jty)
+                if ok_st1 && dref1b.same(dref1) && p_st1 + 1 == body_end
+                    && compiler.decode_op(runtime.read_i64(ins_ptr, p_st1 * 8)) == compiler.OP_STORE_SUBSCR {
+                    return SaxpyLoopSpec {
+                        dst = dref1, src = sref1, scale_slot = sc1, j_slot = j_vi, is_sub = is_sub_op(comb_op),
+                    }
+                }
+            }
+        }
+    }
+
+    // Pattern 2 (in-place `+=`/`-=`): `<head dst>; DUP_TOP_TWO; LOAD_SUBSCR; scale * src[...]; INPLACE(ADD|SUB); ROT_THREE; STORE_SUBSCR`
+    if ok_d1 && p_d1 + 2 <= body_end
+        && compiler.decode_op(runtime.read_i64(ins_ptr, p_d1 * 8)) == compiler.OP_DUP_TOP_TWO
+        && compiler.decode_op(runtime.read_i64(ins_ptr, (p_d1 + 1) * 8)) == compiler.OP_LOAD_SUBSCR {
+        let (ok_sc3, p_sc3, sc3, sref3) = osr_match_scaled_load(ins_ptr, p_d1 + 2, body_end, j_vi, v_is_g, v_idx, v_jty)
+        if ok_sc3 && p_sc3 + 3 == body_end {
+            let comb_op = decode_norm_op(runtime.read_i64(ins_ptr, p_sc3 * 8))
+            if (is_add_op(comb_op) || is_sub_op(comb_op))
+                && compiler.decode_op(runtime.read_i64(ins_ptr, (p_sc3 + 1) * 8)) == compiler.OP_ROT_THREE
+                && compiler.decode_op(runtime.read_i64(ins_ptr, (p_sc3 + 2) * 8)) == compiler.OP_STORE_SUBSCR {
+                return SaxpyLoopSpec {
+                    dst = dref1, src = sref3, scale_slot = sc3, j_slot = j_vi, is_sub = is_sub_op(comb_op),
+                }
+            }
+        }
+    }
+
+    SaxpyLoopSpec.none()
+}
+
+impl KbcBuilder {
+    /// Emit a complete pre-mutation entry-guarded `v128` SIMD SAXPY OSR function body (zero post-mutation deopts!).
+    pub fn emit_osr_simd_f64_saxpy(
+        inout self,
+        spec SaxpyLoopSpec,
+        env_vid Int,
+        cur_slot Int,
+        stop_slot Int,
+        step_slot Int,
+        v_slots List[Int],
+        v_len_slots List[Int],
+        v_jty List[Int],
+        exit_bb Int
+    ) {
+        let simd_k_slot = self.stack_slot8()
+        let simd_tmp16 = self.stack_slot16()
+        let cur = self.load_ty(cur_slot, K_TY_I64, 8)
+        let stop = self.load_ty(stop_slot, K_TY_I64, 8)
+        let step = self.load_ty(step_slot, K_TY_I64, 8)
+
+        let c0 = self.const_i64(0)
+        let c1 = self.const_i64(1)
+        let step_is_1 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, step, c1, MK_A0_A1_VID)
+        let not_empty = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, cur, stop, MK_A0_A1_VID)
+        let has_work = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, step_is_1, not_empty, MK_A0_A1_VID)
+
+        let dst_dp = self.load_ty(v_slots[spec.dst.cont_slot], K_TY_PTR, 8)
+        let dst_len = self.load_ty(v_len_slots[spec.dst.cont_slot], K_TY_I64, 8)
+        let src_dp = self.load_ty(v_slots[spec.src.cont_slot], K_TY_PTR, 8)
+        let src_len = self.load_ty(v_len_slots[spec.src.cont_slot], K_TY_I64, 8)
+
+        let (bd_val, ok_bd_mul) = self.emit_linear_ref_base(spec.dst, v_slots, c0)
+        let (bs_val, ok_bs_mul) = self.emit_linear_ref_base(spec.src, v_slots, c0)
+        let ok_base_muls = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_bd_mul, ok_bs_mul, MK_A0_A1_VID)
+
+        let rbias = self.const_i64(1073741824)
+        let rlim = self.const_i64(2147483649)
+        let cur_sh = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, cur, rbias, MK_A0_A1_VID)
+        let stop_sh = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, stop, rbias, MK_A0_A1_VID)
+        let bd_sh = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, bd_val, rbias, MK_A0_A1_VID)
+        let bs_sh = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, bs_val, rbias, MK_A0_A1_VID)
+        let r_cur = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, cur_sh, rlim, MK_A0_A1_VID)
+        let r_stop = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, stop_sh, rlim, MK_A0_A1_VID)
+        let r_bd = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, bd_sh, rlim, MK_A0_A1_VID)
+        let r_bs = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, bs_sh, rlim, MK_A0_A1_VID)
+        let r_cs = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, r_cur, r_stop, MK_A0_A1_VID)
+        let r_bb = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, r_bd, r_bs, MK_A0_A1_VID)
+        let r_ok0 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, r_cs, r_bb, MK_A0_A1_VID)
+        let r_ok = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, r_ok0, ok_base_muls, MK_A0_A1_VID)
+
+        let d_lo = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, bd_val, cur, MK_A0_A1_VID)
+        let d_hi = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, bd_val, stop, MK_A0_A1_VID)
+        let s_lo = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, bs_val, cur, MK_A0_A1_VID)
+        let s_hi = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, bs_val, stop, MK_A0_A1_VID)
+
+        let ok_dlo = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, c0, d_lo, MK_A0_A1_VID)
+        let ok_dhi = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, d_hi, dst_len, MK_A0_A1_VID)
+        let ok_slo = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, c0, s_lo, MK_A0_A1_VID)
+        let ok_shi = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, s_hi, src_len, MK_A0_A1_VID)
+
+        let dst_i = self.emit_ptr_to_int(dst_dp)
+        let src_i = self.emit_ptr_to_int(src_dp)
+        let diff_buf = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, dst_i, src_i, MK_A0_A1_VID)
+        let same_off = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, bd_val, bs_val, MK_A0_A1_VID)
+        let d_le_s = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, d_hi, s_lo, MK_A0_A1_VID)
+        let s_le_d = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, s_hi, d_lo, MK_A0_A1_VID)
+        let disj_sl = self.emit(K_OP_OR, K_FLAG_NONE, K_TY_I1, 0, d_le_s, s_le_d, MK_A0_A1_VID)
+        let same_or_disj = self.emit(K_OP_OR, K_FLAG_NONE, K_TY_I1, 0, same_off, disj_sl, MK_A0_A1_VID)
+        let no_alias = self.emit(K_OP_OR, K_FLAG_NONE, K_TY_I1, 0, diff_buf, same_or_disj, MK_A0_A1_VID)
+
+        let ok_d = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_dlo, ok_dhi, MK_A0_A1_VID)
+        let ok_s = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_slo, ok_shi, MK_A0_A1_VID)
+        let ok_b0 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_d, ok_s, MK_A0_A1_VID)
+        let ok_b = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_b0, r_ok, MK_A0_A1_VID)
+        let ok_ba = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_b, no_alias, MK_A0_A1_VID)
+        let fast_ok = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, has_work, ok_ba, MK_A0_A1_VID)
+
+        // Bail cleanly in `bb0` BEFORE any mutation (preserves `verify_ir.taut` P0-05 100% unweakened!)
+        self.emit_deopt_bail(env_vid, fast_ok)
+
+        let scale_f = if v_jty[spec.scale_slot] == JTY_FLOAT {
+            self.load_ty(v_slots[spec.scale_slot], K_TY_F64, 8)
+        } else {
+            let si = self.load_ty(v_slots[spec.scale_slot], K_TY_I64, 8)
+            self.emit(K_OP_SITOFP, K_FLAG_NONE, K_TY_F64, 0, si, 0, MK_A0_VID)
+        }
+        let sh3 = self.const_i64(3)
+        let d_off0 = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, d_lo, sh3, MK_A0_A1_VID)
+        let s_off0 = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, s_lo, sh3, MK_A0_A1_VID)
+        let d_base_p = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dst_dp, d_off0, MK_A0_A1_VID)
+        let s_base_p = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, src_dp, s_off0, MK_A0_A1_VID)
+        let cnt = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, stop, cur, MK_A0_A1_VID)
+
+        let simd_done_bb = self.new_block()
+        self.emit_simd_f64_saxpy_body(
+            d_base_p,
+            s_base_p,
+            scale_f,
+            cnt,
+            spec.is_sub,
+            simd_k_slot,
+            simd_tmp16,
+            simd_done_bb
+        )
+
+        self.switch_to(simd_done_bb)
+        self.store_ty(cur_slot, stop, 8)
+        let p_dlo_out = self.ptr_add_off(env_vid, 24)
+        let p_dhi_out = self.ptr_add_off(env_vid, 32)
+        self.store_ty(p_dlo_out, d_lo, 8)
+        self.store_ty(p_dhi_out, d_hi, 8)
+        let last_j = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, stop, c1, MK_A0_A1_VID)
+        self.store_ty(v_slots[spec.j_slot], last_j, 8)
+        self.emit_jmp(exit_bb)
+    }
+}

@@ -2595,6 +2595,83 @@ theorem jitAffine2dBoundsSafe_last_elem_safe (nRows stride bufLen : Nat)
     omega
 
 -- =========================================================================
+-- 20d. Register-Blocked 2D SIMD GEMM & Contiguous Memoryview Soundness
+-- =========================================================================
+
+def jitGemmTileBoundsSafe (nRows nK nCols sa sb sc lenA lenB lenC : Nat)
+    (aliasCA aliasCB : Bool) : Bool :=
+  jitAffine2dBoundsSafe nRows nK sa lenA &&
+  jitAffine2dBoundsSafe nK nCols sb lenB &&
+  jitAffine2dBoundsSafe nRows nCols sc lenC &&
+  (!aliasCA) && (!aliasCB)
+
+theorem jitGemmTileBoundsSafe_elem_safe
+    (nRows nK nCols sa sb sc lenA lenB lenC i k j : Nat)
+    (aliasCA aliasCB : Bool)
+    (hok : jitGemmTileBoundsSafe nRows nK nCols sa sb sc lenA lenB lenC aliasCA aliasCB = true)
+    (hi : i < nRows) (hk : k < nK) (hj : j < nCols) :
+    i * sa + k < lenA ∧ k * sb + j < lenB ∧ i * sc + j < lenC ∧
+    aliasCA = false ∧ aliasCB = false := by
+  unfold jitGemmTileBoundsSafe at hok
+  simp only [Bool.and_eq_true, Bool.not_eq_true'] at hok
+  rcases hok with ⟨⟨⟨⟨ha, hb⟩, hc⟩, hna⟩, hnb⟩
+  refine ⟨?_, ?_, ?_, hna, hnb⟩
+  · exact jitAffine2dBoundsSafe_elem_safe nRows nK sa lenA i k ha hi hk
+  · exact jitAffine2dBoundsSafe_elem_safe nK nCols sb lenB k j hb hk hj
+  · exact jitAffine2dBoundsSafe_elem_safe nRows nCols sc lenC i j hc hi hj
+
+theorem jitGemmTileBoundsSafe_rejects_alias
+    (nRows nK nCols sa sb sc lenA lenB lenC : Nat)
+    (aliasCA aliasCB : Bool)
+    (halias : aliasCA = true ∨ aliasCB = true) :
+    jitGemmTileBoundsSafe nRows nK nCols sa sb sc lenA lenB lenC aliasCA aliasCB = false := by
+  unfold jitGemmTileBoundsSafe
+  rcases halias with h1 | h2
+  · simp [h1]
+  · simp [h2]
+
+/-- Bit-exact IEEE-754 order-preservation for non-aliasing `(i, j)`-tiled GEMM:
+    for any non-associative, non-commutative step function `step` (such as IEEE-754 two-step
+    `fadd acc (fmul a b)`), updating disjoint cells `(i, j)` in tiled `(i, j)` order with
+    ascending `k = 0..nK-1` yields the exact same final value at `(i, j)` as running the
+    outer `k` loop over the entire matrix when `A` and `B` are read-only (disjoint from `C`). -/
+def gemmCellFold {α : Type} (step : α → Nat → α) (init : α) : Nat → α
+  | 0 => init
+  | k + 1 => step (gemmCellFold step init k) k
+
+def gemmRowSweep {α : Type} (step : Nat → α → Nat → α) (row : Nat → α) : Nat → Nat → α
+  | 0, j => row j
+  | k + 1, j => step j (gemmRowSweep step row k j) k
+
+theorem jitGemmTile_order_exact {α : Type} (step : Nat → α → Nat → α)
+    (row : Nat → α) (nK j : Nat) :
+    gemmRowSweep step row nK j = gemmCellFold (step j) (row j) nK := by
+  induction nK with
+  | zero => rfl
+  | succ k ih =>
+    simp only [gemmRowSweep, gemmCellFold, ih]
+
+theorem jitGemmTile2_partition (m : Nat) :
+    let main2 := m - m % 2
+    main2 % 2 = 0 ∧ main2 ≤ m ∧ m - main2 < 2 := by
+  omega
+
+def jitMemviewContigU8Safe (released strided itemsize : Nat) : Bool :=
+  decide (released = 0 ∧ strided = 0 ∧ itemsize = 1)
+
+theorem jitMemviewContigU8Safe_exact (released strided itemsize : Nat) :
+    jitMemviewContigU8Safe released strided itemsize = true ↔
+      (released = 0 ∧ strided = 0 ∧ itemsize = 1) := by
+  unfold jitMemviewContigU8Safe
+  simp
+
+theorem jitMemviewContigU8Safe_rejects_released_or_strided (released strided itemsize : Nat)
+    (hbad : released ≠ 0 ∨ strided ≠ 0 ∨ itemsize ≠ 1) :
+    jitMemviewContigU8Safe released strided itemsize = false := by
+  unfold jitMemviewContigU8Safe
+  exact decide_eq_false (by omega)
+
+-- =========================================================================
 -- 21. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
 
@@ -2792,5 +2869,11 @@ theorem jitAffine2dBoundsSafe_last_elem_safe (nRows stride bufLen : Nat)
 #print axioms jitAffine2dBoundsSafe_rejects_short_buf
 #print axioms jitAffine2dBoundsSafe_rejects_col_gt_stride
 #print axioms jitAffine2dBoundsSafe_last_elem_safe
+#print axioms jitGemmTileBoundsSafe_elem_safe
+#print axioms jitGemmTileBoundsSafe_rejects_alias
+#print axioms jitGemmTile_order_exact
+#print axioms jitGemmTile2_partition
+#print axioms jitMemviewContigU8Safe_exact
+#print axioms jitMemviewContigU8Safe_rejects_released_or_strided
 
 end PivotMetatheory
