@@ -2046,6 +2046,11 @@ def PyValBits_tag_class (self : Int) : TagClass :=
 def LocalIdx_zero  : Int :=
   0
 
+-- Taut Obligation: LocalIdx_zero::ret_refinement [ret_refinement] sha256=ab258ed7c067bc3e
+theorem taut_obl_LocalIdx_zero_ret_refinement  : (let result := LocalIdx_zero; (result ≥ 0)) := by
+  dsimp only [LocalIdx_zero] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
 def LocalIdx_index (self : Int) : Int :=
   self
 
@@ -2055,6 +2060,11 @@ def LocalIdx_in_bounds (self : Int) (nlocals : Int) : Bool :=
 def ConstIdx_zero  : Int :=
   0
 
+-- Taut Obligation: ConstIdx_zero::ret_refinement [ret_refinement] sha256=8002881b4efe2e93
+theorem taut_obl_ConstIdx_zero_ret_refinement  : (let result := ConstIdx_zero; (result ≥ 0)) := by
+  dsimp only [ConstIdx_zero] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
 def ConstIdx_index (self : Int) : Int :=
   self
 
@@ -2063,6 +2073,11 @@ def ConstIdx_in_bounds (self : Int) (nconsts : Int) : Bool :=
 
 def NameIdx_zero  : Int :=
   0
+
+-- Taut Obligation: NameIdx_zero::ret_refinement [ret_refinement] sha256=7a5a4fb21e47c605
+theorem taut_obl_NameIdx_zero_ret_refinement  : (let result := NameIdx_zero; (result ≥ 0)) := by
+  dsimp only [NameIdx_zero] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
 def NameIdx_index (self : Int) : Int :=
   self
@@ -2084,6 +2099,11 @@ def IcSlot_in_bounds (self : Int) (ic_len : Int) : Bool :=
 
 def CellIdx_zero  : Int :=
   0
+
+-- Taut Obligation: CellIdx_zero::ret_refinement [ret_refinement] sha256=70c6efd567b35bca
+theorem taut_obl_CellIdx_zero_ret_refinement  : (let result := CellIdx_zero; (result ≥ 0)) := by
+  dsimp only [CellIdx_zero] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
 def CellIdx_index (self : Int) : Int :=
   self
@@ -2139,6 +2159,11 @@ def CodeObjPtr_addr (self : Int) : Int :=
 def AbiTagId_invalid  : Int :=
   0
 
+-- Taut Obligation: AbiTagId_invalid::ret_refinement [ret_refinement] sha256=2083f85940bde4cc
+theorem taut_obl_AbiTagId_invalid_ret_refinement  : (let result := AbiTagId_invalid; (result ≥ 0)) := by
+  dsimp only [AbiTagId_invalid] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
 def AbiTagId_is_valid (self : Int) : Bool :=
   ((decide (self ≥ 1)) && (decide (self ≤ 6)))
 
@@ -2148,6 +2173,11 @@ def ExcTypeId_id (self : Int) : Int :=
 def ImportLevel_absolute  : Int :=
   0
 
+-- Taut Obligation: ImportLevel_absolute::ret_refinement [ret_refinement] sha256=fe8ac4232d33edaa
+theorem taut_obl_ImportLevel_absolute_ret_refinement  : (let result := ImportLevel_absolute; (result ≥ 0)) := by
+  dsimp only [ImportLevel_absolute] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
 def ImportLevel_depth (self : Int) : Int :=
   self
 
@@ -2156,6 +2186,11 @@ def ImportLevel_is_relative (self : Int) : Bool :=
 
 def BigIntLimb_zero  : Int :=
   0
+
+-- Taut Obligation: BigIntLimb_zero::ret_refinement [ret_refinement] sha256=1f163c1307fa632b
+theorem taut_obl_BigIntLimb_zero_ret_refinement  : (let result := BigIntLimb_zero; ((result ≥ 0) ∧ (result < 1073741824))) := by
+  dsimp only [BigIntLimb_zero] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
 def BigIntLimb_value (self : Int) : Int :=
   self
