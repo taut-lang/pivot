@@ -45,6 +45,72 @@ def tautBxor (a b : Int) : Int := (BitVec.ofInt 64 a ^^^ BitVec.ofInt 64 b).toIn
 def tautShl  (a b : Int) : Int := (BitVec.ofInt 64 a <<< b.toNat).toInt
 def tautShr  (a b : Int) : Int := ((BitVec.ofInt 64 a).sshiftRight b.toNat).toInt
 def tautUshr (a b : Int) : Int := ((BitVec.ofInt 64 a).ushiftRight b.toNat).toInt
+def tautShr32  (a b : Int) : Int := ((BitVec.ofInt 32 a).sshiftRight b.toNat).toInt
+def tautUshr32 (a b : Int) : Int := (((BitVec.ofInt 32 a).ushiftRight b.toNat).toNat : Int)
+
+theorem taut_ushr32_bounds (a s : Int) (hs0 : 0 ≤ s) (hs : s ≤ 32) :
+    0 ≤ tautUshr32 a s ∧ tautUshr32 a s < ((2 ^ (32 - s.toNat) : Nat) : Int) := by
+  dsimp only [tautUshr32]
+  have hlt : (BitVec.ofInt 32 a).toNat < 2 ^ 32 := (BitVec.ofInt 32 a).isLt
+  have hto : ((BitVec.ofInt 32 a).ushiftRight s.toNat).toNat = (BitVec.ofInt 32 a).toNat / 2 ^ s.toNat := by
+    change (BitVec.ofInt 32 a >>> s.toNat).toNat = _
+    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  have hpow : 2 ^ 32 = 2 ^ (32 - s.toNat) * 2 ^ s.toNat := by
+    rw [← Nat.pow_add, Nat.sub_add_cancel (by omega)]
+  have hdiv : (BitVec.ofInt 32 a).toNat / 2 ^ s.toNat < 2 ^ (32 - s.toNat) := by
+    rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos _)]
+    omega
+  rw [hto]
+  omega
+
+theorem taut_shr32_bounds (a s : Int) (hs0 : 0 ≤ s) (hs : s ≤ 31) :
+    -((2 ^ (31 - s.toNat) : Nat) : Int) ≤ tautShr32 a s ∧
+    tautShr32 a s < ((2 ^ (31 - s.toNat) : Nat) : Int) := by
+  dsimp only [tautShr32]
+  rw [BitVec.toInt_sshiftRight, Int.shiftRight_eq_div_pow]
+  have hlo : -((2 ^ 31 : Nat) : Int) ≤ (BitVec.ofInt 32 a).toInt := BitVec.le_toInt _
+  have hhi : (BitVec.ofInt 32 a).toInt < ((2 ^ 31 : Nat) : Int) := BitVec.toInt_lt
+  have hpow : (2 ^ 31 : Nat) = 2 ^ (31 - s.toNat) * 2 ^ s.toNat := by
+    rw [← Nat.pow_add, Nat.sub_add_cancel (by omega)]
+  have hpos : (0 : Int) < ((2 ^ s.toNat : Nat) : Int) := Int.natCast_pos.mpr (Nat.two_pow_pos _)
+  have hpow_i : ((2 ^ 31 : Nat) : Int) = ((2 ^ (31 - s.toNat) : Nat) : Int) * ((2 ^ s.toNat : Nat) : Int) := by
+    exact_mod_cast hpow
+  constructor
+  · exact Int.le_ediv_of_mul_le hpos (by rw [Int.neg_mul, ← hpow_i]; exact hlo)
+  · exact Int.ediv_lt_of_lt_mul hpos (by rw [← hpow_i]; exact hhi)
+
+theorem taut_ushr64_bounds (a s : Int) (hs1 : 1 ≤ s) (hs : s ≤ 64) :
+    0 ≤ tautUshr a s ∧ tautUshr a s < ((2 ^ (64 - s.toNat) : Nat) : Int) := by
+  dsimp only [tautUshr]
+  rw [BitVec.toInt_eq_toNat_cond]
+  have hlt : (BitVec.ofInt 64 a).toNat < 2 ^ 64 := (BitVec.ofInt 64 a).isLt
+  have hto : ((BitVec.ofInt 64 a).ushiftRight s.toNat).toNat = (BitVec.ofInt 64 a).toNat / 2 ^ s.toNat := by
+    change (BitVec.ofInt 64 a >>> s.toNat).toNat = _
+    rw [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  have hpow : 2 ^ 64 = 2 ^ (64 - s.toNat) * 2 ^ s.toNat := by
+    rw [← Nat.pow_add, Nat.sub_add_cancel (by omega)]
+  have hdiv : (BitVec.ofInt 64 a).toNat / 2 ^ s.toNat < 2 ^ (64 - s.toNat) := by
+    rw [Nat.div_lt_iff_lt_mul (Nat.two_pow_pos _)]
+    omega
+  have hhalf : 2 ^ (64 - s.toNat) ≤ 2 ^ 63 := Nat.pow_le_pow_right (by omega) (by omega)
+  rw [hto]
+  split <;> omega
+
+theorem taut_shr64_bounds (a s : Int) (hs0 : 0 ≤ s) (hs : s ≤ 63) :
+    -((2 ^ (63 - s.toNat) : Nat) : Int) ≤ tautShr a s ∧
+    tautShr a s < ((2 ^ (63 - s.toNat) : Nat) : Int) := by
+  dsimp only [tautShr]
+  rw [BitVec.toInt_sshiftRight, Int.shiftRight_eq_div_pow]
+  have hlo : -((2 ^ 63 : Nat) : Int) ≤ (BitVec.ofInt 64 a).toInt := BitVec.le_toInt _
+  have hhi : (BitVec.ofInt 64 a).toInt < ((2 ^ 63 : Nat) : Int) := BitVec.toInt_lt
+  have hpow : (2 ^ 63 : Nat) = 2 ^ (63 - s.toNat) * 2 ^ s.toNat := by
+    rw [← Nat.pow_add, Nat.sub_add_cancel (by omega)]
+  have hpos : (0 : Int) < ((2 ^ s.toNat : Nat) : Int) := Int.natCast_pos.mpr (Nat.two_pow_pos _)
+  have hpow_i : ((2 ^ 63 : Nat) : Int) = ((2 ^ (63 - s.toNat) : Nat) : Int) * ((2 ^ s.toNat : Nat) : Int) := by
+    exact_mod_cast hpow
+  constructor
+  · exact Int.le_ediv_of_mul_le hpos (by rw [Int.neg_mul, ← hpow_i]; exact hlo)
+  · exact Int.ediv_lt_of_lt_mul hpos (by rw [← hpow_i]; exact hhi)
 
 theorem taut_bv_ofInt_bor (a b : Int) :
     BitVec.ofInt 64 (tautBor a b) = BitVec.ofInt 64 a ||| BitVec.ofInt 64 b := BitVec.ofInt_toInt
@@ -2029,6 +2095,42 @@ theorem taut_obl_abi_jit_affine2d_bounds_safe_ensures_2 (n_rows : Int) (n_cols :
 -- Taut Obligation: abi_jit_affine2d_bounds_safe::ensures_3 [ensures] sha256=ed0e40a018e8d957
 theorem taut_obl_abi_jit_affine2d_bounds_safe_ensures_3 (n_rows : Int) (n_cols : Int) (stride : Int) (span_elems : Int) (buf_len : Int) (h_ref_n_rows : ((0 ≤ n_rows) ∧ (n_rows ≤ 1073741824))) (h_ref_n_cols : ((0 ≤ n_cols) ∧ (n_cols ≤ 1073741824))) (h_ref_stride : ((0 ≤ stride) ∧ (stride ≤ 1073741824))) (h_ref_span_elems : ((0 ≤ span_elems) ∧ (span_elems ≤ 1152921504606846976))) (h_ref_buf_len : ((0 ≤ buf_len) ∧ (buf_len ≤ 1152921504606846976))) : (let result := (abi_jit_affine2d_bounds_safe n_rows n_cols stride span_elems buf_len); ((¬ (((n_rows > 0) ∧ (n_cols > 0)) ∧ ((n_cols > stride) ∨ (span_elems > buf_len)))) ∨ (result = 0))) := by
   dsimp only [abi_jit_affine2d_bounds_safe] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def abi_jit_gemm_tile_bounds_safe (a_ok : Int) (b_ok : Int) (c_ok : Int) (alias_ca : Int) (alias_cb : Int) : Int :=
+  (if (((((a_ok = 1) ∧ (b_ok = 1)) ∧ (c_ok = 1)) ∧ (alias_ca = 0)) ∧ (alias_cb = 0)) then 1 else 0)
+
+-- Taut Obligation: abi_jit_gemm_tile_bounds_safe::ensures_0 [ensures] sha256=ae8709847f2bccb7
+theorem taut_obl_abi_jit_gemm_tile_bounds_safe_ensures_0 (a_ok : Int) (b_ok : Int) (c_ok : Int) (alias_ca : Int) (alias_cb : Int) (h_ref_a_ok : ((0 ≤ a_ok) ∧ (a_ok ≤ 1))) (h_ref_b_ok : ((0 ≤ b_ok) ∧ (b_ok ≤ 1))) (h_ref_c_ok : ((0 ≤ c_ok) ∧ (c_ok ≤ 1))) (h_ref_alias_ca : ((0 ≤ alias_ca) ∧ (alias_ca ≤ 1))) (h_ref_alias_cb : ((0 ≤ alias_cb) ∧ (alias_cb ≤ 1))) : (let result := (abi_jit_gemm_tile_bounds_safe a_ok b_ok c_ok alias_ca alias_cb); ((result = 0) ∨ (result = 1))) := by
+  dsimp only [abi_jit_gemm_tile_bounds_safe] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_gemm_tile_bounds_safe::ensures_1 [ensures] sha256=7ad8b0dec1fcb91c
+theorem taut_obl_abi_jit_gemm_tile_bounds_safe_ensures_1 (a_ok : Int) (b_ok : Int) (c_ok : Int) (alias_ca : Int) (alias_cb : Int) (h_ref_a_ok : ((0 ≤ a_ok) ∧ (a_ok ≤ 1))) (h_ref_b_ok : ((0 ≤ b_ok) ∧ (b_ok ≤ 1))) (h_ref_c_ok : ((0 ≤ c_ok) ∧ (c_ok ≤ 1))) (h_ref_alias_ca : ((0 ≤ alias_ca) ∧ (alias_ca ≤ 1))) (h_ref_alias_cb : ((0 ≤ alias_cb) ∧ (alias_cb ≤ 1))) : (let result := (abi_jit_gemm_tile_bounds_safe a_ok b_ok c_ok alias_ca alias_cb); ((¬ (((((a_ok = 1) ∧ (b_ok = 1)) ∧ (c_ok = 1)) ∧ (alias_ca = 0)) ∧ (alias_cb = 0))) ∨ (result = 1))) := by
+  dsimp only [abi_jit_gemm_tile_bounds_safe] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_gemm_tile_bounds_safe::ensures_2 [ensures] sha256=ddf536a01d371573
+theorem taut_obl_abi_jit_gemm_tile_bounds_safe_ensures_2 (a_ok : Int) (b_ok : Int) (c_ok : Int) (alias_ca : Int) (alias_cb : Int) (h_ref_a_ok : ((0 ≤ a_ok) ∧ (a_ok ≤ 1))) (h_ref_b_ok : ((0 ≤ b_ok) ∧ (b_ok ≤ 1))) (h_ref_c_ok : ((0 ≤ c_ok) ∧ (c_ok ≤ 1))) (h_ref_alias_ca : ((0 ≤ alias_ca) ∧ (alias_ca ≤ 1))) (h_ref_alias_cb : ((0 ≤ alias_cb) ∧ (alias_cb ≤ 1))) : (let result := (abi_jit_gemm_tile_bounds_safe a_ok b_ok c_ok alias_ca alias_cb); ((¬ (((((a_ok = 0) ∨ (b_ok = 0)) ∨ (c_ok = 0)) ∨ (alias_ca = 1)) ∨ (alias_cb = 1))) ∨ (result = 0))) := by
+  dsimp only [abi_jit_gemm_tile_bounds_safe] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def abi_jit_memview_contig_u8_safe (released : Int) (strided : Int) (itemsize : Int) : Int :=
+  (if (((released = 0) ∧ (strided = 0)) ∧ (itemsize = 1)) then 1 else 0)
+
+-- Taut Obligation: abi_jit_memview_contig_u8_safe::ensures_0 [ensures] sha256=9f010c9f912cea60
+theorem taut_obl_abi_jit_memview_contig_u8_safe_ensures_0 (released : Int) (strided : Int) (itemsize : Int) (h_ref_released : ((0 ≤ released) ∧ (released ≤ 1))) (h_ref_strided : ((0 ≤ strided) ∧ (strided ≤ 1))) (h_ref_itemsize : ((0 ≤ itemsize) ∧ (itemsize ≤ 255))) : (let result := (abi_jit_memview_contig_u8_safe released strided itemsize); ((result = 0) ∨ (result = 1))) := by
+  dsimp only [abi_jit_memview_contig_u8_safe] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_memview_contig_u8_safe::ensures_1 [ensures] sha256=f9cdf400ad617764
+theorem taut_obl_abi_jit_memview_contig_u8_safe_ensures_1 (released : Int) (strided : Int) (itemsize : Int) (h_ref_released : ((0 ≤ released) ∧ (released ≤ 1))) (h_ref_strided : ((0 ≤ strided) ∧ (strided ≤ 1))) (h_ref_itemsize : ((0 ≤ itemsize) ∧ (itemsize ≤ 255))) : (let result := (abi_jit_memview_contig_u8_safe released strided itemsize); ((¬ (((released = 0) ∧ (strided = 0)) ∧ (itemsize = 1))) ∨ (result = 1))) := by
+  dsimp only [abi_jit_memview_contig_u8_safe] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_jit_memview_contig_u8_safe::ensures_2 [ensures] sha256=4608cac36db88dce
+theorem taut_obl_abi_jit_memview_contig_u8_safe_ensures_2 (released : Int) (strided : Int) (itemsize : Int) (h_ref_released : ((0 ≤ released) ∧ (released ≤ 1))) (h_ref_strided : ((0 ≤ strided) ∧ (strided ≤ 1))) (h_ref_itemsize : ((0 ≤ itemsize) ∧ (itemsize ≤ 255))) : (let result := (abi_jit_memview_contig_u8_safe released strided itemsize); ((¬ (((released ≠ 0) ∨ (strided ≠ 0)) ∨ (itemsize ≠ 1))) ∨ (result = 0))) := by
+  dsimp only [abi_jit_memview_contig_u8_safe] at *
   repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
 def PyValBits_bits (self : Int) : Int :=

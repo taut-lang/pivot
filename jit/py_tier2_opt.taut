@@ -452,48 +452,144 @@ fn is_mul_op(op Int) Bool {
     op.match(compiler.OP_BIN_MUL | compiler.OP_MUL_INT | compiler.OP_MUL_FLOAT)
 }
 
-// Parse contiguous index expression `j` or `base + j` or `j + base` ending at `idx_end_pc` (exclusive).
-// Returns `(ok, next_pc, cont_slot, base_slot)` (`base_slot == -1` means offset 0).
+pub pure fn decode_norm_op(raw Int) Int {
+    let op = compiler.decode_op(raw)
+    if op == compiler.OP_INPLACE_OP { inplace_bin_to_op(compiler.decode_arg(raw)) } else { op }
+}
+
+/// Linear subscript `cont[base + j]` where `base` is 0 (`base_kind=0`), local `base_a` (`base_kind=1`),
+/// or inline product `base_a * base_b` (`base_kind=2`).
+pub record SaxpyLinearRef {
+    pub cont_slot Int
+    pub base_kind Int
+    pub base_a    Int
+    pub base_b    Int
+}
+
+impl SaxpyLinearRef {
+    pub pure fn empty() SaxpyLinearRef {
+        SaxpyLinearRef { cont_slot = -1, base_kind = 0, base_a = -1, base_b = -1 }
+    }
+
+    pub pure fn same(self, other SaxpyLinearRef) Bool {
+        if self.cont_slot != other.cont_slot || self.base_kind != other.base_kind { return false }
+        if self.base_kind == 0 { return true }
+        if self.base_kind == 1 { return self.base_a == other.base_a }
+        (self.base_a == other.base_a && self.base_b == other.base_b)
+            || (self.base_a == other.base_b && self.base_b == other.base_a)
+    }
+}
+
+/// Matched inner contiguous `f64` SAXPY loop body: `dst[bd + j] (+/-)= scale * src[bs + j]`.
+pub record SaxpyLoopSpec {
+    pub dst        SaxpyLinearRef
+    pub src        SaxpyLinearRef
+    pub scale_slot Int
+    pub j_slot     Int
+    pub is_sub     Bool
+}
+
+impl SaxpyLoopSpec {
+    pub pure fn none() SaxpyLoopSpec {
+        SaxpyLoopSpec {
+            dst = SaxpyLinearRef.empty(),
+            src = SaxpyLinearRef.empty(),
+            scale_slot = -1,
+            j_slot = -1,
+            is_sub = false,
+        }
+    }
+
+    pub pure fn is_valid(self) Bool { self.dst.cont_slot >= 0 }
+}
+
+fn is_f64_buf_jty(jt Int) Bool {
+    jt == JTY_ARR_F64 || jt == JTY_LIST_F64
+}
+
+// Parse `<LOAD_FAST cont>; <idx_expr(j)>` (does NOT consume trailing LOAD/STORE_SUBSCR).
+// Supports:
+//   - `c; j` (2 instrs)
+//   - `c; base; j; ADD` or `c; j; base; ADD` (4 instrs)
+//   - `c; u; v; MUL; j; ADD` or `c; j; u; v; MUL; ADD` (6 instrs)
+fn match_subscr_head_linear(
+    ins_ptr Int,
+    pc Int,
+    limit Int,
+    j_slot Int,
+    local_tys List[Int]
+) (Bool, Int, SaxpyLinearRef) {
+    if pc + 2 > limit { return (false, pc, SaxpyLinearRef.empty()) }
+    let r0 = runtime.read_i64(ins_ptr, pc * 8)
+    if compiler.decode_op(r0) != compiler.OP_LOAD_FAST { return (false, pc, SaxpyLinearRef.empty()) }
+    let cslot = compiler.decode_arg(r0)
+    if cslot < 0 || cslot >= len(local_tys) || !is_f64_buf_jty(local_tys[cslot]) {
+        return (false, pc, SaxpyLinearRef.empty())
+    }
+    let r1 = runtime.read_i64(ins_ptr, (pc + 1) * 8)
+    // Form 3a (6 instrs): `c; u; v; MUL; j; ADD`
+    if pc + 6 <= limit {
+        let r2 = runtime.read_i64(ins_ptr, (pc + 2) * 8)
+        let r3 = runtime.read_i64(ins_ptr, (pc + 3) * 8)
+        let r4 = runtime.read_i64(ins_ptr, (pc + 4) * 8)
+        let r5 = runtime.read_i64(ins_ptr, (pc + 5) * 8)
+        if compiler.decode_op(r1) == compiler.OP_LOAD_FAST && compiler.decode_op(r2) == compiler.OP_LOAD_FAST
+            && is_mul_op(compiler.decode_op(r3)) && compiler.decode_op(r4) == compiler.OP_LOAD_FAST
+            && compiler.decode_arg(r4) == j_slot && is_add_op(compiler.decode_op(r5)) {
+            let u = compiler.decode_arg(r1)
+            let v = compiler.decode_arg(r2)
+            if u != j_slot && v != j_slot && u >= 0 && u < len(local_tys) && v >= 0 && v < len(local_tys)
+                && local_tys[u] == JTY_INT && local_tys[v] == JTY_INT {
+                return (true, pc + 6, SaxpyLinearRef { cont_slot = cslot, base_kind = 2, base_a = u, base_b = v })
+            }
+        }
+        // Form 3b (6 instrs): `c; j; u; v; MUL; ADD`
+        if compiler.decode_op(r1) == compiler.OP_LOAD_FAST && compiler.decode_arg(r1) == j_slot
+            && compiler.decode_op(r2) == compiler.OP_LOAD_FAST && compiler.decode_op(r3) == compiler.OP_LOAD_FAST
+            && is_mul_op(compiler.decode_op(r4)) && is_add_op(compiler.decode_op(r5)) {
+            let u = compiler.decode_arg(r2)
+            let v = compiler.decode_arg(r3)
+            if u != j_slot && v != j_slot && u >= 0 && u < len(local_tys) && v >= 0 && v < len(local_tys)
+                && local_tys[u] == JTY_INT && local_tys[v] == JTY_INT {
+                return (true, pc + 6, SaxpyLinearRef { cont_slot = cslot, base_kind = 2, base_a = u, base_b = v })
+            }
+        }
+    }
+    // Form 2 (4 instrs): `c; base; j; ADD` or `c; j; base; ADD`
+    if pc + 4 <= limit {
+        let r2 = runtime.read_i64(ins_ptr, (pc + 2) * 8)
+        let r3 = runtime.read_i64(ins_ptr, (pc + 3) * 8)
+        if compiler.decode_op(r1) == compiler.OP_LOAD_FAST && compiler.decode_op(r2) == compiler.OP_LOAD_FAST
+            && is_add_op(compiler.decode_op(r3)) {
+            let a1 = compiler.decode_arg(r1)
+            let a2 = compiler.decode_arg(r2)
+            if a2 == j_slot && a1 != j_slot && a1 >= 0 && a1 < len(local_tys) && local_tys[a1] == JTY_INT {
+                return (true, pc + 4, SaxpyLinearRef { cont_slot = cslot, base_kind = 1, base_a = a1, base_b = -1 })
+            }
+            if a1 == j_slot && a2 != j_slot && a2 >= 0 && a2 < len(local_tys) && local_tys[a2] == JTY_INT {
+                return (true, pc + 4, SaxpyLinearRef { cont_slot = cslot, base_kind = 1, base_a = a2, base_b = -1 })
+            }
+        }
+    }
+    // Form 1 (2 instrs): `c; j`
+    if compiler.decode_op(r1) == compiler.OP_LOAD_FAST && compiler.decode_arg(r1) == j_slot {
+        return (true, pc + 2, SaxpyLinearRef { cont_slot = cslot, base_kind = 0, base_a = -1, base_b = -1 })
+    }
+    (false, pc, SaxpyLinearRef.empty())
+}
+
 fn match_load_subscr_linear(
     ins_ptr Int,
     pc Int,
     limit Int,
     j_slot Int,
     local_tys List[Int]
-) (Bool, Int, Int, Int) {
-    if pc + 3 > limit { return (false, pc, -1, -1) }
-    let r0 = runtime.read_i64(ins_ptr, pc * 8)
-    if compiler.decode_op(r0) != compiler.OP_LOAD_FAST { return (false, pc, -1, -1) }
-    let cslot = compiler.decode_arg(r0)
-    if cslot < 0 || cslot >= len(local_tys) { return (false, pc, -1, -1) }
-    let ct = local_tys[cslot]
-    if ct != JTY_ARR_F64 && ct != JTY_LIST_F64 { return (false, pc, -1, -1) }
-
-    // Form 1: `LOAD_FAST c; LOAD_FAST j; LOAD_SUBSCR` (3 instrs)
-    let r1 = runtime.read_i64(ins_ptr, (pc + 1) * 8)
-    let r2 = runtime.read_i64(ins_ptr, (pc + 2) * 8)
-    if compiler.decode_op(r1) == compiler.OP_LOAD_FAST && compiler.decode_arg(r1) == j_slot
-        && compiler.decode_op(r2) == compiler.OP_LOAD_SUBSCR {
-        return (true, pc + 3, cslot, -1)
+) (Bool, Int, SaxpyLinearRef) {
+    let (ok, p1, r) = match_subscr_head_linear(ins_ptr, pc, limit, j_slot, local_tys)
+    if ok && p1 < limit && compiler.decode_op(runtime.read_i64(ins_ptr, p1 * 8)) == compiler.OP_LOAD_SUBSCR {
+        return (true, p1 + 1, r)
     }
-
-    // Form 2: `LOAD_FAST c; LOAD_FAST base; LOAD_FAST j; ADD; LOAD_SUBSCR` (or `j; base; ADD`) (5 instrs)
-    if pc + 5 <= limit {
-        let r3 = runtime.read_i64(ins_ptr, (pc + 3) * 8)
-        let r4 = runtime.read_i64(ins_ptr, (pc + 4) * 8)
-        if compiler.decode_op(r1) == compiler.OP_LOAD_FAST && compiler.decode_op(r2) == compiler.OP_LOAD_FAST
-            && is_add_op(compiler.decode_op(r3)) && compiler.decode_op(r4) == compiler.OP_LOAD_SUBSCR {
-            let a1 = compiler.decode_arg(r1)
-            let a2 = compiler.decode_arg(r2)
-            if a2 == j_slot && a1 != j_slot && a1 >= 0 && a1 < len(local_tys) && local_tys[a1] == JTY_INT {
-                return (true, pc + 5, cslot, a1)
-            }
-            if a1 == j_slot && a2 != j_slot && a2 >= 0 && a2 < len(local_tys) && local_tys[a2] == JTY_INT {
-                return (true, pc + 5, cslot, a2)
-            }
-        }
-    }
-    (false, pc, -1, -1)
+    (false, pc, SaxpyLinearRef.empty())
 }
 
 fn match_store_subscr_linear(
@@ -501,34 +597,13 @@ fn match_store_subscr_linear(
     pc Int,
     limit Int,
     j_slot Int,
-    want_cslot Int,
-    want_base Int
+    local_tys List[Int],
+    want SaxpyLinearRef
 ) (Bool, Int) {
-    if pc + 3 > limit { return (false, pc) }
-    let r0 = runtime.read_i64(ins_ptr, pc * 8)
-    if compiler.decode_op(r0) != compiler.OP_LOAD_FAST || compiler.decode_arg(r0) != want_cslot {
-        return (false, pc)
-    }
-    let r1 = runtime.read_i64(ins_ptr, (pc + 1) * 8)
-    let r2 = runtime.read_i64(ins_ptr, (pc + 2) * 8)
-    if want_base < 0 {
-        if compiler.decode_op(r1) == compiler.OP_LOAD_FAST && compiler.decode_arg(r1) == j_slot
-            && compiler.decode_op(r2) == compiler.OP_STORE_SUBSCR {
-            return (true, pc + 3)
-        }
-        return (false, pc)
-    }
-    if pc + 5 <= limit {
-        let r3 = runtime.read_i64(ins_ptr, (pc + 3) * 8)
-        let r4 = runtime.read_i64(ins_ptr, (pc + 4) * 8)
-        if compiler.decode_op(r1) == compiler.OP_LOAD_FAST && compiler.decode_op(r2) == compiler.OP_LOAD_FAST
-            && is_add_op(compiler.decode_op(r3)) && compiler.decode_op(r4) == compiler.OP_STORE_SUBSCR {
-            let a1 = compiler.decode_arg(r1)
-            let a2 = compiler.decode_arg(r2)
-            if (a1 == want_base && a2 == j_slot) || (a1 == j_slot && a2 == want_base) {
-                return (true, pc + 5)
-            }
-        }
+    let (ok, p1, r) = match_subscr_head_linear(ins_ptr, pc, limit, j_slot, local_tys)
+    if ok && p1 < limit && r.same(want)
+        && compiler.decode_op(runtime.read_i64(ins_ptr, p1 * 8)) == compiler.OP_STORE_SUBSCR {
+        return (true, p1 + 1)
     }
     (false, pc)
 }
@@ -540,22 +615,22 @@ fn match_scaled_load(
     limit Int,
     j_slot Int,
     local_tys List[Int]
-) (Bool, Int, Int, Int, Int) {
-    if pc + 5 > limit { return (false, pc, -1, -1, -1) }
+) (Bool, Int, Int, SaxpyLinearRef) {
+    if pc + 5 > limit { return (false, pc, -1, SaxpyLinearRef.empty()) }
     // Form A: `LOAD_FAST scale; src[...]; MUL`
     let r0 = runtime.read_i64(ins_ptr, pc * 8)
     if compiler.decode_op(r0) == compiler.OP_LOAD_FAST {
         let sc = compiler.decode_arg(r0)
         if sc >= 0 && sc < len(local_tys) && sc != j_slot
             && (local_tys[sc] == JTY_FLOAT || local_tys[sc] == JTY_INT) {
-            let (ok_s, p1, src_c, src_b) = match_load_subscr_linear(ins_ptr, pc + 1, limit, j_slot, local_tys)
+            let (ok_s, p1, sref) = match_load_subscr_linear(ins_ptr, pc + 1, limit, j_slot, local_tys)
             if ok_s && p1 < limit && is_mul_op(compiler.decode_op(runtime.read_i64(ins_ptr, p1 * 8))) {
-                return (true, p1 + 1, sc, src_c, src_b)
+                return (true, p1 + 1, sc, sref)
             }
         }
     }
     // Form B: `src[...]; LOAD_FAST scale; MUL`
-    let (ok_s2, p1b, src_c2, src_b2) = match_load_subscr_linear(ins_ptr, pc, limit, j_slot, local_tys)
+    let (ok_s2, p1b, sref2) = match_load_subscr_linear(ins_ptr, pc, limit, j_slot, local_tys)
     if ok_s2 && p1b + 2 <= limit {
         let rs = runtime.read_i64(ins_ptr, p1b * 8)
         let rm = runtime.read_i64(ins_ptr, (p1b + 1) * 8)
@@ -563,14 +638,290 @@ fn match_scaled_load(
             let sc2 = compiler.decode_arg(rs)
             if sc2 >= 0 && sc2 < len(local_tys) && sc2 != j_slot
                 && (local_tys[sc2] == JTY_FLOAT || local_tys[sc2] == JTY_INT) {
-                return (true, p1b + 2, sc2, src_c2, src_b2)
+                return (true, p1b + 2, sc2, sref2)
             }
         }
     }
-    (false, pc, -1, -1, -1)
+    (false, pc, -1, SaxpyLinearRef.empty())
+}
+
+/// Match a contiguous `f64` SAXPY loop `[for_pc .. end_pc)` supporting `=`, commutative `=`,
+/// in-place `+=`/`-=`, and `c[j]` / `c[row + j]` / `c[i * n + j]` linear indexing.
+pub fn match_saxpy_f64_loop(
+    ins_ptr Int,
+    ins_len Int,
+    for_pc Int,
+    end_pc Int,
+    local_tys List[Int]
+) SaxpyLoopSpec {
+    if for_pc + 10 >= end_pc || end_pc > ins_len || (end_pc - for_pc) > 40 { return SaxpyLoopSpec.none() }
+    let back_raw = runtime.read_i64(ins_ptr, (end_pc - 1) * 8)
+    if compiler.decode_op(back_raw) != compiler.OP_JUMP || compiler.decode_arg(back_raw) != for_pc {
+        return SaxpyLoopSpec.none()
+    }
+    let st_raw = runtime.read_i64(ins_ptr, (for_pc + 1) * 8)
+    if compiler.decode_op(st_raw) != compiler.OP_STORE_FAST { return SaxpyLoopSpec.none() }
+    let j_slot = compiler.decode_arg(st_raw)
+    if j_slot < 0 || j_slot >= len(local_tys) || local_tys[j_slot] != JTY_INT { return SaxpyLoopSpec.none() }
+
+    let body_start = for_pc + 2
+    let body_end = end_pc - 1
+
+    // Pattern 1: `dst[...] (+/-) scale * src[...]` -> `STORE_SUBSCR dst[...]`
+    let (ok_d1, p_after_d1, dref1) = match_load_subscr_linear(ins_ptr, body_start, body_end, j_slot, local_tys)
+    if ok_d1 {
+        let (ok_sc1, p_after_sc1, sc1, sref1) = match_scaled_load(
+            ins_ptr, p_after_d1, body_end, j_slot, local_tys,
+        )
+        if ok_sc1 && p_after_sc1 < body_end {
+            let comb_op = decode_norm_op(runtime.read_i64(ins_ptr, p_after_sc1 * 8))
+            if is_add_op(comb_op) || is_sub_op(comb_op) {
+                let (ok_st1, p_end1) = match_store_subscr_linear(
+                    ins_ptr, p_after_sc1 + 1, body_end, j_slot, local_tys, dref1,
+                )
+                if ok_st1 && p_end1 == body_end {
+                    return SaxpyLoopSpec {
+                        dst = dref1,
+                        src = sref1,
+                        scale_slot = sc1,
+                        j_slot,
+                        is_sub = is_sub_op(comb_op),
+                    }
+                }
+            }
+        }
+    }
+
+    // Pattern 2 (commutative +): `scale * src[...] + dst[...]` -> `STORE_SUBSCR dst[...]`
+    let (ok_sc2, p_after_sc2, sc2, sref2) = match_scaled_load(
+        ins_ptr, body_start, body_end, j_slot, local_tys,
+    )
+    if ok_sc2 {
+        let (ok_d2, p_after_d2, dref2) = match_load_subscr_linear(
+            ins_ptr, p_after_sc2, body_end, j_slot, local_tys,
+        )
+        if ok_d2 && p_after_d2 < body_end {
+            let comb_op = decode_norm_op(runtime.read_i64(ins_ptr, p_after_d2 * 8))
+            if is_add_op(comb_op) {
+                let (ok_st2, p_end2) = match_store_subscr_linear(
+                    ins_ptr, p_after_d2 + 1, body_end, j_slot, local_tys, dref2,
+                )
+                if ok_st2 && p_end2 == body_end {
+                    return SaxpyLoopSpec {
+                        dst = dref2,
+                        src = sref2,
+                        scale_slot = sc2,
+                        j_slot,
+                        is_sub = false,
+                    }
+                }
+            }
+        }
+    }
+
+    // Pattern 3 (in-place `+=`/`-=`): `<head dst>; DUP_TOP_TWO; LOAD_SUBSCR; scale * src[...]; INPLACE(ADD|SUB); ROT_THREE; STORE_SUBSCR`
+    let (ok_h3, p_after_h3, dref3) = match_subscr_head_linear(ins_ptr, body_start, body_end, j_slot, local_tys)
+    if ok_h3 && p_after_h3 + 2 <= body_end {
+        let op_dup = compiler.decode_op(runtime.read_i64(ins_ptr, p_after_h3 * 8))
+        let op_ld = compiler.decode_op(runtime.read_i64(ins_ptr, (p_after_h3 + 1) * 8))
+        if op_dup == compiler.OP_DUP_TOP_TWO && op_ld == compiler.OP_LOAD_SUBSCR {
+            let (ok_sc3, p_after_sc3, sc3, sref3) = match_scaled_load(
+                ins_ptr, p_after_h3 + 2, body_end, j_slot, local_tys,
+            )
+            if ok_sc3 && p_after_sc3 + 3 == body_end {
+                let raw_comb = runtime.read_i64(ins_ptr, p_after_sc3 * 8)
+                let comb_op = decode_norm_op(raw_comb)
+                let op_rot = compiler.decode_op(runtime.read_i64(ins_ptr, (p_after_sc3 + 1) * 8))
+                let op_st = compiler.decode_op(runtime.read_i64(ins_ptr, (p_after_sc3 + 2) * 8))
+                if (is_add_op(comb_op) || is_sub_op(comb_op))
+                    && op_rot == compiler.OP_ROT_THREE && op_st == compiler.OP_STORE_SUBSCR {
+                    return SaxpyLoopSpec {
+                        dst = dref3,
+                        src = sref3,
+                        scale_slot = sc3,
+                        j_slot,
+                        is_sub = is_sub_op(comb_op),
+                    }
+                }
+            }
+        }
+    }
+
+    SaxpyLoopSpec.none()
 }
 
 impl KbcBuilder {
+    fn emit_linear_ref_base(
+        inout self,
+        r SaxpyLinearRef,
+        local_slots List[Int],
+        c0 Int
+    ) (Int, Int) {
+        if r.base_kind == 0 {
+            let t = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, c0, c0, MK_A0_A1_VID)
+            return (c0, t)
+        }
+        if r.base_kind == 1 {
+            let b = self.load_ty(local_slots[r.base_a], K_TY_I64, 8)
+            let t = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, c0, c0, MK_A0_A1_VID)
+            return (b, t)
+        }
+        // Inline `u * v`: require `0 <= u <= 2^30 && 0 <= v <= 2^30` so `u * v <= 2^60` never overflows i64!
+        let u = self.load_ty(local_slots[r.base_a], K_TY_I64, 8)
+        let v = self.load_ty(local_slots[r.base_b], K_TY_I64, 8)
+        let lim = self.const_i64(1073741825)
+        let ok_u = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, u, lim, MK_A0_A1_VID)
+        let ok_v = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, v, lim, MK_A0_A1_VID)
+        let ok_uv = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_u, ok_v, MK_A0_A1_VID)
+        let prod = self.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, u, v, MK_A0_A1_VID)
+        (prod, ok_uv)
+    }
+
+    /// Reusable strict bit-exact IEEE-754 `v8 + v2 + tail1` `v128` SIMD SAXPY body
+    /// (`d_base_p[0..cnt] (+/-)= scale_f * s_base_p[0..cnt]`), jumping to `done_bb` on completion.
+    pub fn emit_simd_f64_saxpy_body(
+        inout self,
+        d_base_p Int,
+        s_base_p Int,
+        scale_f Int,
+        cnt Int,
+        is_sub Bool,
+        simd_k_slot Int,
+        simd_tmp16 Int,
+        done_bb Int
+    ) {
+        let c0 = self.const_i64(0)
+        let sh3 = self.const_i64(3)
+        let ps_splat = self.push_pool([scale_f])
+        let v_scale = self.emit(
+            K_OP_INTRIN,
+            K_FLAG_NONE,
+            K_TY_V128,
+            K_INTRIN_V128_SPLAT_F64,
+            ps_splat,
+            1,
+            MK_POOL_A0_A1
+        )
+        let mask8 = self.const_i64(-8)
+        let main8 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, cnt, mask8, MK_A0_A1_VID)
+        let mask2 = self.const_i64(-2)
+        let main2 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, cnt, mask2, MK_A0_A1_VID)
+        self.store_ty(simd_k_slot, c0, 8)
+
+        let v8_hdr_bb = self.new_block()
+        let v8_body_bb = self.new_block()
+        let v2_hdr_bb = self.new_block()
+        let v2_body_bb = self.new_block()
+        let tail1_hdr_bb = self.new_block()
+        let tail1_body_bb = self.new_block()
+        self.emit_jmp(v8_hdr_bb)
+
+        // 4x Unrolled 2-Wide `v128` SIMD Main Loop (8 `f64` = 64 bytes per iteration)
+        self.switch_to(v8_hdr_bb)
+        let kv = self.load_ty(simd_k_slot, K_TY_I64, 8)
+        let cond8 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, kv, main8, MK_A0_A1_VID)
+        self.emit_br(cond8, v8_body_bb, v2_hdr_bb)
+
+        self.switch_to(v8_body_bb)
+        let byte_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, kv, sh3, MK_A0_A1_VID)
+        let dp0 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, d_base_p, byte_off, MK_A0_A1_VID)
+        let sp0 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, s_base_p, byte_off, MK_A0_A1_VID)
+        let vcomb_id = if is_sub { K_INTRIN_V128_SUB_F64 } else { K_INTRIN_V128_ADD_F64 }
+
+        var d_ptrs List[Int] = []
+        var s_ptrs List[Int] = []
+        var v_bs List[Int] = []
+        var v_cs List[Int] = []
+        var lane = 0
+        while lane < 4 {
+            let loff = lane * 16
+            let dpl = self.ptr_add_off(dp0, loff)
+            let spl = self.ptr_add_off(sp0, loff)
+            d_ptrs.push(dpl)
+            s_ptrs.push(spl)
+            let p_sl = self.push_pool([spl])
+            v_bs.push(self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_LOAD, p_sl, 1, MK_POOL_A0_A1))
+            let p_dl = self.push_pool([dpl])
+            v_cs.push(self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_LOAD, p_dl, 1, MK_POOL_A0_A1))
+            lane += 1
+        }
+        var v_ps List[Int] = []
+        lane = 0
+        while lane < 4 {
+            let p_mul = self.push_pool([v_scale, v_bs[lane]])
+            v_ps.push(self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_MUL_F64, p_mul, 2, MK_POOL_A0_A1))
+            lane += 1
+        }
+        var v_rs List[Int] = []
+        lane = 0
+        while lane < 4 {
+            let p_add = self.push_pool([v_cs[lane], v_ps[lane]])
+            v_rs.push(self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, vcomb_id, p_add, 2, MK_POOL_A0_A1))
+            lane += 1
+        }
+        lane = 0
+        while lane < 4 {
+            let p_st = self.push_pool([d_ptrs[lane], v_rs[lane]])
+            discard self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_VOID, K_INTRIN_V128_STORE, p_st, 2, MK_POOL_A0_A1)
+            lane += 1
+        }
+        let c8 = self.const_i64(8)
+        let kv_next = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, kv, c8, MK_A0_A1_VID)
+        self.store_ty(simd_k_slot, kv_next, 8)
+        self.emit_jmp(v8_hdr_bb)
+
+        // 2-Wide `v128` SIMD Tail Loop (`0, 2, 4, 6` elements)
+        self.switch_to(v2_hdr_bb)
+        let k2 = self.load_ty(simd_k_slot, K_TY_I64, 8)
+        let cond2 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, k2, main2, MK_A0_A1_VID)
+        self.emit_br(cond2, v2_body_bb, tail1_hdr_bb)
+
+        self.switch_to(v2_body_bb)
+        let off2 = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, k2, sh3, MK_A0_A1_VID)
+        let dp2 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, d_base_p, off2, MK_A0_A1_VID)
+        let sp2 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, s_base_p, off2, MK_A0_A1_VID)
+        let p_s2 = self.push_pool([sp2])
+        let vb2 = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_LOAD, p_s2, 1, MK_POOL_A0_A1)
+        let p_d2 = self.push_pool([dp2])
+        let vc2 = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_LOAD, p_d2, 1, MK_POOL_A0_A1)
+        let p_m2 = self.push_pool([v_scale, vb2])
+        let vp2 = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_MUL_F64, p_m2, 2, MK_POOL_A0_A1)
+        let p_a2 = self.push_pool([vc2, vp2])
+        let vr2 = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, vcomb_id, p_a2, 2, MK_POOL_A0_A1)
+        let p_st2 = self.push_pool([dp2, vr2])
+        discard self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_VOID, K_INTRIN_V128_STORE, p_st2, 2, MK_POOL_A0_A1)
+        let c2 = self.const_i64(2)
+        let k2_next = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, k2, c2, MK_A0_A1_VID)
+        self.store_ty(simd_k_slot, k2_next, 8)
+        self.emit_jmp(v2_hdr_bb)
+
+        // Single Remaining Odd Element (strict two-step `v128` MUL+ADD, zero FMA contraction!)
+        self.switch_to(tail1_hdr_bb)
+        let kt = self.load_ty(simd_k_slot, K_TY_I64, 8)
+        let cond_t = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, kt, cnt, MK_A0_A1_VID)
+        self.emit_br(cond_t, tail1_body_bb, done_bb)
+
+        self.switch_to(tail1_body_bb)
+        let toff = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, kt, sh3, MK_A0_A1_VID)
+        let dpt = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, d_base_p, toff, MK_A0_A1_VID)
+        let spt = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, s_base_p, toff, MK_A0_A1_VID)
+        let sb = self.load_ty(spt, K_TY_F64, 8)
+        let sc = self.load_ty(dpt, K_TY_F64, 8)
+        let p_sb1 = self.push_pool([sb])
+        let v_sb1 = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_SPLAT_F64, p_sb1, 1, MK_POOL_A0_A1)
+        let p_sc1 = self.push_pool([sc])
+        let v_sc1 = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_SPLAT_F64, p_sc1, 1, MK_POOL_A0_A1)
+        let p_m1 = self.push_pool([v_scale, v_sb1])
+        let v_p1 = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_MUL_F64, p_m1, 2, MK_POOL_A0_A1)
+        let p_a1 = self.push_pool([v_sc1, v_p1])
+        let v_r1 = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, vcomb_id, p_a1, 2, MK_POOL_A0_A1)
+        let p_st1 = self.push_pool([simd_tmp16, v_r1])
+        discard self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_VOID, K_INTRIN_V128_STORE, p_st1, 2, MK_POOL_A0_A1)
+        let sr = self.load_ty(simd_tmp16, K_TY_F64, 8)
+        self.store_ty(dpt, sr, 8)
+        self.emit_jmp(done_bb)
+    }
+
     pub fn try_emit_simd_f64_saxpy_loop(
         inout self,
         ins_ptr Int,
@@ -588,80 +939,8 @@ impl KbcBuilder {
         simd_tmp16 Int,
         end_bb Int
     ) Bool {
-        if for_pc + 10 >= end_pc || end_pc > ins_len || (end_pc - for_pc) > 32 { return false }
-        // Verify loop ends with exact back-edge `OP_JUMP for_pc`
-        let back_raw = runtime.read_i64(ins_ptr, (end_pc - 1) * 8)
-        if compiler.decode_op(back_raw) != compiler.OP_JUMP || compiler.decode_arg(back_raw) != for_pc {
-            return false
-        }
-        // Verify `for_pc + 1` is `OP_STORE_FAST j_slot` (int loop induction variable)
-        let st_raw = runtime.read_i64(ins_ptr, (for_pc + 1) * 8)
-        if compiler.decode_op(st_raw) != compiler.OP_STORE_FAST { return false }
-        let j_slot = compiler.decode_arg(st_raw)
-        if j_slot < 0 || j_slot >= len(local_tys) || local_tys[j_slot] != JTY_INT { return false }
-
-        let body_start = for_pc + 2
-        let body_end = end_pc - 1
-
-        // Pattern 1: `dst[bd + j] (+/-) scale * src[bs + j]` -> `STORE_SUBSCR dst[bd + j]`
-        var matched = false
-        var is_sub = false
-        var dst_c = -1
-        var dst_b = -1
-        var src_c = -1
-        var src_b = -1
-        var sc_slot = -1
-
-        let (ok_d1, p_after_d1, dc1, db1) = match_load_subscr_linear(ins_ptr, body_start, body_end, j_slot, local_tys)
-        if ok_d1 {
-            let (ok_sc1, p_after_sc1, sc1, scc1, scb1) = match_scaled_load(
-                ins_ptr, p_after_d1, body_end, j_slot, local_tys,
-            )
-            if ok_sc1 && p_after_sc1 < body_end {
-                let comb_op = compiler.decode_op(runtime.read_i64(ins_ptr, p_after_sc1 * 8))
-                if is_add_op(comb_op) || is_sub_op(comb_op) {
-                    let (ok_st1, p_end1) = match_store_subscr_linear(
-                        ins_ptr, p_after_sc1 + 1, body_end, j_slot, dc1, db1,
-                    )
-                    if ok_st1 && p_end1 == body_end {
-                        matched = true
-                        is_sub = is_sub_op(comb_op)
-                        dst_c = dc1; dst_b = db1
-                        src_c = scc1; src_b = scb1
-                        sc_slot = sc1
-                    }
-                }
-            }
-        }
-
-        // Pattern 2 (commutative +): `scale * src[bs + j] + dst[bd + j]` -> `STORE_SUBSCR dst[bd + j]`
-        if !matched {
-            let (ok_sc2, p_after_sc2, sc2, scc2, scb2) = match_scaled_load(
-                ins_ptr, body_start, body_end, j_slot, local_tys,
-            )
-            if ok_sc2 {
-                let (ok_d2, p_after_d2, dc2, db2) = match_load_subscr_linear(
-                    ins_ptr, p_after_sc2, body_end, j_slot, local_tys,
-                )
-                if ok_d2 && p_after_d2 < body_end {
-                    let comb_op = compiler.decode_op(runtime.read_i64(ins_ptr, p_after_d2 * 8))
-                    if is_add_op(comb_op) {
-                        let (ok_st2, p_end2) = match_store_subscr_linear(
-                            ins_ptr, p_after_d2 + 1, body_end, j_slot, dc2, db2,
-                        )
-                        if ok_st2 && p_end2 == body_end {
-                            matched = true
-                            is_sub = false
-                            dst_c = dc2; dst_b = db2
-                            src_c = scc2; src_b = scb2
-                            sc_slot = sc2
-                        }
-                    }
-                }
-            }
-        }
-
-        if !matched { return false }
+        let spec = match_saxpy_f64_loop(ins_ptr, ins_len, for_pc, end_pc, local_tys)
+        if !spec.is_valid() { return false }
 
         // Emit Loop-Versioning Guard in current entry block!
         let cur = self.load_ty(iter_cur_slots[iter_slot], K_TY_I64, 8)
@@ -674,13 +953,14 @@ impl KbcBuilder {
         let not_empty = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, cur, stop, MK_A0_A1_VID)
         let has_work = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, step_is_1, not_empty, MK_A0_A1_VID)
 
-        let dst_dp = self.load_ty(local_slots[dst_c], K_TY_PTR, 8)
-        let dst_len = self.load_ty(local_len_slots[dst_c], K_TY_I64, 8)
-        let src_dp = self.load_ty(local_slots[src_c], K_TY_PTR, 8)
-        let src_len = self.load_ty(local_len_slots[src_c], K_TY_I64, 8)
+        let dst_dp = self.load_ty(local_slots[spec.dst.cont_slot], K_TY_PTR, 8)
+        let dst_len = self.load_ty(local_len_slots[spec.dst.cont_slot], K_TY_I64, 8)
+        let src_dp = self.load_ty(local_slots[spec.src.cont_slot], K_TY_PTR, 8)
+        let src_len = self.load_ty(local_len_slots[spec.src.cont_slot], K_TY_I64, 8)
 
-        let bd_val = if dst_b >= 0 { self.load_ty(local_slots[dst_b], K_TY_I64, 8) } else { c0 }
-        let bs_val = if src_b >= 0 { self.load_ty(local_slots[src_b], K_TY_I64, 8) } else { c0 }
+        let (bd_val, ok_bd_mul) = self.emit_linear_ref_base(spec.dst, local_slots, c0)
+        let (bs_val, ok_bs_mul) = self.emit_linear_ref_base(spec.src, local_slots, c0)
+        let ok_base_muls = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_bd_mul, ok_bs_mul, MK_A0_A1_VID)
 
         // Hoisted BCE (`abi_jit_loop_bounds_hoist`):
         // Guard `cur, stop, bd_val, bs_val in [-2^30, 2^30]` (eliminates i64 add wrap!) AND
@@ -697,7 +977,8 @@ impl KbcBuilder {
         let r_bs = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, bs_sh, rlim, MK_A0_A1_VID)
         let r_cs = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, r_cur, r_stop, MK_A0_A1_VID)
         let r_bb = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, r_bd, r_bs, MK_A0_A1_VID)
-        let r_ok = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, r_cs, r_bb, MK_A0_A1_VID)
+        let r_ok0 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, r_cs, r_bb, MK_A0_A1_VID)
+        let r_ok = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, r_ok0, ok_base_muls, MK_A0_A1_VID)
 
         let d_lo = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, bd_val, cur, MK_A0_A1_VID)
         let d_hi = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, bd_val, stop, MK_A0_A1_VID)
@@ -733,161 +1014,36 @@ impl KbcBuilder {
 
         // --- Fast SIMD Path (`simd_pre_bb`) ---
         self.switch_to(simd_pre_bb)
-        let scale_f = if local_tys[sc_slot] == JTY_FLOAT {
-            self.load_ty(local_slots[sc_slot], K_TY_F64, 8)
+        let scale_f = if local_tys[spec.scale_slot] == JTY_FLOAT {
+            self.load_ty(local_slots[spec.scale_slot], K_TY_F64, 8)
         } else {
-            let si = self.load_ty(local_slots[sc_slot], K_TY_I64, 8)
+            let si = self.load_ty(local_slots[spec.scale_slot], K_TY_I64, 8)
             self.emit(K_OP_SITOFP, K_FLAG_NONE, K_TY_F64, 0, si, 0, MK_A0_VID)
         }
-        let ps_splat = self.push_pool([scale_f])
-        let v_scale = self.emit(
-            K_OP_INTRIN,
-            K_FLAG_NONE,
-            K_TY_V128,
-            K_INTRIN_V128_SPLAT_F64,
-            ps_splat,
-            1,
-            MK_POOL_A0_A1
-        )
-
         let sh3 = self.const_i64(3)
         let d_off0 = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, d_lo, sh3, MK_A0_A1_VID)
         let s_off0 = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, s_lo, sh3, MK_A0_A1_VID)
         let d_base_p = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dst_dp, d_off0, MK_A0_A1_VID)
         let s_base_p = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, src_dp, s_off0, MK_A0_A1_VID)
-
         let cnt = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, stop, cur, MK_A0_A1_VID)
-        // `abi_jit_simd8_main_count`: `main8 = cnt & -8` (4x v128 = 8 f64/iter)
-        // `abi_jit_simd2_main_count`: `main2 = cnt & -2` (1x v128 = 2 f64/iter; <= 1 odd element left)
-        let mask8 = self.const_i64(-8)
-        let main8 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, cnt, mask8, MK_A0_A1_VID)
-        let mask2 = self.const_i64(-2)
-        let main2 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, cnt, mask2, MK_A0_A1_VID)
-        self.store_ty(simd_k_slot, c0, 8)
 
-        let v8_hdr_bb = self.new_block()
-        let v8_body_bb = self.new_block()
-        let v2_hdr_bb = self.new_block()
-        let v2_body_bb = self.new_block()
-        let tail1_hdr_bb = self.new_block()
-        let tail1_body_bb = self.new_block()
         let simd_done_bb = self.new_block()
-        self.emit_jmp(v8_hdr_bb)
-
-        // 4x Unrolled 2-Wide `v128` SIMD Main Loop (8 `f64` = 64 bytes per iteration!)
-        // Batched loads -> muls -> adds -> stores for maximum OoO ILP & zero store-load stalls.
-        self.switch_to(v8_hdr_bb)
-        let kv = self.load_ty(simd_k_slot, K_TY_I64, 8)
-        let cond8 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, kv, main8, MK_A0_A1_VID)
-        self.emit_br(cond8, v8_body_bb, v2_hdr_bb)
-
-        self.switch_to(v8_body_bb)
-        let byte_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, kv, sh3, MK_A0_A1_VID)
-        let dp0 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, d_base_p, byte_off, MK_A0_A1_VID)
-        let sp0 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, s_base_p, byte_off, MK_A0_A1_VID)
-        let vcomb_id = if is_sub { K_INTRIN_V128_SUB_F64 } else { K_INTRIN_V128_ADD_F64 }
-
-        var d_ptrs List[Int] = []
-        var s_ptrs List[Int] = []
-        var v_bs List[Int] = []
-        var v_cs List[Int] = []
-        var lane = 0
-        while lane < 4 {
-            let loff = lane * 16
-            let dpl = self.ptr_add_off(dp0, loff)
-            let spl = self.ptr_add_off(sp0, loff)
-            d_ptrs.push(dpl)
-            s_ptrs.push(spl)
-            let p_sl = self.push_pool([spl])
-            v_bs.push(self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_LOAD, p_sl, 1, MK_POOL_A0_A1))
-            let p_dl = self.push_pool([dpl])
-            v_cs.push(self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_LOAD, p_dl, 1, MK_POOL_A0_A1))
-            lane += 1
-        }
-        // Strict bit-exact IEEE-754 two-step `MUL + ADD/SUB` (matches Python `dst + scale * src`
-        // bit-for-bit on ALL floats — dyadic, decimal 0.1, catastrophic cancellation, NaN, -0.0!).
-        var v_ps List[Int] = []
-        lane = 0
-        while lane < 4 {
-            let p_mul = self.push_pool([v_scale, v_bs[lane]])
-            v_ps.push(self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_MUL_F64, p_mul, 2, MK_POOL_A0_A1))
-            lane += 1
-        }
-        var v_rs List[Int] = []
-        lane = 0
-        while lane < 4 {
-            let p_add = self.push_pool([v_cs[lane], v_ps[lane]])
-            v_rs.push(self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, vcomb_id, p_add, 2, MK_POOL_A0_A1))
-            lane += 1
-        }
-        lane = 0
-        while lane < 4 {
-            let p_st = self.push_pool([d_ptrs[lane], v_rs[lane]])
-            discard self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_VOID, K_INTRIN_V128_STORE, p_st, 2, MK_POOL_A0_A1)
-            lane += 1
-        }
-        let c8 = self.const_i64(8)
-        let kv_next = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, kv, c8, MK_A0_A1_VID)
-        self.store_ty(simd_k_slot, kv_next, 8)
-        self.emit_jmp(v8_hdr_bb)
-
-        // 2-Wide `v128` SIMD Tail Loop (`0, 2, 4, 6` elements; strict two-step IEEE-754, zero FMA contraction!)
-        self.switch_to(v2_hdr_bb)
-        let k2 = self.load_ty(simd_k_slot, K_TY_I64, 8)
-        let cond2 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, k2, main2, MK_A0_A1_VID)
-        self.emit_br(cond2, v2_body_bb, tail1_hdr_bb)
-
-        self.switch_to(v2_body_bb)
-        let off2 = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, k2, sh3, MK_A0_A1_VID)
-        let dp2 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, d_base_p, off2, MK_A0_A1_VID)
-        let sp2 = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, s_base_p, off2, MK_A0_A1_VID)
-        let p_s2 = self.push_pool([sp2])
-        let vb2 = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_LOAD, p_s2, 1, MK_POOL_A0_A1)
-        let p_d2 = self.push_pool([dp2])
-        let vc2 = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_LOAD, p_d2, 1, MK_POOL_A0_A1)
-        let p_m2 = self.push_pool([v_scale, vb2])
-        let vp2 = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_MUL_F64, p_m2, 2, MK_POOL_A0_A1)
-        let p_a2 = self.push_pool([vc2, vp2])
-        let vr2 = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, vcomb_id, p_a2, 2, MK_POOL_A0_A1)
-        let p_st2 = self.push_pool([dp2, vr2])
-        discard self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_VOID, K_INTRIN_V128_STORE, p_st2, 2, MK_POOL_A0_A1)
-        let c2 = self.const_i64(2)
-        let k2_next = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, k2, c2, MK_A0_A1_VID)
-        self.store_ty(simd_k_slot, k2_next, 8)
-        self.emit_jmp(v2_hdr_bb)
-
-        // Single Remaining Odd Element (0 or 1 element, straight-line via `v128` two-step MUL+ADD so
-        // Kova `-O3` NEVER contracts scalar `FMUL+FADD -> FMADD`, guaranteeing bit-exact IEEE-754 parity!)
-        self.switch_to(tail1_hdr_bb)
-        let kt = self.load_ty(simd_k_slot, K_TY_I64, 8)
-        let cond_t = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, kt, cnt, MK_A0_A1_VID)
-        self.emit_br(cond_t, tail1_body_bb, simd_done_bb)
-
-        self.switch_to(tail1_body_bb)
-        let toff = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, kt, sh3, MK_A0_A1_VID)
-        let dpt = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, d_base_p, toff, MK_A0_A1_VID)
-        let spt = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, s_base_p, toff, MK_A0_A1_VID)
-        let sb = self.load_ty(spt, K_TY_F64, 8)
-        let sc = self.load_ty(dpt, K_TY_F64, 8)
-        let p_sb1 = self.push_pool([sb])
-        let v_sb1 = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_SPLAT_F64, p_sb1, 1, MK_POOL_A0_A1)
-        let p_sc1 = self.push_pool([sc])
-        let v_sc1 = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_SPLAT_F64, p_sc1, 1, MK_POOL_A0_A1)
-        let p_m1 = self.push_pool([v_scale, v_sb1])
-        let v_p1 = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, K_INTRIN_V128_MUL_F64, p_m1, 2, MK_POOL_A0_A1)
-        let p_a1 = self.push_pool([v_sc1, v_p1])
-        let v_r1 = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_V128, vcomb_id, p_a1, 2, MK_POOL_A0_A1)
-        let p_st1 = self.push_pool([simd_tmp16, v_r1])
-        discard self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_VOID, K_INTRIN_V128_STORE, p_st1, 2, MK_POOL_A0_A1)
-        let sr = self.load_ty(simd_tmp16, K_TY_F64, 8)
-        self.store_ty(dpt, sr, 8)
-        self.emit_jmp(simd_done_bb)
+        self.emit_simd_f64_saxpy_body(
+            d_base_p,
+            s_base_p,
+            scale_f,
+            cnt,
+            spec.is_sub,
+            simd_k_slot,
+            simd_tmp16,
+            simd_done_bb
+        )
 
         // Preserve exact Python loop post-state (`iter_cur = stop`, `j = stop - 1`) and jump to `end_bb`!
         self.switch_to(simd_done_bb)
         self.store_ty(iter_cur_slots[iter_slot], stop, 8)
         let last_j = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, stop, c1, MK_A0_A1_VID)
-        self.store_ty(local_slots[j_slot], last_j, 8)
+        self.store_ty(local_slots[spec.j_slot], last_j, 8)
         self.emit_jmp(end_bb)
 
         // Switch builder to `fallback_bb` so caller lowers the standard guarded scalar loop right here!
