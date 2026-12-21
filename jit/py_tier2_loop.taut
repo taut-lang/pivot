@@ -1,0 +1,176 @@
+// jit/py_tier2_loop.taut — General Canonical 2-Block Counted-Loop Typed SSA Analysis & Lowering
+//
+// Recognizes Python `for iv in range(start, stop[, 1]):` loops whose body never reassigns `iv`
+// and never exits via `break`/`return` out of the loop, enabling `py_tier2_lower.taut` to emit
+// textbook 2-block SSA counted loops (`pre -> hdr(iv: i64) -> body -> hdr(iv + 1)` with direct
+// `icmp slt iv, stop` — ZERO `step_bb`, ZERO `select(step > 0, ...)`, ZERO per-iteration stack
+// traffic) so Kova `-O3`'s general `v128` SIMD auto-vectorizer (`autovec_general`, `autovec_reduce`,
+// `loop_unroll4`, `loop_rmw`) automatically vectorizes arbitrary 1D/2D elementwise, stencil,
+// bitwise, and reduction Python loops!
+
+import pivot.compiler
+import pivot.runtime
+import taut_kit.kova_kbc.{
+    K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_SLT, K_OP_ADD, K_OP_ICMP, K_OP_SELECT, K_OP_SUB, K_TY_I1, K_TY_I64, MK_A0_A1_VID,
+    MK_POOL_A0_A1,
+}
+
+pub record CanonLoopPlan {
+    pub eligible    List[Bool] // indexed by `for_pc`: true iff `[for_pc .. end_pc)` can lower as canonical SSA loop
+    pub end_pc      List[Int]  // indexed by `for_pc`: loop exit PC
+    pub iv_slot     List[Int]  // indexed by `for_pc`: Python local slot holding the loop IV
+    pub iv_live_out List[Bool] // indexed by `for_pc`: true iff `iv_slot` may be read outside `[for_pc .. end_pc)`
+}
+
+/// Analyze all `FOR_ITER*` loops in `co` for canonical 2-block `step == 1` SSA lowering eligibility.
+pub fn analyze_canon_counted_loops(
+    co Int,
+    local_tys List[Int],
+    reachable List[Bool],
+) CanonLoopPlan {
+    let ins_ptr = runtime.read_i64(co, compiler.CODE_OFF_INS_PTR)
+    let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
+    let nlocals = len(local_tys)
+    var eligible = List.filled(ins_len + 1, false)
+    var end_pcs = List.filled(ins_len + 1, -1)
+    var iv_slots = List.filled(ins_len + 1, -1)
+    var iv_live_out = List.filled(ins_len + 1, false)
+    if ins_len <= 0 || ins_len > 65536 {
+        return CanonLoopPlan { eligible, end_pc = end_pcs, iv_slot = iv_slots, iv_live_out }
+    }
+
+    var pc = 0
+    while pc < ins_len {
+        if pc < len(reachable) && !reachable[pc] {
+            pc += 1
+            continue
+        }
+        let raw = runtime.read_i64(ins_ptr, pc * 8)
+        let op = compiler.decode_op(raw)
+        let arg = compiler.decode_arg(raw)
+        if pc >= 1 && op.match(compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST)
+            && arg > pc + 2 && arg <= ins_len {
+            let st_raw = runtime.read_i64(ins_ptr, (pc + 1) * 8)
+            let back_raw = runtime.read_i64(ins_ptr, (arg - 1) * 8)
+            if compiler.decode_op(st_raw) == compiler.OP_STORE_FAST
+                && compiler.decode_op(back_raw) == compiler.OP_JUMP
+                && compiler.decode_arg(back_raw) == pc {
+                let lv = compiler.decode_arg(st_raw)
+                if lv >= 0 && lv < nlocals && local_tys[lv] == JTY_INT {
+                    var ok = true
+                    var bp = pc + 2
+                    while bp < arg - 1 {
+                        let braw = runtime.read_i64(ins_ptr, bp * 8)
+                        let bop = compiler.decode_op(braw)
+                        let barg = compiler.decode_arg(braw)
+                        if (bop == compiler.OP_STORE_FAST || bop == compiler.OP_DELETE_FAST) && barg == lv {
+                            ok = false
+                            break
+                        }
+                        // Reject early exits (`break` / `return`) so post-loop IV & single exit edge stay exact!
+                        if bop == compiler.OP_RETURN_VALUE {
+                            ok = false
+                            break
+                        }
+                        if bop == compiler.OP_JUMP {
+                            if barg < pc || barg >= arg {
+                                ok = false
+                                break
+                            }
+                        } else if bop.match(compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE |
+                            compiler.OP_JUMP_IF_FALSE_POP | compiler.OP_JUMP_IF_TRUE_POP) {
+                            if barg <= pc || barg >= arg {
+                                ok = false
+                                break
+                            }
+                        }
+                        bp += 1
+                    }
+                    // Verify no jump from OUTSIDE `[pc .. arg)` targets any PC inside `[pc .. arg)`
+                    // (guarantees `OP_GET_ITER` at `pc - 1` strictly dominates `hdr_bb` and the entire loop!).
+                    if ok {
+                        var ep = 0
+                        while ep < ins_len {
+                            if (ep < pc || ep >= arg) && (ep >= len(reachable) || reachable[ep]) {
+                                let eraw = runtime.read_i64(ins_ptr, ep * 8)
+                                let eop = compiler.decode_op(eraw)
+                                let earg = compiler.decode_arg(eraw)
+                                if eop.match(compiler.OP_JUMP | compiler.OP_POP_JUMP_IF_FALSE |
+                                    compiler.OP_POP_JUMP_IF_TRUE | compiler.OP_JUMP_IF_FALSE_POP |
+                                    compiler.OP_JUMP_IF_TRUE_POP | compiler.OP_FOR_ITER |
+                                    compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST)
+                                    && earg >= pc && earg < arg {
+                                    ok = false
+                                    break
+                                }
+                            }
+                            ep += 1
+                        }
+                    }
+                    if ok {
+                        // Check if `lv` is ever read at any reachable PC outside `[pc .. arg)`!
+                        var live_out = false
+                        var sp = 0
+                        while sp < ins_len {
+                            if (sp < pc || sp >= arg) && (sp >= len(reachable) || reachable[sp]) {
+                                let sraw = runtime.read_i64(ins_ptr, sp * 8)
+                                if compiler.decode_op(sraw) == compiler.OP_LOAD_FAST
+                                    && compiler.decode_arg(sraw) == lv {
+                                    live_out = true
+                                    break
+                                }
+                            }
+                            sp += 1
+                        }
+                        eligible[pc] = true
+                        end_pcs[pc] = arg
+                        iv_slots[pc] = lv
+                        iv_live_out[pc] = live_out
+                    }
+                }
+            }
+        }
+        pc += 1
+    }
+    CanonLoopPlan { eligible, end_pc = end_pcs, iv_slot = iv_slots, iv_live_out }
+}
+
+impl KbcBuilder {
+    /// Emit canonical 2-block counted-loop header (`br (icmp slt iv, stop), body_bb, exit_tgt`)
+    /// plus optional post-loop observable IV materialization (`select(init < stop, stop - 1, old_iv)`)
+    /// proved equivalent to iterative Python execution by Lean 4 `jitCountedLoopExitVal_exact`.
+    pub fn emit_canon_counted_hdr(
+        inout self,
+        iv_vid Int,
+        init_vid Int,
+        stop_vid Int,
+        body_bb Int,
+        end_bb Int,
+        iv_live_out Bool,
+        iv_local_slot Int,
+    ) {
+        let cond = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, iv_vid, stop_vid, MK_A0_A1_VID)
+        if !iv_live_out {
+            self.emit_br(cond, body_bb, end_bb)
+            return
+        }
+        let restore_bb = self.new_block()
+        self.emit_br(cond, body_bb, restore_bb)
+        self.switch_to(restore_bb)
+        let ran = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, init_vid, stop_vid, MK_A0_A1_VID)
+        let c1 = self.const_i64(1)
+        let last_iv = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, stop_vid, c1, MK_A0_A1_VID)
+        let old_iv = self.load_ty(iv_local_slot, K_TY_I64, 8)
+        let ps = self.push_pool([ran, last_iv, old_iv])
+        let fin_iv = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps, 3, MK_POOL_A0_A1)
+        self.store_ty(iv_local_slot, fin_iv, 8)
+        self.emit_jmp(end_bb)
+    }
+
+    /// Emit canonical `+1` latch increment `jmp hdr_bb(add.wrap(iv_vid, 1))`.
+    pub fn emit_canon_counted_latch(inout self, iv_vid Int, hdr_bb Int) {
+        let c1 = self.const_i64(1)
+        let nxt = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, iv_vid, c1, MK_A0_A1_VID)
+        self.emit_jmp_args(hdr_bb, [nxt])
+    }
+}

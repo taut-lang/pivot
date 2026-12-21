@@ -1,30 +1,34 @@
-// jit/py_tier2_precheck.taut — Entry-Hoisted Symbolic Bounds & No-Overflow Prover for Tier-2 JIT
+// jit/py_tier2_precheck.taut — Entry-Hoisted General Affine Interval, Bounded-Value & No-Overflow Prover
 //
-// Proves container subscript bounds and integer index arithmetic overflow-freedom BEFORE any
-// observable mutation occurs by emitting minimal fail-closed entry guards in `bb0`.
+// Proves container subscript bounds and integer arithmetic overflow-freedom BEFORE any observable
+// mutation occurs by emitting minimal fail-closed entry guards in `bb0`.
 //
 // Soundness Architecture (preserves `jit/verify_ir.taut` P0-05 100% unweakened!):
 //   - Every entry guard executes in `bb0` BEFORE `jmp pc_to_bb[0]` (zero committed mutations).
-//   - If ANY guard fails at runtime (negative/huge `n`, short list/buffer, `n == 0` with `c[n-1]`),
-//     native code bails cleanly with `env[0] = 1` before touching any external memory, so the VM
-//     replays the Python function from PC 0 with exact CPython side effects and exceptions.
-//   - When ALL guards pass, every marked arithmetic op (`safe_arith_pc[pc]`) is mathematically
-//     proven free of 64-bit signed overflow (`<= 2^60`), and every marked subscript
-//     (`safe_subscr_pc[pc]`) on an entry-proven/unboxed container is mathematically proven strictly
-//     within `[0, len(cont))` via Lean-4-backed `abi_jit_affine2d_bounds_safe` / `abi_jit_loop_bounds_hoist`!
-//   - Eliminates ALL post-mutation deopt bails from mutating numeric kernels (`matmul`, `@pivot.kernel`,
-//     `saxpy`, 1D/2D/3D loops, 0-annot `oop_particle_sim`), allowing `verify_kbc_module_soundness`
-//     to accept them at full Kova `-O3` + `v128` SIMD speed without weakening P0-05!
+//   - Unified general affine interval domain handles:
+//       * `SK_BOUNDED(lo, hi)` (e.g. `bytes`/`bytearray` `u8` loads in `[0, 255]`, bounded helper args)
+//       * `SK_DIM_OFF(dim, off)` (e.g. `n`, `n - 1`, `n - 2`, `n + 1`)
+//       * `SK_INTERVAL(lo_c, dim, hi_off)` (arbitrary 1D stencils `range(1, n - 1)`, `a[i ± k]`, `range(i + 1, n)`)
+//       * `SK_ROW_OFF` / `SK_AFFINE2D` (arbitrary 2D stencils `(i ± dr) * stride + (j ± dc)` & tiles)
+//       * Scoped multi-loop IV tracking (supports reusing `i` across sequential `for i in range(...)` loops!)
+//       * Bounded loop accumulation (`s += buf[i]` proved via `abi_jit_bounded_accum_safe` -> unlocks `V128_USUM_U8_I64`!)
+//       * Caller-hoisted bounded pure helper preconditions (`0 <= arg < 32768` for quadratic helpers like `eval_A`)!
+//   - Backed by Lean-4-proved `abi_jit_interval_bounds_safe`, `abi_jit_affine2d_interval_safe`,
+//     `abi_jit_affine2d_bounds_safe`, and `abi_jit_bounded_accum_safe`.
 
 import pivot.abi
 import pivot.compiler
 import pivot.runtime
 import taut_kit.kova_kbc.{
-    K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_EQ, K_ICMP_SGT, K_ICMP_SLE, K_ICMP_ULT, K_OP_AND, K_OP_ICMP,
+    K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_SGE, K_ICMP_SGT, K_ICMP_SLE, K_ICMP_ULT, K_OP_ADD, K_OP_AND, K_OP_ICMP,
     K_OP_MUL, K_OP_OR, K_OP_SUB, K_TY_I1, K_TY_I64, MK_A0_A1_VID,
 }
 
-pub const PRE_DIM_MAX Int = 1073741824 // 2^30 (guarantees d1 * d2 <= 2^60 << INT64_MAX!)
+pub const PRE_DIM_MAX      Int = 1073741824 // 2^30 (guarantees d1 * d2 <= 2^60 << INT64_MAX)
+pub const PRE_QUAD_DIM_MAX Int = 32768      // 2^15 (guarantees quadratic helper polynomials <= 2^33 << INT64_MAX)
+const PRE_OFF_MAX          Int = 1048576    // 2^20 max constant stencil/offset shift
+const PRE_MUL_BOUND_MAX    Int = 2147483647 // 2^31 - 1 (product <= 2^62 - 2^32 << INT64_MAX)
+const PRE_ADD_BOUND_MAX    Int = 2305843009213693951 // 2^61 - 1 (sum <= 2^62 - 2 << INT64_MAX)
 
 // Symbolic loop-invariant non-negative dimension (`PreDim`):
 //   0 = None, 1 = Const(idx), 2 = Immutable Int Param(idx), 3 = Container Len(param idx)
@@ -33,27 +37,30 @@ const PD_CONST Int = 1
 const PD_PARAM Int = 2
 const PD_LEN   Int = 3
 
-// Symbolic value kinds (`SymVal.kind`):
+// Unified Affine Interval & Bounded-Value Symbolic Kinds (`SymVal.kind`):
 const SK_TOP           Int = 0
-const SK_CONST         Int = 1  // exact compile-time integer constant (`aux`)
-const SK_DIM           Int = 2  // exact value `d1`
-const SK_DIM_M1        Int = 3  // exact value `d1 - 1`
-const SK_DIM_PROD      Int = 4  // exact value `d1 * d2`
-const SK_DIM_PROD_M1   Int = 5  // exact value `d1 * d2 - 1`
-const SK_LT_DIM        Int = 6  // range IV strictly in `[0, d1)`
-const SK_ROW_OFF       Int = 7  // `iv * d2` with `iv in [0, d1)`
-const SK_AFFINE2D      Int = 8  // `iv1 * d2 + iv2` with `iv1 in [0, d1)`, `iv2 in [0, d3)`
-const SK_LE_DIM        Int = 9  // value in `[0, d1]` (e.g. `i + 1`)
-const SK_CONT          Int = 10 // immutable entry-proven container param (`aux = lslot`)
-const SK_BUILTIN_RANGE Int = 11
-const SK_BUILTIN_LEN   Int = 12
-const SK_RANGE_SPEC    Int = 13 // `range(start >= 0, stop = d1, step = 1)`
+const SK_CONST         Int = 1  // exact constant `lo_c` (`hi_c == lo_c`)
+const SK_BOUNDED       Int = 2  // closed compile-time interval `[lo_c, hi_c]`
+const SK_DIM_OFF       Int = 3  // exact `d1 + off1`
+const SK_DIM_PROD_OFF  Int = 4  // exact `d1 * d2 + off1`
+const SK_INTERVAL      Int = 5  // `[lo_c, d1 + off1)`
+const SK_ROW_OFF       Int = 6  // `r * d2` with `r in [lo_c, d1 + off1)`
+const SK_AFFINE2D      Int = 7  // `r * d2 + c` with `r in [lo_c, d1 + off1)`, `c in [c_lo, d3 + c_off)`
+const SK_CONT          Int = 8  // immutable entry-proven container param (`lo_c = lslot`)
+const SK_BUILTIN_RANGE Int = 9
+const SK_BUILTIN_LEN   Int = 10
+const SK_RANGE_SPEC    Int = 11 // `range(lo_c, d1 + off1, step = 1)`
+const SK_HELPER_FN     Int = 12 // intra-module sibling helper (`lo_c = child_co`)
 
 // Entry length guard kinds (`PreLenGuard.kind`):
-const LG_CONST    Int = 1 // `k < len(cont)` (constant index `k >= 0`)
-const LG_DIM      Int = 2 // `d1 <= len(cont)`
-const LG_AFFINE2D Int = 3 // `abi_jit_affine2d_bounds_safe(d1, d3, d2, len(cont)) == 1`
-const LG_DIM_PROD Int = 4 // `d1 * d2 <= len(cont)`
+@derive(Eq)
+enum PreLenGuardKind {
+    Const       // `0 <= k_val < len(cont)`
+    DimOff      // `0 <= d1 + off1 < len(cont)`
+    DimProdOff  // `0 <= d1 * d2 + off1 < len(cont)`
+    Interval    // `abi_jit_interval_bounds_safe(lo_c, d1, off1, len(cont)) == 1`
+    Affine2dInt // `abi_jit_affine2d_interval_safe(r_lo, d1+r_off, c_lo, d3+c_off, d2, (d1+r_off)*d2, len(cont)) == 1`
+}
 
 record PreDim {
     kind Int
@@ -74,64 +81,160 @@ impl PreDim {
 }
 
 record SymVal {
-    kind Int
-    aux  Int
-    d1   PreDim
-    d2   PreDim
-    d3   PreDim
+    kind  Int
+    lo_c  Int
+    hi_c  Int
+    off1  Int
+    c_lo  Int
+    c_off Int
+    d1    PreDim
+    d2    PreDim
+    d3    PreDim
 }
 
 impl SymVal {
     pure fn top() SymVal {
-        SymVal { kind = SK_TOP, aux = 0, d1 = PreDim.none(), d2 = PreDim.none(), d3 = PreDim.none() }
+        SymVal {
+            kind = SK_TOP,
+            lo_c = 0,
+            hi_c = 0,
+            off1 = 0,
+            c_lo = 0,
+            c_off = 0,
+            d1 = PreDim.none(),
+            d2 = PreDim.none(),
+            d3 = PreDim.none(),
+        }
     }
 
     pure fn from_const(c Int) SymVal {
-        SymVal { kind = SK_CONST, aux = c, d1 = PreDim.none(), d2 = PreDim.none(), d3 = PreDim.none() }
+        SymVal {
+            kind = SK_CONST,
+            lo_c = c,
+            hi_c = c,
+            off1 = 0,
+            c_lo = 0,
+            c_off = 0,
+            d1 = PreDim.none(),
+            d2 = PreDim.none(),
+            d3 = PreDim.none(),
+        }
     }
 
-    pure fn from_dim(d PreDim) SymVal {
-        SymVal { kind = SK_DIM, aux = 0, d1 = d, d2 = PreDim.none(), d3 = PreDim.none() }
+    pure fn bounded(lo Int, hi Int) SymVal {
+        SymVal {
+            kind = SK_BOUNDED,
+            lo_c = lo,
+            hi_c = hi,
+            off1 = 0,
+            c_lo = 0,
+            c_off = 0,
+            d1 = PreDim.none(),
+            d2 = PreDim.none(),
+            d3 = PreDim.none(),
+        }
+    }
+
+    pure fn from_dim_off(d PreDim, off Int) SymVal {
+        SymVal {
+            kind = SK_DIM_OFF,
+            lo_c = 0,
+            hi_c = 0,
+            off1 = off,
+            c_lo = 0,
+            c_off = 0,
+            d1 = d,
+            d2 = PreDim.none(),
+            d3 = PreDim.none(),
+        }
+    }
+
+    pure fn from_interval(lo Int, d PreDim, off Int) SymVal {
+        SymVal {
+            kind = SK_INTERVAL,
+            lo_c = lo,
+            hi_c = 0,
+            off1 = off,
+            c_lo = 0,
+            c_off = 0,
+            d1 = d,
+            d2 = PreDim.none(),
+            d3 = PreDim.none(),
+        }
     }
 
     pure fn from_cont(slot Int) SymVal {
-        SymVal { kind = SK_CONT, aux = slot, d1 = PreDim.none(), d2 = PreDim.none(), d3 = PreDim.none() }
+        SymVal {
+            kind = SK_CONT,
+            lo_c = slot,
+            hi_c = 0,
+            off1 = 0,
+            c_lo = 0,
+            c_off = 0,
+            d1 = PreDim.none(),
+            d2 = PreDim.none(),
+            d3 = PreDim.none(),
+        }
     }
 
-    pure fn as_dim(self) PreDim {
-        if self.kind == SK_DIM { return self.d1 }
-        if self.kind == SK_CONST && self.aux >= 0 && self.aux <= PRE_DIM_MAX {
-            return PreDim.const_val(self.aux)
+    pure fn as_dim_zero(self) PreDim {
+        if self.kind == SK_DIM_OFF && self.off1 == 0 { return self.d1 }
+        if self.kind == SK_CONST && self.lo_c >= 0 && self.lo_c <= PRE_DIM_MAX {
+            return PreDim.const_val(self.lo_c)
         }
         PreDim.none()
     }
 
-    pure fn is_proven_nonneg(self) Bool {
-        if self.kind == SK_CONST { return self.aux >= 0 }
-        self.kind.match(SK_DIM | SK_DIM_PROD | SK_LT_DIM | SK_ROW_OFF | SK_AFFINE2D | SK_LE_DIM)
+    pure fn as_dim_and_off(self) (PreDim, Int) {
+        if self.kind == SK_DIM_OFF && self.off1 >= -PRE_OFF_MAX && self.off1 <= PRE_OFF_MAX {
+            return (self.d1, self.off1)
+        }
+        if self.kind == SK_CONST && self.lo_c >= 0 && self.lo_c <= PRE_DIM_MAX {
+            return (PreDim.const_val(self.lo_c), 0)
+        }
+        (PreDim.none(), 0)
+    }
+
+    pure fn proven_nonneg_lo(self) Int {
+        if self.kind == SK_CONST || self.kind == SK_BOUNDED { return self.lo_c }
+        if self.kind == SK_INTERVAL { return self.lo_c }
+        if self.kind == SK_DIM_OFF && self.off1 >= 0 { return self.off1 }
+        if self.kind == SK_DIM_PROD_OFF && self.off1 >= 0 { return self.off1 }
+        if self.kind == SK_ROW_OFF && self.lo_c >= 0 { return 0 }
+        if self.kind == SK_AFFINE2D && self.lo_c >= 0 && self.c_lo >= 0 { return 0 }
+        -1
+    }
+
+    pure fn is_bounded_val(self) Bool {
+        self.kind == SK_CONST || self.kind == SK_BOUNDED
     }
 }
 
 record PreDimReq {
     dim     PreDim
-    min_val Int // 0 or 1
+    min_val Int
+    max_val Int
 }
 
 record PreLenGuard {
-    kind      Int
+    kind      PreLenGuardKind
     cont_slot Int
-    k_val     Int
+    lo_c      Int
+    off1      Int
+    c_lo      Int
+    c_off     Int
     d1        PreDim
     d2        PreDim
     d3        PreDim
 }
 
 pub record Tier2PrecheckPlan {
-    pub safe_arith_pc     List[Bool]
-    pub safe_subscr_pc    List[Bool]
-    pub mut_list_f64_mask Int
-    dim_reqs              List[PreDimReq]
-    len_guards            List[PreLenGuard]
+    pub safe_arith_pc       List[Bool]
+    pub safe_subscr_pc      List[Bool]
+    pub bounded_helper_call List[Bool]
+    pub mut_list_f64_mask   Int
+    dim_reqs                List[PreDimReq]
+    len_guards              List[PreLenGuard]
 }
 
 pure fn is_entry_proven_cont_jty(jt Int) Bool {
@@ -142,25 +245,30 @@ fn pop_sv(inout stk List[SymVal]) SymVal {
     stk.pop() ?? SymVal.top()
 }
 
-fn add_dim_req(inout reqs List[PreDimReq], d PreDim, min_val Int) {
-    if !d.is_valid() { return }
-    if d.kind == PD_CONST { return }
+fn add_dim_req_range(inout reqs List[PreDimReq], d PreDim, min_val Int, max_val Int) {
+    if !d.is_valid() || d.kind == PD_CONST { return }
     var i = 0
     while i < len(reqs) {
         if reqs[i].dim.same(d) {
             if min_val > reqs[i].min_val { reqs[i].min_val = min_val }
+            if max_val < reqs[i].max_val { reqs[i].max_val = max_val }
             return
         }
         i += 1
     }
-    reqs.push(PreDimReq { dim = d, min_val = min_val })
+    reqs.push(PreDimReq { dim = d, min_val = min_val, max_val = max_val })
+}
+
+fn add_dim_req(inout reqs List[PreDimReq], d PreDim, min_val Int) {
+    add_dim_req_range(reqs, d, min_val, PRE_DIM_MAX)
 }
 
 fn add_len_guard(inout guards List[PreLenGuard], g PreLenGuard) {
     var i = 0
     while i < len(guards) {
         let e = guards[i]
-        if e.kind == g.kind && e.cont_slot == g.cont_slot && e.k_val == g.k_val
+        if e.kind == g.kind && e.cont_slot == g.cont_slot
+            && e.lo_c == g.lo_c && e.off1 == g.off1 && e.c_lo == g.c_lo && e.c_off == g.c_off
             && e.d1.same(g.d1) && e.d2.same(g.d2) && e.d3.same(g.d3) {
             return
         }
@@ -169,92 +277,226 @@ fn add_len_guard(inout guards List[PreLenGuard], g PreLenGuard) {
     guards.push(g)
 }
 
-// Evaluate binary int op symbolically; returns `(result_sym, is_overflow_free, req_d1, req_d2, req_d3)`.
-fn eval_sym_binop(op Int, a SymVal, b SymVal) (SymVal, Bool, PreDim, PreDim, PreDim) {
+pure fn abs_i64(x Int) Int {
+    if x < 0 { -x } else { x }
+}
+
+pure fn min4(a Int, b Int, c Int, d Int) Int {
+    let m1 = if a < b { a } else { b }
+    let m2 = if c < d { c } else { d }
+    if m1 < m2 { m1 } else { m2 }
+}
+
+pure fn max4(a Int, b Int, c Int, d Int) Int {
+    let m1 = if a > b { a } else { b }
+    let m2 = if c > d { c } else { d }
+    if m1 > m2 { m1 } else { m2 }
+}
+
+// Evaluate binary int op symbolically; returns `(result_sym, is_overflow_free, req_d1, req_d2, req_d3, min_d1)`.
+fn eval_sym_binop(op Int, a SymVal, b SymVal) (SymVal, Bool, PreDim, PreDim, PreDim, Int) {
     let nd = PreDim.none()
     if op.match(compiler.OP_BIN_MUL | compiler.OP_MUL_INT) {
-        // `iv * dim` or `dim * iv` -> `SK_ROW_OFF(iv.d1, dim)`
-        let bd = b.as_dim()
-        if a.kind == SK_LT_DIM && bd.is_valid() {
+        // 1. Bounded * Bounded (covers constants & bounded helper params like `(i + j) * (i + j + 1)`)
+        if a.is_bounded_val() && b.is_bounded_val()
+            && abs_i64(a.lo_c) <= PRE_MUL_BOUND_MAX && abs_i64(a.hi_c) <= PRE_MUL_BOUND_MAX
+            && abs_i64(b.lo_c) <= PRE_MUL_BOUND_MAX && abs_i64(b.hi_c) <= PRE_MUL_BOUND_MAX {
+            let p0 = a.lo_c * b.lo_c
+            let p1 = a.lo_c * b.hi_c
+            let p2 = a.hi_c * b.lo_c
+            let p3 = a.hi_c * b.hi_c
+            let r = if a.kind == SK_CONST && b.kind == SK_CONST {
+                SymVal.from_const(p0)
+            } else {
+                SymVal.bounded(min4(p0, p1, p2, p3), max4(p0, p1, p2, p3))
+            }
+            return (r, true, nd, nd, nd, 0)
+        }
+        // 2. `interval * dim` or `dim * interval` -> `SK_ROW_OFF`
+        let bd = b.as_dim_zero()
+        if a.kind == SK_INTERVAL && bd.is_valid() {
             return (
-                SymVal { kind = SK_ROW_OFF, aux = 0, d1 = a.d1, d2 = bd, d3 = nd },
-                true, a.d1, bd, nd,
+                SymVal {
+                    kind = SK_ROW_OFF, lo_c = a.lo_c, hi_c = 0, off1 = a.off1, c_lo = 0, c_off = 0,
+                    d1 = a.d1, d2 = bd, d3 = nd,
+                },
+                true, a.d1, bd, nd, 0,
             )
         }
-        let ad = a.as_dim()
-        if b.kind == SK_LT_DIM && ad.is_valid() {
+        let ad = a.as_dim_zero()
+        if b.kind == SK_INTERVAL && ad.is_valid() {
             return (
-                SymVal { kind = SK_ROW_OFF, aux = 0, d1 = b.d1, d2 = ad, d3 = nd },
-                true, b.d1, ad, nd,
+                SymVal {
+                    kind = SK_ROW_OFF, lo_c = b.lo_c, hi_c = 0, off1 = b.off1, c_lo = 0, c_off = 0,
+                    d1 = b.d1, d2 = ad, d3 = nd,
+                },
+                true, b.d1, ad, nd, 0,
             )
         }
-        // `dim1 * dim2` -> `SK_DIM_PROD(dim1, dim2)`
+        // 3. `dim * dim` -> `SK_DIM_PROD_OFF(..., 0)`
         if ad.is_valid() && bd.is_valid() {
             return (
-                SymVal { kind = SK_DIM_PROD, aux = 0, d1 = ad, d2 = bd, d3 = nd },
-                true, ad, bd, nd,
+                SymVal {
+                    kind = SK_DIM_PROD_OFF, lo_c = 0, hi_c = 0, off1 = 0, c_lo = 0, c_off = 0,
+                    d1 = ad, d2 = bd, d3 = nd,
+                },
+                true, ad, bd, nd, 0,
             )
         }
-        if a.kind == SK_CONST && b.kind == SK_CONST
-            && a.aux >= -PRE_DIM_MAX && a.aux <= PRE_DIM_MAX
-            && b.aux >= -PRE_DIM_MAX && b.aux <= PRE_DIM_MAX {
-            return (SymVal.from_const(a.aux * b.aux), true, nd, nd, nd)
+        // 4. `(dim + off) * dim` (e.g. `(n - 2) * n`): represents row `r = dim + off in [0, dim + off + 1)` when `dim >= -off`!
+        if a.kind == SK_DIM_OFF && a.off1 < 0 && a.off1 >= -PRE_OFF_MAX && bd.is_valid() {
+            return (
+                SymVal {
+                    kind = SK_ROW_OFF, lo_c = 0, hi_c = 0, off1 = a.off1 + 1, c_lo = 0, c_off = 0,
+                    d1 = a.d1, d2 = bd, d3 = nd,
+                },
+                true, a.d1, bd, nd, -a.off1,
+            )
         }
-        return (SymVal.top(), false, nd, nd, nd)
+        return (SymVal.top(), false, nd, nd, nd, 0)
     }
     if op.match(compiler.OP_BIN_ADD | compiler.OP_ADD_INT) {
-        // `row_off + iv2` or `iv2 + row_off` -> `SK_AFFINE2D(d1, d2, d3)`
-        if a.kind == SK_ROW_OFF && b.kind == SK_LT_DIM {
+        // 1. Bounded + Bounded
+        if a.is_bounded_val() && b.is_bounded_val()
+            && abs_i64(a.lo_c) <= PRE_ADD_BOUND_MAX && abs_i64(a.hi_c) <= PRE_ADD_BOUND_MAX
+            && abs_i64(b.lo_c) <= PRE_ADD_BOUND_MAX && abs_i64(b.hi_c) <= PRE_ADD_BOUND_MAX {
+            let r = if a.kind == SK_CONST && b.kind == SK_CONST {
+                SymVal.from_const(a.lo_c + b.lo_c)
+            } else {
+                SymVal.bounded(a.lo_c + b.lo_c, a.hi_c + b.hi_c)
+            }
+            return (r, true, nd, nd, nd, 0)
+        }
+        // 2. `row_off + interval` or `interval + row_off` -> `SK_AFFINE2D`
+        if a.kind == SK_ROW_OFF && b.kind == SK_INTERVAL {
             return (
-                SymVal { kind = SK_AFFINE2D, aux = 0, d1 = a.d1, d2 = a.d2, d3 = b.d1 },
-                true, a.d1, a.d2, b.d1,
+                SymVal {
+                    kind = SK_AFFINE2D, lo_c = a.lo_c, hi_c = 0, off1 = a.off1, c_lo = b.lo_c, c_off = b.off1,
+                    d1 = a.d1, d2 = a.d2, d3 = b.d1,
+                },
+                true, a.d1, a.d2, b.d1, 0,
             )
         }
-        if b.kind == SK_ROW_OFF && a.kind == SK_LT_DIM {
+        if b.kind == SK_ROW_OFF && a.kind == SK_INTERVAL {
             return (
-                SymVal { kind = SK_AFFINE2D, aux = 0, d1 = b.d1, d2 = b.d2, d3 = a.d1 },
-                true, b.d1, b.d2, a.d1,
+                SymVal {
+                    kind = SK_AFFINE2D, lo_c = b.lo_c, hi_c = 0, off1 = b.off1, c_lo = a.lo_c, c_off = a.off1,
+                    d1 = b.d1, d2 = b.d2, d3 = a.d1,
+                },
+                true, b.d1, b.d2, a.d1, 0,
             )
         }
-        // `iv + 1` or `1 + iv` -> `SK_LE_DIM(d1)`
-        if a.kind == SK_LT_DIM && b.kind == SK_CONST && b.aux == 1 {
-            return (SymVal { kind = SK_LE_DIM, aux = 0, d1 = a.d1, d2 = nd, d3 = nd }, true, a.d1, nd, nd)
+        // 3. `row_off + (dim + off)` (e.g. `(n - 2) * n + (n - 2)`) -> `SK_AFFINE2D`
+        if a.kind == SK_ROW_OFF && b.kind == SK_DIM_OFF && b.off1 < 0 && b.off1 >= -PRE_OFF_MAX {
+            return (
+                SymVal {
+                    kind = SK_AFFINE2D, lo_c = a.lo_c, hi_c = 0, off1 = a.off1, c_lo = 0, c_off = b.off1 + 1,
+                    d1 = a.d1, d2 = a.d2, d3 = b.d1,
+                },
+                true, b.d1, a.d1, a.d2, -b.off1,
+            )
         }
-        if b.kind == SK_LT_DIM && a.kind == SK_CONST && a.aux == 1 {
-            return (SymVal { kind = SK_LE_DIM, aux = 0, d1 = b.d1, d2 = nd, d3 = nd }, true, b.d1, nd, nd)
+        // 4. `affine2d + const` or `const + affine2d` (e.g. `row + j + 1`)
+        if a.kind == SK_AFFINE2D && b.kind == SK_CONST && abs_i64(b.lo_c) <= PRE_OFF_MAX
+            && abs_i64(a.c_lo + b.lo_c) <= PRE_OFF_MAX && abs_i64(a.c_off + b.lo_c) <= PRE_OFF_MAX {
+            return (
+                SymVal {
+                    kind = SK_AFFINE2D, lo_c = a.lo_c, hi_c = 0, off1 = a.off1,
+                    c_lo = a.c_lo + b.lo_c, c_off = a.c_off + b.lo_c,
+                    d1 = a.d1, d2 = a.d2, d3 = a.d3,
+                },
+                true, a.d1, a.d2, a.d3, 0,
+            )
         }
-        // `iv1 + iv2` -> overflow-free (`< 2^31`)
-        if a.kind == SK_LT_DIM && b.kind == SK_LT_DIM {
-            return (SymVal.top(), true, a.d1, b.d1, nd)
+        if b.kind == SK_AFFINE2D && a.kind == SK_CONST && abs_i64(a.lo_c) <= PRE_OFF_MAX
+            && abs_i64(b.c_lo + a.lo_c) <= PRE_OFF_MAX && abs_i64(b.c_off + a.lo_c) <= PRE_OFF_MAX {
+            return (
+                SymVal {
+                    kind = SK_AFFINE2D, lo_c = b.lo_c, hi_c = 0, off1 = b.off1,
+                    c_lo = b.c_lo + a.lo_c, c_off = b.c_off + a.lo_c,
+                    d1 = b.d1, d2 = b.d2, d3 = b.d3,
+                },
+                true, b.d1, b.d2, b.d3, 0,
+            )
         }
-        if a.kind == SK_CONST && b.kind == SK_CONST
-            && a.aux >= -PRE_DIM_MAX && a.aux <= PRE_DIM_MAX
-            && b.aux >= -PRE_DIM_MAX && b.aux <= PRE_DIM_MAX {
-            return (SymVal.from_const(a.aux + b.aux), true, nd, nd, nd)
+        // 5. `interval + const` or `const + interval` (e.g. `i + 1`, `i + delta`)
+        if a.kind == SK_INTERVAL && b.kind == SK_CONST && abs_i64(b.lo_c) <= PRE_OFF_MAX
+            && abs_i64(a.lo_c + b.lo_c) <= PRE_OFF_MAX && abs_i64(a.off1 + b.lo_c) <= PRE_OFF_MAX {
+            return (SymVal.from_interval(a.lo_c + b.lo_c, a.d1, a.off1 + b.lo_c), true, a.d1, nd, nd, 0)
         }
-        return (SymVal.top(), false, nd, nd, nd)
+        if b.kind == SK_INTERVAL && a.kind == SK_CONST && abs_i64(a.lo_c) <= PRE_OFF_MAX
+            && abs_i64(b.lo_c + a.lo_c) <= PRE_OFF_MAX && abs_i64(b.off1 + a.lo_c) <= PRE_OFF_MAX {
+            return (SymVal.from_interval(b.lo_c + a.lo_c, b.d1, b.off1 + a.lo_c), true, b.d1, nd, nd, 0)
+        }
+        // 6. `dim_off + const` or `const + dim_off` (e.g. `n + 1`)
+        if a.kind == SK_DIM_OFF && b.kind == SK_CONST && abs_i64(a.off1 + b.lo_c) <= PRE_OFF_MAX {
+            return (SymVal.from_dim_off(a.d1, a.off1 + b.lo_c), true, a.d1, nd, nd, 0)
+        }
+        if b.kind == SK_DIM_OFF && a.kind == SK_CONST && abs_i64(b.off1 + a.lo_c) <= PRE_OFF_MAX {
+            return (SymVal.from_dim_off(b.d1, b.off1 + a.lo_c), true, b.d1, nd, nd, 0)
+        }
+        // 7. `interval + interval` -> overflow-free (`< 2^31`)
+        if a.kind == SK_INTERVAL && b.kind == SK_INTERVAL {
+            return (SymVal.top(), true, a.d1, b.d1, nd, 0)
+        }
+        return (SymVal.top(), false, nd, nd, nd, 0)
     }
     if op.match(compiler.OP_BIN_SUB | compiler.OP_SUB_INT) {
-        if b.kind == SK_CONST && b.aux == 1 {
-            let ad = a.as_dim()
-            if ad.is_valid() {
-                return (SymVal { kind = SK_DIM_M1, aux = 0, d1 = ad, d2 = nd, d3 = nd }, true, ad, nd, nd)
+        // 1. Bounded - Bounded
+        if a.is_bounded_val() && b.is_bounded_val()
+            && abs_i64(a.lo_c) <= PRE_ADD_BOUND_MAX && abs_i64(a.hi_c) <= PRE_ADD_BOUND_MAX
+            && abs_i64(b.lo_c) <= PRE_ADD_BOUND_MAX && abs_i64(b.hi_c) <= PRE_ADD_BOUND_MAX {
+            let r = if a.kind == SK_CONST && b.kind == SK_CONST {
+                SymVal.from_const(a.lo_c - b.lo_c)
+            } else {
+                SymVal.bounded(a.lo_c - b.hi_c, a.hi_c - b.lo_c)
             }
-            if a.kind == SK_DIM_PROD {
-                return (
-                    SymVal { kind = SK_DIM_PROD_M1, aux = 0, d1 = a.d1, d2 = a.d2, d3 = nd },
-                    true, a.d1, a.d2, nd,
-                )
-            }
+            return (r, true, nd, nd, nd, 0)
         }
-        if a.kind == SK_CONST && b.kind == SK_CONST
-            && a.aux >= -PRE_DIM_MAX && a.aux <= PRE_DIM_MAX
-            && b.aux >= -PRE_DIM_MAX && b.aux <= PRE_DIM_MAX {
-            return (SymVal.from_const(a.aux - b.aux), true, nd, nd, nd)
+        // 2. `affine2d - const` (e.g. `row + j - 1`)
+        if a.kind == SK_AFFINE2D && b.kind == SK_CONST && abs_i64(b.lo_c) <= PRE_OFF_MAX
+            && abs_i64(a.c_lo - b.lo_c) <= PRE_OFF_MAX && abs_i64(a.c_off - b.lo_c) <= PRE_OFF_MAX {
+            return (
+                SymVal {
+                    kind = SK_AFFINE2D, lo_c = a.lo_c, hi_c = 0, off1 = a.off1,
+                    c_lo = a.c_lo - b.lo_c, c_off = a.c_off - b.lo_c,
+                    d1 = a.d1, d2 = a.d2, d3 = a.d3,
+                },
+                true, a.d1, a.d2, a.d3, 0,
+            )
         }
-        return (SymVal.top(), false, nd, nd, nd)
+        // 3. `interval - const` (e.g. `i - 1`, `i - delta`)
+        if a.kind == SK_INTERVAL && b.kind == SK_CONST && abs_i64(b.lo_c) <= PRE_OFF_MAX
+            && abs_i64(a.lo_c - b.lo_c) <= PRE_OFF_MAX && abs_i64(a.off1 - b.lo_c) <= PRE_OFF_MAX {
+            return (SymVal.from_interval(a.lo_c - b.lo_c, a.d1, a.off1 - b.lo_c), true, a.d1, nd, nd, 0)
+        }
+        // 4. `dim_off - const` (e.g. `n - 1`, `n - 2`)
+        if a.kind == SK_DIM_OFF && b.kind == SK_CONST && abs_i64(a.off1 - b.lo_c) <= PRE_OFF_MAX {
+            return (SymVal.from_dim_off(a.d1, a.off1 - b.lo_c), true, a.d1, nd, nd, 0)
+        }
+        // 5. `dim_prod_off - const` (e.g. `n * n - 1`)
+        if a.kind == SK_DIM_PROD_OFF && b.kind == SK_CONST && abs_i64(a.off1 - b.lo_c) <= PRE_OFF_MAX {
+            return (
+                SymVal {
+                    kind = SK_DIM_PROD_OFF, lo_c = 0, hi_c = 0, off1 = a.off1 - b.lo_c, c_lo = 0, c_off = 0,
+                    d1 = a.d1, d2 = a.d2, d3 = nd,
+                },
+                true, a.d1, a.d2, nd, 0,
+            )
+        }
+        return (SymVal.top(), false, nd, nd, nd, 0)
     }
-    (SymVal.top(), false, nd, nd, nd)
+    if op == compiler.OP_BIN_FLOORDIV {
+        if a.is_bounded_val() && a.lo_c >= 0 && b.kind == SK_CONST && b.lo_c > 0 {
+            let r = if a.kind == SK_CONST {
+                SymVal.from_const(a.lo_c / b.lo_c)
+            } else {
+                SymVal.bounded(a.lo_c / b.lo_c, a.hi_c / b.lo_c)
+            }
+            return (r, true, nd, nd, nd, 0)
+        }
+    }
+    (SymVal.top(), false, nd, nd, nd, 0)
 }
 
 fn try_prove_subscr(
@@ -264,35 +506,61 @@ fn try_prove_subscr(
     inout len_guards List[PreLenGuard],
 ) Bool {
     if cont.kind != SK_CONT { return false }
-    let cslot = cont.aux
+    let cslot = cont.lo_c
     let clen_dim = PreDim.cont_len(cslot)
     let nd = PreDim.none()
 
-    if idx.kind == SK_CONST && idx.aux >= 0 && idx.aux < PRE_DIM_MAX {
-        add_len_guard(len_guards, PreLenGuard { kind = LG_CONST, cont_slot = cslot, k_val = idx.aux, d1 = nd, d2 = nd, d3 = nd })
+    if idx.kind == SK_CONST && idx.lo_c >= 0 && idx.lo_c < PRE_DIM_MAX {
+        add_len_guard(
+            len_guards,
+            PreLenGuard {
+                kind = PreLenGuardKind.Const, cont_slot = cslot, lo_c = idx.lo_c, off1 = 0, c_lo = 0, c_off = 0,
+                d1 = nd, d2 = nd, d3 = nd,
+            },
+        )
         return true
     }
-    if idx.kind == SK_LT_DIM && idx.d1.is_valid() {
+    if idx.kind == SK_INTERVAL && idx.d1.is_valid() {
         add_dim_req(dim_reqs, idx.d1, 0)
-        if !idx.d1.same(clen_dim) {
-            add_len_guard(len_guards, PreLenGuard { kind = LG_DIM, cont_slot = cslot, k_val = 0, d1 = idx.d1, d2 = nd, d3 = nd })
+        if !(idx.lo_c >= 0 && idx.off1 <= 0 && idx.d1.same(clen_dim)) {
+            add_len_guard(
+                len_guards,
+                PreLenGuard {
+                    kind = PreLenGuardKind.Interval, cont_slot = cslot, lo_c = idx.lo_c, off1 = idx.off1, c_lo = 0,
+                    c_off = 0, d1 = idx.d1, d2 = nd, d3 = nd,
+                },
+            )
         }
         return true
     }
-    if idx.kind == SK_DIM_M1 && idx.d1.is_valid() {
-        if idx.d1.kind == PD_CONST && idx.d1.idx < 1 { return false }
-        add_dim_req(dim_reqs, idx.d1, 1)
-        if !idx.d1.same(clen_dim) {
-            add_len_guard(len_guards, PreLenGuard { kind = LG_DIM, cont_slot = cslot, k_val = 0, d1 = idx.d1, d2 = nd, d3 = nd })
+    if idx.kind == SK_DIM_OFF && idx.d1.is_valid() {
+        let req_min = if idx.off1 < 0 { -idx.off1 } else { 0 }
+        if idx.d1.kind == PD_CONST && idx.d1.idx < req_min { return false }
+        add_dim_req(dim_reqs, idx.d1, req_min)
+        if !(idx.off1 == -1 && idx.d1.same(clen_dim)) {
+            add_len_guard(
+                len_guards,
+                PreLenGuard {
+                    kind = PreLenGuardKind.DimOff, cont_slot = cslot, lo_c = 0, off1 = idx.off1, c_lo = 0, c_off = 0,
+                    d1 = idx.d1, d2 = nd, d3 = nd,
+                },
+            )
         }
         return true
     }
-    if idx.kind == SK_DIM_PROD_M1 && idx.d1.is_valid() && idx.d2.is_valid() {
-        if idx.d1.kind == PD_CONST && idx.d1.idx < 1 { return false }
-        if idx.d2.kind == PD_CONST && idx.d2.idx < 1 { return false }
-        add_dim_req(dim_reqs, idx.d1, 1)
-        add_dim_req(dim_reqs, idx.d2, 1)
-        add_len_guard(len_guards, PreLenGuard { kind = LG_DIM_PROD, cont_slot = cslot, k_val = 0, d1 = idx.d1, d2 = idx.d2, d3 = nd })
+    if idx.kind == SK_DIM_PROD_OFF && idx.d1.is_valid() && idx.d2.is_valid() && idx.off1 <= 0 && idx.off1 >= -1 {
+        let req_min = if idx.off1 < 0 { 1 } else { 0 }
+        if idx.d1.kind == PD_CONST && idx.d1.idx < req_min { return false }
+        if idx.d2.kind == PD_CONST && idx.d2.idx < req_min { return false }
+        add_dim_req(dim_reqs, idx.d1, req_min)
+        add_dim_req(dim_reqs, idx.d2, req_min)
+        add_len_guard(
+            len_guards,
+            PreLenGuard {
+                kind = PreLenGuardKind.DimProdOff, cont_slot = cslot, lo_c = 0, off1 = idx.off1, c_lo = 0, c_off = 0,
+                d1 = idx.d1, d2 = idx.d2, d3 = nd,
+            },
+        )
         return true
     }
     if idx.kind == SK_AFFINE2D && idx.d1.is_valid() && idx.d2.is_valid() && idx.d3.is_valid() {
@@ -301,7 +569,10 @@ fn try_prove_subscr(
         add_dim_req(dim_reqs, idx.d3, 0)
         add_len_guard(
             len_guards,
-            PreLenGuard { kind = LG_AFFINE2D, cont_slot = cslot, k_val = 0, d1 = idx.d1, d2 = idx.d2, d3 = idx.d3 },
+            PreLenGuard {
+                kind = PreLenGuardKind.Affine2dInt, cont_slot = cslot, lo_c = idx.lo_c, off1 = idx.off1,
+                c_lo = idx.c_lo, c_off = idx.c_off, d1 = idx.d1, d2 = idx.d2, d3 = idx.d3,
+            },
         )
         return true
     }
@@ -316,14 +587,19 @@ record PrecheckCtx {
     names_ptr  Int
     names_len  Int
     gdict      Int
+    co         Int
     argc       Int
     local_tys  List[Int]
     store_cnt  List[Int]
 }
 
 fn step_precheck_call(
+    pc Int,
     arg Int,
+    emit_mode Bool,
     inout stk List[SymVal],
+    inout dim_reqs List[PreDimReq],
+    inout bounded_helper_call List[Bool],
 ) {
     var cargs List[SymVal] = []
     var ci = 0
@@ -335,29 +611,170 @@ fn step_precheck_call(
     if callee.kind == SK_BUILTIN_RANGE {
         var rsv = SymVal.top()
         if arg == 1 && len(cargs) >= 1 {
-            let stop_d = cargs[0].as_dim()
+            let (stop_d, stop_off) = cargs[0].as_dim_and_off()
             if stop_d.is_valid() {
-                rsv = SymVal { kind = SK_RANGE_SPEC, aux = 1, d1 = stop_d, d2 = PreDim.none(), d3 = PreDim.none() }
+                rsv = SymVal {
+                    kind = SK_RANGE_SPEC, lo_c = 0, hi_c = 1, off1 = stop_off, c_lo = 0, c_off = 0,
+                    d1 = stop_d, d2 = PreDim.none(), d3 = PreDim.none(),
+                }
             }
         } else if arg == 2 && len(cargs) >= 2 {
-            let start_sv = cargs[1]
-            let stop_d = cargs[0].as_dim()
-            if start_sv.is_proven_nonneg() && stop_d.is_valid() {
-                rsv = SymVal { kind = SK_RANGE_SPEC, aux = 1, d1 = stop_d, d2 = PreDim.none(), d3 = PreDim.none() }
+            let start_lo = cargs[1].proven_nonneg_lo()
+            let (stop_d, stop_off) = cargs[0].as_dim_and_off()
+            if start_lo >= 0 && start_lo <= PRE_OFF_MAX && stop_d.is_valid() {
+                rsv = SymVal {
+                    kind = SK_RANGE_SPEC, lo_c = start_lo, hi_c = 1, off1 = stop_off, c_lo = 0, c_off = 0,
+                    d1 = stop_d, d2 = PreDim.none(), d3 = PreDim.none(),
+                }
             }
         } else if arg == 3 && len(cargs) >= 3 {
-            let start_sv = cargs[2]
-            let stop_d = cargs[1].as_dim()
+            let start_lo = cargs[2].proven_nonneg_lo()
+            let (stop_d, stop_off) = cargs[1].as_dim_and_off()
             let step_sv = cargs[0]
-            if start_sv.is_proven_nonneg() && stop_d.is_valid() && step_sv.kind == SK_CONST && step_sv.aux == 1 {
-                rsv = SymVal { kind = SK_RANGE_SPEC, aux = 1, d1 = stop_d, d2 = PreDim.none(), d3 = PreDim.none() }
+            if start_lo >= 0 && start_lo <= PRE_OFF_MAX && stop_d.is_valid()
+                && step_sv.kind == SK_CONST && step_sv.lo_c == 1 {
+                rsv = SymVal {
+                    kind = SK_RANGE_SPEC, lo_c = start_lo, hi_c = 1, off1 = stop_off, c_lo = 0, c_off = 0,
+                    d1 = stop_d, d2 = PreDim.none(), d3 = PreDim.none(),
+                }
             }
         }
         stk.push(rsv)
     } else if callee.kind == SK_BUILTIN_LEN && arg == 1 && len(cargs) >= 1 && cargs[0].kind == SK_CONT {
-        stk.push(SymVal.from_dim(PreDim.cont_len(cargs[0].aux)))
+        stk.push(SymVal.from_dim_off(PreDim.cont_len(cargs[0].lo_c), 0))
+    } else if callee.kind == SK_HELPER_FN && emit_mode && arg >= 1 && pc >= 0 && pc < len(bounded_helper_call) {
+        // Check if every call arg is a non-negative interval `[lo>=0, d + off<=0)` or bounded `[0, 32768]`!
+        var all_ok = true
+        var req_ds List[PreDim] = []
+        for _, ca in cargs {
+            if ca.kind == SK_INTERVAL && ca.lo_c >= 0 && ca.off1 <= 0 && ca.d1.is_valid() {
+                req_ds.push(ca.d1)
+            } else if ca.is_bounded_val() && ca.lo_c >= 0 && ca.hi_c <= PRE_QUAD_DIM_MAX {
+                // Already within `[0, PRE_QUAD_DIM_MAX]`
+            } else {
+                all_ok = false
+                break
+            }
+        }
+        if all_ok {
+            for _, rd in req_ds {
+                add_dim_req_range(dim_reqs, rd, 0, PRE_QUAD_DIM_MAX)
+            }
+            bounded_helper_call[pc] = true
+        }
+        stk.push(SymVal.top())
     } else {
         stk.push(SymVal.top())
+    }
+}
+
+// Detect single-loop bounded integer accumulators (`s = c_init; for i in range(n): s += buf[i]`):
+// marks the in-loop `OP_BIN_ADD`/`OP_ADD_INT` pc overflow-free via `abi_jit_bounded_accum_safe`!
+fn detect_bounded_accum_loops(
+    ctx PrecheckCtx,
+    reachable List[Bool],
+    inout safe_arith_pc List[Bool],
+    inout dim_reqs List[PreDimReq],
+) {
+    let nlocals = len(ctx.local_tys)
+    var init_known = List.filled(nlocals, false)
+    var init_val = List.filled(nlocals, 0)
+    var pc = 0
+    while pc < ctx.ins_len {
+        if pc < len(reachable) && !reachable[pc] {
+            pc += 1
+            continue
+        }
+        let raw = runtime.read_i64(ctx.ins_ptr, pc * 8)
+        let op = compiler.decode_op(raw)
+        if op == compiler.OP_LOAD_CONST && pc + 1 < ctx.ins_len {
+            let nxt = runtime.read_i64(ctx.ins_ptr, (pc + 1) * 8)
+            if compiler.decode_op(nxt) == compiler.OP_STORE_FAST {
+                let sl = compiler.decode_arg(nxt)
+                let carg = compiler.decode_arg(raw)
+                if sl >= ctx.argc && sl < nlocals && ctx.store_cnt[sl] == 2
+                    && ctx.local_tys[sl] == JTY_INT && carg >= 0 && carg < ctx.consts_len {
+                    let cv = runtime.read_i64(ctx.consts_ptr, carg * 8)
+                    if runtime.py_is_int(cv) && !runtime.val_is_bool(cv) && !runtime.py_is_bigint_mp(cv) {
+                        let iv = runtime.py_as_int(cv)
+                        if abs_i64(iv) <= 1073741824 {
+                            init_known[sl] = true
+                            init_val[sl] = iv
+                        }
+                    }
+                }
+            }
+        }
+        pc += 1
+    }
+
+    // Match `FOR_ITER* end_pc` whose body has a single `s = s + buf[idx]` (`buf` is `JTY_BYTES`/`JTY_BYTEARRAY`)
+    // and whose `range(n)` bound is bounded by `PRE_DIM_MAX`!
+    pc = 0
+    while pc < ctx.ins_len {
+        if pc < len(reachable) && !reachable[pc] {
+            pc += 1
+            continue
+        }
+        let raw = runtime.read_i64(ctx.ins_ptr, pc * 8)
+        let op = compiler.decode_op(raw)
+        let end_pc = compiler.decode_arg(raw)
+        if op.match(compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST)
+            && end_pc > pc + 6 && end_pc <= ctx.ins_len && pc >= 4 {
+            // Check immediately preceding `LOAD_GLOBAL range; LOAD_FAST lim; CALL 1; GET_ITER`
+            let r_g = runtime.read_i64(ctx.ins_ptr, (pc - 4) * 8)
+            let r_l = runtime.read_i64(ctx.ins_ptr, (pc - 3) * 8)
+            let r_c = runtime.read_i64(ctx.ins_ptr, (pc - 2) * 8)
+            let r_i = runtime.read_i64(ctx.ins_ptr, (pc - 1) * 8)
+            var trip_dim = PreDim.none()
+            if compiler.decode_op(r_g) == compiler.OP_LOAD_GLOBAL
+                && compiler.decode_op(r_l) == compiler.OP_LOAD_FAST
+                && compiler.decode_op(r_c) == compiler.OP_CALL && compiler.decode_arg(r_c) == 1
+                && compiler.decode_op(r_i) == compiler.OP_GET_ITER {
+                let gidx = compiler.decode_arg(r_g)
+                let lsl = compiler.decode_arg(r_l)
+                if gidx >= 0 && gidx < ctx.names_len
+                    && runtime.py_str_to_text(runtime.read_i64(ctx.names_ptr, gidx * 8)) == "range"
+                    && gdict_builtin_is_authentic(ctx.gdict, "range")
+                    && lsl >= 0 && lsl < ctx.argc && ctx.store_cnt[lsl] == 0 && ctx.local_tys[lsl] == JTY_INT {
+                    trip_dim = PreDim.param(lsl)
+                }
+            }
+            if trip_dim.is_valid() {
+                // Scan body for `LOAD_FAST acc; LOAD_FAST buf; LOAD_FAST idx; LOAD_SUBSCR; (ADD|INPLACE_ADD); STORE_FAST acc`
+                var bp = pc + 2
+                while bp + 5 < end_pc {
+                    let b0 = runtime.read_i64(ctx.ins_ptr, bp * 8)
+                    let b1 = runtime.read_i64(ctx.ins_ptr, (bp + 1) * 8)
+                    let b2 = runtime.read_i64(ctx.ins_ptr, (bp + 2) * 8)
+                    let b3 = runtime.read_i64(ctx.ins_ptr, (bp + 3) * 8)
+                    let b4 = runtime.read_i64(ctx.ins_ptr, (bp + 4) * 8)
+                    let b5 = runtime.read_i64(ctx.ins_ptr, (bp + 5) * 8)
+                    let op4 = decode_norm_op(b4)
+                    if compiler.decode_op(b0) == compiler.OP_LOAD_FAST
+                        && compiler.decode_op(b1) == compiler.OP_LOAD_FAST
+                        && compiler.decode_op(b2) == compiler.OP_LOAD_FAST
+                        && compiler.decode_op(b3) == compiler.OP_LOAD_SUBSCR
+                        && (op4 == compiler.OP_BIN_ADD || op4 == compiler.OP_ADD_INT)
+                        && compiler.decode_op(b5) == compiler.OP_STORE_FAST {
+                        let acc_sl = compiler.decode_arg(b0)
+                        let buf_sl = compiler.decode_arg(b1)
+                        if acc_sl == compiler.decode_arg(b5) && acc_sl >= 0 && acc_sl < nlocals
+                            && init_known[acc_sl] && buf_sl >= 0 && buf_sl < ctx.argc && ctx.store_cnt[buf_sl] == 0
+                            && (ctx.local_tys[buf_sl] == JTY_BYTES || ctx.local_tys[buf_sl] == JTY_BYTEARRAY) {
+                            let iabs = abs_i64(init_val[acc_sl])
+                            if iabs >= 0 && iabs <= 1099511627776
+                                && abi.abi_jit_bounded_accum_safe(iabs, 255 * PRE_DIM_MAX) == 1 {
+                                safe_arith_pc[bp + 4] = true
+                                add_dim_req(dim_reqs, trip_dim, 0)
+                            }
+                        }
+                    }
+                    bp += 1
+                }
+            }
+        }
+        pc += 1
     }
 }
 
@@ -370,6 +787,7 @@ fn step_precheck_inst(
     inout iter_sym List[SymVal],
     inout safe_arith_pc List[Bool],
     inout safe_subscr_pc List[Bool],
+    inout bounded_helper_call List[Bool],
     inout dim_reqs List[PreDimReq],
     inout len_guards List[PreLenGuard],
     inout mut_list_f64_mask Int,
@@ -423,21 +841,33 @@ fn step_precheck_inst(
     } else if op == compiler.OP_LOAD_GLOBAL && arg >= 0 && arg < ctx.names_len {
         let gn = runtime.py_str_to_text(runtime.read_i64(ctx.names_ptr, arg * 8))
         if gn == "range" && gdict_builtin_is_authentic(ctx.gdict, "range") {
-            stk.push(SymVal { kind = SK_BUILTIN_RANGE, aux = 0, d1 = PreDim.none(), d2 = PreDim.none(), d3 = PreDim.none() })
+            stk.push(SymVal {
+                    kind = SK_BUILTIN_RANGE, lo_c = 0, hi_c = 0, off1 = 0, c_lo = 0, c_off = 0,
+                    d1 = PreDim.none(), d2 = PreDim.none(), d3 = PreDim.none(),
+            })
         } else if gn == "len" && gdict_builtin_is_authentic(ctx.gdict, "len") {
-            stk.push(SymVal { kind = SK_BUILTIN_LEN, aux = 0, d1 = PreDim.none(), d2 = PreDim.none(), d3 = PreDim.none() })
+            stk.push(SymVal {
+                    kind = SK_BUILTIN_LEN, lo_c = 0, hi_c = 0, off1 = 0, c_lo = 0, c_off = 0,
+                    d1 = PreDim.none(), d2 = PreDim.none(), d3 = PreDim.none(),
+            })
         } else {
-            stk.push(SymVal.top())
+            let hco = lookup_gdict_helper_co(ctx.gdict, gn)
+            if hco != 0 && hco != ctx.co {
+                stk.push(SymVal {
+                        kind = SK_HELPER_FN, lo_c = hco, hi_c = 0, off1 = 0, c_lo = 0, c_off = 0,
+                        d1 = PreDim.none(), d2 = PreDim.none(), d3 = PreDim.none(),
+                })
+            } else {
+                stk.push(SymVal.top())
+            }
         }
     } else if op == compiler.OP_CALL {
-        step_precheck_call(arg, stk)
+        step_precheck_call(pc, arg, emit_mode, stk, dim_reqs, bounded_helper_call)
     } else if op == compiler.OP_GET_ITER {
         let r = pop_sv(stk)
         if pc + 1 < len(iter_sym) {
-            if r.kind == SK_RANGE_SPEC && r.aux == 1 && r.d1.is_valid() {
-                iter_sym[pc + 1] = SymVal {
-                    kind = SK_LT_DIM, aux = 0, d1 = r.d1, d2 = PreDim.none(), d3 = PreDim.none(),
-                }
+            if r.kind == SK_RANGE_SPEC && r.hi_c == 1 && r.d1.is_valid() {
+                iter_sym[pc + 1] = SymVal.from_interval(r.lo_c, r.d1, r.off1)
             } else {
                 iter_sym[pc + 1] = SymVal.top()
             }
@@ -445,19 +875,19 @@ fn step_precheck_inst(
     } else if op.match(compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST) {
         stk.push(if pc < len(iter_sym) { iter_sym[pc] } else { SymVal.top() })
     } else if op.match(compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_BIN_SUB | compiler.OP_SUB_INT |
-        compiler.OP_BIN_MUL | compiler.OP_MUL_INT) {
+        compiler.OP_BIN_MUL | compiler.OP_MUL_INT | compiler.OP_BIN_FLOORDIV) {
         let b = pop_sv(stk)
         let a = pop_sv(stk)
-        let (rsv, ok_ov, rd1, rd2, rd3) = eval_sym_binop(op, a, b)
+        let (rsv, ok_ov, rd1, rd2, rd3, min1) = eval_sym_binop(op, a, b)
         if emit_mode && ok_ov && pc >= 0 && pc < len(safe_arith_pc) {
             safe_arith_pc[pc] = true
-            add_dim_req(dim_reqs, rd1, 0)
+            add_dim_req(dim_reqs, rd1, min1)
             add_dim_req(dim_reqs, rd2, 0)
             add_dim_req(dim_reqs, rd3, 0)
         }
         stk.push(rsv)
     } else if op.match(compiler.OP_ADD_FLOAT | compiler.OP_SUB_FLOAT | compiler.OP_MUL_FLOAT |
-        compiler.OP_BIN_DIV | compiler.OP_BIN_FLOORDIV | compiler.OP_BIN_MOD | compiler.OP_BIN_POW |
+        compiler.OP_BIN_DIV | compiler.OP_BIN_MOD | compiler.OP_BIN_POW |
         compiler.OP_BIN_AND | compiler.OP_BIN_OR | compiler.OP_BIN_XOR | compiler.OP_BIN_LSHIFT |
         compiler.OP_BIN_RSHIFT | compiler.OP_CMP | compiler.OP_LT_INT | compiler.OP_LT_FLOAT) {
         discard pop_sv(stk)
@@ -473,15 +903,20 @@ fn step_precheck_inst(
         if emit_mode && pc >= 0 && pc < len(safe_subscr_pc) && try_prove_subscr(cont, idx, dim_reqs, len_guards) {
             safe_subscr_pc[pc] = true
         }
-        stk.push(SymVal.top())
+        if cont.kind == SK_CONT && cont.lo_c >= 0 && cont.lo_c < len(ctx.local_tys)
+            && (ctx.local_tys[cont.lo_c] == JTY_BYTES || ctx.local_tys[cont.lo_c] == JTY_BYTEARRAY) {
+            stk.push(SymVal.bounded(0, 255))
+        } else {
+            stk.push(SymVal.top())
+        }
     } else if op == compiler.OP_STORE_SUBSCR {
         let idx = pop_sv(stk)
         let cont = pop_sv(stk)
         discard pop_sv(stk)
         if emit_mode {
-            if cont.kind == SK_CONT && cont.aux >= 0 && cont.aux < ctx.argc && cont.aux < 16
-                && cont.aux < len(ctx.local_tys) && ctx.local_tys[cont.aux] == JTY_LIST_F64 {
-                mut_list_f64_mask = mut_list_f64_mask | (1 << cont.aux)
+            if cont.kind == SK_CONT && cont.lo_c >= 0 && cont.lo_c < ctx.argc && cont.lo_c < 16
+                && cont.lo_c < len(ctx.local_tys) && ctx.local_tys[cont.lo_c] == JTY_LIST_F64 {
+                mut_list_f64_mask = mut_list_f64_mask | (1 << cont.lo_c)
             } else {
                 var pi = 0
                 while pi < ctx.argc && pi < 16 && pi < len(ctx.local_tys) {
@@ -503,13 +938,27 @@ fn step_precheck_inst(
     }
 }
 
-pub fn analyze_tier2_precheck(
+fn slot_stored_in_pc_range(ins_ptr Int, start_pc Int, end_pc Int, slot Int) Bool {
+    var p = start_pc
+    while p < end_pc {
+        let raw = runtime.read_i64(ins_ptr, p * 8)
+        let op = compiler.decode_op(raw)
+        if (op == compiler.OP_STORE_FAST || op == compiler.OP_DELETE_FAST) && compiler.decode_arg(raw) == slot {
+            return true
+        }
+        p += 1
+    }
+    false
+}
+
+pub fn analyze_tier2_precheck_ex(
     co Int,
     gdict Int,
     argc Int,
     local_tys List[Int],
     reachable List[Bool],
     is_bb_start List[Bool],
+    bounded_int_params Bool,
 ) Tier2PrecheckPlan {
     let ins_ptr = runtime.read_i64(co, compiler.CODE_OFF_INS_PTR)
     let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
@@ -522,6 +971,7 @@ pub fn analyze_tier2_precheck(
         return Tier2PrecheckPlan {
             safe_arith_pc = [],
             safe_subscr_pc = [],
+            bounded_helper_call = [],
             mut_list_f64_mask = 0,
             dim_reqs = [],
             len_guards = [],
@@ -530,6 +980,7 @@ pub fn analyze_tier2_precheck(
 
     var safe_arith_pc = List.filled(ins_len, false)
     var safe_subscr_pc = List.filled(ins_len, false)
+    var bounded_helper_call = List.filled(ins_len, false)
     var dim_reqs List[PreDimReq] = []
     var len_guards List[PreLenGuard] = []
     var mut_list_f64_mask = 0
@@ -559,7 +1010,11 @@ pub fn analyze_tier2_precheck(
     while li < nlocals {
         if li < argc && store_cnt[li] == 0 {
             if local_tys[li] == JTY_INT {
-                local_sym.push(SymVal.from_dim(PreDim.param(li)))
+                if bounded_int_params {
+                    local_sym.push(SymVal.bounded(0, PRE_QUAD_DIM_MAX))
+                } else {
+                    local_sym.push(SymVal.from_dim_off(PreDim.param(li), 0))
+                }
             } else if is_entry_proven_cont_jty(local_tys[li]) {
                 local_sym.push(SymVal.from_cont(li))
             } else {
@@ -579,15 +1034,31 @@ pub fn analyze_tier2_precheck(
     }
 
     let ctx = PrecheckCtx {
-        ins_ptr, ins_len, consts_ptr, consts_len, names_ptr, names_len, gdict, argc, local_tys, store_cnt,
+        ins_ptr, ins_len, consts_ptr, consts_len, names_ptr, names_len, gdict, co, argc, local_tys, store_cnt,
     }
 
     var pass = 0
     while pass < 3 {
         let emit_mode = pass == 2
         var stk List[SymVal] = []
+        // Active scoped loop IVs (so sequential `for i in range(n):` loops cleanly reuse `i`!)
+        var scope_end List[Int] = []
+        var scope_slot List[Int] = []
         pc = 0
         while pc < ins_len {
+            // Expire any loop IV scopes whose loop just ended at `pc`
+            var si = len(scope_end) - 1
+            while si >= 0 {
+                if scope_end[si] <= pc {
+                    let s_sl = scope_slot[si]
+                    if s_sl >= 0 && s_sl < len(local_sym) {
+                        local_sym[s_sl] = SymVal.top()
+                    }
+                    scope_end[si] = -1
+                    scope_slot[si] = -1
+                }
+                si -= 1
+            }
             if pc < len(reachable) && !reachable[pc] {
                 pc += 1
                 continue
@@ -598,15 +1069,19 @@ pub fn analyze_tier2_precheck(
                     stk = []
                 }
             }
-            let cur_op = compiler.decode_op(runtime.read_i64(ins_ptr, pc * 8))
+            let cur_raw = runtime.read_i64(ins_ptr, pc * 8)
+            let cur_op = compiler.decode_op(cur_raw)
             if cur_op.match(compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST) {
-                if pc + 1 < ins_len {
+                let loop_end = compiler.decode_arg(cur_raw)
+                if pc + 1 < ins_len && loop_end > pc + 1 && loop_end <= ins_len {
                     let nxt_raw = runtime.read_i64(ins_ptr, (pc + 1) * 8)
                     if compiler.decode_op(nxt_raw) == compiler.OP_STORE_FAST {
                         let lv_slot = compiler.decode_arg(nxt_raw)
-                        if lv_slot >= argc && lv_slot < len(local_sym) && lv_slot < len(ctx.store_cnt)
-                            && ctx.store_cnt[lv_slot] == 1 && pc < len(iter_sym) {
+                        if lv_slot >= argc && lv_slot < len(local_sym) && pc < len(iter_sym)
+                            && !slot_stored_in_pc_range(ins_ptr, pc + 2, loop_end, lv_slot) {
                             local_sym[lv_slot] = iter_sym[pc]
+                            scope_end.push(loop_end)
+                            scope_slot.push(lv_slot)
                         }
                         stk = []
                         pc += 2
@@ -615,21 +1090,37 @@ pub fn analyze_tier2_precheck(
                 }
             }
             step_precheck_inst(
-                ctx, pc, emit_mode, stk, local_sym, iter_sym, safe_arith_pc, safe_subscr_pc, dim_reqs, len_guards,
-                mut_list_f64_mask,
+                ctx, pc, emit_mode, stk, local_sym, iter_sym, safe_arith_pc, safe_subscr_pc, bounded_helper_call,
+                dim_reqs, len_guards, mut_list_f64_mask,
             )
             pc += 1
         }
         pass += 1
     }
 
+    if !bounded_int_params {
+        detect_bounded_accum_loops(ctx, reachable, safe_arith_pc, dim_reqs)
+    }
+
     Tier2PrecheckPlan {
         safe_arith_pc,
         safe_subscr_pc,
+        bounded_helper_call,
         mut_list_f64_mask,
         dim_reqs,
         len_guards,
     }
+}
+
+pub fn analyze_tier2_precheck(
+    co Int,
+    gdict Int,
+    argc Int,
+    local_tys List[Int],
+    reachable List[Bool],
+    is_bb_start List[Bool],
+) Tier2PrecheckPlan {
+    analyze_tier2_precheck_ex(co, gdict, argc, local_tys, reachable, is_bb_start, false)
 }
 
 fn load_pre_dim_vid(
@@ -648,6 +1139,12 @@ fn load_pre_dim_vid(
     fb.const_i64(-1)
 }
 
+fn emit_dim_plus_off(inout fb KbcBuilder, d_vid Int, off Int) Int {
+    if off == 0 { return d_vid }
+    let ov = fb.const_i64(off)
+    fb.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, d_vid, ov, MK_A0_A1_VID)
+}
+
 impl Tier2PrecheckPlan {
     /// Emit all deduplicated entry guards in `bb0` BEFORE jumping to `pc_to_bb[0]` (zero committed mutations!).
     pub fn emit_entry_guards(
@@ -659,18 +1156,22 @@ impl Tier2PrecheckPlan {
     ) {
         if env_vid < 0 { return }
         let c0 = fb.const_i64(0)
-        // 1. Guard every referenced symbolic dimension into `[min_val, PRE_DIM_MAX]` (prevents ALL i64 overflow!).
+        // 1. Guard every referenced symbolic dimension into `[min_val, max_val]` (prevents ALL i64 overflow!).
         for _, req in self.dim_reqs {
             let dv = load_pre_dim_vid(fb, req.dim, local_slots, local_len_slots)
-            if req.min_val == 0 {
-                let lim = fb.const_i64(PRE_DIM_MAX + 1)
+            let span = req.max_val - req.min_val + 1
+            if span <= 0 {
+                let fail_c = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, c0, c0, MK_A0_A1_VID)
+                fb.emit_deopt_bail(env_vid, fail_c)
+            } else if req.min_val == 0 {
+                let lim = fb.const_i64(span)
                 let ok = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, dv, lim, MK_A0_A1_VID)
                 fb.emit_deopt_bail(env_vid, ok)
             } else {
-                let c1 = fb.const_i64(1)
-                let dm1 = fb.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, dv, c1, MK_A0_A1_VID)
-                let lim = fb.const_i64(PRE_DIM_MAX)
-                let ok = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, dm1, lim, MK_A0_A1_VID)
+                let mv = fb.const_i64(req.min_val)
+                let sh = fb.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, dv, mv, MK_A0_A1_VID)
+                let lim = fb.const_i64(span)
+                let ok = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, sh, lim, MK_A0_A1_VID)
                 fb.emit_deopt_bail(env_vid, ok)
             }
         }
@@ -682,48 +1183,105 @@ impl Tier2PrecheckPlan {
                 continue
             }
             let clen = fb.load_ty(local_len_slots[g.cont_slot], K_TY_I64, 8)
-            if g.kind == LG_CONST {
-                let kv = fb.const_i64(g.k_val)
-                let ok = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, clen, kv, MK_A0_A1_VID)
-                fb.emit_deopt_bail(env_vid, ok)
-            } else if g.kind == LG_DIM {
-                let dv = load_pre_dim_vid(fb, g.d1, local_slots, local_len_slots)
-                let ok = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, dv, clen, MK_A0_A1_VID)
-                fb.emit_deopt_bail(env_vid, ok)
-            } else if g.kind == LG_DIM_PROD {
-                let v1 = load_pre_dim_vid(fb, g.d1, local_slots, local_len_slots)
-                let v2 = load_pre_dim_vid(fb, g.d2, local_slots, local_len_slots)
-                let prod = fb.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, v1, v2, MK_A0_A1_VID)
-                let ok = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, prod, clen, MK_A0_A1_VID)
-                fb.emit_deopt_bail(env_vid, ok)
-            } else if g.kind == LG_AFFINE2D {
-                if g.d1.kind == PD_CONST && g.d2.kind == PD_CONST && g.d3.kind == PD_CONST
-                    && g.d1.idx >= 0 && g.d1.idx <= PRE_DIM_MAX
-                    && g.d2.idx >= 0 && g.d2.idx <= PRE_DIM_MAX
-                    && g.d3.idx >= 0 && g.d3.idx <= PRE_DIM_MAX {
-                    let span = g.d1.idx * g.d2.idx
-                    if abi.abi_jit_affine2d_bounds_safe(g.d1.idx, g.d3.idx, g.d2.idx, span, 1152921504606846976) == 0 {
-                        let fail_c = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, c0, c0, MK_A0_A1_VID)
-                        fb.emit_deopt_bail(env_vid, fail_c)
-                        continue
+            match g.kind {
+                PreLenGuardKind.Const => {
+                    let kv = fb.const_i64(g.lo_c)
+                    let ok = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, clen, kv, MK_A0_A1_VID)
+                    fb.emit_deopt_bail(env_vid, ok)
+                }
+                PreLenGuardKind.DimOff => {
+                    let dv = load_pre_dim_vid(fb, g.d1, local_slots, local_len_slots)
+                    let idx_v = emit_dim_plus_off(fb, dv, g.off1)
+                    let ok_lo = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, idx_v, c0, MK_A0_A1_VID)
+                    let ok_hi = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, clen, idx_v, MK_A0_A1_VID)
+                    let ok = fb.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_lo, ok_hi, MK_A0_A1_VID)
+                    fb.emit_deopt_bail(env_vid, ok)
+                }
+                PreLenGuardKind.DimProdOff => {
+                    let v1 = load_pre_dim_vid(fb, g.d1, local_slots, local_len_slots)
+                    let v2 = load_pre_dim_vid(fb, g.d2, local_slots, local_len_slots)
+                    let prod = fb.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, v1, v2, MK_A0_A1_VID)
+                    let idx_v = emit_dim_plus_off(fb, prod, g.off1)
+                    let ok_lo = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, idx_v, c0, MK_A0_A1_VID)
+                    let ok_hi = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, clen, idx_v, MK_A0_A1_VID)
+                    let ok = fb.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_lo, ok_hi, MK_A0_A1_VID)
+                    fb.emit_deopt_bail(env_vid, ok)
+                }
+                PreLenGuardKind.Interval => {
+                    // `abi_jit_interval_bounds_safe(lo_c, d1, off1, clen)`: empty OR `(lo_c >= 0 && d1 + off1 <= clen)`!
+                    if g.d1.kind == PD_CONST && g.d1.idx >= 0 && g.d1.idx <= PRE_DIM_MAX
+                        && g.lo_c >= -PRE_OFF_MAX && g.lo_c <= PRE_OFF_MAX
+                        && g.off1 >= -PRE_OFF_MAX && g.off1 <= PRE_OFF_MAX {
+                        if abi.abi_jit_interval_bounds_safe(g.lo_c, g.d1.idx, g.off1, PRE_DIM_MAX) == 0 {
+                            let fail_c = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, c0, c0, MK_A0_A1_VID)
+                            fb.emit_deopt_bail(env_vid, fail_c)
+                            continue
+                        }
+                    }
+                    let dv = load_pre_dim_vid(fb, g.d1, local_slots, local_len_slots)
+                    let hi_v = emit_dim_plus_off(fb, dv, g.off1)
+                    let lo_v = fb.const_i64(g.lo_c)
+                    let empty = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, lo_v, hi_v, MK_A0_A1_VID)
+                    if g.lo_c < 0 {
+                        fb.emit_deopt_bail(env_vid, empty)
+                    } else {
+                        let ok_hi = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, hi_v, clen, MK_A0_A1_VID)
+                        let ok = fb.emit(K_OP_OR, K_FLAG_NONE, K_TY_I1, 0, empty, ok_hi, MK_A0_A1_VID)
+                        fb.emit_deopt_bail(env_vid, ok)
                     }
                 }
-                let r = load_pre_dim_vid(fb, g.d1, local_slots, local_len_slots)
-                let s = load_pre_dim_vid(fb, g.d2, local_slots, local_len_slots)
-                let prod = fb.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, r, s, MK_A0_A1_VID)
-                if g.d3.same(g.d2) {
-                    let ok = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, prod, clen, MK_A0_A1_VID)
-                    fb.emit_deopt_bail(env_vid, ok)
-                } else {
-                    let c = load_pre_dim_vid(fb, g.d3, local_slots, local_len_slots)
-                    let r0 = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, r, c0, MK_A0_A1_VID)
-                    let c0_eq = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, c, c0, MK_A0_A1_VID)
-                    let empty = fb.emit(K_OP_OR, K_FLAG_NONE, K_TY_I1, 0, r0, c0_eq, MK_A0_A1_VID)
-                    let ok_cs = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, c, s, MK_A0_A1_VID)
-                    let ok_p = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, prod, clen, MK_A0_A1_VID)
-                    let ne_ok = fb.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_cs, ok_p, MK_A0_A1_VID)
-                    let ok = fb.emit(K_OP_OR, K_FLAG_NONE, K_TY_I1, 0, empty, ne_ok, MK_A0_A1_VID)
-                    fb.emit_deopt_bail(env_vid, ok)
+                PreLenGuardKind.Affine2dInt => {
+                    // `abi_jit_affine2d_interval_safe(r_lo, r_hi, c_lo, c_hi, stride, r_hi * stride, clen)`!
+                    let r_raw = load_pre_dim_vid(fb, g.d1, local_slots, local_len_slots)
+                    let s = load_pre_dim_vid(fb, g.d2, local_slots, local_len_slots)
+                    let c_raw = load_pre_dim_vid(fb, g.d3, local_slots, local_len_slots)
+                    let r_hi = emit_dim_plus_off(fb, r_raw, g.off1)
+                    let c_hi = emit_dim_plus_off(fb, c_raw, g.c_off)
+                    let r_lo_v = fb.const_i64(g.lo_c)
+                    let c_lo_v = fb.const_i64(g.c_lo)
+                    let r_emp = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, r_lo_v, r_hi, MK_A0_A1_VID)
+                    let c_emp = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, c_lo_v, c_hi, MK_A0_A1_VID)
+                    let empty = fb.emit(K_OP_OR, K_FLAG_NONE, K_TY_I1, 0, r_emp, c_emp, MK_A0_A1_VID)
+                    if g.lo_c < 0 || g.c_lo < 0 {
+                        fb.emit_deopt_bail(env_vid, empty)
+                    } else {
+                        if g.d1.kind == PD_CONST && g.d2.kind == PD_CONST && g.d3.kind == PD_CONST
+                            && g.d1.idx >= 0 && g.d1.idx <= PRE_DIM_MAX
+                            && g.d2.idx >= 0 && g.d2.idx <= PRE_DIM_MAX
+                            && g.d3.idx >= 0 && g.d3.idx <= PRE_DIM_MAX
+                            && g.lo_c >= -PRE_OFF_MAX && g.lo_c <= PRE_OFF_MAX
+                            && g.off1 >= -PRE_OFF_MAX && g.off1 <= PRE_OFF_MAX
+                            && g.c_lo >= -PRE_OFF_MAX && g.c_lo <= PRE_OFF_MAX
+                            && g.c_off >= -PRE_OFF_MAX && g.c_off <= PRE_OFF_MAX {
+                            let rhi_c = g.d1.idx + g.off1
+                            let chi_c = g.d3.idx + g.c_off
+                            let sp_c = if rhi_c > 0 { rhi_c * g.d2.idx } else { 0 }
+                            if rhi_c >= -PRE_OFF_MAX && rhi_c <= 1074790400
+                                && chi_c >= -PRE_OFF_MAX && chi_c <= 1074790400
+                                && sp_c >= 0 && sp_c <= 2305843009213693952 {
+                                let ok_const = if g.lo_c == 0 && g.off1 == 0 && g.c_lo == 0 && g.c_off == 0
+                                    && sp_c <= 1152921504606846976 {
+                                    abi.abi_jit_affine2d_bounds_safe(
+                                        g.d1.idx, g.d3.idx, g.d2.idx, sp_c, 1152921504606846976,
+                                    )
+                                } else {
+                                    abi.abi_jit_affine2d_interval_safe(
+                                        g.lo_c, rhi_c, g.c_lo, chi_c, g.d2.idx, sp_c, 2305843009213693952,
+                                    )
+                                }
+                                if ok_const == 0 {
+                                    fb.emit_deopt_bail(env_vid, empty)
+                                    continue
+                                }
+                            }
+                        }
+                        let span = fb.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, r_hi, s, MK_A0_A1_VID)
+                        let ok_cs = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, c_hi, s, MK_A0_A1_VID)
+                        let ok_p = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, span, clen, MK_A0_A1_VID)
+                        let ne_ok = fb.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_cs, ok_p, MK_A0_A1_VID)
+                        let ok = fb.emit(K_OP_OR, K_FLAG_NONE, K_TY_I1, 0, empty, ne_ok, MK_A0_A1_VID)
+                        fb.emit_deopt_bail(env_vid, ok)
+                    }
                 }
             }
         }

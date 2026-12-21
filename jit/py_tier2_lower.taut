@@ -96,11 +96,13 @@ fn find_or_add_helper(
     inout helpers List[JitHelperSpec],
     child_co Int,
     gdict Int,
-    arg_jtys List[Int]
+    arg_jtys List[Int],
+    bounded_args Bool,
 ) (Int, Int) {
     var i = 0
     while i < len(helpers) {
-        if helpers[i].co.addr() == child_co && len(helpers[i].arg_jtys) == len(arg_jtys) {
+        if helpers[i].co.addr() == child_co && helpers[i].bounded_args == bounded_args
+            && len(helpers[i].arg_jtys) == len(arg_jtys) {
             var same = true
             var j = 0
             while j < len(arg_jtys) {
@@ -117,7 +119,15 @@ fn find_or_add_helper(
     let h_metas = List.filled(len(arg_jtys), 0)
     let (_, _, h_ret) = infer_local_types_and_ret(child_co, gdict, arg_jtys, h_metas, 0)
     let idx = 1 + len(helpers)
-    helpers.push(JitHelperSpec { co = abi.CodeObjPtr.from(child_co), fn_idx = KbcFnId.from(idx), arg_jtys = arg_jtys, ret_jty = h_ret })
+    helpers.push(
+        JitHelperSpec {
+            co = abi.CodeObjPtr.from(child_co),
+            fn_idx = KbcFnId.from(idx),
+            arg_jtys,
+            ret_jty = h_ret,
+            bounded_args,
+        },
+    )
     (idx, h_ret)
 }
 
@@ -399,6 +409,7 @@ pub fn lower_code_to_kbc_fn(
     use_direct Bool,
     p_jtys List[Int],
     p_metas List[Int],
+    bounded_args Bool,
     inout helpers List[JitHelperSpec],
     inout deps List[JitSpecDep],
 ) Result[(KbcBuilder, Int, Int), Text] {
@@ -499,7 +510,7 @@ pub fn lower_code_to_kbc_fn(
                 fb.store_ty(local_slots[pi], pv, 8)
             }
         } else {
-            let p_val = fb.ptr_add_off(env_vid, (1 + pi * 2) * 8)
+            let p_val = fb.ptr_add_off(env_vid, (2 + pi * 2) * 8)
             if p_jtys[pi] == JTY_FLOAT {
                 let fv = fb.load_ty(p_val, K_TY_F64, 8)
                 fb.store_ty(local_slots[pi], fv, 8)
@@ -509,7 +520,7 @@ pub fn lower_code_to_kbc_fn(
             } else {
                 let dp = fb.load_ty(p_val, K_TY_PTR, 8)
                 fb.store_ty(local_slots[pi], dp, 8)
-                let p_len = fb.ptr_add_off(env_vid, (2 + pi * 2) * 8)
+                let p_len = fb.ptr_add_off(env_vid, (3 + pi * 2) * 8)
                 let lv = fb.load_ty(p_len, K_TY_I64, 8)
                 fb.store_ty(local_len_slots[pi], lv, 8)
             }
@@ -531,27 +542,48 @@ pub fn lower_code_to_kbc_fn(
         if is_bb_start[pc] && (pc >= len(reachable) || reachable[pc]) { pc_to_bb[pc] = fb.new_block() }
         pc += 1
     }
-    let precheck = if !use_direct && env_vid >= 0 {
-        analyze_tier2_precheck(co, gdict, argc, local_tys, reachable, is_bb_start)
+    let precheck = if (!use_direct && env_vid >= 0) || bounded_args {
+        analyze_tier2_precheck_ex(co, gdict, argc, local_tys, reachable, is_bb_start, bounded_args)
     } else {
         Tier2PrecheckPlan {
             safe_arith_pc = [],
             safe_subscr_pc = [],
+            bounded_helper_call = [],
             mut_list_f64_mask = 0,
             dim_reqs = [],
             len_guards = [],
         }
     }
-    precheck.emit_entry_guards(fb, env_vid, local_slots, local_len_slots)
+    if !use_direct && env_vid >= 0 {
+        precheck.emit_entry_guards(fb, env_vid, local_slots, local_len_slots)
+    }
+    let canon = analyze_canon_counted_loops(co, local_tys, reachable)
     fb.emit_jmp(pc_to_bb[0])
 
     var stk List[JitVal] = []
     var iter_depth = 0
     var loop_iter_map = List.filled(ins_len + 1, -1)
     var loop_iter_cont = List.filled(ins_len + 1, -1)
+    var canon_active = List.filled(ins_len + 1, false)
+    var canon_init = List.filled(ins_len + 1, -1)
+    var canon_stop = List.filled(ins_len + 1, -1)
+    var canon_iv_vid = List.filled(ins_len + 1, -1)
+    var canon_slot_vid = List.filled(if nlocals > 0 { nlocals } else { 1 }, -1)
+    var canon_scope_end List[Int] = []
+    var canon_scope_slot List[Int] = []
 
     pc = 0
     while pc < ins_len {
+        var cexp = len(canon_scope_end) - 1
+        while cexp >= 0 {
+            if canon_scope_end[cexp] == pc {
+                let csl = canon_scope_slot[cexp]
+                if csl >= 0 && csl < len(canon_slot_vid) { canon_slot_vid[csl] = -1 }
+                canon_scope_end[cexp] = -1
+                canon_scope_slot[cexp] = -1
+            }
+            cexp -= 1
+        }
         if pc < len(reachable) && !reachable[pc] {
             pc += 1
             continue
@@ -597,13 +629,17 @@ pub fn lower_code_to_kbc_fn(
             }
         } else if op == compiler.OP_LOAD_FAST {
             if arg < 0 || arg >= nlocals { return Err("bad local") }
-            let lt = local_tys[arg]
-            if lt == JTY_FLOAT {
-                stk.push(mk_jv(fb.load_ty(local_slots[arg], K_TY_F64, 8), JTY_FLOAT))
-            } else if lt.match(JTY_INT | JTY_BOOL | JTY_NONE) {
-                stk.push(mk_jv(fb.load_ty(local_slots[arg], K_TY_I64, 8), lt))
+            if arg < len(canon_slot_vid) && canon_slot_vid[arg] >= 0 {
+                stk.push(mk_jv(canon_slot_vid[arg], JTY_INT))
             } else {
-                stk.push(mk_cont(lt, arg, local_metas[arg]))
+                let lt = local_tys[arg]
+                if lt == JTY_FLOAT {
+                    stk.push(mk_jv(fb.load_ty(local_slots[arg], K_TY_F64, 8), JTY_FLOAT))
+                } else if lt.match(JTY_INT | JTY_BOOL | JTY_NONE) {
+                    stk.push(mk_jv(fb.load_ty(local_slots[arg], K_TY_I64, 8), lt))
+                } else {
+                    stk.push(mk_cont(lt, arg, local_metas[arg]))
+                }
             }
         } else if op == compiler.OP_STORE_FAST {
             if arg < 0 || arg >= nlocals || len(stk) == 0 { return Err("bad store_fast") }
@@ -704,7 +740,7 @@ pub fn lower_code_to_kbc_fn(
                 }
                 stk.push(mk_jv(fb.emit(kop, K_FLAG_WRAP, K_TY_I64, 0, a.vid, b.vid, MK_A0_A1_VID), JTY_INT))
             } else {
-                stk.push(fb.emit_py_binop_num(op, a, b, env_vid)?)
+                stk.push(fb.emit_py_binop_num_ex(op, a, b, env_vid, env_vid >= 0)?)
             }
         } else if op == compiler.OP_BIN_POW {
             if len(stk) < 2 { return Err("stack underflow in pow") }
@@ -737,11 +773,11 @@ pub fn lower_code_to_kbc_fn(
                 let ps = fb.push_pool([fa])
                 let sq = fb.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_F64, K_INTRIN_FSQRT, ps, 1, MK_POOL_A0_A1)
                 let one = fb.const_f64(1.0)
-                stk.push(mk_jv(fb.emit_checked_fdiv(one, sq, env_vid), JTY_FLOAT))
+                stk.push(mk_jv(fb.emit_checked_fdiv_exc(one, sq, env_vid), JTY_FLOAT))
             } else if bf == -1.0 {
                 let fa = fb.to_f64_vid(a)
                 let one = fb.const_f64(1.0)
-                stk.push(mk_jv(fb.emit_checked_fdiv(one, fa, env_vid), JTY_FLOAT))
+                stk.push(mk_jv(fb.emit_checked_fdiv_exc(one, fa, env_vid), JTY_FLOAT))
             } else if bf == 1.0 {
                 stk.push(a)
             } else if bf == 0.0 {
@@ -1029,12 +1065,13 @@ pub fn lower_code_to_kbc_fn(
                 if arg == 1 {
                     let c0 = fb.const_i64(0)
                     let c1 = fb.const_i64(1)
-                    stk.push(mk_spec(9, c0, pos_args[0].vid, c1))
+                    stk.push(mk_spec(19, c0, pos_args[0].vid, c1))
                 } else if arg == 2 {
                     let c1 = fb.const_i64(1)
-                    stk.push(mk_spec(9, pos_args[0].vid, pos_args[1].vid, c1))
+                    stk.push(mk_spec(19, pos_args[0].vid, pos_args[1].vid, c1))
                 } else if arg == 3 {
-                    stk.push(mk_spec(9, pos_args[0].vid, pos_args[1].vid, pos_args[2].vid))
+                    let sp = if pos_args[2].special == 20 && pos_args[2].aux_a == 1 { 19 } else { 9 }
+                    stk.push(mk_spec(sp, pos_args[0].vid, pos_args[1].vid, pos_args[2].vid))
                 } else {
                     return Err("range arg count")
                 }
@@ -1134,7 +1171,8 @@ pub fn lower_code_to_kbc_fn(
                     }
                     ci += 1
                 }
-                let (h_idx, h_ret) = find_or_add_helper(helpers, child_co, gdict, h_jtys)
+                let bounded_h = pc < len(precheck.bounded_helper_call) && precheck.bounded_helper_call[pc]
+                let (h_idx, h_ret) = find_or_add_helper(helpers, child_co, gdict, h_jtys, bounded_h)
                 let rv = fb.emit_call(h_idx, K_TY_I64, raw_vids)
                 fb.emit_propagate_call_deopt(env_vid)
                 if h_ret == JTY_FLOAT {
@@ -1150,28 +1188,70 @@ pub fn lower_code_to_kbc_fn(
                 return Err("iter depth or stack error in Tier-2 JIT")
             }
             let r = pop_jv(stk)
-            let slot = iter_depth
-            iter_depth += 1
-            if r.special == 9 {
-                fb.store_ty(iter_cur_slots[slot], r.aux_a, 8)
-                fb.store_ty(iter_stop_slots[slot], r.aux_b, 8)
-                fb.store_ty(iter_step_slots[slot], r.aux_c, 8)
-                if pc + 1 < ins_len { loop_iter_map[pc + 1] = slot }
-            } else if r.special == 10 && r.aux_a >= 0 && r.aux_a < nlocals && local_len_slots[r.aux_a] >= 0 {
-                let c0 = fb.const_i64(0)
-                let c1 = fb.const_i64(1)
-                let clen = fb.load_ty(local_len_slots[r.aux_a], K_TY_I64, 8)
-                fb.store_ty(iter_cur_slots[slot], c0, 8)
-                fb.store_ty(iter_stop_slots[slot], clen, 8)
-                fb.store_ty(iter_step_slots[slot], c1, 8)
-                if pc + 1 < ins_len {
-                    loop_iter_map[pc + 1] = slot
-                    loop_iter_cont[pc + 1] = r.aux_a
+            var use_canon = false
+            if r.special == 19 && pc + 1 < ins_len && canon.eligible[pc + 1] && pc_to_bb[pc + 1] >= 0 {
+                let fpc = pc + 1
+                let epc = canon.end_pc[fpc]
+                let is_gemm = env_vid >= 0
+                    && match_gemm_f64_loop(ins_ptr, ins_len, names_ptr, names_len, gdict, fpc, epc, local_tys).is_valid()
+                let is_saxpy = env_vid >= 0
+                    && match_saxpy_f64_loop(ins_ptr, ins_len, fpc, epc, local_tys).is_valid()
+                if !is_gemm && !is_saxpy {
+                    use_canon = true
+                    canon_active[fpc] = true
+                    canon_init[fpc] = r.aux_a
+                    canon_stop[fpc] = r.aux_b
+                    canon_iv_vid[fpc] = fb.add_block_param(pc_to_bb[fpc], K_TY_I64)
+                    fb.emit_jmp_args(pc_to_bb[fpc], [r.aux_a])
                 }
-            } else {
-                return Err("only range() and typed container loops supported in Tier-2 JIT")
+            }
+            if !use_canon {
+                let slot = iter_depth
+                iter_depth += 1
+                if r.special == 9 || r.special == 19 {
+                    fb.store_ty(iter_cur_slots[slot], r.aux_a, 8)
+                    fb.store_ty(iter_stop_slots[slot], r.aux_b, 8)
+                    fb.store_ty(iter_step_slots[slot], r.aux_c, 8)
+                    if pc + 1 < ins_len { loop_iter_map[pc + 1] = slot }
+                } else if r.special == 10 && r.aux_a >= 0 && r.aux_a < nlocals && local_len_slots[r.aux_a] >= 0 {
+                    let c0 = fb.const_i64(0)
+                    let c1 = fb.const_i64(1)
+                    let clen = fb.load_ty(local_len_slots[r.aux_a], K_TY_I64, 8)
+                    fb.store_ty(iter_cur_slots[slot], c0, 8)
+                    fb.store_ty(iter_stop_slots[slot], clen, 8)
+                    fb.store_ty(iter_step_slots[slot], c1, 8)
+                    if pc + 1 < ins_len {
+                        loop_iter_map[pc + 1] = slot
+                        loop_iter_cont[pc + 1] = r.aux_a
+                    }
+                } else {
+                    return Err("only range() and typed container loops supported in Tier-2 JIT")
+                }
             }
         } else if op.match(compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST) {
+            if canon_active[pc] {
+                let end_pc = canon.end_pc[pc]
+                let iv_slot = canon.iv_slot[pc]
+                if end_pc < 0 || end_pc >= ins_len || pc_to_bb[end_pc] < 0 || pc_to_bb[pc + 1] < 0
+                    || iv_slot < 0 || iv_slot >= nlocals {
+                    return Err("invalid canonical FOR_ITER layout in Tier-2 JIT")
+                }
+                fb.emit_canon_counted_hdr(
+                    canon_iv_vid[pc],
+                    canon_init[pc],
+                    canon_stop[pc],
+                    pc_to_bb[pc + 1],
+                    pc_to_bb[end_pc],
+                    canon.iv_live_out[pc],
+                    local_slots[iv_slot],
+                )
+                fb.switch_to(pc_to_bb[pc + 1])
+                canon_slot_vid[iv_slot] = canon_iv_vid[pc]
+                canon_scope_end.push(end_pc)
+                canon_scope_slot.push(iv_slot)
+                pc += 2
+                continue
+            }
             let slot = loop_iter_map[pc]
             if slot < 0 || arg < 0 || arg >= ins_len || pc_to_bb[arg] < 0 {
                 return Err("unmapped FOR_ITER loop in Tier-2 JIT")
@@ -1270,7 +1350,11 @@ pub fn lower_code_to_kbc_fn(
             return Err("FOR_ITER must store to local variable in Tier-2 JIT")
         } else if op == compiler.OP_JUMP {
             if arg < 0 || arg >= ins_len || pc_to_bb[arg] < 0 { return Err("bad jump") }
-            fb.emit_jmp(pc_to_bb[arg])
+            if canon_active[arg] {
+                fb.emit_canon_counted_latch(canon_iv_vid[arg], pc_to_bb[arg])
+            } else {
+                fb.emit_jmp(pc_to_bb[arg])
+            }
         } else if op == compiler.OP_POP_JUMP_IF_FALSE || op == compiler.OP_POP_JUMP_IF_TRUE {
             if len(stk) == 0 || arg < 0 || arg >= ins_len || pc_to_bb[arg] < 0 || pc + 1 >= ins_len
                 || pc_to_bb[pc + 1] < 0 {

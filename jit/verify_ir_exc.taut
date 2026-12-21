@@ -1,0 +1,223 @@
+// jit/verify_ir_exc.taut — Interprocedural Verifier for Tier-2 Non-Replaying Exception Exits (`env[8]`)
+//
+// Complements `jit/verify_ir.taut` (`env[0]` speculative replay deopt P0-05) by enforcing strict
+// formal soundness on Tier-2 terminating arithmetic exception aborts (`env[8] = EXC_ZDE`):
+//   1. Exact 8-byte slot disjointness: rejects any partial/overlapping `MAY_ENV` store inside
+//      `[8, 16)` other than exact pure `env_off == 8` (never aliases `[0, 8)` or args at `[16, ..)`).
+//   2. Monotonicity: stores to `env[8]` MUST be non-zero constants (forbids clearing `env[8] := 0`).
+//   3. Zero post-exception mutation (intraprocedural & interprocedural): once a block writes `env[8]`
+//      or calls a helper with `fn_can_exc == true`, NO observable external mutation (`K_OP_STORE`,
+//      `V128_STORE`, mutating `CALL_INDIRECT`, or mutating `K_OP_CALL`) is permitted on any path
+//      unless `load(env + 8) == 0` has been explicitly branched on first!
+
+import taut_kit.kova_kbc.{
+    K_ICMP_EQ, K_ICMP_NE, K_INTRIN_V128_STORE, K_OP_BR, K_OP_CALL, K_OP_CALL_INDIRECT, K_OP_ICMP, K_OP_INTRIN,
+    K_OP_LOAD, K_OP_STORE, K_TY_I64,
+}
+
+fn summarize_fn_exc_direct(
+    fb KbcBuilder,
+    reachable List[Bool],
+    prov FnSsaProv,
+    env_vid Int,
+) Bool {
+    if env_vid < 0 { return false }
+    let k = fb.kbc
+    let vsz = prov.vsz
+    for bb, is_r in reachable {
+        if !is_r { continue }
+        for _, ins in k.block_insts(bb) {
+            if (ins.op.as(Int)) == K_OP_STORE {
+                let a0 = ins.a0.as(Int)
+                if a0 >= 0 && a0 < vsz && (prov.ptr_mask[a0] & MAY_ENV) != 0 {
+                    if prov.env_off_state[a0] == ENV_OFF_KNOWN
+                        && prov.env_off[a0] >= 8 && prov.env_off[a0] < 16 {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn verify_kbc_fn_exc_soundness(
+    fb KbcBuilder,
+    reachable List[Bool],
+    prov FnSsaProv,
+    env_vid Int,
+    fn_can_exc List[Bool],
+    fn_mutates List[Bool],
+) Result[Bool, Text] {
+    if env_vid < 0 { return Ok(true) }
+    let k = fb.kbc
+    let nb = k.block_count()
+    let vsz = prov.vsz
+
+    // Pass 1: Enforce exact `[8, 16)` alignment & non-zero constant monotonicity on all `env + 8..15` stores.
+    for bb, is_r in reachable {
+        if !is_r { continue }
+        for _, ins in k.block_insts(bb) {
+            if (ins.op.as(Int)) != K_OP_STORE { continue }
+            let a0 = ins.a0.as(Int)
+            let a1 = ins.a1.as(Int)
+            if a0 < 0 || a0 >= vsz || (prov.ptr_mask[a0] & MAY_ENV) == 0 { continue }
+            if prov.env_off_state[a0] == ENV_OFF_KNOWN
+                && prov.env_off[a0] >= 8 && prov.env_off[a0] < 16 {
+                let exact_pure_exc = prov.ptr_mask[a0] == MAY_ENV && prov.env_off[a0] == 8
+                if !exact_pure_exc {
+                    return Err(
+                        f"JitVerifyError({k.name()}@bb{bb}): overlapping/mixed MAY_ENV exc store offset rejected fail-closed"
+                    )
+                }
+                if !(a1 >= 0 && a1 < vsz && prov.iconst_known[a1] && prov.iconst_val[a1] != 0) {
+                    return Err(
+                        f"JitVerifyError({k.name()}@bb{bb}): clearing or non-constant store to env[8] exc slot rejected fail-closed"
+                    )
+                }
+            }
+        }
+    }
+
+    // Pass 2: Flow-sensitive `exc_pending` dataflow — forbids ANY observable mutation while `env[8]` may be set!
+    var pend_in = List.filled(nb, false)
+    var changed = true
+    var iters = 0
+    while changed && iters < nb * 4 + 8 {
+        changed = false
+        iters += 1
+        for bb, is_r in reachable {
+            if !is_r { continue }
+            let insts = k.block_insts(bb)
+            if len(insts) == 0 { continue }
+            var pend = pend_in[bb]
+            var fresh_ef = -1
+            var fresh_eq0 = -1
+            var fresh_ne0 = -1
+            for _, ins in insts {
+                let vid = ins.vid.as(Int)
+                let op = ins.op.as(Int)
+                let a0 = ins.a0.as(Int)
+                let a1 = ins.a1.as(Int)
+                if op == K_OP_CALL {
+                    let callee = ins.extra.as(Int)
+                    if callee >= 0 && callee < len(fn_mutates) && fn_mutates[callee] && pend {
+                        return Err(
+                            f"JitVerifyError({k.name()}@bb{bb}): mutating call #{callee} while exc_code is unchecked"
+                        )
+                    }
+                    if callee >= 0 && callee < len(fn_can_exc) && fn_can_exc[callee] {
+                        pend = true
+                        fresh_ef = -1
+                        fresh_eq0 = -1
+                        fresh_ne0 = -1
+                    }
+                } else if op == K_OP_LOAD {
+                    if a0 >= 0 && a0 < vsz && prov.ptr_mask[a0] == MAY_ENV
+                        && prov.env_off_state[a0] == ENV_OFF_KNOWN && prov.env_off[a0] == 8
+                        && (ins.ty.as(Int)) == K_TY_I64 {
+                        fresh_ef = vid
+                    }
+                } else if op == K_OP_ICMP && fresh_ef >= 0 {
+                    let pred = ins.extra.as(Int)
+                    if (a0 == fresh_ef && is_iconst_eq(prov, a1, 0))
+                        || (a1 == fresh_ef && is_iconst_eq(prov, a0, 0)) {
+                        if pred == K_ICMP_EQ { fresh_eq0 = vid } else if pred == K_ICMP_NE { fresh_ne0 = vid }
+                    }
+                } else if op == K_OP_STORE {
+                    let pm = if a0 >= 0 && a0 < vsz { prov.ptr_mask[a0] } else { MAY_EXT }
+                    if ((pm & (MAY_EXT | MAY_RAW)) != 0 || pm == 0) && pend {
+                        return Err(
+                            f"JitVerifyError({k.name()}@bb{bb}): external store while exc_code is pending/unchecked"
+                        )
+                    }
+                    if (pm & MAY_ENV) != 0 && a0 >= 0 && a0 < vsz
+                        && prov.env_off_state[a0] == ENV_OFF_KNOWN {
+                        if prov.env_off[a0] == 0 && pend {
+                            return Err(
+                                f"JitVerifyError({k.name()}@bb{bb}): speculative env[0] deopt store while exc_code is pending"
+                            )
+                        }
+                        if prov.env_off[a0] == 8 {
+                            pend = true
+                            fresh_ef = -1
+                            fresh_eq0 = -1
+                            fresh_ne0 = -1
+                        }
+                    }
+                } else if (op == K_OP_INTRIN && (ins.extra.as(Int)) == K_INTRIN_V128_STORE)
+                    || is_mutating_ext_call(ins, prov.is_pure_fnptr) {
+                    if pend {
+                        return Err(
+                            f"JitVerifyError({k.name()}@bb{bb}): observable mutation while exc_code is pending/unchecked"
+                        )
+                    }
+                }
+            }
+            let last = insts[len(insts) - 1]
+            let lop = last.op.as(Int)
+            if lop == K_OP_BR {
+                let cond = last.a0.as(Int)
+                match k.br_desc(last.a1.as(Int)) {
+                    Some(br) => {
+                        let t_pend = if cond >= 0 && cond == fresh_eq0 { false } else { pend }
+                        let f_pend = if cond >= 0 && cond == fresh_ne0 { false } else { pend }
+                        if t_pend && mark_flag_edge(br.tbb.as(Int), nb, pend_in) { changed = true }
+                        if f_pend && mark_flag_edge(br.fbb.as(Int), nb, pend_in) { changed = true }
+                    }
+                    None => {}
+                }
+            } else if pend {
+                for _, stgt in block_cfg_succs(fb, bb, nb) {
+                    if mark_flag_edge(stgt, nb, pend_in) { changed = true }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Module-wide interprocedural Tier-2 `env[8]` exception-abort soundness gate (skipped for OSR where
+/// `env + 8` holds the OSR iterator cursor `init_cur`).
+pub fn verify_kbc_module_exc_soundness(
+    fbs List[KbcBuilder],
+    fn_reach List[List[Bool]],
+    fn_provs List[FnSsaProv],
+    env_vids List[Int],
+    fn_callees List[List[Int]],
+    fn_mutates List[Bool],
+    is_osr Bool,
+) Result[Bool, Text] {
+    if is_osr { return Ok(true) }
+    let nf = len(fbs)
+    var fn_can_exc = List.filled(nf, false)
+    var fi = 0
+    while fi < nf {
+        fn_can_exc[fi] = summarize_fn_exc_direct(fbs[fi], fn_reach[fi], fn_provs[fi], env_vids[fi])
+        fi += 1
+    }
+    var changed = true
+    var iters = 0
+    while changed && iters < nf * 4 + 4 {
+        changed = false
+        iters += 1
+        fi = 0
+        while fi < nf {
+            for _, cal in fn_callees[fi] {
+                if cal >= 0 && cal < nf && fn_can_exc[cal] && !fn_can_exc[fi] {
+                    fn_can_exc[fi] = true
+                    changed = true
+                }
+            }
+            fi += 1
+        }
+    }
+    fi = 0
+    while fi < nf {
+        discard verify_kbc_fn_exc_soundness(
+            fbs[fi], fn_reach[fi], fn_provs[fi], env_vids[fi], fn_can_exc, fn_mutates,
+        )?
+        fi += 1
+    }
+    Ok(true)
+}

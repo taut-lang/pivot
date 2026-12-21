@@ -65,7 +65,8 @@ pub pure fn is_jty_numeric(jt Int) Bool {
 //   +336 : deps_buf           (Int — C-heap serialized JitSpecDep table, 32B/entry)
 //   +344 : dep_count          (Int — number of exact specialization dependencies)
 //   +352 : mut_list_f64_mask  (Int — bitmask of JTY_LIST_F64 params written by native code, for post-exit NaN canonicalization)
-const JMETA_SIZE Int = 360
+//   +360 : mt_safe_deps       (Int — 1 iff pure-scalar mode=1 with only authentic builtin deps, safe for lock-free NoGIL parallel dispatch)
+const JMETA_SIZE Int = 368
 
 pub record JitVal {
     vid     Int
@@ -87,10 +88,11 @@ pub record JitVal {
 }
 
 pub record JitHelperSpec {
-    co       abi.CodeObjPtr
-    fn_idx   KbcFnId
-    arg_jtys List[Int]
-    ret_jty  Int
+    co           abi.CodeObjPtr
+    fn_idx       KbcFnId
+    arg_jtys     List[Int]
+    ret_jty      Int
+    bounded_args Bool
 }
 
 pub pure fn mk_jv(vid Int, jty Int) JitVal {
@@ -220,24 +222,25 @@ fn code_has_loop_or_self_rec(co Int) Bool {
 }
 
 // Entry point called by VM on every Python function call when JIT is enabled!
-// Returns `(handled, result_pyval)`: if `handled == false`, VM executes bytecode normally.
-pub fn try_call_jit(co Int, gdict Int, args List[Int], has_kwargs Bool) (Bool, Int) {
+// Returns `Ok((handled, result_pyval))` (or `Err(exc_msg)` on non-replaying arithmetic exception):
+// if `handled == false`, VM executes bytecode normally.
+pub fn try_call_jit(co Int, gdict Int, args List[Int], has_kwargs Bool) Result[(Bool, Int), Text] {
     let ctrl = runtime.rt_ctrl()
-    if runtime.read_i64(ctrl, runtime.CTRL_JIT_ENABLED) == 0 { return (false, 0) }
-    if has_kwargs { return (false, 0) }
+    if runtime.read_i64(ctrl, runtime.CTRL_JIT_ENABLED) == 0 { return Ok((false, 0)) }
+    if has_kwargs { return Ok((false, 0)) }
     if gdict != 0 && (!runtime.val_is_ptr(gdict) || runtime.obj_kind(runtime.val_as_ptr(gdict)) != runtime.KIND_DICT) {
-        return (false, 0)
+        return Ok((false, 0))
     }
     let flags = runtime.read_i64(co, compiler.CODE_OFF_FLAGS)
     if (flags
         & (compiler.CODE_FLAG_GENERATOR | compiler.CODE_FLAG_COROUTINE | compiler.CODE_FLAG_VARARG
             | compiler.CODE_FLAG_KWARG | compiler.CODE_FLAG_NO_JIT)) != 0 {
-        return (false, 0)
+        return Ok((false, 0))
     }
-    if ((flags >> 16) & 65535) != 0 { return (false, 0) }
-    if runtime.read_i64(co, compiler.CODE_OFF_NCELLS) != 0 { return (false, 0) }
+    if ((flags >> 16) & 65535) != 0 { return Ok((false, 0)) }
+    if runtime.read_i64(co, compiler.CODE_OFF_NCELLS) != 0 { return Ok((false, 0)) }
     let argc = runtime.read_i64(co, compiler.CODE_OFF_ARGCOUNT)
-    if len(args) != argc || argc > 14 { return (false, 0) }
+    if len(args) != argc || argc > 14 { return Ok((false, 0)) }
 
     // Fast path: already compiled!
     let existing = runtime.atomic_load64(co, compiler.CODE_OFF_JIT_ENTRY)
@@ -248,12 +251,12 @@ pub fn try_call_jit(co Int, gdict Int, args List[Int], has_kwargs Bool) (Bool, I
     // Hotness trigger: compile on call 1 for `@pivot.kernel`/loops/recursion, call 4 otherwise
     let calls = runtime.atomic_add64(co, compiler.CODE_OFF_HOT_COUNT, 1) + 1
     let thresh = if code_has_loop_or_self_rec(co) { 1 } else { 4 }
-    if calls < thresh { return (false, 0) }
-    if !kova_jit_available() { return (false, 0) }
+    if calls < thresh { return Ok((false, 0)) }
+    if !kova_jit_available() { return Ok((false, 0)) }
 
     // Acquire single-writer compilation lock via atomic CAS on CODE_OFF_JIT_SIG
     if !runtime.atomic_cas32(co, compiler.CODE_OFF_JIT_SIG, 0, 1) {
-        return (false, 0)
+        return Ok((false, 0))
     }
     let again = runtime.atomic_load64(co, compiler.CODE_OFF_JIT_ENTRY)
     if again != 0 {
@@ -271,7 +274,7 @@ pub fn try_call_jit(co Int, gdict Int, args List[Int], has_kwargs Bool) (Bool, I
                 jit_trace_log(f"tier2 SKIP {fn_name}: arg[{i}] unsupported runtime type")
             }
             runtime.write_i64(co, compiler.CODE_OFF_FLAGS, flags | compiler.CODE_FLAG_NO_JIT)
-            return (false, 0)
+            return Ok((false, 0))
         }
         p_jtys.push(jt)
         p_metas.push(meta)
@@ -296,7 +299,7 @@ pub fn try_call_jit(co Int, gdict Int, args List[Int], has_kwargs Bool) (Bool, I
                 jit_trace_log(f"tier2 FAIL {fn_name}: {reason}")
             }
             runtime.write_i64(co, compiler.CODE_OFF_FLAGS, flags | compiler.CODE_FLAG_NO_JIT)
-            return (false, 0)
+            return Ok((false, 0))
         }
     }
 }
@@ -314,18 +317,19 @@ fn box_jit_return(ret_jty Int, res_raw Int) Int {
     runtime.py_int_val(res_raw)
 }
 
-fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) (Bool, Int) {
+fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) Result[(Bool, Int), Text] {
     let entry = runtime.read_i64(jmeta, 0)
     let mode = runtime.read_i64(jmeta, 8)
     let argc = runtime.read_i64(jmeta, 16)
     let ret_jty = runtime.read_i64(jmeta, 24)
-    if len(args) != argc { return (false, 0) }
+    if len(args) != argc { return Ok((false, 0)) }
 
     // P1-04: Validate global, builtin, and exact specialization dependencies BEFORE entering native code!
-    // Under multi-threaded NoGIL execution, conservatively fall back to the interpreter whenever
-    // a function relies on mutable global/builtin/math specializations (eliminates TOCTOU races).
-    // Never dereference a cached raw math.__dict__ pointer: always retain via `gdict_math_dict_owned`,
-    // and only update cached versions when single-threaded BEFORE and AFTER revalidation with pre == post!
+    // Under multi-threaded NoGIL execution:
+    //   - Pure-scalar `mode == 1` functions whose ONLY deps are authentic builtins (`mt_safe_deps == 1`)
+    //     run fully in parallel using lock-free atomic version snapshots BEFORE and AFTER the pure native
+    //     call (serializable linearizability, zero writes to `jmeta`, zero side-effect leakage on replay!).
+    //   - All other global/math/container-mutating specializations conservatively require single-threaded entry.
     let ctrl = runtime.rt_ctrl()
     let single_th0 = runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1
     let th_ep0 = runtime.atomic_load64(ctrl, runtime.CTRL_THREAD_EPOCH)
@@ -333,63 +337,99 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) (Bool, Int) {
         && runtime.atomic_load64(ctrl, runtime.CTRL_THREAD_EPOCH) == th_ep0
     let exp_gdict = runtime.read_i64(jmeta, 288)
     let dep_count = runtime.read_i64(jmeta, 344)
-    var need_single_entry = exp_gdict != 0 && dep_count > 0
+    let mt_safe_deps = runtime.read_i64(jmeta, 360) == 1
+    var mt_post_verify = false
+    var mt_gver_snap = 0
+    var mt_bver_snap = 0
+    var need_single_entry = exp_gdict != 0 && dep_count > 0 && !(mode == 1 && mt_safe_deps)
     if exp_gdict != 0 && dep_count > 0 {
-        if !single_th {
-            discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
-            return (false, 0)
-        }
-        let cur_gver = if gdict == exp_gdict && runtime.val_is_ptr(gdict) { runtime.py_dict_ver(gdict) } else { -1 }
         let bdict = runtime.init_builtins_dict()
-        let cur_bver = runtime.py_dict_ver(bdict)
-        let has_math_dep = runtime.read_i64(jmeta, 320) != 0
-        var need_reval = gdict != exp_gdict || !jit_version_valid(runtime.read_i64(jmeta, 296), cur_gver)
-            || !jit_version_valid(runtime.read_i64(jmeta, 304), cur_bver)
-        if !need_reval && has_math_dep {
-            let cur_md = gdict_math_dict_owned(gdict)
-            let cur_mver = if cur_md != 0 { runtime.py_dict_ver(cur_md) } else { -1 }
-            if cur_md != 0 { runtime.py_decref(cur_md) }
-            if cur_md == 0 || !jit_version_valid(runtime.read_i64(jmeta, 328), cur_mver) { need_reval = true }
-        }
-        if need_reval {
+        if mode == 1 && mt_safe_deps {
             if gdict != exp_gdict || !runtime.val_is_ptr(gdict) {
                 discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
-                return (false, 0)
+                return Ok((false, 0))
             }
+            // Snapshot dict versions BEFORE revalidation so ANY concurrent mutation during entry check
+            // or native execution forces `mt_post_verify` to re-check deps on exit (zero TOCTOU, zero
+            // spurious deopts on unrelated global writes like `idx = 1` / `th = Thread(...)`!).
             let gver_pre = runtime.py_dict_ver(gdict)
             let bver_pre = runtime.py_dict_ver(bdict)
-            let md_pre = if has_math_dep { gdict_math_dict_owned(gdict) } else { 0 }
-            let mver_pre = if md_pre != 0 { runtime.py_dict_ver(md_pre) } else { -1 }
-            let deps_buf = runtime.read_i64(jmeta, 336)
-            let ok_reval = revalidate_jit_deps(deps_buf, dep_count, gdict)
-            if !ok_reval {
-                if md_pre != 0 { runtime.py_decref(md_pre) }
-                discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
-                return (false, 0)
+            let need_reval_mt = !jit_version_valid(runtime.atomic_load64(jmeta, 296), gver_pre)
+                || !jit_version_valid(runtime.atomic_load64(jmeta, 304), bver_pre)
+            if need_reval_mt {
+                let deps_buf = runtime.read_i64(jmeta, 336)
+                if !revalidate_jit_deps(deps_buf, dep_count, gdict) {
+                    discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
+                    return Ok((false, 0))
+                }
+                if single_th
+                    && runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1
+                    && runtime.atomic_load64(ctrl, runtime.CTRL_THREAD_EPOCH) == th_ep0
+                    && runtime.py_dict_ver(gdict) == gver_pre
+                    && runtime.py_dict_ver(bdict) == bver_pre {
+                    runtime.atomic_store64(jmeta, 296, gver_pre)
+                    runtime.atomic_store64(jmeta, 304, bver_pre)
+                }
             }
-            let single_post = runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1
-            let th_ep_post = runtime.atomic_load64(ctrl, runtime.CTRL_THREAD_EPOCH)
-            let gver_post = runtime.py_dict_ver(gdict)
-            let bver_post = runtime.py_dict_ver(bdict)
-            let md_post = if has_math_dep { gdict_math_dict_owned(gdict) } else { 0 }
-            let mver_post = if md_post != 0 { runtime.py_dict_ver(md_post) } else { -1 }
-            if md_pre != 0 { runtime.py_decref(md_pre) }
-            if md_post != 0 { runtime.py_decref(md_post) }
-            if !single_post || th_ep_post != th_ep0 || gver_post != gver_pre || bver_post != bver_pre
-                || (has_math_dep && (md_post == 0 || md_post != md_pre || mver_post != mver_pre)) {
-                discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
-                return (false, 0)
-            }
-            runtime.write_i64(jmeta, 296, gver_pre)
-            runtime.write_i64(jmeta, 304, bver_pre)
-            if has_math_dep {
-                runtime.write_i64(jmeta, 328, mver_pre)
-            }
-        }
-        if runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) > 1
-            || runtime.atomic_load64(ctrl, runtime.CTRL_THREAD_EPOCH) != th_ep0 {
+            mt_post_verify = true
+            mt_gver_snap = gver_pre
+            mt_bver_snap = bver_pre
+        } else if !single_th {
             discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
-            return (false, 0)
+            return Ok((false, 0))
+        } else {
+            let cur_gver = if gdict == exp_gdict && runtime.val_is_ptr(gdict) { runtime.py_dict_ver(gdict) } else { -1 }
+            let cur_bver = runtime.py_dict_ver(bdict)
+            let has_math_dep = runtime.read_i64(jmeta, 320) != 0
+            var need_reval = gdict != exp_gdict || !jit_version_valid(runtime.atomic_load64(jmeta, 296), cur_gver)
+                || !jit_version_valid(runtime.atomic_load64(jmeta, 304), cur_bver)
+            if !need_reval && has_math_dep {
+                let cur_md = gdict_math_dict_owned(gdict)
+                let cur_mver = if cur_md != 0 { runtime.py_dict_ver(cur_md) } else { -1 }
+                if cur_md != 0 { runtime.py_decref(cur_md) }
+                if cur_md == 0 || !jit_version_valid(runtime.read_i64(jmeta, 328), cur_mver) { need_reval = true }
+            }
+            if need_reval {
+                if gdict != exp_gdict || !runtime.val_is_ptr(gdict) {
+                    discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
+                    return Ok((false, 0))
+                }
+                let gver_pre = runtime.py_dict_ver(gdict)
+                let bver_pre = runtime.py_dict_ver(bdict)
+                let md_pre = if has_math_dep { gdict_math_dict_owned(gdict) } else { 0 }
+                let mver_pre = if md_pre != 0 { runtime.py_dict_ver(md_pre) } else { -1 }
+                let deps_buf = runtime.read_i64(jmeta, 336)
+                let ok_reval = revalidate_jit_deps(deps_buf, dep_count, gdict)
+                if !ok_reval {
+                    if md_pre != 0 { runtime.py_decref(md_pre) }
+                    discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
+                    return Ok((false, 0))
+                }
+                let single_post = runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1
+                let th_ep_post = runtime.atomic_load64(ctrl, runtime.CTRL_THREAD_EPOCH)
+                let gver_post = runtime.py_dict_ver(gdict)
+                let bver_post = runtime.py_dict_ver(bdict)
+                let md_post = if has_math_dep { gdict_math_dict_owned(gdict) } else { 0 }
+                let mver_post = if md_post != 0 { runtime.py_dict_ver(md_post) } else { -1 }
+                if md_pre != 0 { runtime.py_decref(md_pre) }
+                if md_post != 0 { runtime.py_decref(md_post) }
+                if !single_post || th_ep_post != th_ep0 || gver_post != gver_pre || bver_post != bver_pre
+                    || (has_math_dep && (md_post == 0 || md_post != md_pre || mver_post != mver_pre)) {
+                    discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
+                    return Ok((false, 0))
+                }
+                runtime.atomic_store64(jmeta, 296, gver_pre)
+                runtime.atomic_store64(jmeta, 304, bver_pre)
+                if has_math_dep {
+                    runtime.write_i64(jmeta, 328, mver_pre)
+                }
+            }
+            if need_single_entry
+                && (runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) > 1
+                || runtime.atomic_load64(ctrl, runtime.CTRL_THREAD_EPOCH) != th_ep0) {
+                discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
+                return Ok((false, 0))
+            }
         }
     }
 
@@ -449,7 +489,7 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) (Bool, Int) {
         }
         if !ok {
             discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.CTRL_JIT_DEOPTS, 1)
-            return (false, 0)
+            return Ok((false, 0))
         }
         i += 1
     }
@@ -458,14 +498,15 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) (Bool, Int) {
         && (runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) > 1
         || runtime.atomic_load64(ctrl, runtime.CTRL_THREAD_EPOCH) != th_ep0) {
         discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
-        return (false, 0)
+        return Ok((false, 0))
     }
 
     discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.CTRL_JIT_CALLS, 1)
 
     if mode == 1 {
-        let deopt_buf = runtime.mem_alloc(8)
+        let deopt_buf = runtime.mem_alloc(16)
         runtime.write_i64(deopt_buf, 0, 0)
+        runtime.write_i64(deopt_buf, 8, 0)
         var raw_args List[Int] = []
         i = 0
         while i < argc {
@@ -485,54 +526,72 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) (Bool, Int) {
         } else {
             unsafe { c_call_ptr(entry, deopt_buf, raw_args[0], raw_args[1], raw_args[2], raw_args[3]) }
         }
-        let deopted = runtime.read_i64(deopt_buf, 0) != 0
+        let df_bit = if runtime.read_i64(deopt_buf, 0) != 0 { 1 } else { 0 }
+        let exc_bit = if runtime.read_i64(deopt_buf, 8) != 0 { 1 } else { 0 }
         runtime.mem_free(deopt_buf)
-        if deopted {
-            discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.CTRL_JIT_DEOPTS, 1)
-            return (false, 0)
+        if mt_post_verify {
+            let bdict_p = runtime.init_builtins_dict()
+            if runtime.py_dict_ver(gdict) != mt_gver_snap || runtime.py_dict_ver(bdict_p) != mt_bver_snap {
+                let deps_buf = runtime.read_i64(jmeta, 336)
+                if !revalidate_jit_deps(deps_buf, dep_count, gdict) {
+                    discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.CTRL_JIT_DEOPTS, 1)
+                    return Ok((false, 0))
+                }
+            }
         }
-        return (true, box_jit_return(ret_jty, res_raw))
+        let status = abi.abi_jit_exit_status_classify(df_bit, exc_bit)
+        if status == abi.ABI_JIT_EXIT_DEOPT {
+            discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.CTRL_JIT_DEOPTS, 1)
+            return Ok((false, 0))
+        }
+        if status == abi.ABI_JIT_EXIT_ZDE {
+            return Err("ZeroDivisionError: float division by zero")
+        }
+        return Ok((true, box_jit_return(ret_jty, res_raw)))
     }
 
-    // Mode 2: env_ptr buffer call (supports up to 14 args including lists/arrays/buffers/structs + deopt flag!)
-    let env_buf = runtime.mem_alloc((1 + argc * 2) * 8)
+    // Mode 2: env_ptr buffer call (`[0..8)` = deopt_flag, `[8..16)` = exc_code, `[16..)` = args!)
+    let env_buf = runtime.mem_alloc((2 + argc * 2) * 8)
     runtime.write_i64(env_buf, 0, 0) // deopt flag = 0
+    runtime.write_i64(env_buf, 8, 0) // exc_code = 0
     i = 0
     while i < argc {
         let exp_t = runtime.read_i64(jmeta, 32 + i * 8)
         let v = args[i]
         if exp_t == JTY_INT {
-            runtime.write_i64(env_buf, (1 + i * 2) * 8, runtime.py_as_int(v))
-            runtime.write_i64(env_buf, (2 + i * 2) * 8, 0)
+            runtime.write_i64(env_buf, (2 + i * 2) * 8, runtime.py_as_int(v))
+            runtime.write_i64(env_buf, (3 + i * 2) * 8, 0)
         } else if exp_t == JTY_FLOAT {
-            runtime.write_i64(env_buf, (1 + i * 2) * 8, runtime.py_as_float(v).to_bits())
-            runtime.write_i64(env_buf, (2 + i * 2) * 8, 0)
+            runtime.write_i64(env_buf, (2 + i * 2) * 8, runtime.py_as_float(v).to_bits())
+            runtime.write_i64(env_buf, (3 + i * 2) * 8, 0)
         } else if exp_t == JTY_STRUCT {
             let p = runtime.val_as_ptr(v)
-            runtime.write_i64(env_buf, (1 + i * 2) * 8, runtime.read_i64(p, 48)) // data_buf
-            runtime.write_i64(env_buf, (2 + i * 2) * 8, runtime.read_i64(p, 40)) // struct_type_val
+            runtime.write_i64(env_buf, (2 + i * 2) * 8, runtime.read_i64(p, 48)) // data_buf
+            runtime.write_i64(env_buf, (3 + i * 2) * 8, runtime.read_i64(p, 40)) // struct_type_val
         } else if exp_t == JTY_INST {
             let p = runtime.val_as_ptr(v)
             let dp = runtime.val_as_ptr(runtime.read_i64(p, 48))
-            runtime.write_i64(env_buf, (1 + i * 2) * 8, runtime.read_i64(dp, 48)) // dict.ents
-            runtime.write_i64(env_buf, (2 + i * 2) * 8, runtime.read_i64(jmeta, 160 + i * 8)) // shape_desc
+            runtime.write_i64(env_buf, (2 + i * 2) * 8, runtime.read_i64(dp, 48)) // dict.ents
+            runtime.write_i64(env_buf, (3 + i * 2) * 8, runtime.read_i64(jmeta, 160 + i * 8)) // shape_desc
         } else {
             // LIST, BYTES, BYTEARRAY, MEMVIEW, ARRAY, STRUCT_ARRAY all have ob_size at +40 and data_ptr at +48!
             let p = runtime.val_as_ptr(v)
-            runtime.write_i64(env_buf, (1 + i * 2) * 8, runtime.read_i64(p, 48))
-            runtime.write_i64(env_buf, (2 + i * 2) * 8, runtime.read_i64(p, runtime.OFF_OB_SIZE))
+            runtime.write_i64(env_buf, (2 + i * 2) * 8, runtime.read_i64(p, 48))
+            runtime.write_i64(env_buf, (3 + i * 2) * 8, runtime.read_i64(p, runtime.OFF_OB_SIZE))
         }
         i += 1
     }
     let res_raw = unsafe { c_call_ptr(entry, env_buf) }
-    let deopted = runtime.read_i64(env_buf, 0) != 0
+    let df_bit = if runtime.read_i64(env_buf, 0) != 0 { 1 } else { 0 }
+    let exc_bit = if runtime.read_i64(env_buf, 8) != 0 { 1 } else { 0 }
     runtime.mem_free(env_buf)
-    if deopted {
+    let status = abi.abi_jit_exit_status_classify(df_bit, exc_bit)
+    if status == abi.ABI_JIT_EXIT_DEOPT {
         discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.CTRL_JIT_DEOPTS, 1)
-        return (false, 0)
+        return Ok((false, 0))
     }
-    // Canonicalize any negative/payload NaN written to a `list[float]` so raw f64 bits
-    // >= 0xFFF8_0000_0000_0000 can never alias `VAL_NONE` / `TAG_INT` / `TAG_PTR`!
+    // Canonicalize any negative/payload NaN written to a `list[float]` on BOTH normal and `EXC_ZDE` exit
+    // so raw f64 bits >= 0xFFF8_0000_0000_0000 can never alias `VAL_NONE` / `TAG_INT` / `TAG_PTR`!
     let mut_f64_mask = runtime.read_i64(jmeta, 352)
     if mut_f64_mask != 0 {
         var mi = 0
@@ -543,7 +602,10 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) (Bool, Int) {
             mi += 1
         }
     }
-    (true, box_jit_return(ret_jty, res_raw))
+    if status == abi.ABI_JIT_EXIT_ZDE {
+        return Err("ZeroDivisionError: float division by zero")
+    }
+    Ok((true, box_jit_return(ret_jty, res_raw)))
 }
 
 fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[Int]) Result[Int, Text] {
@@ -568,7 +630,7 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
     var helpers List[JitHelperSpec] = []
     var deps List[JitSpecDep] = []
     let root_r = lower_code_to_kbc_fn(
-        co, gdict, "pivot_jit_fn", 0, use_direct, p_jtys, p_metas, helpers, deps,
+        co, gdict, "pivot_jit_fn", 0, use_direct, p_jtys, p_metas, false, helpers, deps,
     )
     let (root_fb, ret_jty, mut_f64_mask) = match root_r {
         Ok(triple) => triple
@@ -598,6 +660,7 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
             true,
             hs.arg_jtys,
             h_metas,
+            hs.bounded_args,
             helpers,
             deps,
         )
@@ -624,15 +687,19 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
 
     let (deps_buf, dep_count) = serialize_jit_deps(deps)
     var mdict = 0
+    var all_builtin_deps = true
     var di = 0
     while di < len(deps) {
         if deps[di].mod_dict != 0 {
             mdict = deps[di].mod_dict
-            break
+        }
+        if deps[di].kind != JDEP_BUILTIN {
+            all_builtin_deps = false
         }
         di += 1
     }
     let has_deps = dep_count > 0 && gdict != 0 && runtime.val_is_ptr(gdict)
+    let mt_safe_deps = has_deps && use_direct && !has_container && mdict == 0 && all_builtin_deps
     if dep_count > 0 {
         let coherent = has_deps
             && runtime.py_dict_ver(gdict) == gdict_ver
@@ -687,5 +754,6 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
     runtime.write_i64(jmeta, 336, deps_buf)
     runtime.write_i64(jmeta, 344, dep_count)
     runtime.write_i64(jmeta, 352, mut_f64_mask)
+    runtime.write_i64(jmeta, 360, if mt_safe_deps { 1 } else { 0 })
     Ok(jmeta)
 }

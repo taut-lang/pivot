@@ -2672,6 +2672,406 @@ theorem jitMemviewContigU8Safe_rejects_released_or_strided (released strided ite
   exact decide_eq_false (by omega)
 
 -- =========================================================================
+-- 20e. General Counted-Loop Affine Interval BCE, Bounded Accum & Non-Replaying Exc Exit
+-- =========================================================================
+
+def jitIntervalBoundsSafe (loConst hiDim hiOff bufLen : Int) : Bool :=
+  let hi := hiDim + hiOff
+  decide (loConst ≥ hi) || (decide (0 ≤ loConst) && decide (hi ≤ bufLen))
+
+theorem jitIntervalBoundsSafe_elem_safe (loConst hiDim hiOff bufLen idx : Int)
+    (hok : jitIntervalBoundsSafe loConst hiDim hiOff bufLen = true)
+    (hlo : loConst ≤ idx) (hhi : idx < hiDim + hiOff) :
+    0 ≤ idx ∧ idx < bufLen := by
+  unfold jitIntervalBoundsSafe at hok
+  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hok
+  rcases hok with hemp | ⟨h0, hle⟩
+  · omega
+  · omega
+
+theorem jitIntervalBoundsSafe_rejects_neg_lo (loConst hiDim hiOff bufLen : Int)
+    (hne : loConst < hiDim + hiOff) (hneg : loConst < 0) :
+    jitIntervalBoundsSafe loConst hiDim hiOff bufLen = false := by
+  unfold jitIntervalBoundsSafe
+  have h1 : decide (loConst ≥ hiDim + hiOff) = false := decide_eq_false (by omega)
+  have h2 : decide (0 ≤ loConst) = false := decide_eq_false (by omega)
+  simp [h1, h2]
+
+theorem jitIntervalBoundsSafe_rejects_oob_hi (loConst hiDim hiOff bufLen : Int)
+    (hne : loConst < hiDim + hiOff) (hoob : hiDim + hiOff > bufLen) :
+    jitIntervalBoundsSafe loConst hiDim hiOff bufLen = false := by
+  unfold jitIntervalBoundsSafe
+  have h1 : decide (loConst ≥ hiDim + hiOff) = false := decide_eq_false (by omega)
+  have h2 : decide (hiDim + hiOff ≤ bufLen) = false := decide_eq_false (by omega)
+  simp [h1, h2]
+
+def jitAffine2dIntervalSafe (rLo rHi cLo cHi stride spanElems bufLen : Int) : Bool :=
+  decide (rLo ≥ rHi ∨ cLo ≥ cHi) ||
+    (decide (0 ≤ rLo) && decide (0 ≤ cLo) && decide (cHi ≤ stride) && decide (spanElems ≤ bufLen))
+
+theorem jitAffine2dIntervalSafe_elem_safe (rLo rHi cLo cHi stride bufLen r c : Int)
+    (hstride : 0 ≤ stride)
+    (hok : jitAffine2dIntervalSafe rLo rHi cLo cHi stride (rHi * stride) bufLen = true)
+    (hr0 : rLo ≤ r) (hr1 : r < rHi) (hc0 : cLo ≤ c) (hc1 : c < cHi) :
+    0 ≤ r * stride + c ∧ r * stride + c < bufLen := by
+  unfold jitAffine2dIntervalSafe at hok
+  simp only [Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hok
+  rcases hok with hemp | ⟨⟨⟨hrnn, hcnn⟩, hcs⟩, hspan⟩
+  · omega
+  · have hr_nonneg : 0 ≤ r := by omega
+    have hmul_nn : 0 ≤ r * stride := Int.mul_nonneg hr_nonneg hstride
+    have hstep : (r + 1) * stride ≤ rHi * stride :=
+      Int.mul_le_mul_of_nonneg_right (by omega) hstride
+    have hexpand : (r + 1) * stride = r * stride + stride := by
+      rw [Int.add_mul, Int.one_mul]
+    omega
+
+theorem jitAffine2dIntervalSafe_rejects_oob (rLo rHi cLo cHi stride spanElems bufLen : Int)
+    (hr : rLo < rHi) (hc : cLo < cHi)
+    (hbad : rLo < 0 ∨ cLo < 0 ∨ cHi > stride ∨ spanElems > bufLen) :
+    jitAffine2dIntervalSafe rLo rHi cLo cHi stride spanElems bufLen = false := by
+  unfold jitAffine2dIntervalSafe
+  have hemp : decide (rLo ≥ rHi ∨ cLo ≥ cHi) = false := decide_eq_false (by omega)
+  rcases hbad with h1 | h2 | h3 | h4
+  · have hf : decide (0 ≤ rLo) = false := decide_eq_false (by omega)
+    simp [hemp, hf]
+  · have hf : decide (0 ≤ cLo) = false := decide_eq_false (by omega)
+    simp [hemp, hf]
+  · have hf : decide (cHi ≤ stride) = false := decide_eq_false (by omega)
+    simp [hemp, hf]
+  · have hf : decide (spanElems ≤ bufLen) = false := decide_eq_false (by omega)
+    simp [hemp, hf]
+
+def jitBoundedAccumSafe (initAbs totalDelta : Nat) : Bool :=
+  decide (initAbs + totalDelta ≤ 4611686018427387903)
+
+theorem jitBoundedAccumSafe_no_i64_overflow (initAbs elemMax tripMax k : Nat) (initVal : Int)
+    (hok : jitBoundedAccumSafe initAbs (elemMax * tripMax) = true)
+    (hinit : -(initAbs : Int) ≤ initVal ∧ initVal ≤ (initAbs : Int))
+    (hk : k ≤ tripMax) (accDelta : Int)
+    (hdelta : -((elemMax * k : Nat) : Int) ≤ accDelta ∧ accDelta ≤ ((elemMax * k : Nat) : Int)) :
+    -4611686018427387903 ≤ initVal + accDelta ∧ initVal + accDelta ≤ 4611686018427387903 := by
+  unfold jitBoundedAccumSafe at hok
+  have hle : initAbs + elemMax * tripMax ≤ 4611686018427387903 := of_decide_eq_true hok
+  have hkm : elemMax * k ≤ elemMax * tripMax := Nat.mul_le_mul_left elemMax hk
+  omega
+
+theorem jitBoundedAccumSafe_u8_1gib :
+    jitBoundedAccumSafe 1099511627776 (255 * 1073741824) = true := by
+  decide
+
+def jitExitStatusClassify (deoptFlag excCode : Nat) : Nat :=
+  if deoptFlag != 0 then 1
+  else if excCode == 1 then 2
+  else 0
+
+theorem jitExitStatusClassify_exact (deoptFlag excCode : Nat)
+    (hd : deoptFlag ≤ 1) (he : excCode ≤ 1) :
+    jitExitStatusClassify deoptFlag excCode ≤ 2 ∧
+    (jitExitStatusClassify deoptFlag excCode = 1 ↔ deoptFlag = 1) ∧
+    (jitExitStatusClassify deoptFlag excCode = 2 ↔ (deoptFlag = 0 ∧ excCode = 1)) ∧
+    (jitExitStatusClassify deoptFlag excCode = 0 ↔ (deoptFlag = 0 ∧ excCode = 0)) := by
+  have hd2 : deoptFlag = 0 ∨ deoptFlag = 1 := by omega
+  have he2 : excCode = 0 ∨ excCode = 1 := by omega
+  rcases hd2 with rfl | rfl <;> rcases he2 with rfl | rfl <;> decide
+
+/-- Concrete operational semantics for non-replaying arithmetic exception aborts (`excAbort`)
+    alongside speculative replay deopt (`deoptReplay`) and external mutations (`mutExt`). -/
+inductive JitExcOp where
+  | pureOp
+  | mutExt
+  | deoptReplay
+  | excAbort
+  deriving DecidableEq
+
+/-- Verifier enforces:
+    1. `deoptReplay` is forbidden after any `mutExt` (P0-05 unweakened).
+    2. After `excAbort`, execution terminates immediately (no further `mutExt` reachable). -/
+def verifyExcSeq (seenMut seenExc : Bool) : List JitExcOp → Bool
+  | [] => true
+  | .pureOp :: rest => verifyExcSeq seenMut seenExc rest
+  | .mutExt :: rest => if seenExc then false else verifyExcSeq true false rest
+  | .deoptReplay :: rest => if seenMut then false else verifyExcSeq false seenExc rest
+  | .excAbort :: rest => verifyExcSeq seenMut true rest
+
+/-- Returns `(committedMuts, status)` where `status = 0` (ok), `1` (deoptReplay), `2` (excAbort). -/
+def execExcJit (muts : Nat) : List JitExcOp → Nat × Nat
+  | [] => (muts, 0)
+  | .pureOp :: rest => execExcJit muts rest
+  | .mutExt :: rest => execExcJit (muts + 1) rest
+  | .deoptReplay :: _ => (muts, 1)
+  | .excAbort :: _ => (muts, 2)
+
+/-- Pure VM reference execution: `deoptReplay` is a no-op (guard checked in VM); `excAbort` raises immediately! -/
+def execExcVm (muts : Nat) : List JitExcOp → Nat × Bool
+  | [] => (muts, false)
+  | .pureOp :: rest => execExcVm muts rest
+  | .mutExt :: rest => execExcVm (muts + 1) rest
+  | .deoptReplay :: rest => execExcVm muts rest
+  | .excAbort :: _ => (muts, true)
+
+/-- Runtime dispatch using `jitExitStatusClassify`: status `1` replays VM from PC 0; status `2`
+    terminates immediately raising `ZeroDivisionError` WITHOUT replaying (preserving prefix `muts`)! -/
+def execExcWithDispatch (ops : List JitExcOp) : Nat × Bool :=
+  let (jm, st) := execExcJit 0 ops
+  let cls := jitExitStatusClassify (if st == 1 then 1 else 0) (if st == 2 then 1 else 0)
+  if cls == 1 then
+    let (vm, vr) := execExcVm 0 ops
+    (jm + vm, vr)
+  else if cls == 2 then
+    (jm, true)
+  else
+    (jm, false)
+
+theorem execExcJit_verified_prefix_sound (ops : List JitExcOp) (m : Nat)
+    (hseen : m = 0 ∨ verifyExcSeq true false ops = true)
+    (hver : verifyExcSeq (decide (m > 0)) false ops = true) :
+    let (jm, st) := execExcJit m ops
+    let (vm, vr) := execExcVm m ops
+    (st = 1 → jm = 0) ∧
+    (st = 2 → jm = vm ∧ vr = true) ∧
+    (st = 0 → jm = vm ∧ vr = false) := by
+  induction ops generalizing m with
+  | nil =>
+    simp [execExcJit, execExcVm]
+  | cons op rest ih =>
+    cases op with
+    | pureOp =>
+      simp only [verifyExcSeq, execExcJit, execExcVm] at hver hseen ⊢
+      exact ih m hseen hver
+    | mutExt =>
+      simp only [verifyExcSeq, Bool.false_eq_true, ↓reduceIte, execExcJit, execExcVm] at hver hseen ⊢
+      have hpos : decide (m + 1 > 0) = true := decide_eq_true (by omega)
+      have hver' : verifyExcSeq (decide (m + 1 > 0)) false rest = true := by
+        rw [hpos]; exact hver
+      exact ih (m + 1) (Or.inr hver) hver'
+    | deoptReplay =>
+      simp only [verifyExcSeq, execExcJit, execExcVm] at hver hseen ⊢
+      by_cases hm0 : m = 0
+      · subst hm0
+        simp
+      · have hpos : decide (m > 0) = true := decide_eq_true (by omega)
+        simp [hpos] at hver
+    | excAbort =>
+      simp [execExcJit, execExcVm]
+
+/-- Main theorem: for ANY verified instruction sequence containing both `deoptReplay` (pre-mutation)
+    and `excAbort` (post-mutation `ZeroDivisionError`), JIT + `jitExitStatusClassify` dispatch commits
+    the EXACT same number of external mutations and exception outcome as pure VM execution! -/
+theorem jitExcAbort_exact_prefix_no_replay (ops : List JitExcOp)
+    (hver : verifyExcSeq false false ops = true) :
+    execExcWithDispatch ops = execExcVm 0 ops := by
+  have h := execExcJit_verified_prefix_sound ops 0 (Or.inl rfl) hver
+  unfold execExcWithDispatch
+  generalize hjeq : execExcJit 0 ops = jr at h ⊢
+  generalize hveq : execExcVm 0 ops = vr at h ⊢
+  rcases jr with ⟨jm, st⟩
+  rcases vr with ⟨vm, vex⟩
+  rcases h with ⟨h1, h2, h0⟩
+  by_cases hs1 : st = 1
+  · subst hs1
+    have hjm0 : jm = 0 := h1 rfl
+    simp [jitExitStatusClassify, hjm0]
+  · by_cases hs2 : st = 2
+    · subst hs2
+      have ⟨heq, hvx⟩ := h2 rfl
+      simp [jitExitStatusClassify, heq, hvx]
+    · have hs0 : st = 0 := by
+        have hst_bound : ∀ ops' m', (execExcJit m' ops').2 = 0 ∨ (execExcJit m' ops').2 = 1 ∨ (execExcJit m' ops').2 = 2 := by
+          intro ops'
+          induction ops' with
+          | nil => intro m'; left; rfl
+          | cons op' rest' ih' =>
+            intro m'
+            cases op' with
+            | pureOp => exact ih' m'
+            | mutExt => exact ih' (m' + 1)
+            | deoptReplay => right; left; rfl
+            | excAbort => right; right; rfl
+        have hb := hst_bound ops 0
+        rw [hjeq] at hb
+        rcases hb with hb0 | hb1 | hb2
+        · exact hb0
+        · contradiction
+        · contradiction
+      subst hs0
+      have ⟨heq, hvx⟩ := h0 rfl
+      simp [jitExitStatusClassify, heq, hvx]
+
+/-- Negative control: `mutExt` followed by `deoptReplay` is still strictly rejected, AND `mutExt`
+    after `excAbort` (unchecked post-exception mutation) is strictly rejected! -/
+theorem jitExcAbort_unchecked_postmut_rejected :
+    verifyExcSeq false false [.mutExt, .deoptReplay] = false ∧
+    verifyExcSeq false false [.excAbort, .mutExt] = false ∧
+    verifyExcSeq false false [.mutExt, .excAbort] = true ∧
+    execExcWithDispatch [.mutExt, .excAbort] = (1, true) := by
+  decide
+
+/-- Canonical 2-block counted-loop observable post-loop IV value equivalence (`step == 1`):
+    running `for iv in range(init, stop):` iteratively leaves `iv = stop - 1` iff `init < stop`,
+    and leaves `iv = oldIv` unchanged iff `init ≥ stop`. -/
+def countedLoopIterIv (cur stop oldIv : Int) : Nat → Int
+  | 0 => oldIv
+  | fuel + 1 => if cur < stop then countedLoopIterIv (cur + 1) stop cur fuel else oldIv
+
+theorem jitCountedLoopExitVal_exact (init stop oldIv : Int) (fuel : Nat)
+    (hfuel : stop - init ≤ (fuel : Int)) :
+    countedLoopIterIv init stop oldIv fuel = (if init < stop then stop - 1 else oldIv) := by
+  induction fuel generalizing init oldIv with
+  | zero =>
+    have hge : ¬ (init < stop) := by omega
+    simp [countedLoopIterIv, hge]
+  | succ k ih =>
+    unfold countedLoopIterIv
+    by_cases hlt : init < stop
+    · simp only [hlt, ↓reduceIte]
+      have hih := ih (init + 1) init (by omega)
+      rw [hih]
+      by_cases hlt2 : init + 1 < stop
+      · simp [hlt2]
+      · simp only [hlt2, ↓reduceIte]
+        omega
+    · simp [hlt]
+
+/-- Concurrent NoGIL global-dict model for `mt_safe_deps` pure-scalar Tier-2 dispatch (`jit/py_tier2.taut`):
+    models arbitrary interleaved writes to unrelated globals (`writeUnrelated`) vs shadowing a
+    specialized builtin (`shadowDep`), separating safety from zero-spurious-deopt liveness! -/
+structure MtDictState where
+  gver : Nat
+  depShadowed : Bool
+  deriving DecidableEq
+
+inductive MtDictOp where
+  | writeUnrelated
+  | shadowDep
+  deriving DecidableEq
+
+def applyMtDictOps (st : MtDictState) : List MtDictOp → MtDictState
+  | [] => st
+  | .writeUnrelated :: rest => applyMtDictOps { st with gver := st.gver + 1 } rest
+  | .shadowDep :: rest => applyMtDictOps { gver := st.gver + 1, depShadowed := true } rest
+
+def allUnrelated : List MtDictOp → Bool
+  | [] => true
+  | .writeUnrelated :: rest => allUnrelated rest
+  | .shadowDep :: _ => false
+
+/-- Monotonicity: once `shadowDep` occurs, `depShadowed` stays `true` and `gver` strictly increases. -/
+theorem applyMtDictOps_gver_monotone (st : MtDictState) (ops : List MtDictOp) :
+    st.gver ≤ (applyMtDictOps st ops).gver ∧
+    (st.depShadowed = true → (applyMtDictOps st ops).depShadowed = true) ∧
+    (allUnrelated ops = true →
+      (applyMtDictOps st ops).depShadowed = st.depShadowed) := by
+  induction ops generalizing st with
+  | nil =>
+    exact ⟨Nat.le_refl _, fun h => h, fun _ => rfl⟩
+  | cons op rest ih =>
+    cases op with
+    | writeUnrelated =>
+      simp only [applyMtDictOps, allUnrelated]
+      have ⟨hg, hs, hu⟩ := ih { st with gver := st.gver + 1 }
+      dsimp only at hg
+      exact ⟨by omega, hs, hu⟩
+    | shadowDep =>
+      simp only [applyMtDictOps, allUnrelated]
+      have ⟨hg, hs, _⟩ := ih { gver := st.gver + 1, depShadowed := true }
+      dsimp only at hg
+      exact ⟨by omega, fun _ => hs rfl, fun h => by cases h⟩
+
+theorem applyMtDictOps_shadow_bumps_gver (st : MtDictState) (ops : List MtDictOp)
+    (hmem : .shadowDep ∈ ops) :
+    st.gver < (applyMtDictOps st ops).gver ∧ (applyMtDictOps st ops).depShadowed = true := by
+  induction ops generalizing st with
+  | nil => cases hmem
+  | cons op rest ih =>
+    cases hmem with
+    | head =>
+      simp only [applyMtDictOps]
+      have ⟨hg, hs, _⟩ := applyMtDictOps_gver_monotone { gver := st.gver + 1, depShadowed := true } rest
+      dsimp only at hg
+      exact ⟨by omega, hs rfl⟩
+    | tail _ htail =>
+      cases op with
+      | writeUnrelated =>
+        simp only [applyMtDictOps]
+        have ⟨hg, hs⟩ := ih { st with gver := st.gver + 1 } htail
+        dsimp only at hg
+        exact ⟨by omega, hs⟩
+      | shadowDep =>
+        simp only [applyMtDictOps]
+        have ⟨hg, hs, _⟩ := applyMtDictOps_gver_monotone { gver := st.gver + 1, depShadowed := true } rest
+        dsimp only at hg
+        exact ⟨by omega, hs rfl⟩
+
+/-- Old buggy entry protocol: rejected ANY `gver_after_reval ≠ gver_pre`, spuriously deopting on
+    concurrent `writeUnrelated`! -/
+def mtEntryOld (stPre : MtDictState) (duringEntry : List MtDictOp) : Bool :=
+  let stPost := applyMtDictOps stPre duringEntry
+  (!stPre.depShadowed) && (stPost.gver == stPre.gver)
+
+/-- New unified `mode == 1 && mt_safe_deps` protocol: snapshots `gver_pre` BEFORE entry check, checks
+    entry `!depShadowed`, runs pure native call (0 side effects), and on exit re-checks `!depShadowed`
+    whenever `gver_exit ≠ gver_pre`! Returns `true` iff native result commits, `false` iff deopt replay. -/
+def mtDispatchNew (stPre : MtDictState) (duringEntry duringCall : List MtDictOp) : Bool :=
+  let stAfterEntry := applyMtDictOps stPre duringEntry
+  let stExit := applyMtDictOps stAfterEntry duringCall
+  if stPre.depShadowed then
+    false
+  else if stExit.gver == stPre.gver then
+    true
+  else
+    !stExit.depShadowed
+
+/-- Safety: if a specialized builtin is shadowed at entry OR shadowed by ANY concurrent thread during
+    entry revalidation or native execution, `mtDispatchNew` NEVER commits (always returns `false` -> replay)! -/
+theorem jitMtPureDepsProtocol_safety (stPre : MtDictState) (duringEntry duringCall : List MtDictOp)
+    (hbad : stPre.depShadowed = true ∨ .shadowDep ∈ duringEntry ∨ .shadowDep ∈ duringCall) :
+    mtDispatchNew stPre duringEntry duringCall = false := by
+  unfold mtDispatchNew
+  rcases hbad with h0 | h1 | h2
+  · simp [h0]
+  · by_cases hpre : stPre.depShadowed = true
+    · simp [hpre]
+    · have ⟨hg1, hs1⟩ := applyMtDictOps_shadow_bumps_gver stPre duringEntry h1
+      have ⟨hg2, hs2, _⟩ := applyMtDictOps_gver_monotone (applyMtDictOps stPre duringEntry) duringCall
+      have hne : ((applyMtDictOps (applyMtDictOps stPre duringEntry) duringCall).gver == stPre.gver) = false :=
+        beq_false_of_ne (by omega)
+      have hsh : (applyMtDictOps (applyMtDictOps stPre duringEntry) duringCall).depShadowed = true := hs2 hs1
+      simp [hpre, hne, hsh]
+  · by_cases hpre : stPre.depShadowed = true
+    · simp [hpre]
+    · have ⟨hg1, _, _⟩ := applyMtDictOps_gver_monotone stPre duringEntry
+      have ⟨hg2, hs2⟩ := applyMtDictOps_shadow_bumps_gver (applyMtDictOps stPre duringEntry) duringCall h2
+      have hne : ((applyMtDictOps (applyMtDictOps stPre duringEntry) duringCall).gver == stPre.gver) = false :=
+        beq_false_of_ne (by omega)
+      simp [hpre, hne, hs2]
+
+/-- Zero-spurious-deopt liveness: arbitrary concurrent writes to unrelated globals during entry
+    revalidation AND/OR during native execution NEVER cause `mtDispatchNew` to deopt! -/
+theorem jitMtPureDepsProtocol_no_spurious_deopt (stPre : MtDictState)
+    (duringEntry duringCall : List MtDictOp)
+    (hclean : stPre.depShadowed = false)
+    (hu1 : allUnrelated duringEntry = true)
+    (hu2 : allUnrelated duringCall = true) :
+    mtDispatchNew stPre duringEntry duringCall = true := by
+  unfold mtDispatchNew
+  have ⟨_, _, hs1⟩ := applyMtDictOps_gver_monotone stPre duringEntry
+  have ⟨_, _, hs2⟩ := applyMtDictOps_gver_monotone (applyMtDictOps stPre duringEntry) duringCall
+  have hsh1 : (applyMtDictOps stPre duringEntry).depShadowed = false := by rw [hs1 hu1, hclean]
+  have hsh2 : (applyMtDictOps (applyMtDictOps stPre duringEntry) duringCall).depShadowed = false := by
+    rw [hs2 hu2, hsh1]
+  simp [hclean, hsh2]
+
+/-- Red-Formal negative control: the old `gver_post == gver_pre` entry check spuriously deopted on a
+    single interleaved `writeUnrelated`, whereas `mtDispatchNew` commits cleanly AND still rejects `shadowDep`! -/
+theorem jitMtPureDepsOldProtocol_spurious_deopt_witness :
+    let st0 : MtDictState := { gver := 5, depShadowed := false }
+    mtEntryOld st0 [.writeUnrelated] = false ∧
+    mtDispatchNew st0 [.writeUnrelated] [.writeUnrelated] = true ∧
+    mtDispatchNew st0 [.writeUnrelated] [.shadowDep] = false := by
+  decide
+
+-- =========================================================================
 -- 21. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
 
@@ -2875,5 +3275,20 @@ theorem jitMemviewContigU8Safe_rejects_released_or_strided (released strided ite
 #print axioms jitGemmTile2_partition
 #print axioms jitMemviewContigU8Safe_exact
 #print axioms jitMemviewContigU8Safe_rejects_released_or_strided
+#print axioms jitIntervalBoundsSafe_elem_safe
+#print axioms jitIntervalBoundsSafe_rejects_neg_lo
+#print axioms jitIntervalBoundsSafe_rejects_oob_hi
+#print axioms jitAffine2dIntervalSafe_elem_safe
+#print axioms jitAffine2dIntervalSafe_rejects_oob
+#print axioms jitBoundedAccumSafe_no_i64_overflow
+#print axioms jitBoundedAccumSafe_u8_1gib
+#print axioms jitExitStatusClassify_exact
+#print axioms execExcJit_verified_prefix_sound
+#print axioms jitExcAbort_exact_prefix_no_replay
+#print axioms jitExcAbort_unchecked_postmut_rejected
+#print axioms jitCountedLoopExitVal_exact
+#print axioms jitMtPureDepsProtocol_safety
+#print axioms jitMtPureDepsProtocol_no_spurious_deopt
+#print axioms jitMtPureDepsOldProtocol_spurious_deopt_witness
 
 end PivotMetatheory
