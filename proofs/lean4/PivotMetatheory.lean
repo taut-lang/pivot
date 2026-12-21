@@ -2933,6 +2933,144 @@ theorem jitCountedLoopExitVal_exact (init stop oldIv : Int) (fuel : Nat)
         omega
     · simp [hlt]
 
+/-- Concurrent NoGIL global-dict model for `mt_safe_deps` pure-scalar Tier-2 dispatch (`jit/py_tier2.taut`):
+    models arbitrary interleaved writes to unrelated globals (`writeUnrelated`) vs shadowing a
+    specialized builtin (`shadowDep`), separating safety from zero-spurious-deopt liveness! -/
+structure MtDictState where
+  gver : Nat
+  depShadowed : Bool
+  deriving DecidableEq
+
+inductive MtDictOp where
+  | writeUnrelated
+  | shadowDep
+  deriving DecidableEq
+
+def applyMtDictOps (st : MtDictState) : List MtDictOp → MtDictState
+  | [] => st
+  | .writeUnrelated :: rest => applyMtDictOps { st with gver := st.gver + 1 } rest
+  | .shadowDep :: rest => applyMtDictOps { gver := st.gver + 1, depShadowed := true } rest
+
+def allUnrelated : List MtDictOp → Bool
+  | [] => true
+  | .writeUnrelated :: rest => allUnrelated rest
+  | .shadowDep :: _ => false
+
+/-- Monotonicity: once `shadowDep` occurs, `depShadowed` stays `true` and `gver` strictly increases. -/
+theorem applyMtDictOps_gver_monotone (st : MtDictState) (ops : List MtDictOp) :
+    st.gver ≤ (applyMtDictOps st ops).gver ∧
+    (st.depShadowed = true → (applyMtDictOps st ops).depShadowed = true) ∧
+    (allUnrelated ops = true →
+      (applyMtDictOps st ops).depShadowed = st.depShadowed) := by
+  induction ops generalizing st with
+  | nil =>
+    exact ⟨Nat.le_refl _, fun h => h, fun _ => rfl⟩
+  | cons op rest ih =>
+    cases op with
+    | writeUnrelated =>
+      simp only [applyMtDictOps, allUnrelated]
+      have ⟨hg, hs, hu⟩ := ih { st with gver := st.gver + 1 }
+      dsimp only at hg
+      exact ⟨by omega, hs, hu⟩
+    | shadowDep =>
+      simp only [applyMtDictOps, allUnrelated]
+      have ⟨hg, hs, _⟩ := ih { gver := st.gver + 1, depShadowed := true }
+      dsimp only at hg
+      exact ⟨by omega, fun _ => hs rfl, fun h => by cases h⟩
+
+theorem applyMtDictOps_shadow_bumps_gver (st : MtDictState) (ops : List MtDictOp)
+    (hmem : .shadowDep ∈ ops) :
+    st.gver < (applyMtDictOps st ops).gver ∧ (applyMtDictOps st ops).depShadowed = true := by
+  induction ops generalizing st with
+  | nil => cases hmem
+  | cons op rest ih =>
+    cases hmem with
+    | head =>
+      simp only [applyMtDictOps]
+      have ⟨hg, hs, _⟩ := applyMtDictOps_gver_monotone { gver := st.gver + 1, depShadowed := true } rest
+      dsimp only at hg
+      exact ⟨by omega, hs rfl⟩
+    | tail _ htail =>
+      cases op with
+      | writeUnrelated =>
+        simp only [applyMtDictOps]
+        have ⟨hg, hs⟩ := ih { st with gver := st.gver + 1 } htail
+        dsimp only at hg
+        exact ⟨by omega, hs⟩
+      | shadowDep =>
+        simp only [applyMtDictOps]
+        have ⟨hg, hs, _⟩ := applyMtDictOps_gver_monotone { gver := st.gver + 1, depShadowed := true } rest
+        dsimp only at hg
+        exact ⟨by omega, hs rfl⟩
+
+/-- Old buggy entry protocol: rejected ANY `gver_after_reval ≠ gver_pre`, spuriously deopting on
+    concurrent `writeUnrelated`! -/
+def mtEntryOld (stPre : MtDictState) (duringEntry : List MtDictOp) : Bool :=
+  let stPost := applyMtDictOps stPre duringEntry
+  (!stPre.depShadowed) && (stPost.gver == stPre.gver)
+
+/-- New unified `mode == 1 && mt_safe_deps` protocol: snapshots `gver_pre` BEFORE entry check, checks
+    entry `!depShadowed`, runs pure native call (0 side effects), and on exit re-checks `!depShadowed`
+    whenever `gver_exit ≠ gver_pre`! Returns `true` iff native result commits, `false` iff deopt replay. -/
+def mtDispatchNew (stPre : MtDictState) (duringEntry duringCall : List MtDictOp) : Bool :=
+  let stAfterEntry := applyMtDictOps stPre duringEntry
+  let stExit := applyMtDictOps stAfterEntry duringCall
+  if stPre.depShadowed then
+    false
+  else if stExit.gver == stPre.gver then
+    true
+  else
+    !stExit.depShadowed
+
+/-- Safety: if a specialized builtin is shadowed at entry OR shadowed by ANY concurrent thread during
+    entry revalidation or native execution, `mtDispatchNew` NEVER commits (always returns `false` -> replay)! -/
+theorem jitMtPureDepsProtocol_safety (stPre : MtDictState) (duringEntry duringCall : List MtDictOp)
+    (hbad : stPre.depShadowed = true ∨ .shadowDep ∈ duringEntry ∨ .shadowDep ∈ duringCall) :
+    mtDispatchNew stPre duringEntry duringCall = false := by
+  unfold mtDispatchNew
+  rcases hbad with h0 | h1 | h2
+  · simp [h0]
+  · by_cases hpre : stPre.depShadowed = true
+    · simp [hpre]
+    · have ⟨hg1, hs1⟩ := applyMtDictOps_shadow_bumps_gver stPre duringEntry h1
+      have ⟨hg2, hs2, _⟩ := applyMtDictOps_gver_monotone (applyMtDictOps stPre duringEntry) duringCall
+      have hne : ((applyMtDictOps (applyMtDictOps stPre duringEntry) duringCall).gver == stPre.gver) = false :=
+        beq_false_of_ne (by omega)
+      have hsh : (applyMtDictOps (applyMtDictOps stPre duringEntry) duringCall).depShadowed = true := hs2 hs1
+      simp [hpre, hne, hsh]
+  · by_cases hpre : stPre.depShadowed = true
+    · simp [hpre]
+    · have ⟨hg1, _, _⟩ := applyMtDictOps_gver_monotone stPre duringEntry
+      have ⟨hg2, hs2⟩ := applyMtDictOps_shadow_bumps_gver (applyMtDictOps stPre duringEntry) duringCall h2
+      have hne : ((applyMtDictOps (applyMtDictOps stPre duringEntry) duringCall).gver == stPre.gver) = false :=
+        beq_false_of_ne (by omega)
+      simp [hpre, hne, hs2]
+
+/-- Zero-spurious-deopt liveness: arbitrary concurrent writes to unrelated globals during entry
+    revalidation AND/OR during native execution NEVER cause `mtDispatchNew` to deopt! -/
+theorem jitMtPureDepsProtocol_no_spurious_deopt (stPre : MtDictState)
+    (duringEntry duringCall : List MtDictOp)
+    (hclean : stPre.depShadowed = false)
+    (hu1 : allUnrelated duringEntry = true)
+    (hu2 : allUnrelated duringCall = true) :
+    mtDispatchNew stPre duringEntry duringCall = true := by
+  unfold mtDispatchNew
+  have ⟨_, _, hs1⟩ := applyMtDictOps_gver_monotone stPre duringEntry
+  have ⟨_, _, hs2⟩ := applyMtDictOps_gver_monotone (applyMtDictOps stPre duringEntry) duringCall
+  have hsh1 : (applyMtDictOps stPre duringEntry).depShadowed = false := by rw [hs1 hu1, hclean]
+  have hsh2 : (applyMtDictOps (applyMtDictOps stPre duringEntry) duringCall).depShadowed = false := by
+    rw [hs2 hu2, hsh1]
+  simp [hclean, hsh2]
+
+/-- Red-Formal negative control: the old `gver_post == gver_pre` entry check spuriously deopted on a
+    single interleaved `writeUnrelated`, whereas `mtDispatchNew` commits cleanly AND still rejects `shadowDep`! -/
+theorem jitMtPureDepsOldProtocol_spurious_deopt_witness :
+    let st0 : MtDictState := { gver := 5, depShadowed := false }
+    mtEntryOld st0 [.writeUnrelated] = false ∧
+    mtDispatchNew st0 [.writeUnrelated] [.writeUnrelated] = true ∧
+    mtDispatchNew st0 [.writeUnrelated] [.shadowDep] = false := by
+  decide
+
 -- =========================================================================
 -- 21. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
@@ -3149,5 +3287,8 @@ theorem jitCountedLoopExitVal_exact (init stop oldIv : Int) (fuel : Nat)
 #print axioms jitExcAbort_exact_prefix_no_replay
 #print axioms jitExcAbort_unchecked_postmut_rejected
 #print axioms jitCountedLoopExitVal_exact
+#print axioms jitMtPureDepsProtocol_safety
+#print axioms jitMtPureDepsProtocol_no_spurious_deopt
+#print axioms jitMtPureDepsOldProtocol_spurious_deopt_witness
 
 end PivotMetatheory
