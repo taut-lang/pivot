@@ -1,0 +1,306 @@
+// proofs/parallel_protocols.taut — Tier-2 Formal Model Checking for NoGIL `pivot.prange` Pool & Aliasing Guard
+//
+// Exhaustively verifies Pivot's bounded NoGIL parallel `prange` dispatch protocol via Taut's
+// Shared-MIR BFS Model Checker (`taut modelcheck proofs/parallel_protocols.taut`), paired with
+// fault-injected negative controls proving the invariants catch real data-race & pool-clobber bugs:
+//   1. Non-aliasing / race-freedom gate (`alias_conflict == 1` MUST fall back sequentially, never launch workers!)
+//   2. `POOL_BUSY` CAS exclusion (a concurrent second Python caller falls back directly to sequential SIMD
+//      without overwriting active pool job state!)
+//   3. Barrier join discipline (caller NEVER returns or folds partial sums while any worker is still running!)
+
+import std.verify
+
+pub enum ParProtoReject {
+    Disabled
+}
+
+pub enum ParDispatchEvent {
+    Caller1PickClean
+    Caller1PickAliased
+    Caller1LaunchPool
+    Caller1FallbackSeq
+    Caller2TryBusyFallback
+    WorkerFinishChunk
+    Caller1JoinAndFold
+    FaultLaunchAliasedParallel
+    FaultCaller2ClobberPool
+    FaultReturnBeforeJoin
+}
+
+pub record ParallelDispatchState {
+    c1_phase       Int  // 0=idle, 1=checked, 2=pool_running, 3=done
+    c1_aliased     Bool // true iff caller 1's output buffer aliases a shifted-read input buffer
+    pool_busy      Bool // atomic CAS lock on global persistent NoGIL pool
+    workers_active Int  // 0..2 active pool workers currently executing chunks
+    c2_done_seq    Bool // true once concurrent caller 2 completed via safe sequential fallback
+    data_race      Bool // ghost: parallel execution launched on aliased buffer
+    pool_clobbered Bool // ghost: caller 2 overwrote active pool job state
+    early_return   Bool // ghost: caller 1 returned/folded while workers_active > 0
+    where 0 <= self.c1_phase && self.c1_phase <= 3
+    where 0 <= self.workers_active && self.workers_active <= 2
+}
+
+pub pure fn init_par_dispatch() ParallelDispatchState {
+    ParallelDispatchState {
+        c1_phase = 0,
+        c1_aliased = false,
+        pool_busy = false,
+        workers_active = 0,
+        c2_done_seq = false,
+        data_race = false,
+        pool_clobbered = false,
+        early_return = false,
+    }
+}
+
+pure fn par_dispatch_safe_events(s ParallelDispatchState) List[ParDispatchEvent] {
+    [
+        Caller1PickClean,
+        Caller1PickAliased,
+        Caller1LaunchPool,
+        Caller1FallbackSeq,
+        Caller2TryBusyFallback,
+        WorkerFinishChunk,
+        Caller1JoinAndFold,
+    ]
+}
+
+pure fn par_dispatch_fault_alias_events(s ParallelDispatchState) List[ParDispatchEvent] {
+    [
+        Caller1PickClean,
+        Caller1PickAliased,
+        Caller1LaunchPool,
+        Caller1FallbackSeq,
+        Caller2TryBusyFallback,
+        WorkerFinishChunk,
+        Caller1JoinAndFold,
+        FaultLaunchAliasedParallel,
+    ]
+}
+
+pure fn par_dispatch_fault_clobber_events(s ParallelDispatchState) List[ParDispatchEvent] {
+    [
+        Caller1PickClean,
+        Caller1PickAliased,
+        Caller1LaunchPool,
+        Caller1FallbackSeq,
+        Caller2TryBusyFallback,
+        WorkerFinishChunk,
+        Caller1JoinAndFold,
+        FaultCaller2ClobberPool,
+    ]
+}
+
+pure fn par_dispatch_fault_join_events(s ParallelDispatchState) List[ParDispatchEvent] {
+    [
+        Caller1PickClean,
+        Caller1PickAliased,
+        Caller1LaunchPool,
+        Caller1FallbackSeq,
+        Caller2TryBusyFallback,
+        WorkerFinishChunk,
+        Caller1JoinAndFold,
+        FaultReturnBeforeJoin,
+    ]
+}
+
+pure fn inv_par_dispatch_safe(s ParallelDispatchState) Bool {
+    !s.data_race
+        && !s.pool_clobbered
+        && !s.early_return
+        && !(s.c1_phase == 3 && (s.workers_active > 0 || s.pool_busy))
+        && !(s.workers_active > 0 && !s.pool_busy)
+}
+
+@verify.model_check(
+    name = "nogil_prange_dispatch_safe",
+    init = init_par_dispatch,
+    events = par_dispatch_safe_events,
+    invariants = [inv_par_dispatch_safe],
+    max_states = 512
+)
+@verify.model_check(
+    name = "nogil_prange_fault_alias_race",
+    baseline = nogil_prange_dispatch_safe,
+    fault_action = FaultLaunchAliasedParallel,
+    init = init_par_dispatch,
+    events = par_dispatch_fault_alias_events,
+    invariants = [inv_par_dispatch_safe],
+    expect_violation = "inv_par_dispatch_safe",
+    max_states = 512
+)
+@verify.model_check(
+    name = "nogil_prange_fault_pool_clobber",
+    baseline = nogil_prange_dispatch_safe,
+    fault_action = FaultCaller2ClobberPool,
+    init = init_par_dispatch,
+    events = par_dispatch_fault_clobber_events,
+    invariants = [inv_par_dispatch_safe],
+    expect_violation = "inv_par_dispatch_safe",
+    max_states = 512
+)
+@verify.model_check(
+    name = "nogil_prange_fault_early_return",
+    baseline = nogil_prange_dispatch_safe,
+    fault_action = FaultReturnBeforeJoin,
+    init = init_par_dispatch,
+    events = par_dispatch_fault_join_events,
+    invariants = [inv_par_dispatch_safe],
+    expect_violation = "inv_par_dispatch_safe",
+    max_states = 512
+)
+impl StateMachine for ParallelDispatchState {
+    type Event = ParDispatchEvent
+    type Rejection = ParProtoReject
+
+    pub pure fn step(self, ev ParDispatchEvent) Result[ParallelDispatchState, ParProtoReject] {
+        match ev {
+            Caller1PickClean => {
+                if self.c1_phase == 0 {
+                    Ok(ParallelDispatchState {
+                            c1_phase = 1,
+                            c1_aliased = false,
+                            pool_busy = self.pool_busy,
+                            workers_active = self.workers_active,
+                            c2_done_seq = self.c2_done_seq,
+                            data_race = false,
+                            pool_clobbered = false,
+                            early_return = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            Caller1PickAliased => {
+                if self.c1_phase == 0 {
+                    Ok(ParallelDispatchState {
+                            c1_phase = 1,
+                            c1_aliased = true,
+                            pool_busy = self.pool_busy,
+                            workers_active = self.workers_active,
+                            c2_done_seq = self.c2_done_seq,
+                            data_race = false,
+                            pool_clobbered = false,
+                            early_return = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            Caller1LaunchPool => {
+                // Only allowed when non-aliasing gate passed AND CAS acquires `pool_busy`!
+                if self.c1_phase == 1 && !self.c1_aliased && !self.pool_busy {
+                    Ok(ParallelDispatchState {
+                            c1_phase = 2,
+                            c1_aliased = false,
+                            pool_busy = true,
+                            workers_active = 2,
+                            c2_done_seq = self.c2_done_seq,
+                            data_race = false,
+                            pool_clobbered = false,
+                            early_return = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            Caller1FallbackSeq => {
+                // Aliased buffer OR pool busy -> safe sequential fallback (zero parallel workers!)
+                if self.c1_phase == 1 && (self.c1_aliased || self.pool_busy) {
+                    Ok(ParallelDispatchState {
+                            c1_phase = 3,
+                            c1_aliased = self.c1_aliased,
+                            pool_busy = self.pool_busy,
+                            workers_active = self.workers_active,
+                            c2_done_seq = self.c2_done_seq,
+                            data_race = false,
+                            pool_clobbered = false,
+                            early_return = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            Caller2TryBusyFallback => {
+                // Concurrent caller 2 sees `pool_busy == true` via CAS and runs sequential SIMD directly!
+                if self.pool_busy && !self.c2_done_seq {
+                    Ok(ParallelDispatchState {
+                            c1_phase = self.c1_phase,
+                            c1_aliased = self.c1_aliased,
+                            pool_busy = true,
+                            workers_active = self.workers_active,
+                            c2_done_seq = true,
+                            data_race = false,
+                            pool_clobbered = false,
+                            early_return = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            WorkerFinishChunk => {
+                if self.c1_phase == 2 && self.workers_active > 0 {
+                    Ok(ParallelDispatchState {
+                            c1_phase = 2,
+                            c1_aliased = self.c1_aliased,
+                            pool_busy = true,
+                            workers_active = self.workers_active - 1,
+                            c2_done_seq = self.c2_done_seq,
+                            data_race = false,
+                            pool_clobbered = false,
+                            early_return = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            Caller1JoinAndFold => {
+                if self.c1_phase == 2 && self.workers_active == 0 && self.pool_busy {
+                    Ok(ParallelDispatchState {
+                            c1_phase = 3,
+                            c1_aliased = self.c1_aliased,
+                            pool_busy = false,
+                            workers_active = 0,
+                            c2_done_seq = self.c2_done_seq,
+                            data_race = false,
+                            pool_clobbered = false,
+                            early_return = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            FaultLaunchAliasedParallel => {
+                // Fault: bypassing non-aliasing check launches parallel workers on aliased buffer!
+                if self.c1_phase == 1 && self.c1_aliased && !self.pool_busy {
+                    Ok(ParallelDispatchState {
+                            c1_phase = 2,
+                            c1_aliased = true,
+                            pool_busy = true,
+                            workers_active = 2,
+                            c2_done_seq = self.c2_done_seq,
+                            data_race = true,
+                            pool_clobbered = false,
+                            early_return = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            FaultCaller2ClobberPool => {
+                // Fault: caller 2 skips `POOL_BUSY` CAS and clobbers active pool job descriptor!
+                if self.pool_busy && !self.c2_done_seq {
+                    Ok(ParallelDispatchState {
+                            c1_phase = self.c1_phase,
+                            c1_aliased = self.c1_aliased,
+                            pool_busy = true,
+                            workers_active = self.workers_active,
+                            c2_done_seq = true,
+                            data_race = false,
+                            pool_clobbered = true,
+                            early_return = false,
+                    })
+                } else { Err(Disabled) }
+            }
+            FaultReturnBeforeJoin => {
+                // Fault: caller 1 releases pool & folds partial sums before all workers finish!
+                if self.c1_phase == 2 && self.workers_active > 0 {
+                    Ok(ParallelDispatchState {
+                            c1_phase = 3,
+                            c1_aliased = self.c1_aliased,
+                            pool_busy = false,
+                            workers_active = self.workers_active,
+                            c2_done_seq = self.c2_done_seq,
+                            data_race = false,
+                            pool_clobbered = false,
+                            early_return = true,
+                    })
+                } else { Err(Disabled) }
+            }
+        }
+    }
+}

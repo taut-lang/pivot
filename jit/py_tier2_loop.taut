@@ -11,8 +11,24 @@
 import pivot.compiler
 import pivot.runtime
 import taut_kit.kova_kbc.{
-    K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_SLT, K_OP_ADD, K_OP_ICMP, K_OP_SELECT, K_OP_SUB, K_TY_I1, K_TY_I64, MK_A0_A1_VID,
+    K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_EQ, K_ICMP_NE, K_ICMP_SGE, K_ICMP_SLE, K_ICMP_SLT, K_ICMP_ULE, K_ICMP_ULT,
+    K_OP_ADD, K_OP_AND, K_OP_ICMP, K_OP_MUL, K_OP_OR, K_OP_SELECT, K_OP_SUB, K_TY_I1, K_TY_I64, K_TY_PTR, MK_A0_A1_VID,
     MK_POOL_A0_A1,
+}
+
+/// Shared single-authority check for whether `slot` is stored/deleted inside `[start_pc .. end_pc)`.
+pub fn slot_stored_in_pc_range(ins_ptr Int, start_pc Int, end_pc Int, slot Int) Bool {
+    if slot < 0 { return false }
+    var p = start_pc
+    while p < end_pc {
+        let raw = runtime.read_i64(ins_ptr, p * 8)
+        let op = compiler.decode_op(raw)
+        if (op == compiler.OP_STORE_FAST || op == compiler.OP_DELETE_FAST) && compiler.decode_arg(raw) == slot {
+            return true
+        }
+        p += 1
+    }
+    false
 }
 
 pub record CanonLoopPlan {
@@ -172,5 +188,99 @@ impl KbcBuilder {
         let c1 = self.const_i64(1)
         let nxt = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, iv_vid, c1, MK_A0_A1_VID)
         self.emit_jmp_args(hdr_bb, [nxt])
+    }
+
+    /// Shared byte-range non-overlap guard `[p1, p1 + len1 * esz1) ∩ [p2, p2 + len2 * esz2) == ∅`.
+    /// Catches both exact buffer aliasing (`a is b`) and overlapping `memoryview` slices!
+    pub fn emit_byte_range_disjoint_guard(
+        inout self,
+        p1_vid Int,
+        len1_vid Int,
+        esz1 Int,
+        p2_vid Int,
+        len2_vid Int,
+        esz2 Int,
+    ) Int {
+        let a_st = self.emit_ptr_to_int(p1_vid)
+        let b_st = self.emit_ptr_to_int(p2_vid)
+        let e1 = self.const_i64(esz1)
+        let e2 = self.const_i64(esz2)
+        let a_bytes = self.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, len1_vid, e1, MK_A0_A1_VID)
+        let b_bytes = self.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, len2_vid, e2, MK_A0_A1_VID)
+        let a_end = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, a_st, a_bytes, MK_A0_A1_VID)
+        let b_end = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, b_st, b_bytes, MK_A0_A1_VID)
+        let a_before_b = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULE, a_end, b_st, MK_A0_A1_VID)
+        let b_before_a = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULE, b_end, a_st, MK_A0_A1_VID)
+        self.emit(K_OP_OR, K_FLAG_NONE, K_TY_I1, 0, a_before_b, b_before_a, MK_A0_A1_VID)
+    }
+
+    /// Deduplicated affine-bounds + non-aliasing guard shared by Tier-2 SIMD SAXPY (`py_tier2_opt.taut`)
+    /// and OSR SIMD SAXPY (`py_tier2_gemm.taut`). Returns `(fast_ok, d_lo, d_hi, s_lo, s_hi, dst_dp, src_dp)`.
+    pub fn emit_saxpy_bounds_and_alias_guard(
+        inout self,
+        spec SaxpyLoopSpec,
+        cur Int,
+        stop Int,
+        step Int,
+        slots List[Int],
+        len_slots List[Int],
+    ) (Int, Int, Int, Int, Int, Int, Int) {
+        let c0 = self.const_i64(0)
+        let c1 = self.const_i64(1)
+        let step_is_1 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, step, c1, MK_A0_A1_VID)
+        let not_empty = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, cur, stop, MK_A0_A1_VID)
+        let has_work = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, step_is_1, not_empty, MK_A0_A1_VID)
+
+        let dst_dp = self.load_ty(slots[spec.dst.cont_slot], K_TY_PTR, 8)
+        let dst_len = self.load_ty(len_slots[spec.dst.cont_slot], K_TY_I64, 8)
+        let src_dp = self.load_ty(slots[spec.src.cont_slot], K_TY_PTR, 8)
+        let src_len = self.load_ty(len_slots[spec.src.cont_slot], K_TY_I64, 8)
+
+        let (bd_val, ok_bd_mul) = self.emit_linear_ref_base(spec.dst, slots, c0)
+        let (bs_val, ok_bs_mul) = self.emit_linear_ref_base(spec.src, slots, c0)
+        let ok_base_muls = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_bd_mul, ok_bs_mul, MK_A0_A1_VID)
+
+        let rbias = self.const_i64(1073741824)
+        let rlim = self.const_i64(2147483649)
+        let cur_sh = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, cur, rbias, MK_A0_A1_VID)
+        let stop_sh = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, stop, rbias, MK_A0_A1_VID)
+        let bd_sh = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, bd_val, rbias, MK_A0_A1_VID)
+        let bs_sh = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, bs_val, rbias, MK_A0_A1_VID)
+        let r_cur = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, cur_sh, rlim, MK_A0_A1_VID)
+        let r_stop = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, stop_sh, rlim, MK_A0_A1_VID)
+        let r_bd = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, bd_sh, rlim, MK_A0_A1_VID)
+        let r_bs = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, bs_sh, rlim, MK_A0_A1_VID)
+        let r_cs = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, r_cur, r_stop, MK_A0_A1_VID)
+        let r_bb = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, r_bd, r_bs, MK_A0_A1_VID)
+        let r_ok0 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, r_cs, r_bb, MK_A0_A1_VID)
+        let r_ok = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, r_ok0, ok_base_muls, MK_A0_A1_VID)
+
+        let d_lo = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, bd_val, cur, MK_A0_A1_VID)
+        let d_hi = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, bd_val, stop, MK_A0_A1_VID)
+        let s_lo = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, bs_val, cur, MK_A0_A1_VID)
+        let s_hi = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, bs_val, stop, MK_A0_A1_VID)
+
+        let ok_dlo = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, d_lo, c0, MK_A0_A1_VID)
+        let ok_dhi = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, d_hi, dst_len, MK_A0_A1_VID)
+        let ok_slo = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, s_lo, c0, MK_A0_A1_VID)
+        let ok_shi = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, s_hi, src_len, MK_A0_A1_VID)
+
+        let dst_i = self.emit_ptr_to_int(dst_dp)
+        let src_i = self.emit_ptr_to_int(src_dp)
+        let diff_buf = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, dst_i, src_i, MK_A0_A1_VID)
+        let same_off = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, bd_val, bs_val, MK_A0_A1_VID)
+        let d_le_s = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, d_hi, s_lo, MK_A0_A1_VID)
+        let s_le_d = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, s_hi, d_lo, MK_A0_A1_VID)
+        let disj_sl = self.emit(K_OP_OR, K_FLAG_NONE, K_TY_I1, 0, d_le_s, s_le_d, MK_A0_A1_VID)
+        let same_or_disj = self.emit(K_OP_OR, K_FLAG_NONE, K_TY_I1, 0, same_off, disj_sl, MK_A0_A1_VID)
+        let no_alias = self.emit(K_OP_OR, K_FLAG_NONE, K_TY_I1, 0, diff_buf, same_or_disj, MK_A0_A1_VID)
+
+        let ok_d = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_dlo, ok_dhi, MK_A0_A1_VID)
+        let ok_s = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_slo, ok_shi, MK_A0_A1_VID)
+        let ok_b0 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_d, ok_s, MK_A0_A1_VID)
+        let ok_b = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_b0, r_ok, MK_A0_A1_VID)
+        let ok_ba = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_b, no_alias, MK_A0_A1_VID)
+        let fast_ok = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, has_work, ok_ba, MK_A0_A1_VID)
+        (fast_ok, d_lo, d_hi, s_lo, s_hi, dst_dp, src_dp)
     }
 }

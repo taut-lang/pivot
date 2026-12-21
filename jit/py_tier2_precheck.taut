@@ -51,6 +51,7 @@ const SK_BUILTIN_RANGE Int = 9
 const SK_BUILTIN_LEN   Int = 10
 const SK_RANGE_SPEC    Int = 11 // `range(lo_c, d1 + off1, step = 1)`
 const SK_HELPER_FN     Int = 12 // intra-module sibling helper (`lo_c = child_co`)
+const SK_PIVOT_MOD     Int = 13 // authentic `pivot` module
 
 // Entry length guard kinds (`PreLenGuard.kind`):
 @derive(Eq)
@@ -238,7 +239,8 @@ pub record Tier2PrecheckPlan {
 }
 
 pure fn is_entry_proven_cont_jty(jt Int) Bool {
-    jt.match(JTY_LIST_F64 | JTY_ARR_F64 | JTY_ARR_I64 | JTY_BYTES | JTY_BYTEARRAY | JTY_STRUCT_ARR | JTY_LIST_INST)
+    jt.match(JTY_LIST_F64 | JTY_ARR_F64 | JTY_ARR_F32 | JTY_ARR_I64 | JTY_BYTES | JTY_BYTEARRAY | JTY_STRUCT_ARR |
+        JTY_LIST_INST)
 }
 
 fn pop_sv(inout stk List[SymVal]) SymVal {
@@ -673,6 +675,7 @@ fn step_precheck_call(
 fn detect_bounded_accum_loops(
     ctx PrecheckCtx,
     reachable List[Bool],
+    iter_sym List[SymVal],
     inout safe_arith_pc List[Bool],
     inout dim_reqs List[PreDimReq],
 ) {
@@ -739,6 +742,10 @@ fn detect_bounded_accum_loops(
                     && lsl >= 0 && lsl < ctx.argc && ctx.store_cnt[lsl] == 0 && ctx.local_tys[lsl] == JTY_INT {
                     trip_dim = PreDim.param(lsl)
                 }
+            }
+            if !trip_dim.is_valid() && pc < len(iter_sym) && iter_sym[pc].kind == SK_INTERVAL
+                && iter_sym[pc].lo_c >= 0 && iter_sym[pc].d1.is_valid() && iter_sym[pc].off1 <= 0 {
+                trip_dim = iter_sym[pc].d1
             }
             if trip_dim.is_valid() {
                 // Scan body for `LOAD_FAST acc; LOAD_FAST buf; LOAD_FAST idx; LOAD_SUBSCR; (ADD|INPLACE_ADD); STORE_FAST acc`
@@ -845,6 +852,16 @@ fn step_precheck_inst(
                     kind = SK_BUILTIN_RANGE, lo_c = 0, hi_c = 0, off1 = 0, c_lo = 0, c_off = 0,
                     d1 = PreDim.none(), d2 = PreDim.none(), d3 = PreDim.none(),
             })
+        } else if gn == "pivot" && gdict_is_pivot_module(ctx.gdict) {
+            stk.push(SymVal {
+                    kind = SK_PIVOT_MOD, lo_c = 0, hi_c = 0, off1 = 0, c_lo = 0, c_off = 0,
+                    d1 = PreDim.none(), d2 = PreDim.none(), d3 = PreDim.none(),
+            })
+        } else if gn == "prange" && gdict_is_pivot_prange_fn(ctx.gdict) {
+            stk.push(SymVal {
+                    kind = SK_BUILTIN_RANGE, lo_c = 0, hi_c = 0, off1 = 0, c_lo = 0, c_off = 0,
+                    d1 = PreDim.none(), d2 = PreDim.none(), d3 = PreDim.none(),
+            })
         } else if gn == "len" && gdict_builtin_is_authentic(ctx.gdict, "len") {
             stk.push(SymVal {
                     kind = SK_BUILTIN_LEN, lo_c = 0, hi_c = 0, off1 = 0, c_lo = 0, c_off = 0,
@@ -862,6 +879,14 @@ fn step_precheck_inst(
             }
         }
     } else if op == compiler.OP_CALL {
+        step_precheck_call(pc, arg, emit_mode, stk, dim_reqs, bounded_helper_call)
+    } else if op == compiler.OP_CALL_KW {
+        let n_kw = compiler.decode_aux(raw)
+        var ki = 0
+        while ki < n_kw * 2 {
+            discard pop_sv(stk)
+            ki += 1
+        }
         step_precheck_call(pc, arg, emit_mode, stk, dim_reqs, bounded_helper_call)
     } else if op == compiler.OP_GET_ITER {
         let r = pop_sv(stk)
@@ -886,15 +911,37 @@ fn step_precheck_inst(
             add_dim_req(dim_reqs, rd3, 0)
         }
         stk.push(rsv)
+    } else if op == compiler.OP_BIN_AND {
+        let b = pop_sv(stk)
+        let a = pop_sv(stk)
+        if b.kind == SK_CONST && b.lo_c >= 0 {
+            stk.push(SymVal.bounded(0, b.lo_c))
+        } else if a.kind == SK_CONST && a.lo_c >= 0 {
+            stk.push(SymVal.bounded(0, a.lo_c))
+        } else {
+            stk.push(SymVal.top())
+        }
     } else if op.match(compiler.OP_ADD_FLOAT | compiler.OP_SUB_FLOAT | compiler.OP_MUL_FLOAT |
         compiler.OP_BIN_DIV | compiler.OP_BIN_MOD | compiler.OP_BIN_POW |
-        compiler.OP_BIN_AND | compiler.OP_BIN_OR | compiler.OP_BIN_XOR | compiler.OP_BIN_LSHIFT |
+        compiler.OP_BIN_OR | compiler.OP_BIN_XOR | compiler.OP_BIN_LSHIFT |
         compiler.OP_BIN_RSHIFT | compiler.OP_CMP | compiler.OP_LT_INT | compiler.OP_LT_FLOAT) {
         discard pop_sv(stk)
         discard pop_sv(stk)
         stk.push(SymVal.top())
+    } else if op.match(compiler.OP_LOAD_ATTR | compiler.OP_LOAD_ATTR_CACHED) {
+        let obj_sv = pop_sv(stk)
+        if obj_sv.kind == SK_PIVOT_MOD && arg >= 0 && arg < ctx.names_len
+            && runtime.py_str_to_text(runtime.read_i64(ctx.names_ptr, arg * 8)) == "prange"
+            && gdict_pivot_prange_is_authentic(ctx.gdict) {
+            stk.push(SymVal {
+                    kind = SK_BUILTIN_RANGE, lo_c = 0, hi_c = 0, off1 = 0, c_lo = 0, c_off = 0,
+                    d1 = PreDim.none(), d2 = PreDim.none(), d3 = PreDim.none(),
+            })
+        } else {
+            stk.push(SymVal.top())
+        }
     } else if op.match(compiler.OP_UNARY_POS | compiler.OP_UNARY_NEG | compiler.OP_UNARY_NOT |
-        compiler.OP_UNARY_INVERT | compiler.OP_LOAD_ATTR | compiler.OP_LOAD_ATTR_CACHED) {
+        compiler.OP_UNARY_INVERT) {
         discard pop_sv(stk)
         stk.push(SymVal.top())
     } else if op == compiler.OP_LOAD_SUBSCR {
@@ -936,19 +983,6 @@ fn step_precheck_inst(
     } else if op.match(compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE | compiler.OP_RETURN_VALUE) {
         discard pop_sv(stk)
     }
-}
-
-fn slot_stored_in_pc_range(ins_ptr Int, start_pc Int, end_pc Int, slot Int) Bool {
-    var p = start_pc
-    while p < end_pc {
-        let raw = runtime.read_i64(ins_ptr, p * 8)
-        let op = compiler.decode_op(raw)
-        if (op == compiler.OP_STORE_FAST || op == compiler.OP_DELETE_FAST) && compiler.decode_arg(raw) == slot {
-            return true
-        }
-        p += 1
-    }
-    false
 }
 
 pub fn analyze_tier2_precheck_ex(
@@ -1099,7 +1133,7 @@ pub fn analyze_tier2_precheck_ex(
     }
 
     if !bounded_int_params {
-        detect_bounded_accum_loops(ctx, reachable, safe_arith_pc, dim_reqs)
+        detect_bounded_accum_loops(ctx, reachable, iter_sym, safe_arith_pc, dim_reqs)
     }
 
     Tier2PrecheckPlan {

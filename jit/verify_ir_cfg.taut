@@ -1,0 +1,331 @@
+// jit/verify_ir_cfg.taut — CFG Traversal, Immediate Dominators & SSA Dominance Verification
+//
+// Extracted from `jit/verify_ir.taut` to keep every JIT verification module well under 1,450 LOC.
+// Provides Cooper-Harvey-Kennedy immediate dominators (`compute_idom`), def-before-use dominance
+// checks across all KBC operand modes, CFG edge block-param arity/type checking, and dataflow helpers.
+
+import taut_kit.kova_kbc.{
+    K_OP_BR, K_OP_CONST_FLT, K_OP_CONST_INT, K_OP_JMP, K_OP_RET, K_OP_SWITCH, K_OP_TRAP, K_OP_UNREACH, KbcInst,
+    MK_A0_A1_VID, MK_A0_VID, MK_BR, MK_CALL_IND, MK_JMP, MK_POOL_A0_A1, MK_RAW, MK_SWITCH,
+}
+
+record SsaDomCtx {
+    nb           Int
+    vsz          Int
+    vreg_ty      List[Int]
+    vreg_def_bb  List[Int]
+    vreg_def_pos List[Int]
+    idom         List[Int]
+}
+
+fn is_term_kop(op Int) Bool {
+    op.match(K_OP_JMP | K_OP_BR | K_OP_SWITCH | K_OP_RET | K_OP_TRAP | K_OP_UNREACH)
+}
+
+fn inst_val_operands(fb KbcBuilder, ins KbcInst) List[Int] {
+    let k = fb.kbc
+    let mk = ins.mode.as(Int)
+    let a0 = ins.a0.as(Int)
+    let a1 = ins.a1.as(Int)
+    var out List[Int] = []
+    if mk == MK_A0_VID {
+        out.push(a0)
+    } else if mk == MK_A0_A1_VID {
+        out.push(a0)
+        out.push(a1)
+    } else if mk == MK_POOL_A0_A1 {
+        let plen = k.pool_len()
+        var idx = 0
+        while idx < a1 && a0 + idx >= 0 && a0 + idx < plen {
+            out.push(k.pool_vid(a0 + idx))
+            idx += 1
+        }
+    } else if mk == MK_CALL_IND {
+        out.push(a0)
+        let n = ins.extra.as(Int)
+        let plen = k.pool_len()
+        var idx = 0
+        while idx < n && a1 + idx >= 0 && a1 + idx < plen {
+            out.push(k.pool_vid(a1 + idx))
+            idx += 1
+        }
+    }
+    out
+}
+
+fn block_cfg_succs(fb KbcBuilder, b Int, nb Int) List[Int] {
+    let k = fb.kbc
+    var out List[Int] = []
+    let insts = k.block_insts(b)
+    let ni = len(insts)
+    if ni == 0 { return out }
+    let term = insts[ni - 1]
+    let lop = term.op.as(Int)
+    if lop == K_OP_JMP {
+        let tgt = term.extra.as(Int)
+        if tgt >= 0 && tgt < nb { out.push(tgt) }
+    } else if lop == K_OP_BR {
+        match k.br_desc(term.a1.as(Int)) {
+            Some(br) => {
+                let tb = br.tbb.as(Int)
+                let fbb = br.fbb.as(Int)
+                if tb >= 0 && tb < nb { out.push(tb) }
+                if fbb >= 0 && fbb < nb && fbb != tb { out.push(fbb) }
+            }
+            None => {}
+        }
+    } else if lop == K_OP_SWITCH {
+        match k.switch_desc(term.a1.as(Int)) {
+            Some(sw) => {
+                let db = sw.def_bb.as(Int)
+                if db >= 0 && db < nb { out.push(db) }
+                let sbbs = k.switch_bbs()
+                let st = sw.start.as(Int)
+                let cnt = sw.cnt.as(Int)
+                var ci = 0
+                while ci < cnt && st + ci >= 0 && st + ci < len(sbbs) {
+                    let cb = sbbs[st + ci].as(Int)
+                    if cb >= 0 && cb < nb { out.push(cb) }
+                    ci += 1
+                }
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+fn dom_intersect(b1 Int, b2 Int, idom List[Int], rpo_num List[Int], nb Int) Int {
+    var f1 = b1
+    var f2 = b2
+    var steps = 0
+    while f1 != f2 && steps < nb * 2 + 4 {
+        steps += 1
+        while f1 >= 0 && f1 < nb && f2 >= 0 && f2 < nb && rpo_num[f1] > rpo_num[f2] && steps < nb * 2 + 4 {
+            f1 = idom[f1]
+            steps += 1
+        }
+        while f1 >= 0 && f1 < nb && f2 >= 0 && f2 < nb && rpo_num[f2] > rpo_num[f1] && steps < nb * 2 + 4 {
+            f2 = idom[f2]
+            steps += 1
+        }
+        if f1 < 0 || f1 >= nb || f2 < 0 || f2 >= nb { return 0 }
+    }
+    f1
+}
+
+fn compute_idom(fb KbcBuilder, reachable List[Bool], nb Int) List[Int] {
+    var dfs_vis = List.filled(nb, false)
+    var stk_bb List[Int] = [0]
+    var stk_done List[Bool] = [false]
+    var post List[Int] = []
+    var dfs_steps = 0
+    while len(stk_bb) > 0 && dfs_steps < nb * 8 + 32 {
+        dfs_steps += 1
+        let b = stk_bb.pop().unwrap_or(0)
+        let done = stk_done.pop().unwrap_or(true)
+        if b < 0 || b >= nb { continue }
+        if done {
+            post.push(b)
+        } else if !dfs_vis[b] {
+            dfs_vis[b] = true
+            stk_bb.push(b)
+            stk_done.push(true)
+            let succs = block_cfg_succs(fb, b, nb)
+            var si = len(succs) - 1
+            while si >= 0 {
+                let s = succs[si]
+                if s >= 0 && s < nb && !dfs_vis[s] {
+                    stk_bb.push(s)
+                    stk_done.push(false)
+                }
+                si -= 1
+            }
+        }
+    }
+    var rpo_order List[Int] = []
+    var rpo_num = List.filled(nb, -1)
+    var pi = len(post) - 1
+    while pi >= 0 {
+        let b = post[pi]
+        rpo_num[b] = len(rpo_order)
+        rpo_order.push(b)
+        pi -= 1
+    }
+    var preds List[List[Int]] = []
+    var bi = 0
+    while bi < nb {
+        preds.push([])
+        bi += 1
+    }
+    for b, is_r in reachable {
+        if is_r {
+            for _, s in block_cfg_succs(fb, b, nb) {
+                if s >= 0 && s < nb { preds[s].push(b) }
+            }
+        }
+    }
+    var idom = List.filled(nb, -1)
+    idom[0] = 0
+    var changed = true
+    var iters = 0
+    while changed && iters < nb * 4 + 8 {
+        changed = false
+        iters += 1
+        var ri = 1
+        while ri < len(rpo_order) {
+            let b = rpo_order[ri]
+            var new_idom = -1
+            for _, p in preds[b] {
+                if p >= 0 && p < nb && idom[p] >= 0 {
+                    new_idom = if new_idom < 0 { p } else { dom_intersect(p, new_idom, idom, rpo_num, nb) }
+                }
+            }
+            if new_idom >= 0 && idom[b] != new_idom {
+                idom[b] = new_idom
+                changed = true
+            }
+            ri += 1
+        }
+    }
+    idom
+}
+
+fn block_dominates(dom_bb Int, use_bb Int, idom List[Int], nb Int) Bool {
+    if dom_bb < 0 || dom_bb >= nb || use_bb < 0 || use_bb >= nb { return false }
+    var cur = use_bb
+    var steps = 0
+    while cur >= 0 && cur < nb && steps <= nb {
+        if cur == dom_bb { return true }
+        if cur == 0 { return dom_bb == 0 }
+        let nxt = idom[cur]
+        if nxt == cur { return false }
+        cur = nxt
+        steps += 1
+    }
+    false
+}
+
+fn check_vreg_use(ctx SsaDomCtx, fn_name Text, bb Int, ii Int, u Int) Result[Bool, Text] {
+    if u < 0 || u >= ctx.vsz || ctx.vreg_def_bb[u] < 0 {
+        return Err(f"JitVerifyError({fn_name}@bb{bb}): undefined or void SSA vreg v{u}")
+    }
+    let dbb = ctx.vreg_def_bb[u]
+    if dbb == bb {
+        if ctx.vreg_def_pos[u] >= ii {
+            return Err(f"JitVerifyError({fn_name}@bb{bb}): SSA use-before-def of v{u} at inst {ii}")
+        }
+    } else if !block_dominates(dbb, bb, ctx.idom, ctx.nb) {
+        return Err(f"JitVerifyError({fn_name}@bb{bb}): SSA def of v{u} in bb{dbb} does not dominate bb{bb}")
+    }
+    Ok(true)
+}
+
+fn check_edge_args_ssa(
+    ctx SsaDomCtx,
+    fb KbcBuilder,
+    bb Int,
+    ii Int,
+    tgt Int,
+    start Int,
+    cnt Int,
+) Result[Bool, Text] {
+    let k = fb.kbc
+    let np = k.block_param_count(tgt)
+    if cnt != np {
+        return Err(f"JitVerifyError({k.name()}@bb{bb}): CFG edge arg count {cnt} != target bb{tgt} param count {np}")
+    }
+    let plen = k.pool_len()
+    if start < 0 || cnt < 0 || start > plen || cnt > plen - start {
+        return Err(f"JitVerifyError({k.name()}@bb{bb}): CFG edge arg pool slice [{start}..+{cnt}] out of bounds")
+    }
+    var m = 0
+    while m < cnt {
+        let av = k.pool_vid(start + m)
+        discard check_vreg_use(ctx, k.name(), bb, ii, av)?
+        let pty = k.block_param_ty(tgt, m)
+        if ctx.vreg_ty[av] != pty {
+            return Err(
+                f"JitVerifyError({k.name()}@bb{bb}): CFG edge arg {m} type {ctx.vreg_ty[av]} != bb{tgt} param type {pty}"
+            )
+        }
+        m += 1
+    }
+    Ok(true)
+}
+
+fn verify_ssa_defs_and_dominance(fb KbcBuilder, reachable List[Bool], ctx SsaDomCtx) Result[Bool, Text] {
+    let k = fb.kbc
+    let plen = k.pool_len()
+    for bb, is_r in reachable {
+        if !is_r { continue }
+        for ii, ins in k.block_insts(bb) {
+            let op = ins.op.as(Int)
+            let mk = ins.mode.as(Int)
+            let a0 = ins.a0.as(Int)
+            let a1 = ins.a1.as(Int)
+            if mk == MK_RAW {
+                if (op == K_OP_CONST_INT || op == K_OP_CONST_FLT) && k.const_at(a0).is_none() {
+                    return Err(f"JitVerifyError({k.name()}@bb{bb}): const pool index {a0} out of bounds")
+                }
+            } else if mk.match(MK_A0_VID | MK_A0_A1_VID | MK_POOL_A0_A1 | MK_CALL_IND) {
+                if mk == MK_POOL_A0_A1 && (a0 < 0 || a1 < 0 || a0 > plen || a1 > plen - a0) {
+                    return Err(f"JitVerifyError({k.name()}@bb{bb}): vreg pool slice [{a0}..+{a1}] out of bounds")
+                }
+                if mk == MK_CALL_IND {
+                    let n = ins.extra.as(Int)
+                    if a1 < 0 || n < 0 || a1 > plen || n > plen - a1 {
+                        return Err(f"JitVerifyError({k.name()}@bb{bb}): indirect-call arg slice out of bounds")
+                    }
+                }
+                for _, u in inst_val_operands(fb, ins) {
+                    discard check_vreg_use(ctx, k.name(), bb, ii, u)?
+                }
+            } else if mk == MK_JMP {
+                discard check_edge_args_ssa(ctx, fb, bb, ii, ins.extra.as(Int), a0, a1)?
+            } else if mk == MK_BR {
+                discard check_vreg_use(ctx, k.name(), bb, ii, a0)?
+                let br = match k.br_desc(a1) {
+                    Some(d) => d
+                    None => { return Err(f"JitVerifyError({k.name()}@bb{bb}): BR desc {a1} out of bounds") }
+                }
+                discard check_edge_args_ssa(ctx, fb, bb, ii, br.tbb.as(Int), br.tstart.as(Int), br.tcnt.as(Int))?
+                discard check_edge_args_ssa(ctx, fb, bb, ii, br.fbb.as(Int), br.fstart.as(Int), br.fcnt.as(Int))?
+            } else if mk == MK_SWITCH {
+                discard check_vreg_use(ctx, k.name(), bb, ii, a0)?
+            } else {
+                return Err(f"JitVerifyError({k.name()}@bb{bb}): unknown KBC operand mode {mk}")
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn mark_flag_edge(tgt Int, nb Int, inout flags List[Bool]) Bool {
+    if tgt >= 0 && tgt < nb && !flags[tgt] {
+        flags[tgt] = true
+        return true
+    }
+    false
+}
+
+fn enqueue_bb(tgt Int, inout reachable List[Bool], inout bfs List[Int]) {
+    if tgt >= 0 && tgt < len(reachable) && !reachable[tgt] {
+        reachable[tgt] = true
+        bfs.push(tgt)
+    }
+}
+
+fn meet_c48_edge(tgt Int, mask Int, nb Int, inout seen List[Bool], inout checked_in List[Int]) Bool {
+    if tgt < 0 || tgt >= nb { return false }
+    if !seen[tgt] {
+        seen[tgt] = true
+        checked_in[tgt] = mask
+        return true
+    }
+    if (checked_in[tgt] & mask) != checked_in[tgt] {
+        checked_in[tgt] = checked_in[tgt] & mask
+        return true
+    }
+    false
+}
