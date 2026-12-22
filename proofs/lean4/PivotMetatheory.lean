@@ -3072,7 +3072,271 @@ theorem jitMtPureDepsOldProtocol_spurious_deopt_witness :
   decide
 
 -- =========================================================================
--- 21. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
+-- 21. NoGIL Parallel `pivot.prange` Chunk Partitioning, Race-Freedom,
+--     Deterministic Reduction Equivalence & GPU Grid Soundness
+-- =========================================================================
+
+/-- Balanced block partition start offset `parChunkStart t T N` over `[0, N)` for `T ≥ 1`. -/
+def parChunkStart (t T N : Nat) : Nat :=
+  t * (N / T) + (if t ≤ N % T then t else N % T)
+
+/-- Balanced block partition exclusive end offset `parChunkEnd t T N = parChunkStart (t + 1) T N`. -/
+def parChunkEnd (t T N : Nat) : Nat :=
+  parChunkStart (t + 1) T N
+
+theorem parChunkStart_zero (T N : Nat) :
+    parChunkStart 0 T N = 0 := by
+  unfold parChunkStart
+  simp
+
+theorem parChunkStart_end (T N : Nat) (hT : 0 < T) :
+    parChunkStart T T N = N := by
+  unfold parChunkStart
+  have hmod : N % T < T := Nat.mod_lt N hT
+  have hnotle : ¬ (T ≤ N % T) := by omega
+  simp only [hnotle, ↓reduceIte]
+  exact Nat.div_add_mod N T
+
+theorem parChunkStart_monotone (t1 t2 T N : Nat) (hle : t1 ≤ t2) :
+    parChunkStart t1 T N ≤ parChunkStart t2 T N := by
+  unfold parChunkStart
+  have h1 : t1 * (N / T) ≤ t2 * (N / T) := Nat.mul_le_mul_right (N / T) hle
+  split <;> split <;> omega
+
+theorem parChunk_bounds (t T N : Nat) (hT : 0 < T) (ht : t < T) :
+    parChunkStart t T N ≤ parChunkEnd t T N ∧ parChunkEnd t T N ≤ N := by
+  unfold parChunkEnd
+  have h1 := parChunkStart_monotone t (t + 1) T N (by omega)
+  have h2 := parChunkStart_monotone (t + 1) T T N (by omega)
+  rw [parChunkStart_end T N hT] at h2
+  exact ⟨h1, h2⟩
+
+/-- Zero overlap between ANY two distinct workers `t1 < t2 < T`. -/
+theorem parChunk_disjoint (t1 t2 T N : Nat) (hlt : t1 < t2) :
+    parChunkEnd t1 T N ≤ parChunkStart t2 T N := by
+  unfold parChunkEnd
+  exact parChunkStart_monotone (t1 + 1) t2 T N (by omega)
+
+/-- Balanced chunk size: every worker receives either `N / T` or `N / T + 1` iterations. -/
+theorem parChunk_balanced (t T N : Nat) :
+    parChunkEnd t T N - parChunkStart t T N = N / T ∨
+    parChunkEnd t T N - parChunkStart t T N = N / T + 1 := by
+  unfold parChunkEnd parChunkStart
+  generalize N / T = q
+  generalize N % T = r
+  rw [Nat.succ_mul]
+  by_cases hr : t < r
+  · right
+    have h1 : t ≤ r := by omega
+    have h2 : t + 1 ≤ r := by omega
+    simp only [h1, h2, ↓reduceIte]
+    omega
+  · left
+    have h1 : ¬ (t + 1 ≤ r) := by omega
+    by_cases heq : t ≤ r
+    · simp only [heq, h1, ↓reduceIte]; omega
+    · simp only [heq, h1, ↓reduceIte]; omega
+
+/-- Existence helper: every `i < parChunkStart k T N` lies in some chunk `t < k`. -/
+theorem parChunk_exists_in_prefix (k T N i : Nat) (hi : i < parChunkStart k T N) :
+    ∃ t, t < k ∧ parChunkStart t T N ≤ i ∧ i < parChunkEnd t T N := by
+  induction k with
+  | zero =>
+    rw [parChunkStart_zero] at hi
+    omega
+  | succ m ih =>
+    by_cases hlt : i < parChunkStart m T N
+    · rcases ih hlt with ⟨t, htm, hlo, hhi⟩
+      exact ⟨t, by omega, hlo, hhi⟩
+    · refine ⟨m, by omega, by omega, ?_⟩
+      exact hi
+
+/-- Exact partition theorem: for ALL `T ≥ 1`, `N ≥ 0`, every iteration `i ∈ [0, N)` belongs to a
+    UNIQUE worker `t ∈ [0, T)` (exact coverage + zero overlap). -/
+theorem parChunk_exact_coverage (T N i : Nat) (hT : 0 < T) (hi : i < N) :
+    ∃ t, t < T ∧ parChunkStart t T N ≤ i ∧ i < parChunkEnd t T N ∧
+      ∀ t', t' < T → parChunkStart t' T N ≤ i → i < parChunkEnd t' T N → t' = t := by
+  have hi' : i < parChunkStart T T N := by rw [parChunkStart_end T N hT]; exact hi
+  rcases parChunk_exists_in_prefix T T N i hi' with ⟨t, htT, hlo, hhi⟩
+  refine ⟨t, htT, hlo, hhi, ?_⟩
+  intro t' _ hlo' hhi'
+  by_cases hlt : t' < t
+  · have hd := parChunk_disjoint t' t T N hlt
+    omega
+  · by_cases hgt : t < t'
+    · have hd := parChunk_disjoint t t' T N hgt
+      omega
+    · omega
+
+/-- Deterministic bounded worker count selector matching `abi_jit_par_threads_choose`. -/
+def parThreadsChoose (n reqThreads maxThreads threshold : Nat) : Nat :=
+  if n < threshold || maxThreads ≤ 1 then 1
+  else
+    let eff := if reqThreads > 0 && reqThreads < maxThreads then reqThreads else maxThreads
+    if n < eff then n else eff
+
+theorem parThreadsChoose_bounded (n reqThreads maxThreads threshold : Nat)
+    (hmax1 : 1 ≤ maxThreads) (hmax8 : maxThreads ≤ 8) (hthr : 1 ≤ threshold) :
+    1 ≤ parThreadsChoose n reqThreads maxThreads threshold ∧
+    parThreadsChoose n reqThreads maxThreads threshold ≤ maxThreads ∧
+    parThreadsChoose n reqThreads maxThreads threshold ≤ 8 := by
+  unfold parThreadsChoose
+  by_cases h1 : (n < threshold || maxThreads ≤ 1) = true
+  · simp [h1]; omega
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte]
+    have hge : threshold ≤ n := by
+      cases hlt : decide (n < threshold)
+      · exact Nat.le_of_not_lt (of_decide_eq_false hlt)
+      · simp [hlt] at h1
+    by_cases hreq : (reqThreads > 0 && reqThreads < maxThreads) = true
+    · simp only [hreq, ↓reduceIte]
+      have hreq' : reqThreads > 0 ∧ reqThreads < maxThreads := by
+        simpa [Bool.and_eq_true, decide_eq_true_eq] using hreq
+      by_cases hneff : n < reqThreads
+      · simp [hneff]; omega
+      · simp [hneff]; omega
+    · simp only [hreq, Bool.false_eq_true, ↓reduceIte]
+      by_cases hneff : n < maxThreads
+      · simp [hneff]; omega
+      · simp [hneff]; omega
+
+/-- 1D shifted affine write injectivity: distinct iterations write distinct buffer slots. -/
+theorem parWrite1d_injective (i1 i2 off : Int) (hne : i1 ≠ i2) :
+    i1 + off ≠ i2 + off := by
+  omega
+
+/-- 2D affine write injectivity: distinct outer rows `i1 ≠ i2` with in-bounds columns `0 ≤ c1, c2 < stride`
+    ALWAYS address strictly disjoint linear indices `i1 * stride + c1 ≠ i2 * stride + c2`! -/
+theorem parWrite2d_injective (i1 i2 c1 c2 stride : Nat)
+    (hne : i1 ≠ i2) (hc1 : c1 < stride) (hc2 : c2 < stride) :
+    i1 * stride + c1 ≠ i2 * stride + c2 := by
+  intro heq
+  by_cases hlt : i1 < i2
+  · have hstep : (i1 + 1) * stride ≤ i2 * stride := Nat.mul_le_mul_right stride (by omega)
+    have hsucc : (i1 + 1) * stride = i1 * stride + stride := Nat.succ_mul i1 stride
+    omega
+  · have hgt : i2 < i1 := by omega
+    have hstep : (i2 + 1) * stride ≤ i1 * stride := Nat.mul_le_mul_right stride (by omega)
+    have hsucc : (i2 + 1) * stride = i2 * stride + stride := Nat.succ_mul i2 stride
+    omega
+
+/-- Fail-closed parallel/GPU write-disjointness gate matching `abi_jit_par_write_disjoint_safe`. -/
+def parWriteDisjointSafe (boundsOk indexInj aliasConflict hasTrappingOp : Nat) : Nat :=
+  if boundsOk == 1 && indexInj == 1 && aliasConflict == 0 && hasTrappingOp == 0 then 1 else 0
+
+theorem parWriteDisjointSafe_sound (boundsOk indexInj aliasConflict hasTrappingOp : Nat)
+    (hok : parWriteDisjointSafe boundsOk indexInj aliasConflict hasTrappingOp = 1) :
+    boundsOk = 1 ∧ indexInj = 1 ∧ aliasConflict = 0 ∧ hasTrappingOp = 0 := by
+  unfold parWriteDisjointSafe at hok
+  split at hok
+  · rename_i hc
+    simp only [Bool.and_eq_true, beq_iff_eq] at hc
+    exact ⟨hc.1.1.1, hc.1.1.2, hc.1.2, hc.2⟩
+  · contradiction
+
+/-- Negative controls: aliased shifted-read buffer, non-injective write, OOB, or trapping op MUST fail closed (`0`). -/
+theorem parWriteDisjointSafe_rejects_alias_or_trap :
+    parWriteDisjointSafe 1 1 1 0 = 0 ∧
+    parWriteDisjointSafe 1 1 0 1 = 0 ∧
+    parWriteDisjointSafe 1 0 0 0 = 0 ∧
+    parWriteDisjointSafe 0 1 0 0 = 0 ∧
+    parWriteDisjointSafe 1 1 0 0 = 1 := by
+  decide
+
+/-- Exact integer sum over `[lo, lo + len)`. -/
+def sumRangeLen (f : Nat → Int) (lo : Nat) : Nat → Int
+  | 0 => 0
+  | k + 1 => sumRangeLen f lo k + f (lo + k)
+
+theorem sumRangeLen_split (f : Nat → Int) (lo a b : Nat) :
+    sumRangeLen f lo (a + b) = sumRangeLen f lo a + sumRangeLen f (lo + a) b := by
+  induction b with
+  | zero =>
+    simp [sumRangeLen]
+  | succ k ih =>
+    have h1 : a + (k + 1) = (a + k) + 1 := by omega
+    rw [h1]
+    simp only [sumRangeLen]
+    rw [ih]
+    have h2 : lo + (a + k) = lo + a + k := by omega
+    rw [h2]
+    omega
+
+/-- Deterministic ascending-order chunk reduction over workers `0 .. k - 1`. -/
+def sumChunksPrefix (f : Nat → Int) (T N : Nat) : Nat → Int
+  | 0 => 0
+  | k + 1 =>
+    let lo := parChunkStart k T N
+    let hi := parChunkEnd k T N
+    sumChunksPrefix f T N k + sumRangeLen f lo (hi - lo)
+
+theorem sumChunksPrefix_eq_sumRange (f : Nat → Int) (T N k : Nat) :
+    sumChunksPrefix f T N k = sumRangeLen f 0 (parChunkStart k T N) := by
+  induction k with
+  | zero =>
+    simp [sumChunksPrefix, parChunkStart_zero, sumRangeLen]
+  | succ m ih =>
+    simp only [sumChunksPrefix]
+    rw [ih]
+    have hle : parChunkStart m T N ≤ parChunkEnd m T N :=
+      parChunkStart_monotone m (m + 1) T N (by omega)
+    have hsplit := sumRangeLen_split f 0 (parChunkStart m T N) (parChunkEnd m T N - parChunkStart m T N)
+    have heq : parChunkStart m T N + (parChunkEnd m T N - parChunkStart m T N) = parChunkEnd m T N := by omega
+    rw [heq, Nat.zero_add] at hsplit
+    rw [← hsplit]
+    rfl
+
+/-- Main parallel reduction theorem: for ANY function `f : Nat → Int`, ANY worker count `T ≥ 1`, and ANY
+    trip count `N ≥ 0`, deterministic per-chunk reduction folded in ascending worker order equals the
+    exact sequential loop sum `sumRangeLen f 0 N`! -/
+theorem parChunkReduction_exact (f : Nat → Int) (T N : Nat) (hT : 0 < T) :
+    sumChunksPrefix f T N T = sumRangeLen f 0 N := by
+  rw [sumChunksPrefix_eq_sumRange f T N T, parChunkStart_end T N hT]
+
+/-- GPU threadgroup grid size matching `abi_jit_gpu_grid_groups`. -/
+def gpuGridGroups (n tgSize maxGroups : Nat) : Nat :=
+  if n == 0 then 0
+  else
+    let g := (n + tgSize - 1) / tgSize
+    if g > maxGroups then maxGroups else g
+
+theorem gpuGridGroups_covers (n tgSize maxGroups : Nat)
+    (htg : 0 < tgSize) (_hmg : 0 < maxGroups) (hn : 0 < n) (hfit : n ≤ maxGroups * tgSize) :
+    1 ≤ gpuGridGroups n tgSize maxGroups ∧
+    gpuGridGroups n tgSize maxGroups ≤ maxGroups ∧
+    n ≤ gpuGridGroups n tgSize maxGroups * tgSize := by
+  unfold gpuGridGroups
+  have hne : (n == 0) = false := beq_false_of_ne (by omega)
+  simp only [hne, Bool.false_eq_true, ↓reduceIte]
+  have hdm := Nat.div_add_mod (n + tgSize - 1) tgSize
+  have hmlt := Nat.mod_lt (n + tgSize - 1) htg
+  have hdiv_le : (n + tgSize - 1) / tgSize ≤ maxGroups := by
+    by_cases hgt : (n + tgSize - 1) / tgSize ≤ maxGroups
+    · exact hgt
+    · exfalso
+      have hsucc : maxGroups + 1 ≤ (n + tgSize - 1) / tgSize := by omega
+      have hmul := Nat.mul_le_mul_left tgSize hsucc
+      have hma : tgSize * (maxGroups + 1) = tgSize * maxGroups + tgSize := by
+        rw [Nat.mul_add, Nat.mul_one]
+      have hcomm := Nat.mul_comm maxGroups tgSize
+      omega
+  have hnot_gt : ¬ ((n + tgSize - 1) / tgSize > maxGroups) := by omega
+  simp only [hnot_gt, ↓reduceIte]
+  have hdiv_ge1 : 1 ≤ (n + tgSize - 1) / tgSize := by
+    cases hq : (n + tgSize - 1) / tgSize with
+    | zero =>
+      rw [hq] at hdm
+      omega
+    | succ m =>
+      omega
+  have hcov : n ≤ ((n + tgSize - 1) / tgSize) * tgSize := by
+    have hcomm : tgSize * ((n + tgSize - 1) / tgSize) = ((n + tgSize - 1) / tgSize) * tgSize :=
+      Nat.mul_comm _ _
+    omega
+  exact ⟨hdiv_ge1, hdiv_le, hcov⟩
+
+-- =========================================================================
+-- 22. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
 
 #print axioms tag_class_bounded
@@ -3290,5 +3554,21 @@ theorem jitMtPureDepsOldProtocol_spurious_deopt_witness :
 #print axioms jitMtPureDepsProtocol_safety
 #print axioms jitMtPureDepsProtocol_no_spurious_deopt
 #print axioms jitMtPureDepsOldProtocol_spurious_deopt_witness
+#print axioms parChunkStart_zero
+#print axioms parChunkStart_end
+#print axioms parChunkStart_monotone
+#print axioms parChunk_bounds
+#print axioms parChunk_disjoint
+#print axioms parChunk_balanced
+#print axioms parChunk_exact_coverage
+#print axioms parThreadsChoose_bounded
+#print axioms parWrite1d_injective
+#print axioms parWrite2d_injective
+#print axioms parWriteDisjointSafe_sound
+#print axioms parWriteDisjointSafe_rejects_alias_or_trap
+#print axioms sumRangeLen_split
+#print axioms sumChunksPrefix_eq_sumRange
+#print axioms parChunkReduction_exact
+#print axioms gpuGridGroups_covers
 
 end PivotMetatheory

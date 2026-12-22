@@ -7,43 +7,9 @@ import pivot.runtime
 import taut_kit.kova_kbc.{
     K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_EQ, K_ICMP_NE, K_ICMP_SGT, K_ICMP_SLT, K_ICMP_ULT, K_INTRIN_FABS, K_INTRIN_FCEIL,
     K_INTRIN_FFLOOR, K_INTRIN_FMAX, K_INTRIN_FMIN, K_INTRIN_FSQRT, K_OP_ADD, K_OP_AND, K_OP_ASHR, K_OP_BITCAST,
-    K_OP_FMUL, K_OP_FNEG, K_OP_FPTOSI, K_OP_ICMP, K_OP_INTRIN, K_OP_LSHR, K_OP_MUL, K_OP_OR, K_OP_PTR_ADD, K_OP_SELECT,
-    K_OP_SHL, K_OP_SITOFP, K_OP_SUB, K_OP_TRUNC, K_OP_XOR, K_OP_ZEXT, K_TY_F64, K_TY_I1, K_TY_I64, K_TY_I8, K_TY_PTR,
-    MK_A0_A1_VID, MK_A0_VID, MK_POOL_A0_A1,
-}
-
-pub fn code_needs_env_mode(co Int) Bool {
-    let ins_ptr = runtime.read_i64(co, compiler.CODE_OFF_INS_PTR)
-    let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
-    let consts_ptr = runtime.read_i64(co, compiler.CODE_OFF_CONSTS_PTR)
-    let consts_len = runtime.read_i64(co, compiler.CODE_OFF_CONSTS_LEN)
-    var pc = 0
-    while pc < ins_len {
-        let op = compiler.decode_op(runtime.read_i64(ins_ptr, pc * 8))
-        if op.match(compiler.OP_LOAD_SUBSCR | compiler.OP_STORE_SUBSCR | compiler.OP_LOAD_ATTR |
-            compiler.OP_LOAD_ATTR_CACHED | compiler.OP_STORE_ATTR) {
-            return true
-        }
-        if op == compiler.OP_BIN_FLOORDIV || op == compiler.OP_BIN_MOD {
-            // If immediately preceded by a non-zero integer constant, div-by-zero is impossible!
-            var safe_const = false
-            if pc > 0 {
-                let prev = runtime.read_i64(ins_ptr, (pc - 1) * 8)
-                if compiler.decode_op(prev) == compiler.OP_LOAD_CONST {
-                    let carg = compiler.decode_arg(prev)
-                    if carg >= 0 && carg < consts_len {
-                        let cv = runtime.read_i64(consts_ptr, carg * 8)
-                        if runtime.py_is_int(cv) && runtime.py_as_int(cv) != 0 {
-                            safe_const = true
-                        }
-                    }
-                }
-            }
-            if !safe_const { return true }
-        }
-        pc += 1
-    }
-    false
+    K_OP_FEXT, K_OP_FMUL, K_OP_FNEG, K_OP_FPTOSI, K_OP_FTRUNC, K_OP_ICMP, K_OP_INTRIN, K_OP_LSHR, K_OP_MUL, K_OP_OR,
+    K_OP_PTR_ADD, K_OP_SELECT, K_OP_SHL, K_OP_SITOFP, K_OP_SUB, K_OP_TRUNC, K_OP_XOR, K_OP_ZEXT, K_TY_F32, K_TY_F64,
+    K_TY_I1, K_TY_I64, K_TY_I8, K_TY_PTR, MK_A0_A1_VID, MK_A0_VID, MK_POOL_A0_A1,
 }
 
 impl KbcBuilder {
@@ -67,338 +33,88 @@ impl KbcBuilder {
     }
 }
 
-fn lookup_gdict_helper_co(gdict Int, name Text) Int {
-    if gdict == 0 || !runtime.val_is_ptr(gdict) { return 0 }
-    match runtime.py_dict_get_str(gdict, name) {
-        Some(v) => {
-            var res = 0
-            if runtime.val_is_ptr(v) && runtime.obj_kind(runtime.val_as_ptr(v)) == runtime.KIND_FUNC {
-                let cco = runtime.read_i64(runtime.val_as_ptr(v), 40)
-                let fl = runtime.read_i64(cco, compiler.CODE_OFF_FLAGS)
-                let nc = runtime.read_i64(cco, compiler.CODE_OFF_NCELLS)
-                let ac = runtime.read_i64(cco, compiler.CODE_OFF_ARGCOUNT)
-                let kwonly = (fl >> 16) & 65535
-                if nc == 0 && kwonly == 0 && ac <= 8 && !code_needs_env_mode(cco)
-                    && (fl
-                    & (compiler.CODE_FLAG_GENERATOR | compiler.CODE_FLAG_COROUTINE | compiler.CODE_FLAG_VARARG
-                        | compiler.CODE_FLAG_KWARG | compiler.CODE_FLAG_NO_JIT)) == 0 {
-                    res = cco
-                }
+fn lower_prange_call_kw(
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+    arg Int,
+    n_kw Int,
+) Result[Bool, Text] {
+    if len(stk) < arg + n_kw * 2 + 1 { return Err("stack underflow in call_kw") }
+    var kw_ks List[JitVal] = []
+    var kw_vs List[JitVal] = []
+    var ki = 0
+    while ki < n_kw {
+        let kv = pop_jv(stk)
+        let kk = pop_jv(stk)
+        kw_vs.push(kv)
+        kw_ks.push(kk)
+        ki += 1
+    }
+    var cargs List[JitVal] = []
+    var ci = 0
+    while ci < arg {
+        cargs.push(pop_jv(stk))
+        ci += 1
+    }
+    var pos_args List[JitVal] = []
+    ci = len(cargs) - 1
+    while ci >= 0 {
+        pos_args.push(cargs[ci])
+        ci -= 1
+    }
+    let callee = pop_jv(stk)
+    if callee.special != 23 {
+        return Err("OP_CALL_KW only specialized for pivot.prange in Tier-2 JIT")
+    }
+    var dev_mode = PAR_DEV_AUTO
+    var req_t_vid = -1
+    ki = 0
+    while ki < n_kw {
+        if kw_ks[ki].special != 24 { return Err("non-const kw name in prange") }
+        let kn = runtime.py_str_to_text(kw_ks[ki].aux_a)
+        if kn == "device" {
+            if kw_vs[ki].special != 24 { return Err("non-const device kw in prange") }
+            let ds = runtime.py_str_to_text(kw_vs[ki].aux_a)
+            if ds == "auto" { dev_mode = PAR_DEV_AUTO }
+            else if ds == "cpu" { dev_mode = PAR_DEV_CPU }
+            else if ds == "gpu" { dev_mode = PAR_DEV_GPU }
+            else { return Err("invalid prange device falls back to VM") }
+        } else if kn == "threads" {
+            if !kw_vs[ki].is_scalar() || kw_vs[ki].jty != JTY_INT {
+                return Err("invalid prange threads falls back to VM")
             }
-            runtime.py_decref(v)
-            res
+            if kw_vs[ki].special == 20 && kw_vs[ki].aux_a < 0 {
+                return Err("negative prange threads falls back to VM")
+            }
+            req_t_vid = kw_vs[ki].vid
+        } else {
+            return Err("unknown prange kwarg falls back to VM")
         }
-        None => 0
+        ki += 1
     }
-}
-
-fn find_or_add_helper(
-    inout helpers List[JitHelperSpec],
-    child_co Int,
-    gdict Int,
-    arg_jtys List[Int],
-    bounded_args Bool,
-) (Int, Int) {
-    var i = 0
-    while i < len(helpers) {
-        if helpers[i].co.addr() == child_co && helpers[i].bounded_args == bounded_args
-            && len(helpers[i].arg_jtys) == len(arg_jtys) {
-            var same = true
-            var j = 0
-            while j < len(arg_jtys) {
-                if helpers[i].arg_jtys[j] != arg_jtys[j] {
-                    same = false
-                    break
-                }
-                j += 1
-            }
-            if same { return (helpers[i].fn_idx.index(), helpers[i].ret_jty) }
+    if arg == 1 {
+        stk.push(JitVal {
+                vid = req_t_vid, jty = JTY_UNKNOWN, special = 25,
+                aux_a = fb.const_i64(0), aux_b = pos_args[0].vid, aux_c = dev_mode,
+        })
+    } else if arg == 2 {
+        stk.push(JitVal {
+                vid = req_t_vid, jty = JTY_UNKNOWN, special = 25,
+                aux_a = pos_args[0].vid, aux_b = pos_args[1].vid, aux_c = dev_mode,
+        })
+    } else if arg == 3 {
+        if pos_args[2].special == 20 && pos_args[2].aux_a == 1 {
+            stk.push(JitVal {
+                    vid = req_t_vid, jty = JTY_UNKNOWN, special = 25,
+                    aux_a = pos_args[0].vid, aux_b = pos_args[1].vid, aux_c = dev_mode,
+            })
+        } else {
+            stk.push(mk_spec(9, pos_args[0].vid, pos_args[1].vid, pos_args[2].vid))
         }
-        i += 1
+    } else {
+        return Err("prange arg count")
     }
-    let h_metas = List.filled(len(arg_jtys), 0)
-    let (_, _, h_ret) = infer_local_types_and_ret(child_co, gdict, arg_jtys, h_metas, 0)
-    let idx = 1 + len(helpers)
-    helpers.push(
-        JitHelperSpec {
-            co = abi.CodeObjPtr.from(child_co),
-            fn_idx = KbcFnId.from(idx),
-            arg_jtys,
-            ret_jty = h_ret,
-            bounded_args,
-        },
-    )
-    (idx, h_ret)
-}
-
-pub fn infer_local_types_and_ret(
-    co Int,
-    gdict Int,
-    p_jtys List[Int],
-    p_metas List[Int],
-    depth Int
-) (List[Int], List[Int], Int) {
-    let ins_ptr = runtime.read_i64(co, compiler.CODE_OFF_INS_PTR)
-    let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
-    let consts_ptr = runtime.read_i64(co, compiler.CODE_OFF_CONSTS_PTR)
-    let consts_len = runtime.read_i64(co, compiler.CODE_OFF_CONSTS_LEN)
-    let names_ptr = runtime.read_i64(co, compiler.CODE_OFF_NAMES_PTR)
-    let names_len = runtime.read_i64(co, compiler.CODE_OFF_NAMES_LEN)
-    let nlocals = runtime.read_i64(co, compiler.CODE_OFF_NLOCALS)
-    let argc = len(p_jtys)
-    let fn_name = runtime.py_str_to_text(runtime.read_i64(co, compiler.CODE_OFF_NAME))
-
-    let lsz = if nlocals > 0 { nlocals } else { 1 }
-    var local_tys = List.filled(lsz, JTY_UNKNOWN)
-    var local_metas = List.filled(lsz, 0)
-    var pi = 0
-    while pi < argc && pi < lsz {
-        local_tys[pi] = p_jtys[pi]
-        local_metas[pi] = p_metas[pi]
-        pi += 1
-    }
-
-    let reachable = compute_reachable_pcs(co)
-    var ret_jty = JTY_UNKNOWN
-    var changed = true
-    var iter_n = 0
-    while changed && iter_n < 8 {
-        changed = false
-        iter_n += 1
-        var ts List[Int] = []
-        var ms List[Int] = []
-        var iter_elem_ty = List.filled(ins_len + 1, JTY_INT)
-        var iter_elem_meta = List.filled(ins_len + 1, 0)
-        var pc = 0
-        while pc < ins_len {
-            if pc < len(reachable) && !reachable[pc] {
-                pc += 1
-                continue
-            }
-            let raw = runtime.read_i64(ins_ptr, pc * 8)
-            let raw_op = compiler.decode_op(raw)
-            let arg = compiler.decode_arg(raw)
-            let op = if raw_op == compiler.OP_INPLACE_OP { inplace_bin_to_op(arg) } else { raw_op }
-            if op == compiler.OP_LOAD_CONST && arg >= 0 && arg < consts_len {
-                let cv = runtime.read_i64(consts_ptr, arg * 8)
-                ts.push(jit_classify_const_jty(cv))
-                ms.push(0)
-            } else if op == compiler.OP_LOAD_FAST && arg >= 0 && arg < nlocals {
-                ts.push(local_tys[arg])
-                ms.push(local_metas[arg])
-            } else if op == compiler.OP_STORE_FAST && arg >= 0 && arg < nlocals {
-                let vt = if len(ts) > 0 { ts.pop().unwrap_or(JTY_UNKNOWN) } else { JTY_UNKNOWN }
-                let vm = if len(ms) > 0 { ms.pop().unwrap_or(0) } else { 0 }
-                let cur_lt = local_tys[arg]
-                let nt = if is_jty_container(vt) {
-                    vt
-                } else if cur_lt == -99 || vt == -99 {
-                    -99
-                } else if vt == JTY_NONE || cur_lt == JTY_NONE {
-                    if cur_lt == JTY_UNKNOWN { JTY_NONE } else if vt == cur_lt { JTY_NONE } else { -99 }
-                } else if vt == JTY_BOOL || cur_lt == JTY_BOOL {
-                    if cur_lt == JTY_UNKNOWN { JTY_BOOL } else if vt == cur_lt { JTY_BOOL } else { -99 }
-                } else if vt == JTY_FLOAT || cur_lt == JTY_FLOAT {
-                    if vt == JTY_INT || vt == JTY_FLOAT
-                        || cur_lt.match(JTY_UNKNOWN | JTY_INT | JTY_FLOAT) { JTY_FLOAT } else { vt }
-                } else if cur_lt == JTY_UNKNOWN {
-                    vt
-                } else { cur_lt }
-                if nt != local_tys[arg] && nt != JTY_UNKNOWN {
-                    local_tys[arg] = nt
-                    changed = true
-                }
-                if vm != 0 && local_metas[arg] == 0 {
-                    local_metas[arg] = vm
-                    changed = true
-                }
-            } else if op == compiler.OP_BIN_DIV {
-                discard ts.pop(); discard ts.pop(); discard ms.pop(); discard ms.pop()
-                ts.push(JTY_FLOAT); ms.push(0)
-            } else if op.match(compiler.OP_BIN_ADD | compiler.OP_BIN_SUB | compiler.OP_BIN_MUL | compiler.OP_BIN_POW |
-                compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT | compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT |
-                compiler.OP_MUL_INT | compiler.OP_MUL_FLOAT) {
-                let tb = ts.pop().unwrap_or(JTY_INT)
-                let ta = ts.pop().unwrap_or(JTY_INT)
-                discard ms.pop(); discard ms.pop()
-                ts.push(if ta == JTY_FLOAT || tb == JTY_FLOAT { JTY_FLOAT } else { JTY_INT })
-                ms.push(0)
-            } else if op.match(compiler.OP_BIN_AND | compiler.OP_BIN_OR | compiler.OP_BIN_XOR) {
-                let tb = ts.pop().unwrap_or(JTY_INT)
-                let ta = ts.pop().unwrap_or(JTY_INT)
-                discard ms.pop(); discard ms.pop()
-                ts.push(if ta == JTY_BOOL && tb == JTY_BOOL { JTY_BOOL } else { JTY_INT }); ms.push(0)
-            } else if op.match(compiler.OP_BIN_FLOORDIV | compiler.OP_BIN_MOD | compiler.OP_BIN_LSHIFT |
-                compiler.OP_BIN_RSHIFT) {
-                discard ts.pop(); discard ts.pop(); discard ms.pop(); discard ms.pop()
-                ts.push(JTY_INT); ms.push(0)
-            } else if op.match(compiler.OP_CMP | compiler.OP_LT_INT | compiler.OP_LT_FLOAT) {
-                discard ts.pop(); discard ts.pop(); discard ms.pop(); discard ms.pop()
-                ts.push(JTY_BOOL); ms.push(0)
-            } else if op == compiler.OP_UNARY_NEG || op == compiler.OP_UNARY_POS {
-                let ta = ts.pop().unwrap_or(JTY_INT)
-                discard ms.pop()
-                ts.push(if ta == JTY_FLOAT { JTY_FLOAT } else { JTY_INT }); ms.push(0)
-            } else if op == compiler.OP_UNARY_NOT {
-                discard ts.pop(); discard ms.pop(); ts.push(JTY_BOOL); ms.push(0)
-            } else if op == compiler.OP_UNARY_INVERT {
-                discard ts.pop(); discard ms.pop(); ts.push(JTY_INT); ms.push(0)
-            } else if op == compiler.OP_LOAD_SUBSCR {
-                discard ts.pop(); discard ms.pop()
-                let tc = ts.pop().unwrap_or(JTY_UNKNOWN)
-                let mc = ms.pop().unwrap_or(0)
-                if tc == JTY_LIST_F64 || tc == JTY_ARR_F64 {
-                    ts.push(JTY_FLOAT); ms.push(0)
-                } else if tc == JTY_STRUCT_ARR {
-                    ts.push(JTY_STRUCT); ms.push(mc)
-                } else if tc == JTY_LIST_INST {
-                    ts.push(JTY_INST); ms.push(mc)
-                } else {
-                    ts.push(JTY_INT); ms.push(0)
-                }
-            } else if op == compiler.OP_STORE_SUBSCR {
-                discard ts.pop(); discard ts.pop(); discard ts.pop()
-                discard ms.pop(); discard ms.pop(); discard ms.pop()
-            } else if op == compiler.OP_STORE_ATTR {
-                let ot = ts.pop().unwrap_or(JTY_UNKNOWN)
-                let om = ms.pop().unwrap_or(0)
-                let vt = ts.pop().unwrap_or(JTY_UNKNOWN)
-                discard ms.pop()
-                if ot == JTY_INST && om != 0 && vt == JTY_FLOAT && arg >= 0 && arg < names_len {
-                    let an = runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8))
-                    if class_shape_promote_field_float(om, an) { changed = true }
-                }
-            } else if op == compiler.OP_LOAD_GLOBAL && arg >= 0 && arg < names_len {
-                let gn = runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8))
-                if gn.match("float" | "sqrt" | "fabs") {
-                    ts.push(JTY_FLOAT); ms.push(0)
-                } else if gn.match("min" | "max" | "abs") {
-                    ts.push(-2); ms.push(0) // polymorphic float-if-any-float
-                } else if gn == fn_name {
-                    ts.push(ret_jty); ms.push(0)
-                } else {
-                    let hco = if depth < 2 { lookup_gdict_helper_co(gdict, gn) } else { 0 }
-                    if hco != 0 && hco != co {
-                        ts.push(-3); ms.push(hco)
-                    } else {
-                        ts.push(JTY_INT); ms.push(0)
-                    }
-                }
-            } else if (op == compiler.OP_LOAD_ATTR || op == compiler.OP_LOAD_ATTR_CACHED)
-                && arg >= 0 && arg < names_len {
-                let ot = ts.pop().unwrap_or(JTY_UNKNOWN)
-                let om = ms.pop().unwrap_or(0)
-                let an = runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8))
-                if ot == JTY_STRUCT && om != 0 {
-                    let (_, fk) = runtime.py_struct_type_find_field(om, an)
-                    ts.push(if fk == runtime.SFIELD_FLOAT { JTY_FLOAT } else { JTY_INT })
-                    ms.push(0)
-                } else if ot == JTY_INST && om != 0 {
-                    let (_, fk, _) = class_shape_find_field(om, an)
-                    ts.push(if fk == JTY_FLOAT { JTY_FLOAT } else { JTY_INT })
-                    ms.push(0)
-                } else if an == "sqrt" || an == "fabs" {
-                    ts.push(JTY_FLOAT); ms.push(0)
-                } else {
-                    ts.push(JTY_INT); ms.push(0)
-                }
-            } else if op == compiler.OP_CALL {
-                var a_tys List[Int] = []
-                var any_f = false
-                var ci = 0
-                while ci < arg {
-                    let at = ts.pop().unwrap_or(JTY_INT)
-                    discard ms.pop()
-                    if at == JTY_FLOAT { any_f = true }
-                    a_tys.push(at)
-                    ci += 1
-                }
-                let cf = ts.pop().unwrap_or(JTY_INT)
-                let cm = ms.pop().unwrap_or(0)
-                if cf == -2 {
-                    ts.push(if any_f { JTY_FLOAT } else { JTY_INT }); ms.push(0)
-                } else if cf == -3 && cm != 0 && depth < 2 {
-                    var rev List[Int] = []
-                    var ri = len(a_tys) - 1
-                    while ri >= 0 {
-                        rev.push(if a_tys[ri] == JTY_FLOAT { JTY_FLOAT } else { JTY_INT })
-                        ri -= 1
-                    }
-                    let (_, _, hr) = infer_local_types_and_ret(cm, gdict, rev, List.filled(len(rev), 0), depth + 1)
-                    ts.push(hr); ms.push(0)
-                } else {
-                    ts.push(if cf == JTY_UNKNOWN { JTY_UNKNOWN } else if cf == JTY_FLOAT { JTY_FLOAT } else { JTY_INT })
-                    ms.push(0)
-                }
-            } else if op == compiler.OP_GET_ITER {
-                let it_t = ts.pop().unwrap_or(JTY_INT)
-                let it_m = ms.pop().unwrap_or(0)
-                if pc + 1 < ins_len {
-                    if it_t == JTY_LIST_INST {
-                        iter_elem_ty[pc + 1] = JTY_INST
-                        iter_elem_meta[pc + 1] = it_m
-                    } else if it_t == JTY_STRUCT_ARR {
-                        iter_elem_ty[pc + 1] = JTY_STRUCT
-                        iter_elem_meta[pc + 1] = it_m
-                    } else if it_t == JTY_LIST_F64 || it_t == JTY_ARR_F64 {
-                        iter_elem_ty[pc + 1] = JTY_FLOAT
-                        iter_elem_meta[pc + 1] = 0
-                    } else {
-                        iter_elem_ty[pc + 1] = JTY_INT
-                        iter_elem_meta[pc + 1] = 0
-                    }
-                }
-            } else if op.match(compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST) {
-                ts.push(iter_elem_ty[pc]); ms.push(iter_elem_meta[pc])
-            } else if op.match(compiler.OP_POP_TOP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE) {
-                discard ts.pop(); discard ms.pop()
-            } else if op == compiler.OP_DUP_TOP {
-                let t = if len(ts) > 0 { ts[len(ts) - 1] } else { JTY_INT }
-                let m = if len(ms) > 0 { ms[len(ms) - 1] } else { 0 }
-                ts.push(t); ms.push(m)
-            } else if op == compiler.OP_DUP_TOP_TWO {
-                if len(ts) >= 2 && len(ms) >= 2 {
-                    ts.push(ts[len(ts) - 2]); ts.push(ts[len(ts) - 1])
-                    ms.push(ms[len(ms) - 2]); ms.push(ms[len(ms) - 1])
-                }
-            } else if op == compiler.OP_ROT_THREE {
-                if len(ts) >= 3 && len(ms) >= 3 {
-                    let t1 = ts.pop().unwrap_or(JTY_INT)
-                    let t2 = ts.pop().unwrap_or(JTY_INT)
-                    let t3 = ts.pop().unwrap_or(JTY_INT)
-                    ts.push(t1); ts.push(t3); ts.push(t2)
-                    let m1 = ms.pop().unwrap_or(0)
-                    let m2 = ms.pop().unwrap_or(0)
-                    let m3 = ms.pop().unwrap_or(0)
-                    ms.push(m1); ms.push(m3); ms.push(m2)
-                }
-            } else if op == compiler.OP_RETURN_VALUE {
-                let rt = ts.pop().unwrap_or(JTY_UNKNOWN)
-                discard ms.pop()
-                if rt != JTY_UNKNOWN {
-                    if ret_jty == JTY_UNKNOWN {
-                        ret_jty = rt
-                        changed = true
-                    } else if ret_jty != rt {
-                        if (ret_jty == JTY_INT && rt == JTY_FLOAT) || (ret_jty == JTY_FLOAT && rt == JTY_INT) {
-                            ret_jty = -99
-                            changed = true
-                        } else {
-                            ret_jty = -99
-                            changed = true
-                        }
-                    }
-                }
-            }
-            pc += 1
-        }
-    }
-    var li = 0
-    while li < nlocals {
-        if local_tys[li] == JTY_UNKNOWN { local_tys[li] = JTY_INT }
-        li += 1
-    }
-    (local_tys, local_metas, ret_jty)
+    Ok(true)
 }
 
 pub fn lower_code_to_kbc_fn(
@@ -412,6 +128,7 @@ pub fn lower_code_to_kbc_fn(
     bounded_args Bool,
     inout helpers List[JitHelperSpec],
     inout deps List[JitSpecDep],
+    inout par_workers List[ParWorkerArtifact],
 ) Result[(KbcBuilder, Int, Int), Text] {
     let ins_ptr = runtime.read_i64(co, compiler.CODE_OFF_INS_PTR)
     let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
@@ -624,6 +341,9 @@ pub fn lower_code_to_kbc_fn(
                 stk.push(mk_jv_ci(fb.const_i64(iv), iv))
             } else if cv == runtime.VAL_NONE {
                 stk.push(mk_jv(fb.const_i64(0), JTY_NONE))
+            } else if runtime.val_is_ptr(cv) && runtime.obj_kind(runtime.val_as_ptr(cv)) == runtime.KIND_STR {
+                // String literal token (accepted strictly as kwarg keys/values in `pivot.prange(...)`)
+                stk.push(mk_spec(24, cv, -1, -1))
             } else {
                 return Err("unsupported or BigInt constant in Tier-2 JIT (P1-02)")
             }
@@ -825,6 +545,13 @@ pub fn lower_code_to_kbc_fn(
                 let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
                 let elem_p = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
                 stk.push(mk_jv(fb.load_ty(elem_p, K_TY_F64, 8), JTY_FLOAT))
+            } else if cont.jty == JTY_ARR_F32 {
+                // Zero-boxing contiguous `f32_buffer` / `array('f')` load + hardware `fcvt` to `f64`!
+                let sh2 = fb.const_i64(2)
+                let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh2, MK_A0_A1_VID)
+                let elem_p = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                let f32v = fb.load_ty(elem_p, K_TY_F32, 4)
+                stk.push(mk_jv(fb.emit(K_OP_FEXT, K_FLAG_NONE, K_TY_F64, 0, f32v, 0, MK_A0_VID), JTY_FLOAT))
             } else if cont.jty == JTY_LIST_I64 {
                 let sh3 = fb.const_i64(3)
                 let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
@@ -886,6 +613,13 @@ pub fn lower_code_to_kbc_fn(
                 let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
                 let elem_p = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
                 fb.store_ty(elem_p, fv, 8)
+            } else if cont.jty == JTY_ARR_F32 {
+                let fv = fb.to_f64_vid(val)
+                let f32v = fb.emit(K_OP_FTRUNC, K_FLAG_NONE, K_TY_F32, 0, fv, 0, MK_A0_VID)
+                let sh2 = fb.const_i64(2)
+                let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh2, MK_A0_A1_VID)
+                let elem_p = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                fb.store_ty(elem_p, f32v, 4)
             } else if cont.jty == JTY_LIST_I64 && val.jty == JTY_INT {
                 let sh3 = fb.const_i64(3)
                 let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
@@ -919,48 +653,54 @@ pub fn lower_code_to_kbc_fn(
             let gn = runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8))
             // P1-04: verify exact binding authenticity AND record exact specialization dependency!
             if gn == "range" && gdict_builtin_is_authentic(gdict, gn) {
-                record_jit_dep(deps, JDEP_BUILTIN, gn, expected_builtin_id(gn), 0)
+                record_jit_dep(deps, JitDepKind.Builtin.tag().as(Int), gn, expected_builtin_id(gn), 0)
                 stk.push(mk_spec(1, -1, -1, -1))
             } else if gn == "float" && gdict_builtin_is_authentic(gdict, gn) {
-                record_jit_dep(deps, JDEP_BUILTIN, gn, expected_builtin_id(gn), 0)
+                record_jit_dep(deps, JitDepKind.Builtin.tag().as(Int), gn, expected_builtin_id(gn), 0)
                 stk.push(mk_spec(2, -1, -1, -1))
             } else if gn == "int" && gdict_builtin_is_authentic(gdict, gn) {
-                record_jit_dep(deps, JDEP_BUILTIN, gn, expected_builtin_id(gn), 0)
+                record_jit_dep(deps, JitDepKind.Builtin.tag().as(Int), gn, expected_builtin_id(gn), 0)
                 stk.push(mk_spec(3, -1, -1, -1))
             } else if gn == "abs" && gdict_builtin_is_authentic(gdict, gn) {
-                record_jit_dep(deps, JDEP_BUILTIN, gn, expected_builtin_id(gn), 0)
+                record_jit_dep(deps, JitDepKind.Builtin.tag().as(Int), gn, expected_builtin_id(gn), 0)
                 stk.push(mk_spec(4, -1, -1, -1))
             } else if gn == "len" && gdict_builtin_is_authentic(gdict, gn) {
-                record_jit_dep(deps, JDEP_BUILTIN, gn, expected_builtin_id(gn), 0)
+                record_jit_dep(deps, JitDepKind.Builtin.tag().as(Int), gn, expected_builtin_id(gn), 0)
                 stk.push(mk_spec(5, -1, -1, -1))
             } else if gn == "min" && gdict_builtin_is_authentic(gdict, gn) {
-                record_jit_dep(deps, JDEP_BUILTIN, gn, expected_builtin_id(gn), 0)
+                record_jit_dep(deps, JitDepKind.Builtin.tag().as(Int), gn, expected_builtin_id(gn), 0)
                 stk.push(mk_spec(13, -1, -1, -1))
             } else if gn == "max" && gdict_builtin_is_authentic(gdict, gn) {
-                record_jit_dep(deps, JDEP_BUILTIN, gn, expected_builtin_id(gn), 0)
+                record_jit_dep(deps, JitDepKind.Builtin.tag().as(Int), gn, expected_builtin_id(gn), 0)
                 stk.push(mk_spec(14, -1, -1, -1))
             } else if gn == "math" && gdict_is_math_module(gdict) {
-                record_jit_dep(deps, JDEP_MATH_MOD, "math", 0, gdict_math_dict(gdict))
+                record_jit_dep(deps, JitDepKind.MathMod.tag().as(Int), "math", 0, gdict_math_dict(gdict))
                 stk.push(mk_spec(6, -1, -1, -1))
+            } else if gn == "pivot" && gdict_is_pivot_module(gdict) {
+                record_jit_dep(deps, JitDepKind.PivotMod.tag().as(Int), "pivot", 0, gdict_pivot_dict(gdict))
+                stk.push(mk_spec(22, -1, -1, -1))
+            } else if gn == "prange" && gdict_is_pivot_prange_fn(gdict) {
+                record_jit_dep(deps, JitDepKind.PivotPrange.tag().as(Int), "prange", 1, 0)
+                stk.push(mk_spec(23, -1, -1, -1))
             } else if gn == "sqrt" && gdict_is_math_fn(gdict, gn) {
-                record_jit_dep(deps, JDEP_MATH_FN, gn, expected_math_fn_id(gn), 0)
+                record_jit_dep(deps, JitDepKind.MathFn.tag().as(Int), gn, expected_math_fn_id(gn), 0)
                 stk.push(mk_spec(7, -1, -1, -1))
             } else if gn == "fabs" && gdict_is_math_fn(gdict, gn) {
-                record_jit_dep(deps, JDEP_MATH_FN, gn, expected_math_fn_id(gn), 0)
+                record_jit_dep(deps, JitDepKind.MathFn.tag().as(Int), gn, expected_math_fn_id(gn), 0)
                 stk.push(mk_spec(15, -1, -1, -1))
             } else if gn == "floor" && gdict_is_math_fn(gdict, gn) {
-                record_jit_dep(deps, JDEP_MATH_FN, gn, expected_math_fn_id(gn), 0)
+                record_jit_dep(deps, JitDepKind.MathFn.tag().as(Int), gn, expected_math_fn_id(gn), 0)
                 stk.push(mk_spec(16, -1, -1, -1))
             } else if gn == "ceil" && gdict_is_math_fn(gdict, gn) {
-                record_jit_dep(deps, JDEP_MATH_FN, gn, expected_math_fn_id(gn), 0)
+                record_jit_dep(deps, JitDepKind.MathFn.tag().as(Int), gn, expected_math_fn_id(gn), 0)
                 stk.push(mk_spec(17, -1, -1, -1))
             } else if gn == fn_name && use_direct && gdict_matches_self_co(gdict, fn_name, co) {
-                record_jit_dep(deps, JDEP_SELF_CO, fn_name, co, 0)
+                record_jit_dep(deps, JitDepKind.SelfCo.tag().as(Int), fn_name, co, 0)
                 stk.push(mk_spec(8, -1, -1, -1))
             } else {
                 let hco = lookup_gdict_helper_co(gdict, gn)
                 if hco != 0 && hco != co {
-                    record_jit_dep(deps, JDEP_HELPER_CO, gn, hco, 0)
+                    record_jit_dep(deps, JitDepKind.HelperCo.tag().as(Int), gn, hco, 0)
                     stk.push(mk_spec(12, hco, -1, -1))
                 } else {
                     return Err(f"unsupported or shadowed global `{gn}` in Tier-2 JIT")
@@ -973,18 +713,23 @@ pub fn lower_code_to_kbc_fn(
             if obj.special == 6 {
                 let md = gdict_math_dict(gdict)
                 if an == "sqrt" && gdict_math_attr_is_authentic(gdict, an) {
-                    record_jit_dep(deps, JDEP_MATH_ATTR, an, expected_math_fn_id(an), md)
+                    record_jit_dep(deps, JitDepKind.MathAttr.tag().as(Int), an, expected_math_fn_id(an), md)
                     stk.push(mk_spec(7, -1, -1, -1))
                 } else if an == "fabs" && gdict_math_attr_is_authentic(gdict, an) {
-                    record_jit_dep(deps, JDEP_MATH_ATTR, an, expected_math_fn_id(an), md)
+                    record_jit_dep(deps, JitDepKind.MathAttr.tag().as(Int), an, expected_math_fn_id(an), md)
                     stk.push(mk_spec(15, -1, -1, -1))
                 } else if an == "floor" && gdict_math_attr_is_authentic(gdict, an) {
-                    record_jit_dep(deps, JDEP_MATH_ATTR, an, expected_math_fn_id(an), md)
+                    record_jit_dep(deps, JitDepKind.MathAttr.tag().as(Int), an, expected_math_fn_id(an), md)
                     stk.push(mk_spec(16, -1, -1, -1))
                 } else if an == "ceil" && gdict_math_attr_is_authentic(gdict, an) {
-                    record_jit_dep(deps, JDEP_MATH_ATTR, an, expected_math_fn_id(an), md)
+                    record_jit_dep(deps, JitDepKind.MathAttr.tag().as(Int), an, expected_math_fn_id(an), md)
                     stk.push(mk_spec(17, -1, -1, -1))
                 } else { return Err(f"unsupported or modified math attr `{an}` in Tier-2 JIT") }
+            } else if obj.special == 22 {
+                if an == "prange" && gdict_pivot_prange_is_authentic(gdict) {
+                    record_jit_dep(deps, JitDepKind.PivotPrange.tag().as(Int), "prange", 0, gdict_pivot_dict(gdict))
+                    stk.push(mk_spec(23, -1, -1, -1))
+                } else { return Err(f"unsupported or modified pivot attr `{an}` in Tier-2 JIT") }
             } else if (obj.special == 10 || obj.special == 11) && obj.jty == JTY_STRUCT && obj.aux_b != 0 {
                 let st_val = obj.aux_b
                 let nf = runtime.read_i64(runtime.val_as_ptr(st_val), 64)
@@ -1075,7 +820,33 @@ pub fn lower_code_to_kbc_fn(
                 } else {
                     return Err("range arg count")
                 }
+            } else if callee.special == 23 {
+                if arg == 1 {
+                    stk.push(JitVal {
+                            vid = -1, jty = JTY_UNKNOWN, special = 25,
+                            aux_a = fb.const_i64(0), aux_b = pos_args[0].vid, aux_c = PAR_DEV_AUTO,
+                    })
+                } else if arg == 2 {
+                    stk.push(JitVal {
+                            vid = -1, jty = JTY_UNKNOWN, special = 25,
+                            aux_a = pos_args[0].vid, aux_b = pos_args[1].vid, aux_c = PAR_DEV_AUTO,
+                    })
+                } else if arg == 3 {
+                    if pos_args[2].special == 20 && pos_args[2].aux_a == 1 {
+                        stk.push(JitVal {
+                                vid = -1, jty = JTY_UNKNOWN, special = 25,
+                                aux_a = pos_args[0].vid, aux_b = pos_args[1].vid, aux_c = PAR_DEV_AUTO,
+                        })
+                    } else {
+                        stk.push(mk_spec(9, pos_args[0].vid, pos_args[1].vid, pos_args[2].vid))
+                    }
+                } else {
+                    return Err("prange arg count")
+                }
             } else if callee.special == 2 && arg == 1 {
+                if pos_args[0].special == 24 || pos_args[0].vid < 0 {
+                    return Err("unsupported float() arg in Tier-2")
+                }
                 stk.push(mk_jv(fb.to_f64_vid(pos_args[0]), JTY_FLOAT))
             } else if callee.special == 3 && arg == 1 {
                 let a = pos_args[0]
@@ -1183,18 +954,28 @@ pub fn lower_code_to_kbc_fn(
             } else {
                 return Err("unsupported call in Tier-2 JIT")
             }
+        } else if op == compiler.OP_CALL_KW {
+            discard lower_prange_call_kw(fb, stk, arg, compiler.decode_aux(raw))?
         } else if op == compiler.OP_GET_ITER {
             if len(stk) == 0 || iter_depth >= 16 {
                 return Err("iter depth or stack error in Tier-2 JIT")
             }
             let r = pop_jv(stk)
             var use_canon = false
-            if r.special == 19 && pc + 1 < ins_len && canon.eligible[pc + 1] && pc_to_bb[pc + 1] >= 0 {
+            if (r.special == 19 || r.special == 25) && pc + 1 < ins_len && canon.eligible[pc + 1]
+                && pc_to_bb[pc + 1] >= 0 {
                 let fpc = pc + 1
                 let epc = canon.end_pc[fpc]
-                let is_gemm = env_vid >= 0
+                if r.special == 25 && env_vid >= 0 && epc >= 0 && epc < len(pc_to_bb) && pc_to_bb[epc] >= 0 {
+                    discard fb.try_emit_prange_dispatch(
+                        co, gdict, argc, env_vid, local_slots, local_len_slots, local_tys,
+                        reachable, precheck, canon, fpc, r.aux_a, r.aux_b, r.aux_c, r.vid,
+                        pc_to_bb[epc], par_workers,
+                    )
+                }
+                let is_gemm = r.special == 19 && env_vid >= 0
                     && match_gemm_f64_loop(ins_ptr, ins_len, names_ptr, names_len, gdict, fpc, epc, local_tys).is_valid()
-                let is_saxpy = env_vid >= 0
+                let is_saxpy = r.special == 19 && env_vid >= 0
                     && match_saxpy_f64_loop(ins_ptr, ins_len, fpc, epc, local_tys).is_valid()
                 if !is_gemm && !is_saxpy {
                     use_canon = true
@@ -1208,10 +989,11 @@ pub fn lower_code_to_kbc_fn(
             if !use_canon {
                 let slot = iter_depth
                 iter_depth += 1
-                if r.special == 9 || r.special == 19 {
+                if r.special.match(9 | 19 | 25) {
+                    let step_v = if r.special == 25 { fb.const_i64(1) } else { r.aux_c }
                     fb.store_ty(iter_cur_slots[slot], r.aux_a, 8)
                     fb.store_ty(iter_stop_slots[slot], r.aux_b, 8)
-                    fb.store_ty(iter_step_slots[slot], r.aux_c, 8)
+                    fb.store_ty(iter_step_slots[slot], step_v, 8)
                     if pc + 1 < ins_len { loop_iter_map[pc + 1] = slot }
                 } else if r.special == 10 && r.aux_a >= 0 && r.aux_a < nlocals && local_len_slots[r.aux_a] >= 0 {
                     let c0 = fb.const_i64(0)
@@ -1313,6 +1095,13 @@ pub fn lower_code_to_kbc_fn(
                             let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, cur, sh3, MK_A0_A1_VID)
                             let ep = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
                             let fv = fb.load_ty(ep, K_TY_F64, 8)
+                            fb.store_ty(local_slots[lv_slot], fv, 8)
+                        } else if cty == JTY_ARR_F32 {
+                            let sh2 = fb.const_i64(2)
+                            let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, cur, sh2, MK_A0_A1_VID)
+                            let ep = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                            let f32v = fb.load_ty(ep, K_TY_F32, 4)
+                            let fv = fb.emit(K_OP_FEXT, K_FLAG_NONE, K_TY_F64, 0, f32v, 0, MK_A0_VID)
                             fb.store_ty(local_slots[lv_slot], fv, 8)
                         } else if cty == JTY_ARR_I64 {
                             let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, cur, sh3, MK_A0_A1_VID)

@@ -1,0 +1,568 @@
+// jit/py_tier2_gpu.taut — General Python Bytecode -> Metal Shading Language (MSL) Compute Kernel Compiler
+//
+// Translates any formally verified `PrangeLoopSpec` (1D elementwise FMA, polynomial/transcendental kernels,
+// 2D 5-point stencils & inner `range` loops, structured `if/else`, bitwise/int kernels, and 2-stage `simd_sum`
+// / threadgroup reductions) directly into Metal Shading Language (MSL) and compiles a cached PSO via
+// Pure-Taut `runtime.metal_gpu_compile_kernel` (ZERO `.c`/`.cpp`/`.m` files, ZERO hardcoded kernel templates!).
+// Fails closed cleanly (returns `0`) on non-Metal hosts, `device="cpu"`, `f64` under `device="auto"` (to
+// preserve exact IEEE-754 binary64 precision on multi-core CPU SIMD), or any unsupported bytecode construct.
+
+import std.text
+import pivot.abi
+import pivot.compiler
+import pivot.front
+import pivot.runtime
+
+record MslExpr {
+    code     Text
+    is_float Bool
+    special  Int // 0=normal, 1=range, 2=float, 3=int, 4=abs, 5=len, 6=math, 7=sqrt, 10=buf, 13=min, 14=max, 15=fabs, 16=floor, 17=ceil, 19=range_spec
+    aux_a    Int
+    aux_b    Text
+    aux_c    Text
+}
+
+impl MslExpr {
+    pure fn val(code Text, is_float Bool) MslExpr {
+        MslExpr { code, is_float, special = 0, aux_a = -1, aux_b = "", aux_c = "" }
+    }
+
+    pure fn spec(sp Int, a Int) MslExpr {
+        MslExpr { code = "", is_float = false, special = sp, aux_a = a, aux_b = "", aux_c = "" }
+    }
+
+    pure fn as_f32(self) Text {
+        if self.is_float { self.code } else { f"((float)({self.code}))" }
+    }
+
+    pure fn as_i64(self) Text {
+        if self.is_float { f"((long)({self.code}))" } else { self.code }
+    }
+}
+
+fn pop_me(inout stk List[MslExpr]) MslExpr {
+    stk.pop() ?? MslExpr.val("0L", false)
+}
+
+fn msl_fmt_f32_lit(f Float64) Text {
+    if f != f { return "NAN" }
+    let s = runtime.py_float_to_str(f)
+    if s == "inf" { return "INFINITY" }
+    if s == "-inf" { return "(-INFINITY)" }
+    f"((float)({s}))"
+}
+
+fn gpu_buf_elem_kind(jty Int, dev_mode Int) Int {
+    if jty == JTY_ARR_F32 { return runtime.GpuElemKind.F32.tag().as(Int) }
+    if jty == JTY_ARR_I64 { return runtime.GpuElemKind.I64.tag().as(Int) }
+    if jty == JTY_BYTES || jty == JTY_BYTEARRAY { return runtime.GpuElemKind.U8.tag().as(Int) }
+    if (jty == JTY_ARR_F64 || jty == JTY_LIST_F64) && dev_mode == PAR_DEV_GPU {
+        return runtime.GpuElemKind.F64Staged.tag().as(Int)
+    }
+    0
+}
+
+fn step_msl_binop(op Int, arg Int, inout stk List[MslExpr]) Result[Bool, Text] {
+    if len(stk) < 2 { return Err("msl binop underflow") }
+    let b = pop_me(stk); let a = pop_me(stk)
+    if op.match(compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT | compiler.OP_BIN_SUB |
+        compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT | compiler.OP_BIN_MUL | compiler.OP_MUL_INT |
+        compiler.OP_MUL_FLOAT | compiler.OP_BIN_DIV) {
+        let sym = if op.match(compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT) { "+" }
+        else if op.match(compiler.OP_BIN_SUB | compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT) { "-" }
+        else if op.match(compiler.OP_BIN_MUL | compiler.OP_MUL_INT | compiler.OP_MUL_FLOAT) { "*" }
+        else { "/" }
+        if op == compiler.OP_BIN_DIV || a.is_float || b.is_float {
+            stk.push(MslExpr.val(f"({a.as_f32()} {sym} {b.as_f32()})", true))
+        } else {
+            stk.push(MslExpr.val(f"({a.as_i64()} {sym} {b.as_i64()})", false))
+        }
+        return Ok(true)
+    }
+    if op == compiler.OP_BIN_POW {
+        if b.code.match("(2L)" | "((float)(2.0))" | "((float)(2))") {
+            stk.push(MslExpr.val(f"({a.code} * {a.code})", a.is_float))
+        } else if b.code == "(3L)" || b.code == "((float)(3.0))" {
+            stk.push(MslExpr.val(f"({a.as_f32()} * {a.as_f32()} * {a.as_f32()})", true))
+        } else if b.code == "((float)(0.5))" {
+            stk.push(MslExpr.val(f"sqrt({a.as_f32()})", true))
+        } else if b.code == "(1L)" || b.code == "((float)(1.0))" {
+            stk.push(a)
+        } else if b.code == "(0L)" || b.code == "((float)(0.0))" {
+            stk.push(if a.is_float { MslExpr.val("1.0f", true) } else { MslExpr.val("1L", false) })
+        } else { return Err("msl unsupported pow") }
+        return Ok(true)
+    }
+    if op == compiler.OP_BIN_FLOORDIV || op == compiler.OP_BIN_MOD {
+        let sa = a.as_i64(); let sb = b.as_i64()
+        if op == compiler.OP_BIN_MOD {
+            stk.push(MslExpr.val(f"(((({sa}) % ({sb})) + ({sb})) % ({sb}))", false))
+        } else {
+            stk.push(MslExpr.val(f"((({sa}) % ({sb}) < 0L) ? ((({sa}) / ({sb})) - 1L) : (({sa}) / ({sb})))", false))
+        }
+        return Ok(true)
+    }
+    if op.match(compiler.OP_BIN_AND | compiler.OP_BIN_OR | compiler.OP_BIN_XOR |
+        compiler.OP_BIN_LSHIFT | compiler.OP_BIN_RSHIFT) {
+        let sym = if op == compiler.OP_BIN_AND { "&" }
+        else if op == compiler.OP_BIN_OR { "|" }
+        else if op == compiler.OP_BIN_XOR { "^" }
+        else if op == compiler.OP_BIN_LSHIFT { "<<" }
+        else { ">>" }
+        stk.push(MslExpr.val(f"({a.as_i64()} {sym} {b.as_i64()})", false))
+        return Ok(true)
+    }
+    let cop = if op == compiler.OP_CMP { arg } else { front.CMP_LT }
+    let sym = match cop {
+        front.CMP_EQ => "=="
+        front.CMP_NE => "!="
+        front.CMP_LT => "<"
+        front.CMP_LE => "<="
+        front.CMP_GT => ">"
+        front.CMP_GE => ">="
+        _ => { return Err("msl unsupported cmp") }
+    }
+    if a.is_float || b.is_float {
+        stk.push(MslExpr.val(f"(({a.as_f32()} {sym} {b.as_f32()}) ? 1L : 0L)", false))
+    } else {
+        stk.push(MslExpr.val(f"(({a.as_i64()} {sym} {b.as_i64()}) ? 1L : 0L)", false))
+    }
+    Ok(true)
+}
+
+fn step_msl_call(arg Int, inout stk List[MslExpr]) Result[Bool, Text] {
+    if len(stk) < arg + 1 { return Err("msl call underflow") }
+    var cargs List[MslExpr] = []
+    var ci = 0
+    while ci < arg {
+        cargs.push(pop_me(stk))
+        ci += 1
+    }
+    var pos List[MslExpr] = []
+    ci = len(cargs) - 1
+    while ci >= 0 {
+        pos.push(cargs[ci])
+        ci -= 1
+    }
+    let callee = pop_me(stk)
+    if callee.special == 1 {
+        if arg == 1 && len(pos) >= 1 {
+            stk.push(MslExpr { code = "", is_float = false, special = 19, aux_a = 1, aux_b = "0L", aux_c = pos[0].as_i64() })
+        } else if arg == 2 && len(pos) >= 2 {
+            stk.push(MslExpr { code = "", is_float = false, special = 19, aux_a = 1, aux_b = pos[0].as_i64(), aux_c = pos[1].as_i64() })
+        } else if arg == 3 && len(pos) >= 3 && pos[2].code == "(1L)" {
+            stk.push(MslExpr { code = "", is_float = false, special = 19, aux_a = 1, aux_b = pos[0].as_i64(), aux_c = pos[1].as_i64() })
+        } else { return Err("msl unsupported inner range") }
+    } else if callee.special == 2 && arg == 1 && len(pos) >= 1 {
+        stk.push(MslExpr.val(pos[0].as_f32(), true))
+    } else if callee.special == 3 && arg == 1 && len(pos) >= 1 {
+        stk.push(MslExpr.val(pos[0].as_i64(), false))
+    } else if (callee.special == 4 || callee.special == 15) && arg == 1 && len(pos) >= 1 {
+        stk.push(MslExpr.val(f"fabs({pos[0].as_f32()})", true))
+    } else if callee.special == 7 && arg == 1 && len(pos) >= 1 {
+        stk.push(MslExpr.val(f"sqrt({pos[0].as_f32()})", true))
+    } else if callee.special == 16 && arg == 1 && len(pos) >= 1 {
+        stk.push(MslExpr.val(f"((long)floor({pos[0].as_f32()}))", false))
+    } else if callee.special == 17 && arg == 1 && len(pos) >= 1 {
+        stk.push(MslExpr.val(f"((long)ceil({pos[0].as_f32()}))", false))
+    } else if (callee.special == 13 || callee.special == 14) && arg == 2 && len(pos) >= 2 {
+        let a = pos[0]; let b = pos[1]
+        let is_min = callee.special == 13
+        if a.is_float || b.is_float {
+            let fnm = if is_min { "fmin" } else { "fmax" }
+            stk.push(MslExpr.val(f"{fnm}({a.as_f32()}, {b.as_f32()})", true))
+        } else {
+            let cmp = if is_min { "<" } else { ">" }
+            stk.push(MslExpr.val(f"(({a.as_i64()} {cmp} {b.as_i64()}) ? {a.as_i64()} : {b.as_i64()})", false))
+        }
+    } else { return Err("msl unsupported call") }
+    Ok(true)
+}
+
+fn step_msl_load_global(names_ptr Int, names_len Int, arg Int, inout stk List[MslExpr]) Result[Bool, Text] {
+    if arg < 0 || arg >= names_len { return Err("msl bad global") }
+    let gn = runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8))
+    if gn == "range" { stk.push(MslExpr.spec(1, -1)) }
+    else if gn == "float" { stk.push(MslExpr.spec(2, -1)) }
+    else if gn == "int" { stk.push(MslExpr.spec(3, -1)) }
+    else if gn == "abs" { stk.push(MslExpr.spec(4, -1)) }
+    else if gn == "len" { stk.push(MslExpr.spec(5, -1)) }
+    else if gn == "math" { stk.push(MslExpr.spec(6, -1)) }
+    else if gn == "sqrt" { stk.push(MslExpr.spec(7, -1)) }
+    else if gn == "min" { stk.push(MslExpr.spec(13, -1)) }
+    else if gn == "max" { stk.push(MslExpr.spec(14, -1)) }
+    else if gn == "fabs" { stk.push(MslExpr.spec(15, -1)) }
+    else if gn == "floor" { stk.push(MslExpr.spec(16, -1)) }
+    else if gn == "ceil" { stk.push(MslExpr.spec(17, -1)) }
+    else { return Err("msl unsupported global") }
+    Ok(true)
+}
+
+fn emit_msl_body_range(
+    co Int,
+    local_tys List[Int],
+    canon CanonLoopPlan,
+    spec PrangeLoopSpec,
+    buf_idx_by_slot List[Int],
+    scl_idx_by_slot List[Int],
+    start_pc Int,
+    end_pc Int,
+    inout tb text.TextBuilder,
+) Result[Bool, Text] {
+    let ins_ptr = runtime.read_i64(co, compiler.CODE_OFF_INS_PTR)
+    let consts_ptr = runtime.read_i64(co, compiler.CODE_OFF_CONSTS_PTR)
+    let consts_len = runtime.read_i64(co, compiler.CODE_OFF_CONSTS_LEN)
+    let names_ptr = runtime.read_i64(co, compiler.CODE_OFF_NAMES_PTR)
+    let names_len = runtime.read_i64(co, compiler.CODE_OFF_NAMES_LEN)
+    let nlocals = len(local_tys)
+
+    var stk List[MslExpr] = []
+    var pc = start_pc
+    while pc < end_pc {
+        let raw = runtime.read_i64(ins_ptr, pc * 8)
+        let raw_op = compiler.decode_op(raw)
+        let arg = compiler.decode_arg(raw)
+        let op = if raw_op == compiler.OP_INPLACE_OP { inplace_bin_to_op(arg) } else { raw_op }
+
+        if op == compiler.OP_NOP {
+            pc += 1; continue
+        } else if op == compiler.OP_LOAD_CONST {
+            if arg < 0 || arg >= consts_len { return Err("msl bad const") }
+            let cv = runtime.read_i64(consts_ptr, arg * 8)
+            if runtime.val_is_float(cv) {
+                stk.push(MslExpr.val(msl_fmt_f32_lit(runtime.val_as_float(cv)), true))
+            } else if runtime.val_is_bool(cv) {
+                stk.push(MslExpr.val(if cv == runtime.VAL_TRUE { "1L" } else { "0L" }, false))
+            } else if runtime.py_is_int(cv) && !runtime.py_is_bigint_mp(cv) {
+                stk.push(MslExpr.val(f"({runtime.py_as_int(cv)}L)", false))
+            } else { return Err("msl unsupported const") }
+        } else if op == compiler.OP_LOAD_FAST {
+            if arg < 0 || arg >= nlocals || arg >= len(buf_idx_by_slot) || arg >= len(scl_idx_by_slot) {
+                return Err("msl bad local")
+            }
+            if arg == spec.iv_slot {
+                stk.push(MslExpr.val(f"v{arg}", false))
+            } else if spec.has_red && arg == spec.red_slot {
+                stk.push(MslExpr.val("_acc", spec.red_jty == JTY_FLOAT))
+            } else if buf_idx_by_slot[arg] >= 0 {
+                stk.push(MslExpr.spec(10, buf_idx_by_slot[arg]))
+            } else if scl_idx_by_slot[arg] >= 0 {
+                let si = scl_idx_by_slot[arg]
+                let is_f = si < len(spec.invar_scalar_jtys) && spec.invar_scalar_jtys[si] == JTY_FLOAT
+                stk.push(MslExpr.val(f"_a.s{si}", is_f))
+            } else {
+                stk.push(MslExpr.val(f"v{arg}", local_tys[arg] == JTY_FLOAT))
+            }
+        } else if op == compiler.OP_STORE_FAST {
+            if arg < 0 || arg >= nlocals || len(stk) == 0 { return Err("msl bad store_fast") }
+            let v = pop_me(stk)
+            if spec.has_red && arg == spec.red_slot {
+                let rhs = if spec.red_jty == JTY_FLOAT { v.as_f32() } else { v.as_i64() }
+                tb.push(f"  _acc = {rhs};\n")
+            } else if local_tys[arg] == JTY_FLOAT {
+                tb.push(f"  v{arg} = {v.as_f32()};\n")
+            } else {
+                tb.push(f"  v{arg} = {v.as_i64()};\n")
+            }
+        } else if op == compiler.OP_POP_TOP {
+            discard pop_me(stk)
+        } else if op == compiler.OP_DUP_TOP {
+            if len(stk) == 0 { return Err("msl stack underflow") }
+            let top = stk[len(stk) - 1]
+            stk.push(top)
+        } else if op == compiler.OP_ROT_TWO {
+            let a = pop_me(stk); let b = pop_me(stk)
+            stk.push(a); stk.push(b)
+        } else if op == compiler.OP_DUP_TOP_TWO {
+            if len(stk) < 2 { return Err("msl stack underflow") }
+            let a = stk[len(stk) - 2]; let b = stk[len(stk) - 1]
+            stk.push(a); stk.push(b)
+        } else if op == compiler.OP_ROT_THREE {
+            let t = pop_me(stk); let m = pop_me(stk); let b = pop_me(stk)
+            stk.push(t); stk.push(b); stk.push(m)
+        } else if op.match(compiler.OP_UNARY_NEG | compiler.OP_UNARY_POS | compiler.OP_UNARY_NOT |
+            compiler.OP_UNARY_INVERT) {
+            let a = pop_me(stk)
+            if op == compiler.OP_UNARY_NEG { stk.push(MslExpr.val(f"(-({a.code}))", a.is_float)) }
+            else if op == compiler.OP_UNARY_POS { stk.push(a) }
+            else if op == compiler.OP_UNARY_INVERT { stk.push(MslExpr.val(f"(~({a.as_i64()}))", false)) }
+            else {
+                let c = if a.is_float { f"((({a.code}) == 0.0f) ? 1L : 0L)" } else { f"((({a.code}) == 0L) ? 1L : 0L)" }
+                stk.push(MslExpr.val(c, false))
+            }
+        } else if op.match(compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT | compiler.OP_BIN_SUB |
+            compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT | compiler.OP_BIN_MUL | compiler.OP_MUL_INT |
+            compiler.OP_MUL_FLOAT | compiler.OP_BIN_DIV | compiler.OP_BIN_POW | compiler.OP_BIN_FLOORDIV |
+            compiler.OP_BIN_MOD | compiler.OP_BIN_AND | compiler.OP_BIN_OR | compiler.OP_BIN_XOR |
+            compiler.OP_BIN_LSHIFT | compiler.OP_BIN_RSHIFT | compiler.OP_CMP | compiler.OP_LT_INT |
+            compiler.OP_LT_FLOAT) {
+            discard step_msl_binop(op, arg, stk)?
+        } else if op == compiler.OP_LOAD_SUBSCR {
+            let idx = pop_me(stk); let cont = pop_me(stk)
+            let bi = cont.aux_a
+            if cont.special != 10 || bi < 0 || bi >= len(spec.buf_jtys) { return Err("msl bad load_subscr") }
+            let jt = spec.buf_jtys[bi]
+            if jt.match(JTY_ARR_F32 | JTY_ARR_F64 | JTY_LIST_F64) {
+                stk.push(MslExpr.val(f"b{bi}[{idx.as_i64()}]", true))
+            } else if jt == JTY_BYTES || jt == JTY_BYTEARRAY {
+                stk.push(MslExpr.val(f"((long)b{bi}[{idx.as_i64()}])", false))
+            } else {
+                stk.push(MslExpr.val(f"b{bi}[{idx.as_i64()}]", false))
+            }
+        } else if op == compiler.OP_STORE_SUBSCR {
+            let idx = pop_me(stk); let cont = pop_me(stk); let val = pop_me(stk)
+            let bi = cont.aux_a
+            if cont.special != 10 || bi < 0 || bi >= len(spec.buf_jtys) { return Err("msl bad store_subscr") }
+            let jt = spec.buf_jtys[bi]
+            if jt.match(JTY_ARR_F32 | JTY_ARR_F64 | JTY_LIST_F64) {
+                tb.push(f"  b{bi}[{idx.as_i64()}] = {val.as_f32()};\n")
+            } else if jt == JTY_BYTEARRAY {
+                tb.push(f"  b{bi}[{idx.as_i64()}] = (uchar)({val.as_i64()});\n")
+            } else {
+                tb.push(f"  b{bi}[{idx.as_i64()}] = {val.as_i64()};\n")
+            }
+        } else if op == compiler.OP_LOAD_GLOBAL {
+            discard step_msl_load_global(names_ptr, names_len, arg, stk)?
+        } else if op == compiler.OP_LOAD_ATTR || op == compiler.OP_LOAD_ATTR_CACHED {
+            let obj = pop_me(stk)
+            if obj.special != 6 || arg < 0 || arg >= names_len { return Err("msl unsupported attr") }
+            let an = runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8))
+            if an == "sqrt" { stk.push(MslExpr.spec(7, -1)) }
+            else if an == "fabs" { stk.push(MslExpr.spec(15, -1)) }
+            else if an == "floor" { stk.push(MslExpr.spec(16, -1)) }
+            else if an == "ceil" { stk.push(MslExpr.spec(17, -1)) }
+            else { return Err("msl unsupported math attr") }
+        } else if op == compiler.OP_CALL {
+            discard step_msl_call(arg, stk)?
+        } else if op == compiler.OP_GET_ITER {
+            let r = pop_me(stk)
+            let fpc = pc + 1
+            if r.special != 19 || fpc >= end_pc || fpc >= len(canon.eligible) || !canon.eligible[fpc] {
+                return Err("msl non-canonical inner loop")
+            }
+            let iepc = canon.end_pc[fpc]
+            let jsl = canon.iv_slot[fpc]
+            if iepc > end_pc || iepc <= fpc + 2 { return Err("msl bad inner loop bounds") }
+            tb.push(f"  for (long v{jsl} = {r.aux_b}; v{jsl} < {r.aux_c}; v{jsl} += 1L) {{\n")
+            discard emit_msl_body_range(
+                co,
+                local_tys,
+                canon,
+                spec,
+                buf_idx_by_slot,
+                scl_idx_by_slot,
+                fpc + 2,
+                iepc - 1,
+                tb
+            )?
+            tb.push("  }\n")
+            pc = iepc; continue
+        } else if op == compiler.OP_POP_JUMP_IF_FALSE || op == compiler.OP_POP_JUMP_IF_TRUE {
+            let cond = pop_me(stk)
+            if arg <= pc + 1 || arg > end_pc { return Err("msl unstructured cond jump") }
+            let test = if op == compiler.OP_POP_JUMP_IF_FALSE {
+                if cond.is_float { f"(({cond.code}) != 0.0f)" } else { f"(({cond.code}) != 0L)" }
+            } else {
+                if cond.is_float { f"(({cond.code}) == 0.0f)" } else { f"(({cond.code}) == 0L)" }
+            }
+            let prev_raw = runtime.read_i64(ins_ptr, (arg - 1) * 8)
+            if compiler.decode_op(prev_raw) == compiler.OP_JUMP {
+                let after_else = compiler.decode_arg(prev_raw)
+                if after_else >= arg && after_else <= end_pc {
+                    tb.push(f"  if {test} {{\n")
+                    discard emit_msl_body_range(
+                        co,
+                        local_tys,
+                        canon,
+                        spec,
+                        buf_idx_by_slot,
+                        scl_idx_by_slot,
+                        pc + 1,
+                        arg - 1,
+                        tb
+                    )?
+                    tb.push("  } else {\n")
+                    discard emit_msl_body_range(
+                        co,
+                        local_tys,
+                        canon,
+                        spec,
+                        buf_idx_by_slot,
+                        scl_idx_by_slot,
+                        arg,
+                        after_else,
+                        tb
+                    )?
+                    tb.push("  }\n")
+                    pc = after_else; continue
+                }
+            }
+            tb.push(f"  if {test} {{\n")
+            discard emit_msl_body_range(co, local_tys, canon, spec, buf_idx_by_slot, scl_idx_by_slot, pc + 1, arg, tb)?
+            tb.push("  }\n")
+            pc = arg; continue
+        } else {
+            return Err(f"msl unsupported opcode {op}")
+        }
+        pc += 1
+    }
+    Ok(true)
+}
+
+/// Compile a verified `PrangeLoopSpec` to a cached Apple Silicon Metal compute pipeline descriptor.
+/// Returns C-heap `PivotGpuDispatchDesc*` on success, or `0` fail-closed (CPU `prange` SIMD fallback).
+pub fn try_compile_prange_to_metal_gpu(
+    co Int,
+    argc Int,
+    local_tys List[Int],
+    canon CanonLoopPlan,
+    spec PrangeLoopSpec,
+    layout PrangeCtxLayout,
+    dev_mode Int,
+) Int {
+    if dev_mode == PAR_DEV_CPU || !runtime.metal_gpu_available() { return 0 }
+    let nb = len(spec.buf_slots)
+    let ns = len(spec.invar_scalar_slots)
+    if nb > 12 || ns > 16 || nb != len(spec.buf_jtys) || ns != len(spec.invar_scalar_jtys) { return 0 }
+
+    var buf_eks List[Int] = []
+    var bi = 0
+    while bi < nb {
+        let ek = gpu_buf_elem_kind(spec.buf_jtys[bi], dev_mode)
+        if ek == 0 { return 0 }
+        buf_eks.push(ek)
+        bi += 1
+    }
+
+    let nlocals = len(local_tys)
+    var buf_idx_by_slot = List.filled(nlocals, -1)
+    var scl_idx_by_slot = List.filled(nlocals, -1)
+    bi = 0
+    while bi < nb {
+        let bsl = spec.buf_slots[bi]
+        if bsl >= 0 && bsl < nlocals { buf_idx_by_slot[bsl] = bi }
+        bi += 1
+    }
+    var si = 0
+    while si < ns {
+        let ssl = spec.invar_scalar_slots[si]
+        if ssl >= 0 && ssl < nlocals { scl_idx_by_slot[ssl] = si }
+        si += 1
+    }
+
+    var body_tb = text.TextBuilder.new()
+    for _, sc_sl in spec.scratch_slots {
+        if sc_sl >= 0 && sc_sl < nlocals && local_tys[sc_sl] == JTY_FLOAT {
+            body_tb.push(f"  float v{sc_sl} = 0.0f;\n")
+        } else {
+            body_tb.push(f"  long v{sc_sl} = 0L;\n")
+        }
+    }
+    match emit_msl_body_range(
+        co, local_tys, canon, spec, buf_idx_by_slot, scl_idx_by_slot, spec.for_pc + 2, spec.end_pc - 1, body_tb,
+    ) {
+        Ok(_) => {}
+        Err(_) => { return 0 }
+    }
+    let body_src = body_tb.finish()
+
+    var msl = text.TextBuilder.new()
+    msl.push("#include <metal_stdlib>\nusing namespace metal;\n")
+    msl.push("struct PivotGpuArgs {\n  long start;\n  long stop;\n  long n;\n")
+    si = 0
+    while si < ns {
+        if spec.invar_scalar_jtys[si] == JTY_FLOAT {
+            msl.push(f"  float s{si};\n  float _pad{si};\n")
+        } else {
+            msl.push(f"  long s{si};\n")
+        }
+        si += 1
+    }
+    msl.push("};\nkernel void pivot_gpu_k(\n")
+    bi = 0
+    while bi < nb {
+        let ek = buf_eks[bi]
+        let qual = if bi < len(spec.buf_is_write) && spec.buf_is_write[bi] { "device" } else { "const device" }
+        let cty = if ek == runtime.GpuElemKind.I64.tag().as(Int) { "long" }
+        else if ek == runtime.GpuElemKind.U8.tag().as(Int) { "uchar" }
+        else { "float" }
+        msl.push(f"  {qual} {cty}* b{bi} [[buffer({bi})]],\n")
+        bi += 1
+    }
+    if spec.has_red {
+        let rty = if spec.red_jty == JTY_FLOAT { "float" } else { "long" }
+        msl.push(f"  device {rty}* _red_out [[buffer({nb})]],\n")
+        msl.push(f"  constant PivotGpuArgs& _a [[buffer({nb + 1})]],\n")
+        msl.push("  uint _tgid [[threadgroup_position_in_grid]],\n")
+        msl.push("  uint _lid [[thread_position_in_threadgroup]],\n")
+        msl.push("  uint _ntg [[threadgroups_per_grid]],\n")
+        msl.push("  uint _sg_lane [[thread_index_in_simdgroup]],\n")
+        msl.push("  uint _sg_id [[simdgroup_index_in_threadgroup]]\n")
+        msl.push(") {\n")
+        if spec.red_jty == JTY_FLOAT { msl.push("  float _acc = 0.0f;\n") }
+        else { msl.push("  long _acc = 0L;\n") }
+        msl.push("  for (long _g = (long)_tgid * 256L + (long)_lid; _g < _a.n; _g += (long)_ntg * 256L) {\n")
+        msl.push(f"  long v{spec.iv_slot} = _a.start + _g;\n")
+        msl.push(body_src)
+        msl.push("  }\n")
+        if spec.red_jty == JTY_FLOAT {
+            msl.push("  threadgroup float _sdata[8];\n  float _s = simd_sum(_acc);\n")
+            msl.push("  if (_sg_lane == 0u) _sdata[_sg_id] = _s;\n")
+            msl.push("  threadgroup_barrier(mem_flags::mem_threadgroup);\n  if (_lid == 0u) {\n")
+            msl.push("    _red_out[_tgid] = _sdata[0]+_sdata[1]+_sdata[2]+_sdata[3]+_sdata[4]+_sdata[5]+_sdata[6]+_sdata[7];\n  }\n}\n")
+        } else {
+            msl.push("  threadgroup long _sdata[256];\n  _sdata[_lid] = _acc;\n")
+            msl.push("  threadgroup_barrier(mem_flags::mem_threadgroup);\n")
+            msl.push("  for (uint _st = 128u; _st > 0u; _st >>= 1u) {\n")
+            msl.push("    if (_lid < _st) _sdata[_lid] += _sdata[_lid + _st];\n")
+            msl.push("    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n")
+            msl.push("  if (_lid == 0u) _red_out[_tgid] = _sdata[0];\n}\n")
+        }
+    } else {
+        msl.push(f"  constant PivotGpuArgs& _a [[buffer({nb})]],\n  uint _gid [[thread_position_in_grid]]\n) {{\n")
+        msl.push("  if ((long)_gid >= _a.n) return;\n")
+        msl.push(f"  long v{spec.iv_slot} = _a.start + (long)_gid;\n")
+        msl.push(body_src)
+        msl.push("}\n")
+    }
+
+    let msl_src = msl.finish()
+    let (pso, max_tg) = runtime.metal_gpu_compile_kernel(msl_src, "pivot_gpu_k")
+    if pso == 0 { return 0 }
+
+    let desc = runtime.mem_alloc(runtime.GPU_DESC_SIZE)
+    let bspecs = runtime.mem_alloc(if nb > 0 { nb * 32 } else { 8 })
+    let sspecs = runtime.mem_alloc(if ns > 0 { ns * 16 } else { 8 })
+    bi = 0
+    while bi < nb && bi < len(layout.buf_ptr_offs) && bi < len(layout.buf_len_offs) {
+        let rd_fl = if bi < len(spec.buf_is_read) && spec.buf_is_read[bi] { runtime.GPU_BUF_READ } else { 0 }
+        let wr_fl = if bi < len(spec.buf_is_write) && spec.buf_is_write[bi] { runtime.GPU_BUF_WRITE } else { 0 }
+        let fl = buf_eks[bi] | rd_fl | wr_fl
+        let aidx = if spec.buf_slots[bi] < argc { spec.buf_slots[bi] } else { -1 }
+        runtime.write_i64(bspecs, bi * 32, layout.buf_ptr_offs[bi])
+        runtime.write_i64(bspecs, bi * 32 + 8, layout.buf_len_offs[bi])
+        runtime.write_i64(bspecs, bi * 32 + 16, fl)
+        runtime.write_i64(bspecs, bi * 32 + 24, aidx)
+        bi += 1
+    }
+    si = 0
+    while si < ns && si < len(layout.scl_offs) {
+        runtime.write_i64(sspecs, si * 16, layout.scl_offs[si])
+        runtime.write_i64(sspecs, si * 16 + 8, if spec.invar_scalar_jtys[si] == JTY_FLOAT { 1 } else { 0 })
+        si += 1
+    }
+    let red_kind = if !spec.has_red { 0 } else if spec.red_jty == JTY_FLOAT { 1 } else { 2 }
+    let min_n = if dev_mode == PAR_DEV_GPU { 1 } else if spec.has_inner_loop { 128 } else { 65536 }
+    if abi.abi_jit_gpu_grid_groups(min_n, 256) <= 0 { return 0 }
+    runtime.write_i64(desc, runtime.GPU_DESC_PSO, pso)
+    runtime.write_i64(desc, runtime.GPU_DESC_MAX_TG, max_tg)
+    runtime.write_i64(desc, runtime.GPU_DESC_N_BUFS, nb)
+    runtime.write_i64(desc, runtime.GPU_DESC_N_SCALARS, ns)
+    runtime.write_i64(desc, runtime.GPU_DESC_HAS_RED, red_kind)
+    runtime.write_i64(desc, runtime.GPU_DESC_RED_OFF, layout.red_base_off)
+    runtime.write_i64(desc, runtime.GPU_DESC_MIN_N, min_n)
+    runtime.write_i64(desc, runtime.GPU_DESC_BUF_SPECS, bspecs)
+    runtime.write_i64(desc, runtime.GPU_DESC_SCL_SPECS, sspecs)
+    runtime.write_i64(desc, runtime.GPU_DESC_ALIGN_OFF, 0)
+    desc
+}

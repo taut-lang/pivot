@@ -1,0 +1,422 @@
+// runtime/parallel_pool.taut — Bounded NoGIL Multi-Core Worker Pool, 16KB Aligned Allocator & Telemetry
+//
+// Executes formally verified disjoint `pivot.prange` chunks compiled once by Kova `-O3` (`v128` SIMD)
+// across a persistent bounded worker pool (`1..=8` threads, zero GIL, zero PyObject/RC/QSBR traffic
+// inside workers). Exclusive pool ownership (`busy_flag` CAS) and full join-before-return barrier
+// enforce `proofs/parallel_protocols.taut :: ParallelDispatchState` and Lean 4 `parChunk_exact_coverage`.
+
+import std.ffi
+import pivot.abi
+
+@target(os = "macos")
+extern "C" fn posix_memalign(memptr MutPtr[MutPtr[CVoid]], alignment USize, size USize) CInt
+@target(os = "macos")
+extern "C" fn sysconf(name CInt) Int
+@target(os = "macos")
+extern "C" fn sched_yield() CInt
+@target(os = "macos")
+extern "C" fn pthread_mutex_init(mtx MutPtr[CVoid], attr Ptr[CVoid]) CInt
+@target(os = "macos")
+extern "C" fn pthread_mutex_lock(mtx MutPtr[CVoid]) CInt
+@target(os = "macos")
+extern "C" fn pthread_mutex_unlock(mtx MutPtr[CVoid]) CInt
+@target(os = "macos")
+extern "C" fn pthread_cond_init(cond MutPtr[CVoid], attr Ptr[CVoid]) CInt
+@target(os = "macos")
+extern "C" fn pthread_cond_wait(cond MutPtr[CVoid], mtx MutPtr[CVoid]) CInt
+@target(os = "macos")
+extern "C" fn pthread_cond_broadcast(cond MutPtr[CVoid]) CInt
+
+@target(os = "linux")
+extern "C" fn sysconf(name CInt) Int
+@target(os = "linux")
+extern "C" fn sched_yield() CInt
+@target(os = "linux")
+extern "C" fn pthread_mutex_init(mtx MutPtr[CVoid], attr Ptr[CVoid]) CInt
+@target(os = "linux")
+extern "C" fn pthread_mutex_lock(mtx MutPtr[CVoid]) CInt
+@target(os = "linux")
+extern "C" fn pthread_mutex_unlock(mtx MutPtr[CVoid]) CInt
+@target(os = "linux")
+extern "C" fn pthread_cond_init(cond MutPtr[CVoid], attr Ptr[CVoid]) CInt
+@target(os = "linux")
+extern "C" fn pthread_cond_wait(cond MutPtr[CVoid], mtx MutPtr[CVoid]) CInt
+@target(os = "linux")
+extern "C" fn pthread_cond_broadcast(cond MutPtr[CVoid]) CInt
+
+@ffi.repr(C)
+record PivotParState {
+    par_pool              Int64
+    metal_ctx             Int64
+    prange_cpu_dispatches Int64
+    prange_gpu_dispatches Int64
+    prange_fallbacks      Int64
+    init_lock             Int64
+    cpu_count_cache       Int64
+}
+
+const PAR_STATE_SIZE    Int = PivotParState.type.size
+const PAR_OFF_POOL      Int = PivotParState.type.offset_of(par_pool)
+pub const PAR_OFF_METAL Int = PivotParState.type.offset_of(metal_ctx)
+const PAR_OFF_CPU_DISP  Int = PivotParState.type.offset_of(prange_cpu_dispatches)
+pub const PAR_OFF_GPU_DISP Int = PivotParState.type.offset_of(prange_gpu_dispatches)
+const PAR_OFF_FALLBACK  Int = PivotParState.type.offset_of(prange_fallbacks)
+pub const PAR_OFF_LOCK  Int = PivotParState.type.offset_of(init_lock)
+const PAR_OFF_NCPUS     Int = PivotParState.type.offset_of(cpu_count_cache)
+
+@ffi.repr(C)
+record ParWorkerPool {
+    busy_flag      Int64
+    num_workers    Int64
+    spawned        Int64
+    generation     Int64
+    worker_fn      Int64
+    ctx_ptr        Int64
+    loop_start     Int64
+    loop_trip      Int64
+    active_threads Int64
+    remaining      Int64
+    mtx_ptr        Int64
+    cond_ptr       Int64
+}
+
+const POOL_SIZE      Int = ParWorkerPool.type.size
+const POOL_BUSY      Int = ParWorkerPool.type.offset_of(busy_flag)
+const POOL_NUM_W     Int = ParWorkerPool.type.offset_of(num_workers)
+const POOL_SPAWNED   Int = ParWorkerPool.type.offset_of(spawned)
+const POOL_GEN       Int = ParWorkerPool.type.offset_of(generation)
+const POOL_WFN       Int = ParWorkerPool.type.offset_of(worker_fn)
+const POOL_CTX       Int = ParWorkerPool.type.offset_of(ctx_ptr)
+const POOL_START     Int = ParWorkerPool.type.offset_of(loop_start)
+const POOL_TRIP      Int = ParWorkerPool.type.offset_of(loop_trip)
+const POOL_ACTIVE_T  Int = ParWorkerPool.type.offset_of(active_threads)
+const POOL_REMAINING Int = ParWorkerPool.type.offset_of(remaining)
+const POOL_MTX       Int = ParWorkerPool.type.offset_of(mtx_ptr)
+const POOL_COND      Int = ParWorkerPool.type.offset_of(cond_ptr)
+
+pub pure fn page_align_16k_rt(sz Int) Int
+    requires sz > 0 && sz <= 1073741824
+    ensures result >= sz && result > 0
+{
+    let rem = sz & 16383
+    if rem == 0 { sz } else { sz + (16384 - rem) }
+}
+
+@target(os = "macos")
+pub fn mem_alloc_page_aligned(size Int) (Int, Int, Bool) {
+    if size <= 0 || size > 1073741824 { return (mem_alloc(8), 8, false) }
+    let aligned_sz = page_align_16k_rt(size)
+    let slot = mem_alloc(8)
+    let rc = unsafe { posix_memalign(slot.as(MutPtr[MutPtr[CVoid]]), 16384usize, aligned_sz.as(USize)) }
+    let ptr = if rc == 0i32 { read_i64(slot, 0) } else { 0 }
+    mem_free(slot)
+    if ptr != 0 {
+        mem_zero(ptr, aligned_sz)
+        return (ptr, aligned_sz, true)
+    }
+    (mem_alloc(size), size, false)
+}
+
+@target(os = "linux")
+pub fn mem_alloc_page_aligned(size Int) (Int, Int, Bool) {
+    let sz = if size < 8 { 8 } else { size }
+    (mem_alloc(sz), sz, false)
+}
+
+@target(os = "windows")
+pub fn mem_alloc_page_aligned(size Int) (Int, Int, Bool) {
+    let sz = if size < 8 { 8 } else { size }
+    (mem_alloc(sz), sz, false)
+}
+
+@target(os = "macos")
+fn os_online_cpus_raw() Int {
+    let n = unsafe { sysconf(58i32) } // _SC_NPROCESSORS_ONLN on macOS
+    if n < 1 { 1 } else if n > abi.ABI_PAR_MAX_THREADS { abi.ABI_PAR_MAX_THREADS } else { n }
+}
+
+@target(os = "linux")
+fn os_online_cpus_raw() Int {
+    let n = unsafe { sysconf(84i32) } // _SC_NPROCESSORS_ONLN on Linux
+    if n < 1 { 1 } else if n > abi.ABI_PAR_MAX_THREADS { abi.ABI_PAR_MAX_THREADS } else { n }
+}
+
+@target(os = "windows")
+fn os_online_cpus_raw() Int { 1 }
+
+@target(os = "macos")
+fn os_yield_cpu() { unsafe { discard sched_yield() } }
+@target(os = "linux")
+fn os_yield_cpu() { unsafe { discard sched_yield() } }
+@target(os = "windows")
+fn os_yield_cpu() {}
+
+@target(os = "macos")
+fn os_sync_init() (Int, Int) {
+    let mtx = mem_alloc(128)
+    let cond = mem_alloc(128)
+    unsafe {
+        discard pthread_mutex_init(mtx.as(MutPtr[CVoid]), 0.as(Ptr[CVoid]))
+        discard pthread_cond_init(cond.as(MutPtr[CVoid]), 0.as(Ptr[CVoid]))
+    }
+    (mtx, cond)
+}
+
+@target(os = "linux")
+fn os_sync_init() (Int, Int) {
+    let mtx = mem_alloc(128)
+    let cond = mem_alloc(128)
+    unsafe {
+        discard pthread_mutex_init(mtx.as(MutPtr[CVoid]), 0.as(Ptr[CVoid]))
+        discard pthread_cond_init(cond.as(MutPtr[CVoid]), 0.as(Ptr[CVoid]))
+    }
+    (mtx, cond)
+}
+
+@target(os = "windows")
+fn os_sync_init() (Int, Int) { (0, 0) }
+
+@target(os = "macos")
+fn os_cond_wait_gen(mtx Int, cond Int, pool Int, last_gen Int) {
+    unsafe {
+        discard pthread_mutex_lock(mtx.as(MutPtr[CVoid]))
+        while atomic_load64(pool, POOL_GEN) == last_gen {
+            discard pthread_cond_wait(cond.as(MutPtr[CVoid]), mtx.as(MutPtr[CVoid]))
+        }
+        discard pthread_mutex_unlock(mtx.as(MutPtr[CVoid]))
+    }
+}
+
+@target(os = "linux")
+fn os_cond_wait_gen(mtx Int, cond Int, pool Int, last_gen Int) {
+    unsafe {
+        discard pthread_mutex_lock(mtx.as(MutPtr[CVoid]))
+        while atomic_load64(pool, POOL_GEN) == last_gen {
+            discard pthread_cond_wait(cond.as(MutPtr[CVoid]), mtx.as(MutPtr[CVoid]))
+        }
+        discard pthread_mutex_unlock(mtx.as(MutPtr[CVoid]))
+    }
+}
+
+@target(os = "windows")
+fn os_cond_wait_gen(_mtx Int, _cond Int, _pool Int, _last_gen Int) {}
+
+@target(os = "macos")
+fn os_cond_publish_gen(mtx Int, cond Int, pool Int) {
+    unsafe {
+        discard pthread_mutex_lock(mtx.as(MutPtr[CVoid]))
+        discard atomic_add64(pool, POOL_GEN, 1)
+        discard pthread_cond_broadcast(cond.as(MutPtr[CVoid]))
+        discard pthread_mutex_unlock(mtx.as(MutPtr[CVoid]))
+    }
+}
+
+@target(os = "linux")
+fn os_cond_publish_gen(mtx Int, cond Int, pool Int) {
+    unsafe {
+        discard pthread_mutex_lock(mtx.as(MutPtr[CVoid]))
+        discard atomic_add64(pool, POOL_GEN, 1)
+        discard pthread_cond_broadcast(cond.as(MutPtr[CVoid]))
+        discard pthread_mutex_unlock(mtx.as(MutPtr[CVoid]))
+    }
+}
+
+@target(os = "windows")
+fn os_cond_publish_gen(_mtx Int, _cond Int, pool Int) {
+    discard atomic_add64(pool, POOL_GEN, 1)
+}
+
+pub fn par_rt_state() Int {
+    let ctrl = rt_ctrl()
+    let cur = atomic_load64(ctrl, CTRL_PAR_STATE)
+    if cur != 0 { return cur }
+    let st = mem_alloc(PAR_STATE_SIZE)
+    if atomic_cas64(ctrl, CTRL_PAR_STATE, 0, st) {
+        return st
+    }
+    mem_free(st)
+    atomic_load64(ctrl, CTRL_PAR_STATE)
+}
+
+pub fn par_pool_max_threads() Int
+    ensures result >= 1 && result <= abi.ABI_PAR_MAX_THREADS
+{
+    let st = par_rt_state()
+    let cached = atomic_load64(st, PAR_OFF_NCPUS)
+    if cached >= 1 && cached <= abi.ABI_PAR_MAX_THREADS { return cached }
+    let n = os_online_cpus_raw()
+    let clamped = if n < 1 { 1 } else if n > abi.ABI_PAR_MAX_THREADS { abi.ABI_PAR_MAX_THREADS } else { n }
+    atomic_store64(st, PAR_OFF_NCPUS, clamped)
+    clamped
+}
+
+pub fn par_telemetry_snapshot() (Int, Int, Int) {
+    let st = par_rt_state()
+    (
+        atomic_load64(st, PAR_OFF_CPU_DISP),
+        atomic_load64(st, PAR_OFF_GPU_DISP),
+        atomic_load64(st, PAR_OFF_FALLBACK),
+    )
+}
+
+fn par_worker_entry(arg_ptr Int) Int {
+    if arg_ptr == 0 { return 0 }
+    let pool = read_i64(arg_ptr, 0)
+    let tid = read_i64(arg_ptr, 8)
+    let mtx = read_i64(pool, POOL_MTX)
+    let cond = read_i64(pool, POOL_COND)
+    var last_gen = 0
+    while true {
+        var spin = 0
+        while spin < 4096 && atomic_load64(pool, POOL_GEN) == last_gen {
+            spin += 1
+        }
+        if atomic_load64(pool, POOL_GEN) == last_gen {
+            os_cond_wait_gen(mtx, cond, pool, last_gen)
+        }
+        let gen = atomic_load64(pool, POOL_GEN)
+        if gen == last_gen { continue }
+        last_gen = gen
+        let t_cnt = atomic_load64(pool, POOL_ACTIVE_T)
+        if tid >= 0 && tid < t_cnt && t_cnt >= 1 && t_cnt <= abi.ABI_PAR_MAX_THREADS {
+            let n_raw = atomic_load64(pool, POOL_TRIP)
+            let st_raw = atomic_load64(pool, POOL_START)
+            let n = if n_raw >= 0 && n_raw <= 1073741824 { n_raw } else { 0 }
+            let q = n / t_cnt
+            let r = n % t_cnt
+            let b0 = tid * q
+            let b1 = (tid + 1) * q
+            if r >= 0 && r <= 7 && b0 >= 0 && b1 >= 0 && b0 + r <= n && b1 + r <= n {
+                let lo = wrapping { st_raw + abi.abi_jit_par_chunk_start(tid, r, b0, n) }
+                let hi = wrapping { st_raw + abi.abi_jit_par_chunk_end(tid, r, b1, n) }
+                let wfn = atomic_load64(pool, POOL_WFN)
+                let ctx = atomic_load64(pool, POOL_CTX)
+                if lo < hi && wfn != 0 {
+                    unsafe { discard c_call_ptr(wfn, ctx, lo, hi, tid) }
+                }
+            }
+        }
+        // Every spawned worker acknowledges every generation before caller returns (zero stale-gen overlap!)
+        discard atomic_add64(pool, POOL_REMAINING, -1)
+    }
+    0
+}
+
+fn par_pool_ensure(max_t Int) Int {
+    let st = par_rt_state()
+    let existing = atomic_load64(st, PAR_OFF_POOL)
+    if existing != 0 { return existing }
+    while !atomic_cas32(st, PAR_OFF_LOCK, 0, 1) {}
+    var pool = atomic_load64(st, PAR_OFF_POOL)
+    if pool == 0 {
+        pool = mem_alloc(POOL_SIZE)
+        let (mtx, cond) = os_sync_init()
+        write_i64(pool, POOL_NUM_W, max_t)
+        write_i64(pool, POOL_MTX, mtx)
+        write_i64(pool, POOL_COND, cond)
+        var spawned_n = 0
+        if max_t >= 2 && mtx != 0 && cond != 0 {
+            let entry = c_fn_ptr(par_worker_entry).as(Int)
+            var t = 1
+            while t < max_t {
+                let warg = mem_alloc(16)
+                write_i64(warg, 0, pool)
+                write_i64(warg, 8, t)
+                let h = os_thread_spawn(entry, warg)
+                if h != 0 {
+                    spawned_n += 1
+                } else {
+                    mem_free(warg)
+                    break
+                }
+                t += 1
+            }
+        }
+        write_i64(pool, POOL_SPAWNED, spawned_n)
+        write_i64(pool, POOL_NUM_W, spawned_n + 1)
+        atomic_store64(st, PAR_OFF_POOL, pool)
+    }
+    atomic_store32(st, PAR_OFF_LOCK, 0)
+    pool
+}
+
+/// Dispatch formally verified disjoint `pivot.prange` loop `[start, stop)` across bounded NoGIL workers.
+/// Returns exact active worker count `T` (`0` if `start >= stop`, `1..=8` otherwise).
+/// All workers finish strictly BEFORE return (enforced by `ParallelDispatchState`).
+pub fn pivot_parallel_for_exec(
+    worker_fn Int,
+    ctx_ptr Int,
+    start Int,
+    stop Int,
+    req_threads Int,
+    min_thresh Int,
+) Int {
+    if worker_fn == 0 || stop <= start { return 0 }
+    let n_raw = wrapping { stop - start }
+    let st = par_rt_state()
+    if n_raw <= 0 || n_raw > 1073741824 {
+        discard atomic_add64(st, PAR_OFF_FALLBACK, 1)
+        unsafe { discard c_call_ptr(worker_fn, ctx_ptr, start, stop, 0) }
+        return 1
+    }
+    let max_t = par_pool_max_threads()
+    let req_c = if req_threads <= 0 { 0 } else if req_threads > abi.ABI_PAR_MAX_THREADS { abi.ABI_PAR_MAX_THREADS } else { req_threads }
+    let thr_c = if min_thresh < 1 { 1 } else if min_thresh > 1073741824 { 1073741824 } else { min_thresh }
+    let t_want = abi.abi_jit_par_threads_choose(n_raw, req_c, max_t, thr_c)
+    if t_want <= 1 {
+        discard atomic_add64(st, PAR_OFF_FALLBACK, 1)
+        unsafe { discard c_call_ptr(worker_fn, ctx_ptr, start, stop, 0) }
+        return 1
+    }
+    let pool = par_pool_ensure(max_t)
+    let avail_w = read_i64(pool, POOL_NUM_W)
+    let spawned_n = read_i64(pool, POOL_SPAWNED)
+    if avail_w <= 1 || spawned_n <= 0 {
+        discard atomic_add64(st, PAR_OFF_FALLBACK, 1)
+        unsafe { discard c_call_ptr(worker_fn, ctx_ptr, start, stop, 0) }
+        return 1
+    }
+    let eff_max = if avail_w <= abi.ABI_PAR_MAX_THREADS { avail_w } else { abi.ABI_PAR_MAX_THREADS }
+    let t_cnt = abi.abi_jit_par_threads_choose(n_raw, req_c, eff_max, thr_c)
+    if t_cnt <= 1 || !atomic_cas32(pool, POOL_BUSY, 0, 1) {
+        // Fail-closed exclusive ownership: concurrent/nested caller runs direct single-thread SIMD!
+        discard atomic_add64(st, PAR_OFF_FALLBACK, 1)
+        unsafe { discard c_call_ptr(worker_fn, ctx_ptr, start, stop, 0) }
+        return 1
+    }
+    atomic_store64(pool, POOL_WFN, worker_fn)
+    atomic_store64(pool, POOL_CTX, ctx_ptr)
+    atomic_store64(pool, POOL_START, start)
+    atomic_store64(pool, POOL_TRIP, n_raw)
+    atomic_store64(pool, POOL_ACTIVE_T, t_cnt)
+    atomic_store64(pool, POOL_REMAINING, spawned_n)
+    os_cond_publish_gen(read_i64(pool, POOL_MTX), read_i64(pool, POOL_COND), pool)
+
+    // Calling thread executes chunk 0 concurrently with workers 1 .. t_cnt - 1
+    let q0 = n_raw / t_cnt
+    let r0 = n_raw % t_cnt
+    if r0 >= 0 && r0 <= 7 && q0 >= 0 && q0 + r0 <= n_raw {
+        let lo0 = wrapping { start + abi.abi_jit_par_chunk_start(0, r0, 0, n_raw) }
+        let hi0 = wrapping { start + abi.abi_jit_par_chunk_end(0, r0, q0, n_raw) }
+        if lo0 < hi0 {
+            unsafe { discard c_call_ptr(worker_fn, ctx_ptr, lo0, hi0, 0) }
+        }
+    }
+
+    // Full join barrier BEFORE releasing `POOL_BUSY` or returning (stack `ctx_ptr` lifetime safe!)
+    var spin = 0
+    while atomic_load64(pool, POOL_REMAINING) > 0 {
+        spin += 1
+        if spin > 4096 {
+            os_yield_cpu()
+            spin = 0
+        }
+    }
+    atomic_store32(pool, POOL_BUSY, 0)
+    discard atomic_add64(st, PAR_OFF_CPU_DISP, 1)
+    t_cnt
+}
+
+pub fn pivot_parallel_for_exec_addr() Int {
+    c_fn_ptr(pivot_parallel_for_exec).as(Int)
+}

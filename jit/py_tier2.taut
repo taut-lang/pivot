@@ -40,9 +40,10 @@ pub const JTY_LIST_ANY   Int = abi.ABI_JTY_LIST_ANY
 pub const JTY_PYVAL      Int = abi.ABI_JTY_PYVAL
 pub const JTY_NONE       Int = abi.ABI_JTY_NONE
 pub const JTY_BOOL       Int = abi.ABI_JTY_BOOL
+pub const JTY_ARR_F32    Int = 18
 
 pub pure fn is_jty_container(jt Int) Bool {
-    jt >= JTY_LIST_F64 && jt <= JTY_LIST_INST
+    (jt >= JTY_LIST_F64 && jt <= JTY_LIST_INST) || jt == JTY_ARR_F32
 }
 
 pub pure fn is_jty_numeric(jt Int) Bool {
@@ -66,7 +67,11 @@ pub pure fn is_jty_numeric(jt Int) Bool {
 //   +344 : dep_count          (Int — number of exact specialization dependencies)
 //   +352 : mut_list_f64_mask  (Int — bitmask of JTY_LIST_F64 params written by native code, for post-exit NaN canonicalization)
 //   +360 : mt_safe_deps       (Int — 1 iff pure-scalar mode=1 with only authentic builtin deps, safe for lock-free NoGIL parallel dispatch)
-const JMETA_SIZE Int = 368
+//   +368 : has_pivot_dep      (Int — 1 iff `pivot` module specialized, for P1-04 `pivot.prange` revalidation)
+//   +376 : expected_pivot_ver (Int — `py_dict_ver(pivot.__dict__)` snapshot)
+//   +384 : par_rt_buf         (Int — C-heap table of `n_par_loops * 16B`: `{ worker_entry_addr, gpu_desc_ptr }`)
+//   +392 : n_par_loops        (Int — count of parallel `prange` loops in module)
+const JMETA_SIZE Int = 400
 
 pub record JitVal {
     vid     Int
@@ -166,6 +171,7 @@ fn classify_arg_val(v Int) (Int, Int) {
         if k == runtime.KIND_ARRAY {
             let tc = runtime.read_i64(p, 64) & 255
             if tc == 100 { return (JTY_ARR_F64, 0) } // 'd' (float64)
+            if tc == 102 { return (JTY_ARR_F32, 0) } // 'f' (float32)
             if tc == 113 { return (JTY_ARR_I64, 0) } // 'q' (int64)
             return (JTY_UNKNOWN, 0)
         }
@@ -381,6 +387,7 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) Result[(Bool, Int),
             let cur_gver = if gdict == exp_gdict && runtime.val_is_ptr(gdict) { runtime.py_dict_ver(gdict) } else { -1 }
             let cur_bver = runtime.py_dict_ver(bdict)
             let has_math_dep = runtime.read_i64(jmeta, 320) != 0
+            let has_pivot_dep = runtime.read_i64(jmeta, 368) != 0
             var need_reval = gdict != exp_gdict || !jit_version_valid(runtime.atomic_load64(jmeta, 296), cur_gver)
                 || !jit_version_valid(runtime.atomic_load64(jmeta, 304), cur_bver)
             if !need_reval && has_math_dep {
@@ -388,6 +395,12 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) Result[(Bool, Int),
                 let cur_mver = if cur_md != 0 { runtime.py_dict_ver(cur_md) } else { -1 }
                 if cur_md != 0 { runtime.py_decref(cur_md) }
                 if cur_md == 0 || !jit_version_valid(runtime.read_i64(jmeta, 328), cur_mver) { need_reval = true }
+            }
+            if !need_reval && has_pivot_dep {
+                let cur_pd = gdict_pivot_dict_owned(gdict)
+                let cur_pver = if cur_pd != 0 { runtime.py_dict_ver(cur_pd) } else { -1 }
+                if cur_pd != 0 { runtime.py_decref(cur_pd) }
+                if cur_pd == 0 || !jit_version_valid(runtime.read_i64(jmeta, 376), cur_pver) { need_reval = true }
             }
             if need_reval {
                 if gdict != exp_gdict || !runtime.val_is_ptr(gdict) {
@@ -398,10 +411,13 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) Result[(Bool, Int),
                 let bver_pre = runtime.py_dict_ver(bdict)
                 let md_pre = if has_math_dep { gdict_math_dict_owned(gdict) } else { 0 }
                 let mver_pre = if md_pre != 0 { runtime.py_dict_ver(md_pre) } else { -1 }
+                let pd_pre = if has_pivot_dep { gdict_pivot_dict_owned(gdict) } else { 0 }
+                let pver_pre = if pd_pre != 0 { runtime.py_dict_ver(pd_pre) } else { -1 }
                 let deps_buf = runtime.read_i64(jmeta, 336)
                 let ok_reval = revalidate_jit_deps(deps_buf, dep_count, gdict)
                 if !ok_reval {
                     if md_pre != 0 { runtime.py_decref(md_pre) }
+                    if pd_pre != 0 { runtime.py_decref(pd_pre) }
                     discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
                     return Ok((false, 0))
                 }
@@ -411,10 +427,15 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) Result[(Bool, Int),
                 let bver_post = runtime.py_dict_ver(bdict)
                 let md_post = if has_math_dep { gdict_math_dict_owned(gdict) } else { 0 }
                 let mver_post = if md_post != 0 { runtime.py_dict_ver(md_post) } else { -1 }
+                let pd_post = if has_pivot_dep { gdict_pivot_dict_owned(gdict) } else { 0 }
+                let pver_post = if pd_post != 0 { runtime.py_dict_ver(pd_post) } else { -1 }
                 if md_pre != 0 { runtime.py_decref(md_pre) }
                 if md_post != 0 { runtime.py_decref(md_post) }
+                if pd_pre != 0 { runtime.py_decref(pd_pre) }
+                if pd_post != 0 { runtime.py_decref(pd_post) }
                 if !single_post || th_ep_post != th_ep0 || gver_post != gver_pre || bver_post != bver_pre
-                    || (has_math_dep && (md_post == 0 || md_post != md_pre || mver_post != mver_pre)) {
+                    || (has_math_dep && (md_post == 0 || md_post != md_pre || mver_post != mver_pre))
+                    || (has_pivot_dep && (pd_post == 0 || pd_post != pd_pre || pver_post != pver_pre)) {
                     discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_DEOPTS, 1)
                     return Ok((false, 0))
                 }
@@ -422,6 +443,9 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) Result[(Bool, Int),
                 runtime.atomic_store64(jmeta, 304, bver_pre)
                 if has_math_dep {
                     runtime.write_i64(jmeta, 328, mver_pre)
+                }
+                if has_pivot_dep {
+                    runtime.write_i64(jmeta, 376, pver_pre)
                 }
             }
             if need_single_entry
@@ -468,10 +492,10 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) Result[(Bool, Int),
                 ok = k == runtime.KIND_BYTEARRAY
                     || (k == runtime.KIND_MEMVIEW && memview_is_contig_u8_jit_safe(p) && (runtime.read_i64(p, 64) & 1) == 0)
             } else { ok = false }
-        } else if exp_t == JTY_ARR_F64 || exp_t == JTY_ARR_I64 {
+        } else if exp_t.match(JTY_ARR_F64 | JTY_ARR_F32 | JTY_ARR_I64) {
             if runtime.val_is_ptr(v) {
                 let p = runtime.val_as_ptr(v)
-                let want_tc = if exp_t == JTY_ARR_F64 { 100 } else { 113 }
+                let want_tc = if exp_t == JTY_ARR_F64 { 100 } else if exp_t == JTY_ARR_F32 { 102 } else { 113 }
                 ok = runtime.obj_kind(p) == runtime.KIND_ARRAY && (runtime.read_i64(p, 64) & 255) == want_tc
             } else { ok = false }
         } else if exp_t == JTY_STRUCT {
@@ -550,10 +574,12 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) Result[(Bool, Int),
         return Ok((true, box_jit_return(ret_jty, res_raw)))
     }
 
-    // Mode 2: env_ptr buffer call (`[0..8)` = deopt_flag, `[8..16)` = exc_code, `[16..)` = args!)
-    let env_buf = runtime.mem_alloc((2 + argc * 2) * 8)
+    // Mode 2: env_ptr buffer call (`[0..8)` = deopt_flag, `[8..16)` = exc_code, `[16..)` = args,
+    // `[+(2+argc*2)*8)` = par_rt_buf, `[+(3+argc*2)*8)` = aligned_arg_mask!)
+    let env_buf = runtime.mem_alloc((4 + argc * 2) * 8)
     runtime.write_i64(env_buf, 0, 0) // deopt flag = 0
     runtime.write_i64(env_buf, 8, 0) // exc_code = 0
+    var aligned_arg_mask = 0
     i = 0
     while i < argc {
         let exp_t = runtime.read_i64(jmeta, 32 + i * 8)
@@ -576,11 +602,17 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) Result[(Bool, Int),
         } else {
             // LIST, BYTES, BYTEARRAY, MEMVIEW, ARRAY, STRUCT_ARRAY all have ob_size at +40 and data_ptr at +48!
             let p = runtime.val_as_ptr(v)
+            if runtime.obj_kind(p) == runtime.KIND_ARRAY
+                && (runtime.read_i64(p, 64) & runtime.ARRAY_FLAG_PAGE16K) != 0 && i < 16 {
+                aligned_arg_mask = aligned_arg_mask | (1 << i)
+            }
             runtime.write_i64(env_buf, (2 + i * 2) * 8, runtime.read_i64(p, 48))
             runtime.write_i64(env_buf, (3 + i * 2) * 8, runtime.read_i64(p, runtime.OFF_OB_SIZE))
         }
         i += 1
     }
+    runtime.write_i64(env_buf, (2 + argc * 2) * 8, runtime.read_i64(jmeta, 384))
+    runtime.write_i64(env_buf, (3 + argc * 2) * 8, aligned_arg_mask)
     let res_raw = unsafe { c_call_ptr(entry, env_buf) }
     let df_bit = if runtime.read_i64(env_buf, 0) != 0 { 1 } else { 0 }
     let exc_bit = if runtime.read_i64(env_buf, 8) != 0 { 1 } else { 0 }
@@ -626,16 +658,20 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
     let bdict_ver = runtime.py_dict_ver(bdict)
     let mdict0 = gdict_math_dict_owned(gdict)
     let mver0 = if mdict0 != 0 { runtime.py_dict_ver(mdict0) } else { 0 }
+    let pdict0 = gdict_pivot_dict_owned(gdict)
+    let pver0 = if pdict0 != 0 { runtime.py_dict_ver(pdict0) } else { 0 }
 
     var helpers List[JitHelperSpec] = []
     var deps List[JitSpecDep] = []
+    var par_workers List[ParWorkerArtifact] = []
     let root_r = lower_code_to_kbc_fn(
-        co, gdict, "pivot_jit_fn", 0, use_direct, p_jtys, p_metas, false, helpers, deps,
+        co, gdict, "pivot_jit_fn", 0, use_direct, p_jtys, p_metas, false, helpers, deps, par_workers,
     )
     let (root_fb, ret_jty, mut_f64_mask) = match root_r {
         Ok(triple) => triple
         Err(e) => {
             if mdict0 != 0 { runtime.py_decref(mdict0) }
+            if pdict0 != 0 { runtime.py_decref(pdict0) }
             return Err(e)
         }
     }
@@ -648,10 +684,12 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
     while hi < len(helpers) {
         if hi >= 16 {
             if mdict0 != 0 { runtime.py_decref(mdict0) }
+            if pdict0 != 0 { runtime.py_decref(pdict0) }
             return Err("too many sibling helpers for Tier-2 JIT module")
         }
         let hs = helpers[hi]
         let h_metas = List.filled(len(hs.arg_jtys), 0)
+        var no_par List[ParWorkerArtifact] = []
         let hr = lower_code_to_kbc_fn(
             hs.co.addr(),
             gdict,
@@ -663,11 +701,13 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
             hs.bounded_args,
             helpers,
             deps,
+            no_par,
         )
         let (h_fb, _, _) = match hr {
             Ok(triple) => triple
             Err(e) => {
                 if mdict0 != 0 { runtime.py_decref(mdict0) }
+                if pdict0 != 0 { runtime.py_decref(pdict0) }
                 return Err(e)
             }
         }
@@ -676,39 +716,56 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
         hi += 1
     }
 
-    // Module-wide interprocedural soundness gate (blocks P0-05 across sibling helper calls!)
+    // Append compiled `pivot.prange` slice workers into the SAME `.kbc` module (`env_vid = -1`: zero deopt/exc!)
+    var par_fn_idxs List[Int] = []
+    var pwi = 0
+    while pwi < len(par_workers) {
+        par_fn_idxs.push(len(fbs))
+        fbs.push(par_workers[pwi].worker_fb)
+        env_vids.push(-1)
+        pwi += 1
+    }
+
+    // Module-wide interprocedural soundness gate (blocks P0-05 across sibling helper calls & verifies workers!)
     match verify_kbc_module_soundness(fbs, env_vids, false, []) {
         Ok(_) => {}
         Err(e) => {
             if mdict0 != 0 { runtime.py_decref(mdict0) }
+            if pdict0 != 0 { runtime.py_decref(pdict0) }
             return Err(e)
         }
     }
 
     let (deps_buf, dep_count) = serialize_jit_deps(deps)
     var mdict = 0
+    var pdict = 0
     var all_builtin_deps = true
     var di = 0
     while di < len(deps) {
-        if deps[di].mod_dict != 0 {
-            mdict = deps[di].mod_dict
+        if deps[di].kind == JitDepKind.MathMod.tag().as(Int) || deps[di].kind == JitDepKind.MathAttr.tag().as(Int) {
+            if deps[di].mod_dict != 0 { mdict = deps[di].mod_dict }
+        } else if deps[di].kind == JitDepKind.PivotMod.tag().as(Int)
+            || (deps[di].kind == JitDepKind.PivotPrange.tag().as(Int) && deps[di].exp_id == 0) {
+            if deps[di].mod_dict != 0 { pdict = deps[di].mod_dict }
         }
-        if deps[di].kind != JDEP_BUILTIN {
+        if deps[di].kind != JitDepKind.Builtin.tag().as(Int) {
             all_builtin_deps = false
         }
         di += 1
     }
     let has_deps = dep_count > 0 && gdict != 0 && runtime.val_is_ptr(gdict)
-    let mt_safe_deps = has_deps && use_direct && !has_container && mdict == 0 && all_builtin_deps
+    let mt_safe_deps = has_deps && use_direct && !has_container && mdict == 0 && pdict == 0 && all_builtin_deps
     if dep_count > 0 {
         let coherent = has_deps
             && runtime.py_dict_ver(gdict) == gdict_ver
             && runtime.py_dict_ver(bdict) == bdict_ver
             && (mdict == 0 || (mdict == mdict0 && runtime.py_dict_ver(mdict0) == mver0))
+            && (pdict == 0 || (pdict == pdict0 && runtime.py_dict_ver(pdict0) == pver0))
             && revalidate_jit_deps(deps_buf, dep_count, gdict)
         if !coherent {
             if deps_buf != 0 { runtime.mem_free(deps_buf) }
             if mdict0 != 0 { runtime.py_decref(mdict0) }
+            if pdict0 != 0 { runtime.py_decref(pdict0) }
             return Err("concurrent dependency mutation during JIT compilation")
         }
     }
@@ -718,20 +775,35 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
         Err(e) => {
             if deps_buf != 0 { runtime.mem_free(deps_buf) }
             if mdict0 != 0 { runtime.py_decref(mdict0) }
+            if pdict0 != 0 { runtime.py_decref(pdict0) }
             return Err(e)
         }
     }
-    // Compile with Kova -O3 (opt_level = 4)!
-    let pub_r = kova_compile_and_publish(kbc, 4)
-    let entry_addr = match pub_r {
-        Ok((_, ea, _)) => ea
+    // Compile with Kova -O3 (opt_level = 4) and publish ALL function entry addresses!
+    let pub_r = kova_compile_and_publish_multi(kbc, 4, len(fbs))
+    let fn_addrs = match pub_r {
+        Ok((_, addrs, _)) => addrs
         Err(e) => {
             if deps_buf != 0 { runtime.mem_free(deps_buf) }
             if mdict0 != 0 { runtime.py_decref(mdict0) }
+            if pdict0 != 0 { runtime.py_decref(pdict0) }
             return Err(e)
         }
     }
+    let entry_addr = fn_addrs[0]
     if mdict0 != 0 { runtime.py_decref(mdict0) }
+    if pdict0 != 0 { runtime.py_decref(pdict0) }
+
+    var par_rt_buf = 0
+    if len(par_workers) > 0 {
+        par_rt_buf = runtime.mem_alloc(len(par_workers) * 16)
+        pwi = 0
+        while pwi < len(par_workers) {
+            runtime.write_i64(par_rt_buf, pwi * 16, fn_addrs[par_fn_idxs[pwi]])
+            runtime.write_i64(par_rt_buf, pwi * 16 + 8, par_workers[pwi].gpu_desc_ptr)
+            pwi += 1
+        }
+    }
 
     let jmeta = runtime.mem_alloc(JMETA_SIZE)
     runtime.write_i64(jmeta, 0, entry_addr)
@@ -755,5 +827,9 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
     runtime.write_i64(jmeta, 344, dep_count)
     runtime.write_i64(jmeta, 352, mut_f64_mask)
     runtime.write_i64(jmeta, 360, if mt_safe_deps { 1 } else { 0 })
+    runtime.write_i64(jmeta, 368, if has_deps && pdict != 0 { 1 } else { 0 })
+    runtime.write_i64(jmeta, 376, if has_deps && pdict != 0 { pver0 } else { 0 })
+    runtime.write_i64(jmeta, 384, par_rt_buf)
+    runtime.write_i64(jmeta, 392, len(par_workers))
     Ok(jmeta)
 }
