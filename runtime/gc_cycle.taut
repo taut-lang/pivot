@@ -5,48 +5,60 @@
 // `defaultdict`, `ordered_dict`) plus genuine `gc.enable()` / `gc.disable()` / `gc.isenabled()`
 // / `gc.is_tracked()` / `gc.collect()` state.
 
+import std.ffi
 import std.sync
 
-// GC state block (allocated lazily on `CTRL_GC_STATE`, 48B):
-//   +0  lock (u32 spinlock)
-//   +8  enabled (i64: 1=enabled, 0=disabled)
-//   +16 table_ptr (open-addressing hash set of raw PyObject* ptrs: 0=empty, 1=tombstone)
-//   +24 table_cap (power of 2)
-//   +32 live_count
-//   +40 used_slots (live + tombstones)
-const GC_STATE_SIZE Int = 48
-const GC_INIT_CAP   Int = 1024
+/// Cyclic GC state block layout (`48` bytes, allocated lazily on `CTRL_GC_STATE`).
+@ffi.repr(C)
+record GcStateLayout {
+    lock_u32   UInt32
+    pad_u32    UInt32
+    enabled    Int64
+    table_ptr  Int64
+    table_cap  Int64
+    live_count Int64
+    used_slots Int64
+}
+
+pub const GC_STATE_SIZE   Int = GcStateLayout.type.size
+const GC_OFF_LOCK         Int = GcStateLayout.type.offset_of(lock_u32)
+const GC_OFF_ENABLED      Int = GcStateLayout.type.offset_of(enabled)
+const GC_OFF_TABLE_PTR    Int = GcStateLayout.type.offset_of(table_ptr)
+const GC_OFF_TABLE_CAP    Int = GcStateLayout.type.offset_of(table_cap)
+const GC_OFF_LIVE_COUNT   Int = GcStateLayout.type.offset_of(live_count)
+const GC_OFF_USED_SLOTS   Int = GcStateLayout.type.offset_of(used_slots)
+const GC_INIT_CAP         Int = 1024
 
 pub pure fn gc_kind_is_tracked(kind Int) Bool {
     kind.match(KIND_LIST | KIND_DICT | KIND_SET | KIND_TUPLE | KIND_INSTANCE | KIND_CELL | KIND_FUNC |
         KIND_BOUND_METHOD | KIND_DEQUE | KIND_DEFAULTDICT | KIND_ORDERED_DICT | KIND_SLICE | KIND_MEMVIEW)
 }
 
-fn gc_ensure_state(ctrl Int) Int {
-    let cur = atomic_load64(ctrl, CTRL_GC_STATE)
-    if cur != 0 { return cur }
+fn gc_ensure_state(ctrl RtCtrlPtr) GcStatePtr {
+    let cur = GcStatePtr.from_raw(ctrl.atomic_load64(CTRL_GC_STATE))
+    if !cur.is_null() { return cur }
     brc_lock(ctrl)
-    let again = atomic_load64(ctrl, CTRL_GC_STATE)
-    if again != 0 {
+    let again = GcStatePtr.from_raw(ctrl.atomic_load64(CTRL_GC_STATE))
+    if !again.is_null() {
         brc_unlock(ctrl)
         return again
     }
-    let st = mem_alloc(GC_STATE_SIZE)
+    let st = GcStatePtr.from_raw(mem_alloc(GC_STATE_SIZE))
     let tbl = mem_alloc(GC_INIT_CAP * 8)
-    write_u32(st, 0, 0)
-    write_i64(st, 8, 1) // enabled by default
-    write_i64(st, 16, tbl)
-    write_i64(st, 24, GC_INIT_CAP)
-    write_i64(st, 32, 0)
-    write_i64(st, 40, 0)
-    atomic_store64(ctrl, CTRL_GC_STATE, st)
+    write_u32(st.addr(), GC_OFF_LOCK, 0)
+    st.write_i64(GC_OFF_ENABLED, 1) // enabled by default
+    st.write_i64(GC_OFF_TABLE_PTR, tbl)
+    st.write_i64(GC_OFF_TABLE_CAP, GC_INIT_CAP)
+    st.write_i64(GC_OFF_LIVE_COUNT, 0)
+    st.write_i64(GC_OFF_USED_SLOTS, 0)
+    ctrl.atomic_store64(CTRL_GC_STATE, st.addr())
     brc_unlock(ctrl)
     st
 }
 
-fn gc_lock(st Int) {
+fn gc_lock(st GcStatePtr) {
     var spins = 0
-    while !atomic_cas32(st, 0, 0, 1) {
+    while !atomic_cas32(st.addr(), GC_OFF_LOCK, 0, 1) {
         if spins >= 64 {
             sync.sleep_ms(0)
             spins = 0
@@ -56,20 +68,20 @@ fn gc_lock(st Int) {
     }
 }
 
-fn gc_unlock(st Int) {
-    atomic_store32(st, 0, 0)
+fn gc_unlock(st GcStatePtr) {
+    atomic_store32(st.addr(), GC_OFF_LOCK, 0)
 }
 
-pure fn gc_hash_ptr(p Int, mask Int) Int {
-    let u = wrapping { ((p.wrapping_as(UInt64)) >> 4u64) * 11400714819323198485u64 }
+pure fn gc_hash_ptr(p ObjPtr, mask Int) Int {
+    let u = wrapping { ((p.addr().wrapping_as(UInt64)) >> 4u64) * 11400714819323198485u64 }
     let idx = ((u >> 32u64).as(Int)) & mask
     if idx < 0 { 0 } else { idx }
 }
 
-fn gc_rehash_locked(st Int, new_cap_in Int) {
+fn gc_rehash_locked(st GcStatePtr, new_cap_in Int) {
     let new_cap = if new_cap_in < GC_INIT_CAP { GC_INIT_CAP } else if new_cap_in > 16777216 { 16777216 } else { new_cap_in }
-    let old_tbl = read_i64(st, 16)
-    let old_cap = read_len(st, 24)
+    let old_tbl = st.read_i64(GC_OFF_TABLE_PTR)
+    let old_cap = st.read_len(GC_OFF_TABLE_CAP)
     let new_tbl = mem_alloc(new_cap * 8)
     let mask = new_cap - 1
     var n_live = 0
@@ -77,7 +89,7 @@ fn gc_rehash_locked(st Int, new_cap_in Int) {
     while i < old_cap {
         let p = read_i64(old_tbl, i * 8)
         if p > 1 {
-            var slot = gc_hash_ptr(p, mask)
+            var slot = gc_hash_ptr(ObjPtr.from_raw(p), mask)
             var probes = 0
             while probes < new_cap && slot >= 0 && slot < new_cap && read_i64(new_tbl, slot * 8) != 0 {
                 slot = clamp_nonneg_len(wrapping { slot + 1 } & mask)
@@ -91,28 +103,28 @@ fn gc_rehash_locked(st Int, new_cap_in Int) {
         i += 1
     }
     mem_free(old_tbl)
-    write_i64(st, 16, new_tbl)
-    write_i64(st, 24, new_cap)
-    write_i64(st, 32, n_live)
-    write_i64(st, 40, n_live)
+    st.write_i64(GC_OFF_TABLE_PTR, new_tbl)
+    st.write_i64(GC_OFF_TABLE_CAP, new_cap)
+    st.write_i64(GC_OFF_LIVE_COUNT, n_live)
+    st.write_i64(GC_OFF_USED_SLOTS, n_live)
 }
 
 pub fn gc_track(obj Int) {
     if obj <= 1 { return }
-    let ctrl = rt_ctrl()
+    let ctrl = RtCtrlPtr.current()
     let st = gc_ensure_state(ctrl)
     gc_lock(st)
-    var cap = read_len(st, 24)
-    let used = read_len(st, 40)
-    let live = read_len(st, 32)
+    var cap = st.read_len(GC_OFF_TABLE_CAP)
+    let used = st.read_len(GC_OFF_USED_SLOTS)
+    let live = st.read_len(GC_OFF_LIVE_COUNT)
     if used * 3 >= cap * 2 {
         let next_cap = if live * 2 >= cap { cap * 2 } else { cap }
         gc_rehash_locked(st, next_cap)
-        cap = read_len(st, 24)
+        cap = st.read_len(GC_OFF_TABLE_CAP)
     }
-    let tbl = read_i64(st, 16)
+    let tbl = st.read_i64(GC_OFF_TABLE_PTR)
     let mask = if cap > 0 { cap - 1 } else { 0 }
-    var slot = gc_hash_ptr(obj, mask)
+    var slot = gc_hash_ptr(ObjPtr.from_raw(obj), mask)
     var first_tomb = -1
     var probes = 0
     while probes < cap && slot >= 0 && slot < cap {
@@ -124,11 +136,11 @@ pub fn gc_track(obj Int) {
         if cur == 0 {
             let dst = if first_tomb >= 0 && first_tomb < cap { first_tomb } else { slot }
             write_i64(tbl, dst * 8, obj)
-            let nl = read_len(st, 32)
-            write_i64(st, 32, if nl < 134217728 { nl + 1 } else { nl })
+            let nl = st.read_len(GC_OFF_LIVE_COUNT)
+            st.write_i64(GC_OFF_LIVE_COUNT, if nl < 134217728 { nl + 1 } else { nl })
             if first_tomb < 0 {
-                let nu = read_len(st, 40)
-                write_i64(st, 40, if nu < 134217728 { nu + 1 } else { nu })
+                let nu = st.read_len(GC_OFF_USED_SLOTS)
+                st.write_i64(GC_OFF_USED_SLOTS, if nu < 134217728 { nu + 1 } else { nu })
             }
             gc_unlock(st)
             return
@@ -144,22 +156,22 @@ pub fn gc_track(obj Int) {
 
 pub fn gc_untrack(obj Int) {
     if obj <= 1 { return }
-    let ctrl = rt_ctrl()
-    let st = atomic_load64(ctrl, CTRL_GC_STATE)
-    if st == 0 { return }
+    let ctrl = RtCtrlPtr.current()
+    let st = GcStatePtr.from_raw(ctrl.atomic_load64(CTRL_GC_STATE))
+    if st.is_null() { return }
     gc_lock(st)
-    let tbl = read_i64(st, 16)
-    let cap = read_len(st, 24)
+    let tbl = st.read_i64(GC_OFF_TABLE_PTR)
+    let cap = st.read_len(GC_OFF_TABLE_CAP)
     let mask = if cap > 0 { cap - 1 } else { 0 }
-    var slot = gc_hash_ptr(obj, mask)
+    var slot = gc_hash_ptr(ObjPtr.from_raw(obj), mask)
     var probes = 0
     while probes < cap && slot >= 0 && slot < cap {
         let cur = read_i64(tbl, slot * 8)
         if cur == 0 { break }
         if cur == obj {
             write_i64(tbl, slot * 8, 1)
-            let nl = read_len(st, 32)
-            write_i64(st, 32, if nl > 0 { nl - 1 } else { 0 })
+            let nl = st.read_len(GC_OFF_LIVE_COUNT)
+            st.write_i64(GC_OFF_LIVE_COUNT, if nl > 0 { nl - 1 } else { 0 })
             break
         }
         slot = clamp_nonneg_len(wrapping { slot + 1 } & mask)
@@ -169,18 +181,18 @@ pub fn gc_untrack(obj Int) {
 }
 
 pub fn gc_enable() {
-    let st = gc_ensure_state(rt_ctrl())
-    atomic_store64(st, 8, 1)
+    let st = gc_ensure_state(RtCtrlPtr.current())
+    atomic_store64(st.addr(), GC_OFF_ENABLED, 1)
 }
 
 pub fn gc_disable() {
-    let st = gc_ensure_state(rt_ctrl())
-    atomic_store64(st, 8, 0)
+    let st = gc_ensure_state(RtCtrlPtr.current())
+    atomic_store64(st.addr(), GC_OFF_ENABLED, 0)
 }
 
 pub fn gc_is_enabled() Bool {
-    let st = gc_ensure_state(rt_ctrl())
-    atomic_load64(st, 8) != 0
+    let st = gc_ensure_state(RtCtrlPtr.current())
+    atomic_load64(st.addr(), GC_OFF_ENABLED) != 0
 }
 
 pub fn gc_is_tracked_val(v Int) Bool {
@@ -191,23 +203,24 @@ pub fn gc_is_tracked_val(v Int) Bool {
 }
 
 pub fn gc_live_count() Int {
-    let st = gc_ensure_state(rt_ctrl())
-    read_len(st, 32)
+    let st = gc_ensure_state(RtCtrlPtr.current())
+    st.read_len(GC_OFF_LIVE_COUNT)
 }
 
-fn gc_map_find(keys List[Int], vals List[Int], cap Int, target Int) Int {
-    if cap <= 0 { return -1 }
+fn gc_map_find(keys List[Int], vals List[Int], cap Int, target ObjPtr) Option[Int] {
+    if cap <= 0 { return None }
+    let t_addr = target.addr()
     let mask = cap - 1
     var slot = gc_hash_ptr(target, mask)
     var probes = 0
     while probes < cap && slot >= 0 && slot < cap {
         let k = keys[slot]
-        if k == 0 { return -1 }
-        if k == target { return vals[slot] }
+        if k == 0 { return None }
+        if k == t_addr { return Some(vals[slot]) }
         slot = clamp_nonneg_len(wrapping { slot + 1 } & mask)
         probes += 1
     }
-    -1
+    None
 }
 
 fn gc_visit_child_val(v Int, inout out List[Int]) {
@@ -219,8 +232,9 @@ fn gc_visit_child_val(v Int, inout out List[Int]) {
     }
 }
 
-fn gc_collect_children(obj Int, inout out List[Int]) {
-    let k = obj_kind(obj)
+fn gc_collect_children(obj_h ObjPtr, inout out List[Int]) {
+    let obj = obj_h.addr()
+    let k = obj_h.kind()
     if k == KIND_LIST || k == KIND_TUPLE {
         let n = read_len(obj, OFF_OB_SIZE)
         let items = read_i64(obj, 48)
@@ -291,8 +305,9 @@ fn gc_collect_children(obj Int, inout out List[Int]) {
     }
 }
 
-fn gc_clear_unreachable_obj(obj Int) {
-    let k = obj_kind(obj)
+fn gc_clear_unreachable_obj(obj_h ObjPtr) {
+    let obj = obj_h.addr()
+    let k = obj_h.kind()
     if k == KIND_LIST || k == KIND_TUPLE {
         let n = read_len(obj, OFF_OB_SIZE)
         let items = read_i64(obj, 48)
@@ -407,17 +422,17 @@ fn gc_clear_unreachable_obj(obj Int) {
 /// Runs a full trial-deletion cycle collection pass and returns the number of unreachable
 /// cyclic objects reclaimed. First reconciles any pending cross-thread biased-RC objects.
 pub fn gc_collect() Int {
-    let ctrl = rt_ctrl()
+    let ctrl = RtCtrlPtr.current()
     brc_drain_current_thread()
     // Avoid racing with concurrent workers mutating containers without stop-the-world pause
-    if atomic_load64(ctrl, CTRL_ACTIVE_THREADS) > 1 {
+    if ctrl.atomic_load64(CTRL_ACTIVE_THREADS) > 1 {
         return 0
     }
     let st = gc_ensure_state(ctrl)
     var objs List[Int] = []
     gc_lock(st)
-    let tbl = read_i64(st, 16)
-    let cap = read_len(st, 24)
+    let tbl = st.read_i64(GC_OFF_TABLE_PTR)
+    let cap = st.read_len(GC_OFF_TABLE_CAP)
     var i = 0
     while i < cap {
         let p = read_i64(tbl, i * 8)
@@ -448,7 +463,7 @@ pub fn gc_collect() Int {
     while i < n {
         let p = objs[i]
         gc_refs[i] = py_refcount_ptr(p)
-        var slot = gc_hash_ptr(p, mask)
+        var slot = gc_hash_ptr(ObjPtr.from_raw(p), mask)
         var probes = 0
         while probes < mcap && slot >= 0 && slot < mcap && mkeys[slot] != 0 {
             slot = clamp_nonneg_len(wrapping { slot + 1 } & mask)
@@ -466,12 +481,16 @@ pub fn gc_collect() Int {
     i = 0
     while i < n {
         children.clear()
-        gc_collect_children(objs[i], children)
+        gc_collect_children(ObjPtr.from_raw(objs[i]), children)
         var ci = 0
         while ci < len(children) {
-            let j = gc_map_find(mkeys, mvals, mcap, children[ci])
-            if j >= 0 && j < n {
-                gc_refs[j] = wrapping { gc_refs[j] - 1 }
+            match gc_map_find(mkeys, mvals, mcap, ObjPtr.from_raw(children[ci])) {
+                Some(j) => {
+                    if j >= 0 && j < n {
+                        gc_refs[j] = wrapping { gc_refs[j] - 1 }
+                    }
+                }
+                None => {}
             }
             ci += 1
         }
@@ -494,13 +513,17 @@ pub fn gc_collect() Int {
         let u = queue[qh]
         qh += 1
         children.clear()
-        gc_collect_children(objs[u], children)
+        gc_collect_children(ObjPtr.from_raw(objs[u]), children)
         var ci = 0
         while ci < len(children) {
-            let v = gc_map_find(mkeys, mvals, mcap, children[ci])
-            if v >= 0 && v < n && !reachable[v] {
-                reachable[v] = true
-                queue.push(v)
+            match gc_map_find(mkeys, mvals, mcap, ObjPtr.from_raw(children[ci])) {
+                Some(v) => {
+                    if v >= 0 && v < n && !reachable[v] {
+                        reachable[v] = true
+                        queue.push(v)
+                    }
+                }
+                None => {}
             }
             ci += 1
         }
@@ -523,7 +546,7 @@ pub fn gc_collect() Int {
     i = 0
     while i < ng {
         py_weakref_invalidate_target(garbage[i])
-        gc_clear_unreachable_obj(garbage[i])
+        gc_clear_unreachable_obj(ObjPtr.from_raw(garbage[i]))
         i += 1
     }
     i = 0

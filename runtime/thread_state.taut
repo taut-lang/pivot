@@ -2,12 +2,69 @@
 // Cross-Thread Ownership Reconciliation (P0-03), Nested Exception Stack Cleanup (P1-21),
 // and Thread-Local Execution Frame Stack for `locals()`/`vars()`/`globals()` (P1-28).
 
+import std.ffi
 import std.sync
 import pivot.abi
 
-fn brc_lock(ctrl Int) {
+/// Per-OS-thread 80-byte QSBR / BRC / exception / VM-frame slot layout.
+@ffi.repr(C)
+record ThreadSlotLayout {
+    tid              Int64
+    state            UInt32
+    pad_u32          UInt32
+    cur_exc          Int64
+    handled_exc_head Int64
+    epoch            Int64
+    brc_merge_head   Int64
+    frame_head       Int64
+    depth_pair       Int64
+    trash_depth      Int64
+    trash_head       Int64
+}
+
+pub const TSLOT_OFF_TID         Int = ThreadSlotLayout.type.offset_of(tid)
+pub const TSLOT_OFF_STATE       Int = ThreadSlotLayout.type.offset_of(state)
+pub const TSLOT_OFF_CUR_EXC     Int = ThreadSlotLayout.type.offset_of(cur_exc)
+pub const TSLOT_OFF_HANDLED_EXC Int = ThreadSlotLayout.type.offset_of(handled_exc_head)
+pub const TSLOT_OFF_EPOCH       Int = ThreadSlotLayout.type.offset_of(epoch)
+pub const TSLOT_OFF_BRC_HEAD    Int = ThreadSlotLayout.type.offset_of(brc_merge_head)
+pub const TSLOT_OFF_FRAME_HEAD  Int = ThreadSlotLayout.type.offset_of(frame_head)
+pub const TSLOT_OFF_DEPTH_PAIR  Int = ThreadSlotLayout.type.offset_of(depth_pair)
+pub const TSLOT_OFF_TRASH_DEPTH Int = ThreadSlotLayout.type.offset_of(trash_depth)
+pub const TSLOT_OFF_TRASH_HEAD  Int = ThreadSlotLayout.type.offset_of(trash_head)
+
+/// Thread-local VM execution frame linked-list node (`88` bytes).
+@ffi.repr(C)
+record VmFrameLayout {
+    prev_frame     Int64
+    co             Int64
+    lbuf           Int64
+    nlocals        Int64
+    gdict          Int64
+    cells_buf      Int64
+    cells_len      Int64
+    depth          Int64
+    saved_exc_head Int64
+    cur_pc         Int64
+    cached_fm      Int64
+}
+
+pub const FRAME_SIZE          Int = VmFrameLayout.type.size
+pub const FRAME_OFF_PREV      Int = VmFrameLayout.type.offset_of(prev_frame)
+pub const FRAME_OFF_CO        Int = VmFrameLayout.type.offset_of(co)
+pub const FRAME_OFF_LBUF      Int = VmFrameLayout.type.offset_of(lbuf)
+pub const FRAME_OFF_NLOCALS   Int = VmFrameLayout.type.offset_of(nlocals)
+pub const FRAME_OFF_GDICT     Int = VmFrameLayout.type.offset_of(gdict)
+pub const FRAME_OFF_CELLS_BUF Int = VmFrameLayout.type.offset_of(cells_buf)
+pub const FRAME_OFF_CELLS_LEN Int = VmFrameLayout.type.offset_of(cells_len)
+pub const FRAME_OFF_DEPTH     Int = VmFrameLayout.type.offset_of(depth)
+pub const FRAME_OFF_SAVED_EXC Int = VmFrameLayout.type.offset_of(saved_exc_head)
+pub const FRAME_OFF_CUR_PC    Int = VmFrameLayout.type.offset_of(cur_pc)
+pub const FRAME_OFF_CACHED_FM Int = VmFrameLayout.type.offset_of(cached_fm)
+
+fn brc_lock(ctrl RtCtrlPtr) {
     var spins = 0
-    while !atomic_cas32(ctrl, CTRL_RC_QUEUE_LOCK, 0, 1) {
+    while !ctrl.atomic_cas32(CTRL_RC_QUEUE_LOCK, 0, 1) {
         if spins >= 64 {
             sync.sleep_ms(0)
             spins = 0
@@ -17,105 +74,106 @@ fn brc_lock(ctrl Int) {
     }
 }
 
-fn brc_unlock(ctrl Int) {
-    atomic_store32(ctrl, CTRL_RC_QUEUE_LOCK, 0)
+fn brc_unlock(ctrl RtCtrlPtr) {
+    ctrl.atomic_store32(CTRL_RC_QUEUE_LOCK, 0)
 }
 
 // Read-only lock-free lookup of an active thread slot across all 256-slot segments.
-// Returns the raw 64-byte slot address, or `0` if `tid` is not currently active.
-fn tid_slot_find_active(ctrl Int, tid Int) Int {
-    if tid == 0 { return 0 }
+// Returns the typed `ThreadSlotPtr`, or `ThreadSlotPtr.null()` if `tid` is not currently active.
+fn tid_slot_find_active(ctrl RtCtrlPtr, tid Int) ThreadSlotPtr {
+    if tid == 0 { return ThreadSlotPtr.null() }
     let st_active = abi.ThreadSlotState.Active.tag().as(Int)
     let raw_h = ((wrapping { (tid.wrapping_as(UInt64)) * 11400714819323198485u64 } >> 56u64) & (abi.QSBR_SLOT_MASK.as(UInt64))).as(Int)
     let h = if raw_h >= 0 && raw_h < abi.QSBR_SLOTS { raw_h } else { 0 }
-    var seg = read_i64(ctrl, CTRL_THREAD_SLOTS)
-    while seg != 0 {
-        let h_off = TSEG_HDR_SIZE + h * TSLOT_STRIDE
-        if atomic_load32(seg, h_off + 8) == st_active && atomic_load64(seg, h_off) == tid {
-            return addr_add(seg, h_off)
+    var seg = ThreadSegPtr.from_raw(ctrl.read_i64(CTRL_THREAD_SLOTS))
+    while !seg.is_null() {
+        let h_slot = seg.slot_at(h)
+        if h_slot.atomic_load32(TSLOT_OFF_STATE) == st_active && h_slot.atomic_load64(TSLOT_OFF_TID) == tid {
+            return h_slot
         }
         var step = 0
         while step < abi.QSBR_SLOTS
             invariant 0 <= step && step <= abi.QSBR_SLOTS
         {
             let idx = abi.abi_qsbr_slot_idx(h, step)
-            let base_off = TSEG_HDR_SIZE + idx * TSLOT_STRIDE
-            if atomic_load32(seg, base_off + 8) == st_active && atomic_load64(seg, base_off) == tid {
-                return addr_add(seg, base_off)
+            let slot = seg.slot_at(idx)
+            if slot.atomic_load32(TSLOT_OFF_STATE) == st_active && slot.atomic_load64(TSLOT_OFF_TID) == tid {
+                return slot
             }
             step += 1
         }
-        seg = atomic_load64(seg, 0)
+        seg = seg.next_seg()
     }
-    0
+    ThreadSlotPtr.null()
 }
 
-// Find or allocate a unique 64-byte thread slot for `tid` across the segmented QSBR table.
+// Find or allocate a unique 80-byte thread slot for `tid` across the segmented QSBR table.
 // Expands dynamically with a fresh 256-slot segment whenever all existing segments are full,
 // guaranteeing ZERO silent aliasing even beyond 256 simultaneous threads (P0-04).
-fn tid_slot_addr_c(ctrl Int, tid Int) Int {
+fn tid_slot_addr_c(ctrl RtCtrlPtr, tid Int) ThreadSlotPtr {
     let existing = tid_slot_find_active(ctrl, tid)
-    if existing != 0 { return existing }
+    if !existing.is_null() { return existing }
 
     // Try claiming an empty slot in any existing segment
-    var seg = read_i64(ctrl, CTRL_THREAD_SLOTS)
-    while seg != 0 {
-        let idx = tid_slot_idx_c(seg, tid)
+    var seg = ThreadSegPtr.from_raw(ctrl.read_i64(CTRL_THREAD_SLOTS))
+    while !seg.is_null() {
+        let idx = tid_slot_idx_c(seg.addr(), tid)
         if idx >= 0 {
-            return addr_add(seg, TSEG_HDR_SIZE + idx * TSLOT_STRIDE)
+            return seg.slot_at(idx)
         }
-        seg = atomic_load64(seg, 0)
+        seg = seg.next_seg()
     }
 
     // All existing segments are full -> expand under `CTRL_RC_QUEUE_LOCK`!
     brc_lock(ctrl)
     let again = tid_slot_find_active(ctrl, tid)
-    if again != 0 {
+    if !again.is_null() {
         brc_unlock(ctrl)
         return again
     }
-    var cur = read_i64(ctrl, CTRL_THREAD_SLOTS)
+    var cur = ThreadSegPtr.from_raw(ctrl.read_i64(CTRL_THREAD_SLOTS))
     var tail = cur
-    while cur != 0 {
-        let idx = tid_slot_idx_c(cur, tid)
+    while !cur.is_null() {
+        let idx = tid_slot_idx_c(cur.addr(), tid)
         if idx >= 0 {
             brc_unlock(ctrl)
-            return addr_add(cur, TSEG_HDR_SIZE + idx * TSLOT_STRIDE)
+            return cur.slot_at(idx)
         }
         tail = cur
-        cur = atomic_load64(cur, 0)
+        cur = cur.next_seg()
     }
-    let new_seg = mem_alloc(TSEG_BYTES)
-    if new_seg == 0 {
+    let new_seg = ThreadSegPtr.from_raw(mem_alloc(TSEG_BYTES))
+    if new_seg.is_null() {
         brc_unlock(ctrl)
-        return 0
+        return ThreadSlotPtr.null()
     }
-    let idx = tid_slot_idx_c(new_seg, tid)
-    if tail != 0 {
-        atomic_store64(tail, 0, new_seg)
+    let idx = tid_slot_idx_c(new_seg.addr(), tid)
+    if !tail.is_null() {
+        atomic_store64(tail.addr(), 0, new_seg.addr())
     } else {
-        atomic_store64(ctrl, CTRL_THREAD_SLOTS, new_seg)
+        ctrl.atomic_store64(CTRL_THREAD_SLOTS, new_seg.addr())
     }
     brc_unlock(ctrl)
-    if idx >= 0 { addr_add(new_seg, TSEG_HDR_SIZE + idx * TSLOT_STRIDE) } else { 0 }
+    if idx >= 0 { new_seg.slot_at(idx) } else { ThreadSlotPtr.null() }
 }
 
 // Unit-test helpers for deterministic >256 simultaneous thread-slot stress tests (P0-04).
 pub fn tid_slot_test_register(tid Int) Int {
-    tid_slot_addr_c(rt_ctrl(), tid)
+    tid_slot_addr_c(RtCtrlPtr.current(), tid).addr()
 }
 
 pub fn tid_slot_test_unregister(tid Int) {
-    let ctrl = rt_ctrl()
+    let ctrl = RtCtrlPtr.current()
     let st_empty = abi.ThreadSlotState.Empty.tag().as(Int)
     let st_active = abi.ThreadSlotState.Active.tag().as(Int)
     brc_lock(ctrl)
     let s_addr = tid_slot_find_active(ctrl, tid)
-    if s_addr != 0 && atomic_load32(s_addr, 8) == st_active && atomic_load64(s_addr, 0) == tid {
-        atomic_store64(s_addr, 56, 0)
-        atomic_store64(s_addr, 32, 0)
-        atomic_store64(s_addr, 0, 0)
-        atomic_store32(s_addr, 8, st_empty)
+    if !s_addr.is_null() && s_addr.atomic_load32(TSLOT_OFF_STATE) == st_active
+        && s_addr.atomic_load64(TSLOT_OFF_TID) == tid {
+        s_addr.atomic_store64(TSLOT_OFF_DEPTH_PAIR, 0)
+        s_addr.atomic_store64(TSLOT_OFF_EPOCH, 0)
+        s_addr.atomic_store64(TSLOT_OFF_TID, 0)
+        s_addr.atomic_store32(TSLOT_OFF_STATE, st_empty)
     }
     brc_unlock(ctrl)
 }
@@ -127,50 +185,51 @@ pub fn tid_slot_test_unregister(tid Int) {
 // Merge a queued object whose `REF_SHARED_QUEUED` bit is exclusively held by this reconciler.
 // Called ONLY on the owning thread (when draining its merge queue) OR after the owning thread
 // has exited / cleared `ob_tid = 0`.
-fn brc_merge_queued_obj(obj Int) {
-    if obj == 0 { return }
-    let lc = read_u32(obj, OFF_OB_REF_LOCAL)
-    write_u32(obj, OFF_OB_REF_LOCAL, 0)
-    atomic_store64(obj, OFF_OB_TID, 0)
+fn brc_merge_queued_obj(obj ObjPtr) {
+    if obj.is_null() { return }
+    let op = obj.addr()
+    let lc = read_u32(op, OFF_OB_REF_LOCAL)
+    write_u32(op, OFF_OB_REF_LOCAL, 0)
+    atomic_store64(op, OFF_OB_TID, 0)
     var done_m = false
     while !done_m {
-        let cur = atomic_load64(obj, OFF_OB_REF_SHARED)
+        let cur = atomic_load64(op, OFF_OB_REF_SHARED)
         let cur_cnt = cur >> REF_SHARED_SHIFT
         let add_lc = if (cur & REF_SHARED_MERGED) != 0 { 0 } else { lc }
         let next_cnt = wrapping { cur_cnt + add_lc }
         let desired = (wrapping { next_cnt << REF_SHARED_SHIFT }) | REF_SHARED_MERGED
-        if atomic_cas64(obj, OFF_OB_REF_SHARED, cur, desired) {
+        if atomic_cas64(op, OFF_OB_REF_SHARED, cur, desired) {
             done_m = true
             if next_cnt <= 0 {
-                qsbr_retire_or_free(obj)
+                qsbr_retire_or_free(op)
             }
         }
     }
 }
 
-fn brc_merge_list(head_in Int) {
+fn brc_merge_list(head_in RawBufPtr) {
     var cur = head_in
-    while cur != 0 {
-        let obj = read_i64(cur, 0)
-        let nxt = read_i64(cur, 8)
-        mem_free(cur)
+    while !cur.is_null() {
+        let obj = ObjPtr.from_raw(cur.read_i64(0))
+        let nxt = RawBufPtr.from_raw(cur.read_i64(8))
+        cur.free()
         brc_merge_queued_obj(obj)
         cur = nxt
     }
 }
 
 // Called by a non-owner thread right after atomically claiming `REF_SHARED_QUEUED` on `obj`.
-fn brc_enqueue_or_merge(obj Int) {
-    let ctrl = rt_ctrl()
+fn brc_enqueue_or_merge(obj ObjPtr) {
+    let ctrl = RtCtrlPtr.current()
     brc_lock(ctrl)
-    let owner = atomic_load64(obj, OFF_OB_TID)
+    let owner = atomic_load64(obj.addr(), OFF_OB_TID)
     let owner_slot = tid_slot_find_active(ctrl, owner)
-    if owner_slot != 0 {
-        let node = mem_alloc(16)
-        let prev_h = atomic_load64(owner_slot, 40)
-        write_i64(node, 0, obj)
-        write_i64(node, 8, prev_h)
-        atomic_store64(owner_slot, 40, node)
+    if !owner_slot.is_null() {
+        let node = RawBufPtr.alloc(16)
+        let prev_h = owner_slot.atomic_load64(TSLOT_OFF_BRC_HEAD)
+        node.write_i64(0, obj.addr())
+        node.write_i64(8, prev_h)
+        owner_slot.atomic_store64(TSLOT_OFF_BRC_HEAD, node.addr())
         brc_unlock(ctrl)
         return
     }
@@ -179,32 +238,32 @@ fn brc_enqueue_or_merge(obj Int) {
     brc_merge_queued_obj(obj)
 }
 
-fn brc_drain_slot(ctrl Int, s_addr Int) {
-    if s_addr == 0 { return }
-    if atomic_load64(s_addr, 40) == 0 { return }
+fn brc_drain_slot(ctrl RtCtrlPtr, s_addr ThreadSlotPtr) {
+    if s_addr.is_null() { return }
+    if s_addr.atomic_load64(TSLOT_OFF_BRC_HEAD) == 0 { return }
     brc_lock(ctrl)
-    let head = atomic_load64(s_addr, 40)
-    atomic_store64(s_addr, 40, 0)
+    let head = RawBufPtr.from_raw(s_addr.atomic_load64(TSLOT_OFF_BRC_HEAD))
+    s_addr.atomic_store64(TSLOT_OFF_BRC_HEAD, 0)
     brc_unlock(ctrl)
     brc_merge_list(head)
 }
 
 /// Drain all cross-thread decremented objects queued for the current thread and reconcile them.
 pub fn brc_drain_current_thread() {
-    let ctrl = rt_ctrl()
+    let ctrl = RtCtrlPtr.current()
     let s_addr = tid_slot_find_active(ctrl, current_tid())
-    if s_addr != 0 {
+    if !s_addr.is_null() {
         brc_drain_slot(ctrl, s_addr)
     }
 }
 
 // Drain abandoned nested handled-exception nodes when a thread exits cleanly.
-fn exc_free_handled_stack(head_in Int) {
+fn exc_free_handled_stack(head_in RawBufPtr) {
     var cur = head_in
-    while cur != 0 {
-        let ev = read_i64(cur, 0)
-        let nxt = read_i64(cur, 8)
-        mem_free(cur)
+    while !cur.is_null() {
+        let ev = cur.read_i64(0)
+        let nxt = RawBufPtr.from_raw(cur.read_i64(8))
+        cur.free()
         if ev != 0 { py_decref(ev) }
         cur = nxt
     }
@@ -212,112 +271,101 @@ fn exc_free_handled_stack(head_in Int) {
 
 // =========================================================================
 // Thread-Local Execution Frame Stack for `locals()` / `vars()` / `globals()` (P1-28)
-// Frame node layout (80B):
-//   +0  prev_frame
-//   +8  co (CodeObj pointer)
-//   +16 lbuf (fast locals buffer)
-//   +24 nlocals
-//   +32 gdict
-//   +40 cells_buf
-//   +48 cells_len
-//   +56 depth
-//   +64 saved_exc_head
-//   +72 cur_pc (exact bytecode PC of active instruction for `tb_lineno` / `f_lineno`)
 // =========================================================================
 pub fn vm_frame_push(co Int, lbuf Int, nlocals Int, gdict Int, cells_buf Int, cells_len Int) Int {
-    let ctrl = rt_ctrl()
+    let ctrl = RtCtrlPtr.current()
     let s_addr = tid_slot_addr_c(ctrl, current_tid())
-    if s_addr == 0 { return 0 }
-    let prev = atomic_load64(s_addr, 48)
-    let depth = if prev != 0 {
-        let pd = read_i64(prev, 56)
+    if s_addr.is_null() { return 0 }
+    let prev = FrameNodePtr.from_raw(s_addr.atomic_load64(TSLOT_OFF_FRAME_HEAD))
+    let depth = if !prev.is_null() {
+        let pd = prev.read_i64(FRAME_OFF_DEPTH)
         if pd >= 0 && pd < 1000000 { pd + 1 } else { 1000000 }
     } else {
         1
     }
-    let saved_exc = atomic_load64(s_addr, 24)
-    let node = mem_alloc(88)
-    write_i64(node, 0, prev)
-    write_i64(node, 8, co)
-    write_i64(node, 16, lbuf)
-    write_i64(node, 24, nlocals)
-    write_i64(node, 32, gdict)
-    write_i64(node, 40, cells_buf)
-    write_i64(node, 48, cells_len)
-    write_i64(node, 56, depth)
-    write_i64(node, 64, saved_exc)
-    write_i64(node, 72, 0)
-    write_i64(node, 80, 0)
-    atomic_store64(s_addr, 48, node)
-    node
+    let saved_exc = s_addr.atomic_load64(TSLOT_OFF_HANDLED_EXC)
+    let node = FrameNodePtr.from_raw(mem_alloc(FRAME_SIZE))
+    node.write_i64(FRAME_OFF_PREV, prev.addr())
+    node.write_i64(FRAME_OFF_CO, co)
+    node.write_i64(FRAME_OFF_LBUF, lbuf)
+    node.write_i64(FRAME_OFF_NLOCALS, nlocals)
+    node.write_i64(FRAME_OFF_GDICT, gdict)
+    node.write_i64(FRAME_OFF_CELLS_BUF, cells_buf)
+    node.write_i64(FRAME_OFF_CELLS_LEN, cells_len)
+    node.write_i64(FRAME_OFF_DEPTH, depth)
+    node.write_i64(FRAME_OFF_SAVED_EXC, saved_exc)
+    node.write_i64(FRAME_OFF_CUR_PC, 0)
+    node.write_i64(FRAME_OFF_CACHED_FM, 0)
+    s_addr.atomic_store64(TSLOT_OFF_FRAME_HEAD, node.addr())
+    node.addr()
 }
 
 pub fn vm_frame_set_pc(node Int, pc Int) {
-    if node != 0 { write_i64(node, 72, pc) }
+    if node != 0 { write_i64(node, FRAME_OFF_CUR_PC, pc) }
 }
 
 pub fn vm_frame_get_pc(node Int) Int {
     if node == 0 { return 0 }
-    read_i64(node, 72)
+    read_i64(node, FRAME_OFF_CUR_PC)
 }
 
-/// Zero-GIL per-thread recursion depth slot (`ThreadSlot + 56`):
+/// Zero-GIL per-thread recursion depth slot (`ThreadSlot + TSLOT_OFF_DEPTH_PAIR`):
 ///   low  32 bits: `richcmp_depth`
 ///   high 32 bits: `repr_depth`
 pub fn ts_richcmp_depth_get() Int
     ensures result >= 0 && result <= 1048576
 {
-    let s_addr = tid_slot_addr_c(rt_ctrl(), current_tid())
-    if s_addr == 0 { return 0 }
-    let d = atomic_load64(s_addr, 56) & 0xFFFFFFFF
+    let s_addr = tid_slot_addr_c(RtCtrlPtr.current(), current_tid())
+    if s_addr.is_null() { return 0 }
+    let d = s_addr.atomic_load64(TSLOT_OFF_DEPTH_PAIR) & 0xFFFFFFFF
     if d < 0 { 0 } else if d > 1048576 { 1048576 } else { d }
 }
 
 pub fn ts_richcmp_depth_set(d Int) {
-    let s_addr = tid_slot_addr_c(rt_ctrl(), current_tid())
-    if s_addr == 0 { return }
-    let cur = atomic_load64(s_addr, 56)
+    let s_addr = tid_slot_addr_c(RtCtrlPtr.current(), current_tid())
+    if s_addr.is_null() { return }
+    let cur = s_addr.atomic_load64(TSLOT_OFF_DEPTH_PAIR)
     let clamped = if d < 0 { 0 } else if d > 1048576 { 1048576 } else { d }
     let next = (cur & (-4294967296)) | clamped
-    atomic_store64(s_addr, 56, next)
+    s_addr.atomic_store64(TSLOT_OFF_DEPTH_PAIR, next)
 }
 
 pub fn ts_repr_depth_get() Int
     ensures result >= 0 && result <= 1048576
 {
-    let s_addr = tid_slot_addr_c(rt_ctrl(), current_tid())
-    if s_addr == 0 { return 0 }
-    let d = (atomic_load64(s_addr, 56) >> 32) & 0xFFFFFFFF
+    let s_addr = tid_slot_addr_c(RtCtrlPtr.current(), current_tid())
+    if s_addr.is_null() { return 0 }
+    let d = (s_addr.atomic_load64(TSLOT_OFF_DEPTH_PAIR) >> 32) & 0xFFFFFFFF
     if d < 0 { 0 } else if d > 1048576 { 1048576 } else { d }
 }
 
 pub fn ts_repr_depth_set(d Int) {
-    let s_addr = tid_slot_addr_c(rt_ctrl(), current_tid())
-    if s_addr == 0 { return }
-    let cur = atomic_load64(s_addr, 56)
+    let s_addr = tid_slot_addr_c(RtCtrlPtr.current(), current_tid())
+    if s_addr.is_null() { return }
+    let cur = s_addr.atomic_load64(TSLOT_OFF_DEPTH_PAIR)
     let clamped = if d < 0 { 0 } else if d > 1048576 { 1048576 } else { d }
     let next = (cur & 0xFFFFFFFF) | (clamped << 32)
-    atomic_store64(s_addr, 56, next)
+    s_addr.atomic_store64(TSLOT_OFF_DEPTH_PAIR, next)
 }
 
-fn repr_lock(ctrl Int) {
+fn repr_lock(ctrl RtCtrlPtr) {
     var spins = 0
-    while !atomic_cas32(ctrl, CTRL_REPR_LOCK, 0, 1) {
+    while !ctrl.atomic_cas32(CTRL_REPR_LOCK, 0, 1) {
         if spins >= 64 { sync.sleep_ms(0); spins = 0 } else { spins += 1 }
     }
 }
 
-fn repr_unlock(ctrl Int) {
-    atomic_store32(ctrl, CTRL_REPR_LOCK, 0)
+fn repr_unlock(ctrl RtCtrlPtr) {
+    ctrl.atomic_store32(CTRL_REPR_LOCK, 0)
 }
 
 /// CPython-compatible per-thread `Py_ReprEnter`: returns `true` if `obj_ptr` was NOT already
 /// active on this thread's repr stack (and pushes it), or `false` on immediate cycle re-entry!
 pub fn py_repr_enter(obj_ptr Int) Bool {
-    let ctrl = rt_ctrl()
+    let ctrl = RtCtrlPtr.current()
     let tid = current_tid()
     repr_lock(ctrl)
-    var cur = atomic_load64(ctrl, CTRL_REPR_HEAD)
+    var cur = ctrl.atomic_load64(CTRL_REPR_HEAD)
     while cur != 0 {
         if read_i64(cur, 0) == tid && read_i64(cur, 8) == obj_ptr {
             repr_unlock(ctrl)
@@ -325,26 +373,26 @@ pub fn py_repr_enter(obj_ptr Int) Bool {
         }
         cur = read_i64(cur, 16)
     }
-    let node = mem_alloc(24)
-    write_i64(node, 0, tid)
-    write_i64(node, 8, obj_ptr)
-    write_i64(node, 16, atomic_load64(ctrl, CTRL_REPR_HEAD))
-    atomic_store64(ctrl, CTRL_REPR_HEAD, node)
+    let node = RawBufPtr.alloc(24)
+    node.write_i64(0, tid)
+    node.write_i64(8, obj_ptr)
+    node.write_i64(16, ctrl.atomic_load64(CTRL_REPR_HEAD))
+    ctrl.atomic_store64(CTRL_REPR_HEAD, node.addr())
     repr_unlock(ctrl)
     true
 }
 
 pub fn py_repr_leave(obj_ptr Int) {
-    let ctrl = rt_ctrl()
+    let ctrl = RtCtrlPtr.current()
     let tid = current_tid()
     repr_lock(ctrl)
     var prev = 0
-    var cur = atomic_load64(ctrl, CTRL_REPR_HEAD)
+    var cur = ctrl.atomic_load64(CTRL_REPR_HEAD)
     while cur != 0 {
         let nxt = read_i64(cur, 16)
         if read_i64(cur, 0) == tid && read_i64(cur, 8) == obj_ptr {
             if prev == 0 {
-                atomic_store64(ctrl, CTRL_REPR_HEAD, nxt)
+                ctrl.atomic_store64(CTRL_REPR_HEAD, nxt)
             } else {
                 write_i64(prev, 16, nxt)
             }
@@ -359,12 +407,12 @@ pub fn py_repr_leave(obj_ptr Int) {
 
 pub fn vm_frame_depth(node Int) Int {
     if node == 0 { return 0 }
-    read_i64(node, 56)
+    read_i64(node, FRAME_OFF_DEPTH)
 }
 
 pub fn vm_current_frame_depth() Int {
     let top = vm_frame_top()
-    if top == 0 { 0 } else { read_i64(top, 56) }
+    if top == 0 { 0 } else { read_i64(top, FRAME_OFF_DEPTH) }
 }
 
 pub fn vm_recursion_limit() Int {
@@ -392,13 +440,13 @@ pub fn vm_set_int_max_str_digits(lim Int) Result[Int, Text] {
 
 pub fn vm_frame_pop_unwind(node Int, unwind_exc Bool) {
     if node == 0 { return }
-    let ctrl = rt_ctrl()
+    let ctrl = RtCtrlPtr.current()
     let s_addr = tid_slot_addr_c(ctrl, current_tid())
-    let prev = read_i64(node, 0)
-    let saved_exc = read_i64(node, 64)
-    let cached_fm = read_i64(node, 80)
-    if s_addr != 0 {
-        atomic_store64(s_addr, 48, prev)
+    let prev = read_i64(node, FRAME_OFF_PREV)
+    let saved_exc = read_i64(node, FRAME_OFF_SAVED_EXC)
+    let cached_fm = read_i64(node, FRAME_OFF_CACHED_FM)
+    if !s_addr.is_null() {
+        s_addr.atomic_store64(TSLOT_OFF_FRAME_HEAD, prev)
     }
     mem_free(node)
     if cached_fm != 0 { py_decref(cached_fm) }
@@ -412,16 +460,16 @@ pub fn vm_frame_pop(node Int) {
 }
 
 pub fn vm_frame_top() Int {
-    let ctrl = rt_ctrl()
+    let ctrl = RtCtrlPtr.current()
     let s_addr = tid_slot_find_active(ctrl, current_tid())
-    if s_addr == 0 { return 0 }
-    atomic_load64(s_addr, 48)
+    if s_addr.is_null() { return 0 }
+    s_addr.atomic_load64(TSLOT_OFF_FRAME_HEAD)
 }
 
 pub fn vm_current_gdict() Int {
     let top = vm_frame_top()
     if top != 0 {
-        let g = read_i64(top, 32)
+        let g = read_i64(top, FRAME_OFF_GDICT)
         if g != 0 { return g }
     }
     read_i64(rt_ctrl(), CTRL_CUR_GDICT)
@@ -430,16 +478,16 @@ pub fn vm_current_gdict() Int {
 /// Pop the top of the thread-local handled-exception stack and restore it as the active exception
 /// (used at the end of an exceptional `finally:` block before re-raising).
 pub fn exc_restore_from_handled() {
-    let ctrl = rt_ctrl()
+    let ctrl = RtCtrlPtr.current()
     let s_addr = tid_slot_addr_c(ctrl, current_tid())
-    if s_addr == 0 { return }
-    let head = atomic_load64(s_addr, 24)
-    if head == 0 { return }
-    let ev = read_i64(head, 0)
-    let prev_head = read_i64(head, 8)
-    atomic_store64(s_addr, 24, prev_head)
-    mem_free(head)
+    if s_addr.is_null() { return }
+    let head = RawBufPtr.from_raw(s_addr.atomic_load64(TSLOT_OFF_HANDLED_EXC))
+    if head.is_null() { return }
+    let ev = head.read_i64(0)
+    let prev_head = head.read_i64(8)
+    s_addr.atomic_store64(TSLOT_OFF_HANDLED_EXC, prev_head)
+    head.free()
     if ev != 0 {
-        exc_set_c(ctrl, ev)
+        exc_set_c(ctrl.addr(), ev)
     }
 }

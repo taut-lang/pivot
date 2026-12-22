@@ -1,0 +1,594 @@
+// vm/vm_dispatch_ops.taut — Cohesive Strongly-Typed Opcode Dispatch Helpers for `vm/vm.taut`
+//
+// Decomposes `vm_exec_code_raw` into focused, domain-typed helpers using zero-cost nominal
+// pointer/value handles (`CodePtr`, `GenPtr`, `LocalsBufPtr`, `StackBufPtr`, `CellsBufPtr`,
+// `TryBufPtr`, `WithBufPtr`, `RtCtrlPtr`, `RawBufPtr`, `DictVal`, `ClassScopeVal`) and named
+// `@ffi.repr(C)` layout offsets (`GEN_OFF_*`, `FUNC_OFF_*`, `CODE_OFF_*`, `CTRL_*`).
+
+import std.text
+import pivot.compiler
+import pivot.runtime
+
+fn vm_gen_save_suspended(
+    gen_ptr runtime.GenPtr,
+    pc Int,
+    sp Int,
+    try_buf runtime.TryBufPtr,
+    try_sp Int,
+    try_cap Int,
+    with_buf runtime.WithBufPtr,
+    with_sp Int,
+    with_cap Int,
+) {
+    gen_ptr.write_i64(runtime.GEN_OFF_PC, pc)
+    gen_ptr.write_i64(runtime.GEN_OFF_SP, sp)
+    gen_ptr.write_i64(runtime.GEN_OFF_STATE, runtime.GenState.Suspended.tag().as(Int))
+    gen_ptr.write_i64(runtime.GEN_OFF_TRY_BUF, try_buf.addr())
+    gen_ptr.write_i64(runtime.GEN_OFF_TRY_SP, try_sp)
+    gen_ptr.write_i64(runtime.GEN_OFF_TRY_CAP, try_cap)
+    gen_ptr.write_i64(runtime.GEN_OFF_WITH_BUF, with_buf.addr())
+    gen_ptr.write_i64(runtime.GEN_OFF_WITH_SP, with_sp)
+    gen_ptr.write_i64(runtime.GEN_OFF_WITH_CAP, with_cap)
+}
+
+fn vm_gen_mark_done(gen_ptr runtime.GenPtr, pc Int, sp Int, result_val Int) {
+    gen_ptr.write_i64(runtime.GEN_OFF_STATE, runtime.GenState.Done.tag().as(Int))
+    gen_ptr.write_i64(runtime.GEN_OFF_PC, pc)
+    gen_ptr.write_i64(runtime.GEN_OFF_SP, sp)
+    runtime.py_incref(result_val)
+    let old_rv = gen_ptr.read_i64(runtime.GEN_OFF_RESULT)
+    gen_ptr.write_i64(runtime.GEN_OFF_RESULT, result_val)
+    if old_rv != 0 { runtime.py_decref(old_rv) }
+    gen_ptr.write_i64(runtime.GEN_OFF_TRY_BUF, 0)
+}
+
+fn vm_exec_load_global(
+    stk runtime.StackBufPtr,
+    sp_in Int,
+    names_ptr runtime.RawBufPtr,
+    aux Int,
+    arg Int,
+    gdict runtime.DictVal,
+    active_cls runtime.ClassScopeVal,
+    bdict runtime.DictVal,
+) (Int, Bool) {
+    let nval = names_ptr.read_i64(arg * 8)
+    let acls = active_cls.val()
+    let gd = gdict.val()
+    let src_g = if aux == 1 && !active_cls.is_absent() && runtime.val_is_ptr(acls)
+        && runtime.obj_kind(runtime.val_as_ptr(acls)) == runtime.KIND_DICT { acls } else { gd }
+    var v = if runtime.val_is_ptr(src_g)
+        && runtime.obj_kind(runtime.val_as_ptr(src_g)) == runtime.KIND_DICT {
+        runtime.py_dict_get_raw(src_g, nval)
+    } else {
+        vm_global_load_custom(src_g, nval) ?? runtime.VAL_UNBOUND
+    }
+    if v == runtime.VAL_UNBOUND && !active_cls.is_absent() && runtime.val_is_ptr(acls)
+        && runtime.obj_kind(runtime.val_as_ptr(acls)) == runtime.KIND_DICT {
+        v = runtime.py_dict_get_raw(acls, nval)
+    }
+    if v != runtime.VAL_UNBOUND {
+        stk.write_slot(sp_in, v)
+        return (sp_in + 1, false)
+    }
+    let bv = runtime.py_dict_get_raw(bdict.val(), nval)
+    if bv != runtime.VAL_UNBOUND {
+        stk.write_slot(sp_in, bv)
+        return (sp_in + 1, false)
+    }
+    vm_set_err(f"NameError: name '{runtime.py_str_to_text(nval)}' is not defined")
+    (sp_in, true)
+}
+
+fn vm_exec_store_global(
+    stk runtime.StackBufPtr,
+    sp_in Int,
+    names_ptr runtime.RawBufPtr,
+    aux Int,
+    arg Int,
+    gdict runtime.DictVal,
+    active_cls runtime.ClassScopeVal,
+) (Int, Bool) {
+    let sp = sp_in - 1
+    let v = stk.read_slot(sp)
+    let nval = names_ptr.read_i64(arg * 8)
+    let acls = active_cls.val()
+    let gd = gdict.val()
+    let dst_g = if aux == 1 && !active_cls.is_absent() && runtime.val_is_ptr(acls)
+        && runtime.obj_kind(runtime.val_as_ptr(acls)) == runtime.KIND_DICT { acls } else { gd }
+    var has_err = false
+    if runtime.val_is_ptr(dst_g) && runtime.obj_kind(runtime.val_as_ptr(dst_g)) == runtime.KIND_DICT {
+        runtime.py_dict_set(dst_g, nval, v)
+    } else {
+        match vm_global_store_custom(dst_g, nval, v) {
+            Ok(rv) => { runtime.py_decref(rv) }
+            Err(e) => {
+                vm_set_err(e)
+                has_err = true
+            }
+        }
+    }
+    runtime.py_decref(v)
+    (sp, has_err)
+}
+
+fn vm_exec_delete_global(names_ptr runtime.RawBufPtr, arg Int, gdict runtime.DictVal) {
+    let nval = names_ptr.read_i64(arg * 8)
+    let gd = gdict.val()
+    if runtime.val_is_ptr(gd) && runtime.obj_kind(runtime.val_as_ptr(gd)) == runtime.KIND_DICT {
+        match runtime.py_dict_del(gd, nval) {
+            Some(old) => { runtime.py_decref(old) }
+            None => {}
+        }
+    } else {
+        vm_global_del_custom(gd, nval)
+    }
+}
+
+fn vm_exec_load_deref(
+    co runtime.CodePtr,
+    gdict runtime.DictVal,
+    stk runtime.StackBufPtr,
+    sp_in Int,
+    cells_buf runtime.CellsBufPtr,
+    cells_len Int,
+    n_own_cells Int,
+    aux Int,
+    arg Int,
+) (Int, Bool) {
+    if aux == 1 {
+        match vm_load_classderef(co.addr(), gdict.val(), cells_len, arg) {
+            Some(cv) => {
+                stk.write_slot(sp_in, cv)
+                return (sp_in + 1, false)
+            }
+            None => {}
+        }
+    }
+    if arg >= 0 && arg < cells_len {
+        let cv = runtime.py_cell_get(cells_buf.read_slot(arg))
+        if cv == runtime.VAL_UNBOUND {
+            vm_set_unbound_deref_err(arg, n_own_cells)
+            return (sp_in, true)
+        }
+        stk.write_slot(sp_in, cv)
+        return (sp_in + 1, false)
+    }
+    vm_set_err("NameError: unbound free variable")
+    (sp_in, true)
+}
+
+fn vm_exec_store_deref(
+    stk runtime.StackBufPtr,
+    sp_in Int,
+    cells_buf runtime.CellsBufPtr,
+    cells_len Int,
+    n_own_cells Int,
+    aux Int,
+    arg Int,
+) (Int, Bool) {
+    if aux == 1 {
+        if arg >= 0 && arg < cells_len {
+            let cell = cells_buf.read_slot(arg)
+            let old = runtime.py_cell_get(cell)
+            if old == runtime.VAL_UNBOUND {
+                vm_set_unbound_deref_err(arg, n_own_cells)
+                return (sp_in, true)
+            }
+            runtime.py_decref(old)
+            runtime.py_cell_set(cell, runtime.VAL_UNBOUND)
+            return (sp_in, false)
+        }
+        vm_set_err("NameError: unbound free variable")
+        return (sp_in, true)
+    }
+    let sp = sp_in - 1
+    let v = stk.read_slot(sp)
+    if arg >= 0 && arg < cells_len {
+        runtime.py_cell_set(cells_buf.read_slot(arg), v)
+    }
+    runtime.py_decref(v)
+    (sp, false)
+}
+
+fn vm_exec_load_closure(
+    co runtime.CodePtr,
+    stk runtime.StackBufPtr,
+    sp_in Int,
+    cells_buf runtime.CellsBufPtr,
+    cells_len Int,
+    arg Int,
+) (Int, Bool) {
+    if arg >= 0 && arg < cells_len {
+        let c = cells_buf.read_slot(arg)
+        runtime.py_incref(c)
+        stk.write_slot(sp_in, c)
+        return (sp_in + 1, false)
+    }
+    let cname = runtime.py_str_to_text(co.read_i64(compiler.CODE_OFF_NAME))
+    vm_set_err(f"RuntimeError: invalid closure slot {arg}>={cells_len} in {cname}")
+    (sp_in, true)
+}
+
+fn vm_exec_build_list(stk runtime.StackBufPtr, sp_in Int, arg Int) Int {
+    let lst = runtime.py_list_new(arg)
+    let base = sp_in - arg
+    var i = 0
+    while i < arg {
+        let v = stk.read_slot(base + i)
+        runtime.py_list_append(lst, v)
+        runtime.py_decref(v)
+        i += 1
+    }
+    stk.write_slot(base, lst)
+    base + 1
+}
+
+fn vm_exec_build_tuple(stk runtime.StackBufPtr, sp_in Int, arg Int) Int {
+    let tup = runtime.py_tuple_new(arg)
+    let base = sp_in - arg
+    var i = 0
+    while i < arg {
+        let v = stk.read_slot(base + i)
+        runtime.py_tuple_set_init(tup, i, v)
+        runtime.py_decref(v)
+        i += 1
+    }
+    stk.write_slot(base, tup)
+    base + 1
+}
+
+fn vm_exec_build_set(stk runtime.StackBufPtr, sp_in Int, arg Int) Int {
+    let s = runtime.py_set_new()
+    let base = sp_in - arg
+    var i = 0
+    while i < arg {
+        let v = stk.read_slot(base + i)
+        runtime.py_dict_set(s, v, runtime.VAL_NONE)
+        runtime.py_decref(v)
+        i += 1
+    }
+    stk.write_slot(base, s)
+    base + 1
+}
+
+fn vm_exec_build_map(stk runtime.StackBufPtr, sp_in Int, arg Int) Int {
+    let d = runtime.py_dict_new_cap(if arg * 2 > 8 { arg * 2 } else { 8 })
+    let base = sp_in - arg * 2
+    var i = 0
+    while i < arg {
+        let kv = stk.read_slot(base + i * 2)
+        let vv = stk.read_slot(base + i * 2 + 1)
+        runtime.py_dict_set(d, kv, vv)
+        runtime.py_decref(kv)
+        runtime.py_decref(vv)
+        i += 1
+    }
+    stk.write_slot(base, d)
+    base + 1
+}
+
+fn vm_exec_build_string(stk runtime.StackBufPtr, sp_in Int, arg Int) Int {
+    let base = sp_in - arg
+    var tb = text.TextBuilder.new()
+    var i = 0
+    while i < arg {
+        let sv = stk.read_slot(base + i)
+        tb.push(runtime.py_val_to_str(sv))
+        runtime.py_decref(sv)
+        i += 1
+    }
+    stk.write_slot(base, runtime.py_str_new(tb.finish()))
+    base + 1
+}
+
+fn vm_exec_load_subscr(stk runtime.StackBufPtr, sp_in Int, ctrl runtime.RtCtrlPtr) (Int, Bool) {
+    let idx = stk.read_slot(sp_in - 1)
+    let obj = stk.read_slot(sp_in - 2)
+    if runtime.val_is_ptr(obj) {
+        let op_p = runtime.val_as_ptr(obj)
+        let ok_k = runtime.obj_kind(op_p)
+        if ok_k == runtime.KIND_DICT && runtime.py_is_hashable(idx) {
+            let dv = if ctrl.atomic_load64(runtime.CTRL_ACTIVE_THREADS) <= 1 {
+                runtime.py_dict_get_st(obj, idx)
+            } else {
+                runtime.py_dict_get_raw(obj, idx)
+            }
+            if dv != runtime.VAL_UNBOUND {
+                runtime.py_decref(obj)
+                runtime.py_decref(idx)
+                stk.write_slot(sp_in - 2, dv)
+                return (sp_in - 1, false)
+            } else if runtime.exc_occurred_c(ctrl.addr()) {
+                return (sp_in, true)
+            }
+        } else if ok_k == runtime.KIND_LIST && runtime.val_is_small_int(idx)
+            && ctrl.atomic_load64(runtime.CTRL_ACTIVE_THREADS) <= 1 {
+            let ln = runtime.read_i64(op_p, runtime.OFF_OB_SIZE)
+            let raw_i = runtime.val_as_small_int(idx)
+            let ii = if raw_i < 0 { ln + raw_i } else { raw_i }
+            if ii >= 0 && ii < ln {
+                let ev = runtime.read_i64(runtime.read_i64(op_p, 48), ii * 8)
+                runtime.py_incref(ev)
+                runtime.py_decref(obj)
+                stk.write_slot(sp_in - 2, ev)
+                return (sp_in - 1, false)
+            }
+        }
+    }
+    match vm_load_subscr(obj, idx) {
+        Ok(v) => {
+            runtime.py_decref(obj)
+            runtime.py_decref(idx)
+            stk.write_slot(sp_in - 2, v)
+            (sp_in - 1, false)
+        }
+        Err(e) => {
+            vm_set_err(e)
+            (sp_in, true)
+        }
+    }
+}
+
+fn vm_exec_store_subscr(stk runtime.StackBufPtr, sp_in Int, ctrl runtime.RtCtrlPtr) (Int, Bool) {
+    let sp = sp_in - 3
+    let val = stk.read_slot(sp)
+    let obj = stk.read_slot(sp + 1)
+    let idx = stk.read_slot(sp + 2)
+    if runtime.val_is_ptr(obj) {
+        let op_p = runtime.val_as_ptr(obj)
+        let ok_k = runtime.obj_kind(op_p)
+        if ok_k == runtime.KIND_DICT && runtime.py_is_hashable(idx) {
+            if ctrl.atomic_load64(runtime.CTRL_ACTIVE_THREADS) <= 1 {
+                runtime.py_dict_set_st(obj, idx, val)
+            } else {
+                runtime.py_dict_set(obj, idx, val)
+            }
+            runtime.py_decref(val)
+            runtime.py_decref(obj)
+            runtime.py_decref(idx)
+            return (sp, runtime.exc_occurred_c(ctrl.addr()))
+        } else if ok_k == runtime.KIND_LIST && runtime.val_is_small_int(idx)
+            && ctrl.atomic_load64(runtime.CTRL_ACTIVE_THREADS) <= 1 {
+            let ln = runtime.read_i64(op_p, runtime.OFF_OB_SIZE)
+            let raw_i = runtime.val_as_small_int(idx)
+            let ii = if raw_i < 0 { ln + raw_i } else { raw_i }
+            if ii >= 0 && ii < ln {
+                let items = runtime.read_i64(op_p, 48)
+                let old_v = runtime.read_i64(items, ii * 8)
+                runtime.write_i64(items, ii * 8, val)
+                runtime.list_bump_ver(op_p)
+                runtime.py_decref(old_v)
+                runtime.py_decref(obj)
+                return (sp, false)
+            }
+        }
+    }
+    match vm_store_subscr(val, obj, idx) {
+        Ok(_) => {
+            runtime.py_decref(val)
+            runtime.py_decref(obj)
+            runtime.py_decref(idx)
+            (sp, false)
+        }
+        Err(e) => {
+            runtime.py_decref(val)
+            runtime.py_decref(obj)
+            runtime.py_decref(idx)
+            vm_set_err(e)
+            (sp, true)
+        }
+    }
+}
+
+fn vm_exec_call_method_op(
+    stk runtime.StackBufPtr,
+    sp_in Int,
+    names_ptr runtime.RawBufPtr,
+    aux Int,
+    arg Int,
+    ctrl runtime.RtCtrlPtr,
+    bdict runtime.DictVal,
+) (Int, Bool) {
+    let nargs = aux
+    let base = sp_in - nargs - 1
+    let obj = stk.read_slot(base)
+    let args_ptr = stk.slot_addr(base + 1)
+    let mname_v = names_ptr.read_i64(arg * 8)
+    var rv = runtime.VAL_UNBOUND
+    var handled = false
+    if runtime.val_is_ptr(obj) {
+        let op_p = runtime.val_as_ptr(obj)
+        let ok_k = runtime.obj_kind(op_p)
+        let mp = runtime.val_as_ptr(mname_v)
+        let mlen = runtime.read_i64(mp, runtime.OFF_OB_SIZE)
+        let m0 = if mlen > 0 { runtime.read_u8(runtime.read_i64(mp, 48), 0) } else { 0 }
+        if ok_k == runtime.KIND_LIST && nargs == 1 && mlen == 6 && m0 == 97 {
+            if ctrl.read_i64(runtime.CTRL_ACTIVE_THREADS) <= 1 {
+                runtime.py_list_append_st(obj, runtime.read_i64(args_ptr, 0))
+            } else {
+                runtime.py_list_append(obj, runtime.read_i64(args_ptr, 0))
+            }
+            rv = runtime.VAL_NONE
+            handled = true
+        } else if ok_k == runtime.KIND_DICT && (nargs == 1 || nargs == 2) && mlen == 3 && m0 == 103
+            && runtime.py_is_hashable(runtime.read_i64(args_ptr, 0)) {
+            let got = if ctrl.read_i64(runtime.CTRL_ACTIVE_THREADS) <= 1 {
+                runtime.py_dict_get_st(obj, runtime.read_i64(args_ptr, 0))
+            } else {
+                runtime.py_dict_get_raw(obj, runtime.read_i64(args_ptr, 0))
+            }
+            if got != runtime.VAL_UNBOUND {
+                rv = got
+            } else if nargs == 2 {
+                rv = runtime.read_i64(args_ptr, 8)
+                runtime.py_incref(rv)
+            } else {
+                rv = runtime.VAL_NONE
+            }
+            handled = true
+        } else if ok_k == runtime.KIND_SET && nargs == 1 && mlen == 3 && m0 == 97
+            && runtime.py_is_hashable(runtime.read_i64(args_ptr, 0)) {
+            runtime.py_dict_set(obj, runtime.read_i64(args_ptr, 0), runtime.VAL_NONE)
+            rv = runtime.VAL_NONE
+            handled = true
+        }
+    }
+    if !handled {
+        let mname = runtime.py_str_to_text(mname_v)
+        match runtime.py_getattr_opt(obj, mname) {
+            Some(mfn) => {
+                rv = vm_call_pos_raw(mfn, args_ptr, nargs, ctrl.addr(), bdict.val())
+                runtime.py_decref(mfn)
+            }
+            None => {
+                vm_set_err(f"AttributeError: '{runtime.py_type_name(obj)}' object has no attribute '{mname}'")
+            }
+        }
+    }
+    runtime.py_decref(obj)
+    var i = 0
+    while i < nargs {
+        runtime.py_decref(runtime.read_i64(args_ptr, i * 8))
+        i += 1
+    }
+    if rv != runtime.VAL_UNBOUND {
+        stk.write_slot(base, rv)
+        return (base + 1, false)
+    }
+    if !runtime.exc_occurred_c(ctrl.addr()) { vm_set_err("RuntimeError") }
+    (base, true)
+}
+
+fn vm_exec_call_op(
+    stk runtime.StackBufPtr,
+    sp_in Int,
+    arg Int,
+    active_cls runtime.ClassScopeVal,
+    lbuf runtime.LocalsBufPtr,
+    nlocals Int,
+    cells_buf runtime.CellsBufPtr,
+    cells_len Int,
+    ctrl runtime.RtCtrlPtr,
+    bdict runtime.DictVal,
+) (Int, Bool) {
+    let base = sp_in - arg - 1
+    let callee = stk.read_slot(base)
+    let args_ptr = stk.slot_addr(base + 1)
+    // Zero-arg `super()` inside class method OR closure inside method resolves `(active_cls, self)`
+    var rv = runtime.VAL_UNBOUND
+    if arg == 0 && !active_cls.is_absent()
+        && runtime.val_is_ptr(callee)
+        && runtime.obj_kind(runtime.val_as_ptr(callee)) == runtime.KIND_BUILTIN
+        && runtime.read_i64(runtime.val_as_ptr(callee), 40) == runtime.B_SUPER {
+        rv = vm_exec_zero_arg_super(active_cls, lbuf, nlocals, cells_buf, cells_len)
+    } else {
+        rv = vm_call_pos_raw(callee, args_ptr, arg, ctrl.addr(), bdict.val())
+    }
+    runtime.py_decref(callee)
+    var i = 0
+    while i < arg {
+        runtime.py_decref(runtime.read_i64(args_ptr, i * 8))
+        i += 1
+    }
+    if rv != runtime.VAL_UNBOUND {
+        stk.write_slot(base, rv)
+        return (base + 1, false)
+    }
+    if !runtime.exc_occurred() { vm_set_err("RuntimeError") }
+    (base, true)
+}
+
+fn vm_exec_setup_try(
+    try_buf_in runtime.TryBufPtr,
+    try_sp Int,
+    try_cap_in Int,
+    arg Int,
+    sp Int,
+) (runtime.TryBufPtr, Int, Int) {
+    var try_buf = try_buf_in
+    var try_cap = try_cap_in
+    if try_sp >= try_cap {
+        let ncap = if try_cap == 0 { 8 } else { try_cap * 2 }
+        let nbuf = runtime.TryBufPtr.from_raw(runtime.mem_alloc(ncap * 16))
+        if !try_buf.is_null() {
+            runtime.mem_copy(nbuf.addr(), try_buf.addr(), try_sp * 16)
+            runtime.mem_free(try_buf.addr())
+        }
+        try_buf = nbuf
+        try_cap = ncap
+    }
+    try_buf.write_entry(try_sp, arg, sp)
+    (try_buf, try_sp + 1, try_cap)
+}
+
+fn vm_exec_setup_with(
+    stk runtime.StackBufPtr,
+    sp Int,
+    with_buf_in runtime.WithBufPtr,
+    with_sp_in Int,
+    with_cap_in Int,
+    ctrl runtime.RtCtrlPtr,
+    bdict runtime.DictVal,
+) (runtime.WithBufPtr, Int, Int, Bool) {
+    let ctx = stk.read_slot(sp - 1)
+    let entered = vm_enter_with(ctx, ctrl.addr(), bdict.val())
+    if entered == runtime.VAL_UNBOUND {
+        return (with_buf_in, with_sp_in, with_cap_in, true)
+    }
+    var with_buf = with_buf_in
+    var with_cap = with_cap_in
+    if with_sp_in >= with_cap {
+        let ncap = if with_cap == 0 { 8 } else { with_cap * 2 }
+        let nbuf = runtime.WithBufPtr.from_raw(runtime.mem_alloc(ncap * 8))
+        if !with_buf.is_null() {
+            runtime.mem_copy(nbuf.addr(), with_buf.addr(), with_sp_in * 8)
+            runtime.mem_free(with_buf.addr())
+        }
+        with_buf = nbuf
+        with_cap = ncap
+    }
+    with_buf.write_ctx(with_sp_in, ctx)
+    stk.write_slot(sp - 1, entered)
+    (with_buf, with_sp_in + 1, with_cap, false)
+}
+
+fn vm_exec_raise_varargs(stk runtime.StackBufPtr, sp_in Int, arg Int) Int {
+    if arg == 2 {
+        let sp = sp_in - 2
+        vm_exec_raise_from(stk.read_slot(sp), stk.read_slot(sp + 1))
+        return sp
+    }
+    if arg == 1 {
+        let sp = sp_in - 1
+        vm_exec_raise_one(stk.read_slot(sp))
+        return sp
+    }
+    if !runtime.exc_occurred() {
+        let he = runtime.exc_handled_get()
+        if he != 0 {
+            runtime.py_incref(he)
+            runtime.exc_set(he)
+        } else {
+            vm_set_err("RuntimeError: No active exception to reraise")
+        }
+    }
+    sp_in
+}
+
+fn vm_unwind_try_handler(
+    stk runtime.StackBufPtr,
+    sp_in Int,
+    try_buf runtime.TryBufPtr,
+    try_sp Int,
+) (Int, Int, Int) {
+    let next_try_sp = try_sp - 1
+    let h_pc = try_buf.read_pc(next_try_sp)
+    let h_sp = try_buf.read_sp(next_try_sp)
+    var sp = sp_in
+    while sp > h_sp {
+        sp -= 1
+        runtime.py_decref(stk.read_slot(sp))
+    }
+    (sp, h_pc, next_try_sp)
+}
