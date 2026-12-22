@@ -342,6 +342,234 @@ fn step_prange_global_or_call(
 }
 
 /// Analyze a canonical `pivot.prange` loop at `for_pc` for race-free parallelization & GPU offload.
+fn analyze_prange_step_op(
+    consts_ptr Int,
+    consts_len Int,
+    names_ptr Int,
+    names_len Int,
+    gdict Int,
+    nlocals Int,
+    nb Int,
+    pc Int,
+    op Int,
+    arg Int,
+    precheck Tier2PrecheckPlan,
+    canon CanonLoopPlan,
+    buf_slots List[Int],
+    has_red Bool,
+    red_slot Int,
+    red_jty Int,
+    inout loc_pv List[PVal],
+    inout inner_iter_pv List[PVal],
+    inout stk List[PVal],
+    inout buf_is_read List[Bool],
+    inout buf_is_write List[Bool],
+    inout buf_read_shifted List[Bool],
+    inout buf_write_off_seen List[Bool],
+    inout buf_write_off_val List[Int],
+    inout buf_write_2d List[Bool],
+    inout bounds_ok Bool,
+    inout index_inj Bool,
+    inout has_trap Bool,
+    inout has_write Bool,
+    inout red_valid_updates Int,
+) Bool {
+    if len(loc_pv) < nlocals || len(buf_is_read) < nb || len(buf_is_write) < nb
+        || len(buf_read_shifted) < nb || len(buf_write_off_seen) < nb
+        || len(buf_write_off_val) < nb || len(buf_write_2d) < nb {
+        has_trap = true
+        return false
+    }
+    match op {
+        compiler.OP_NOP => {}
+        compiler.OP_LOAD_CONST => {
+            if arg < 0 || arg >= consts_len {
+                has_trap = true
+                return false
+            }
+            let cv = runtime.read_i64(consts_ptr, arg * 8)
+            if runtime.val_is_float(cv) {
+                stk.push(PVal { kind = PValKind.FConst, a = runtime.val_as_float(cv).to_bits(), b = 0, c = 0 })
+            } else if runtime.py_is_int(cv) && !runtime.val_is_bool(cv) && !runtime.py_is_bigint_mp(cv) {
+                stk.push(PVal { kind = PValKind.Const, a = runtime.py_as_int(cv), b = 0, c = 0 })
+            } else if runtime.val_is_bool(cv) {
+                stk.push(PVal { kind = PValKind.Const, a = if cv == runtime.VAL_TRUE { 1 } else { 0 }, b = 0, c = 0 })
+            } else {
+                has_trap = true
+                return false
+            }
+        }
+        compiler.OP_LOAD_FAST => {
+            if has_red && arg == red_slot {
+                stk.push(PVal { kind = PValKind.RedLoad, a = red_slot, b = 0, c = 0 })
+            } else if arg >= 0 && arg < nlocals {
+                let lv = loc_pv[arg]
+                stk.push(lv)
+            } else {
+                has_trap = true
+                return false
+            }
+        }
+        compiler.OP_STORE_FAST => {
+            let v = pop_pv(stk)
+            if has_red && arg == red_slot {
+                if v.kind != PValKind.RedLoad || v.b != 1 {
+                    has_trap = true
+                    return false
+                }
+                red_valid_updates += 1
+            } else if arg >= 0 && arg < nlocals {
+                loc_pv[arg] = v
+            } else {
+                has_trap = true
+                return false
+            }
+        }
+        compiler.OP_POP_TOP => { discard pop_pv(stk) }
+        compiler.OP_DUP_TOP => {
+            let tv = if len(stk) > 0 { stk[len(stk) - 1] } else { PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 } }
+            stk.push(tv)
+        }
+        compiler.OP_ROT_TWO => {
+            let a = pop_pv(stk); let b = pop_pv(stk)
+            stk.push(a); stk.push(b)
+        }
+        compiler.OP_DUP_TOP_TWO => {
+            if len(stk) >= 2 {
+                let a = stk[len(stk) - 2]; let b = stk[len(stk) - 1]
+                stk.push(a); stk.push(b)
+            }
+        }
+        compiler.OP_ROT_THREE => {
+            let t = pop_pv(stk); let m = pop_pv(stk); let b = pop_pv(stk)
+            stk.push(t); stk.push(b); stk.push(m)
+        }
+        compiler.OP_UNARY_POS | compiler.OP_UNARY_NEG | compiler.OP_UNARY_NOT | compiler.OP_UNARY_INVERT => {
+            let a = pop_pv(stk)
+            if a.kind == PValKind.RedLoad {
+                has_trap = true
+                return false
+            }
+            var uk = PValKind.Other
+            var ua = 0
+            if op == compiler.OP_UNARY_NEG && a.kind == PValKind.Const {
+                uk = PValKind.Const; ua = -a.a
+            } else if op == compiler.OP_UNARY_NEG && a.kind == PValKind.FConst {
+                uk = PValKind.FConst; ua = (-Float.from_bits(a.a)).to_bits()
+            }
+            stk.push(PVal { kind = uk, a = ua, b = 0, c = 0 })
+        }
+        compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT | compiler.OP_BIN_SUB
+            | compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT | compiler.OP_BIN_MUL | compiler.OP_MUL_INT
+            | compiler.OP_MUL_FLOAT | compiler.OP_BIN_DIV | compiler.OP_BIN_FLOORDIV | compiler.OP_BIN_MOD
+            | compiler.OP_BIN_POW | compiler.OP_BIN_AND | compiler.OP_BIN_OR | compiler.OP_BIN_XOR
+            | compiler.OP_BIN_LSHIFT | compiler.OP_BIN_RSHIFT | compiler.OP_CMP | compiler.OP_LT_INT
+            | compiler.OP_LT_FLOAT => {
+            if !step_prange_binop(op, pc, precheck, red_slot, red_jty, stk) {
+                has_trap = true
+                return false
+            }
+        }
+        compiler.OP_LOAD_SUBSCR => {
+            let idx = pop_pv(stk); let cont = pop_pv(stk)
+            if cont.kind != PValKind.Cont
+                || !(pc >= 0 && pc < len(precheck.safe_subscr_pc) && precheck.safe_subscr_pc[pc]) {
+                bounds_ok = false
+                return false
+            }
+            let bi = find_int_in(buf_slots, cont.a)
+            if bi < 0 || bi >= nb {
+                bounds_ok = false
+                return false
+            }
+            buf_is_read[bi] = true
+            if !(idx.kind == PValKind.IvOff && idx.a == 0) {
+                buf_read_shifted[bi] = true
+            }
+            stk.push(PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 })
+        }
+        compiler.OP_STORE_SUBSCR => {
+            let idx = pop_pv(stk); let cont = pop_pv(stk); let val = pop_pv(stk)
+            if val.kind == PValKind.RedLoad || cont.kind != PValKind.Cont {
+                index_inj = false
+                return false
+            }
+            if !(pc >= 0 && pc < len(precheck.safe_subscr_pc) && precheck.safe_subscr_pc[pc]) {
+                bounds_ok = false
+                return false
+            }
+            let bi = find_int_in(buf_slots, cont.a)
+            if bi < 0 || bi >= nb {
+                bounds_ok = false
+                return false
+            }
+            has_write = true
+            buf_is_write[bi] = true
+            if idx.kind == PValKind.IvOff {
+                if !buf_write_off_seen[bi] {
+                    buf_write_off_seen[bi] = true
+                    buf_write_off_val[bi] = idx.a
+                } else if buf_write_off_val[bi] != idx.a || buf_write_2d[bi] {
+                    index_inj = false
+                    return false
+                }
+            } else if idx.kind == PValKind.Affine2d {
+                buf_write_2d[bi] = true
+                if buf_write_off_seen[bi] {
+                    index_inj = false
+                    return false
+                }
+            } else {
+                index_inj = false
+                return false
+            }
+        }
+        compiler.OP_LOAD_GLOBAL | compiler.OP_LOAD_ATTR | compiler.OP_LOAD_ATTR_CACHED | compiler.OP_CALL => {
+            if !step_prange_global_or_call(op, arg, names_ptr, names_len, gdict, stk) {
+                has_trap = true
+                return false
+            }
+        }
+        compiler.OP_GET_ITER => {
+            let r = pop_pv(stk)
+            if pc >= 0 && pc + 1 < len(inner_iter_pv) {
+                if r.kind == PValKind.RangeSpec {
+                    inner_iter_pv[pc + 1] = PVal { kind = PValKind.InnerIv, a = r.a, b = r.b, c = r.c }
+                } else {
+                    inner_iter_pv[pc + 1] = PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 }
+                }
+            }
+        }
+        compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST => {
+            if pc < 0 || pc >= len(canon.eligible) || !canon.eligible[pc] {
+                has_trap = true
+                return false
+            }
+            let ivp = if pc < len(inner_iter_pv) {
+                inner_iter_pv[pc]
+            } else {
+                PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 }
+            }
+            stk.push(ivp)
+        }
+        compiler.OP_JUMP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE => {
+            if op != compiler.OP_JUMP {
+                let c = pop_pv(stk)
+                if c.kind == PValKind.RedLoad {
+                    has_trap = true
+                    return false
+                }
+            }
+        }
+        // @allow(wildcard_match: Int opcode dispatch; unsupported prange opcodes fail closed with has_trap)
+        _ => {
+            has_trap = true
+            return false
+        }
+    }
+    true
+}
+
 /// Calls Lean-4-backed `abi.abi_jit_par_write_disjoint_safe` as the fail-closed admission gate!
 pub fn analyze_prange_loop(
     co Int,
@@ -353,7 +581,8 @@ pub fn analyze_prange_loop(
     canon CanonLoopPlan,
     for_pc Int,
 ) PrangeLoopSpec {
-    if for_pc < 0 || for_pc >= len(canon.eligible) || !canon.eligible[for_pc] {
+    if for_pc < 0 || for_pc >= len(canon.eligible) || for_pc >= len(canon.end_pc)
+        || for_pc >= len(canon.iv_slot) || for_pc >= len(canon.iv_live_out) || !canon.eligible[for_pc] {
         return PrangeLoopSpec.invalid()
     }
     let ins_ptr = runtime.read_i64(co, compiler.CODE_OFF_INS_PTR)
@@ -365,7 +594,8 @@ pub fn analyze_prange_loop(
     let nlocals = len(local_tys)
     let end_pc = canon.end_pc[for_pc]
     let iv_slot = canon.iv_slot[for_pc]
-    if end_pc <= for_pc + 2 || end_pc > ins_len || iv_slot < 0 || iv_slot >= nlocals {
+    if ins_len <= 0 || ins_len > 65536 || end_pc <= for_pc + 2 || end_pc > ins_len
+        || iv_slot < 0 || iv_slot >= nlocals {
         return PrangeLoopSpec.invalid()
     }
 
@@ -482,29 +712,21 @@ pub fn analyze_prange_loop(
     var has_write = false
     var red_valid_updates = 0
 
-    var loc_pv List[PVal] = []
+    var loc_pv = List.filled(nlocals, PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 })
     sl = 0
     while sl < nlocals {
-        var lk = PValKind.Other
-        var la = 0
         if sl == iv_slot {
-            lk = PValKind.IvOff
+            loc_pv[sl] = PVal { kind = PValKind.IvOff, a = 0, b = 0, c = 0 }
         } else if is_jty_container(local_tys[sl]) {
-            lk = PValKind.Cont; la = sl
+            loc_pv[sl] = PVal { kind = PValKind.Cont, a = sl, b = 0, c = 0 }
         } else if !body_written[sl] && local_tys[sl] == JTY_INT {
-            lk = PValKind.DimOff; la = sl
+            loc_pv[sl] = PVal { kind = PValKind.DimOff, a = sl, b = 0, c = 0 }
         }
-        loc_pv.push(PVal { kind = lk, a = la, b = 0, c = 0 })
         sl += 1
     }
 
     var stk List[PVal] = []
-    var inner_iter_pv List[PVal] = []
-    var pi = 0
-    while pi < ins_len + 1 {
-        inner_iter_pv.push(PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 })
-        pi += 1
-    }
+    var inner_iter_pv = List.filled(ins_len + 1, PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 })
 
     pc = for_pc + 2
     while pc < end_pc - 1 {
@@ -512,178 +734,28 @@ pub fn analyze_prange_loop(
         let raw_op = compiler.decode_op(raw)
         let arg = compiler.decode_arg(raw)
         let op = if raw_op == compiler.OP_INPLACE_OP { inplace_bin_to_op(arg) } else { raw_op }
-
-        if op == compiler.OP_NOP {
-            // no-op
-        } else if op == compiler.OP_LOAD_CONST {
-            if arg < 0 || arg >= consts_len {
-                has_trap = true
-                break
-            }
-            let cv = runtime.read_i64(consts_ptr, arg * 8)
-            if runtime.val_is_float(cv) {
-                stk.push(PVal { kind = PValKind.FConst, a = runtime.val_as_float(cv).to_bits(), b = 0, c = 0 })
-            } else if runtime.py_is_int(cv) && !runtime.val_is_bool(cv) && !runtime.py_is_bigint_mp(cv) {
-                stk.push(PVal { kind = PValKind.Const, a = runtime.py_as_int(cv), b = 0, c = 0 })
-            } else if runtime.val_is_bool(cv) {
-                stk.push(PVal { kind = PValKind.Const, a = if cv == runtime.VAL_TRUE { 1 } else { 0 }, b = 0, c = 0 })
-            } else {
-                has_trap = true; break
-            }
-        } else if op == compiler.OP_LOAD_FAST {
-            if has_red && arg == red_slot {
-                stk.push(PVal { kind = PValKind.RedLoad, a = red_slot, b = 0, c = 0 })
-            } else if arg >= 0 && arg < nlocals {
-                let lv = loc_pv[arg]
-                stk.push(lv)
-            } else {
-                has_trap = true; break
-            }
-        } else if op == compiler.OP_STORE_FAST {
-            let v = pop_pv(stk)
-            if has_red && arg == red_slot {
-                if v.kind != PValKind.RedLoad || v.b != 1 {
-                    has_trap = true
-                    break
-                }
-                red_valid_updates += 1
-            } else if arg >= 0 && arg < nlocals {
-                loc_pv[arg] = v
-            } else {
-                has_trap = true; break
-            }
-        } else if op == compiler.OP_POP_TOP {
-            discard pop_pv(stk)
-        } else if op == compiler.OP_DUP_TOP {
-            let tv = if len(stk) > 0 { stk[len(stk) - 1] } else { PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 } }
-            stk.push(tv)
-        } else if op == compiler.OP_ROT_TWO {
-            let a = pop_pv(stk); let b = pop_pv(stk)
-            stk.push(a); stk.push(b)
-        } else if op == compiler.OP_DUP_TOP_TWO {
-            if len(stk) >= 2 {
-                let a = stk[len(stk) - 2]; let b = stk[len(stk) - 1]
-                stk.push(a); stk.push(b)
-            }
-        } else if op == compiler.OP_ROT_THREE {
-            let t = pop_pv(stk); let m = pop_pv(stk); let b = pop_pv(stk)
-            stk.push(t); stk.push(b); stk.push(m)
-        } else if op.match(compiler.OP_UNARY_POS | compiler.OP_UNARY_NEG | compiler.OP_UNARY_NOT |
-            compiler.OP_UNARY_INVERT) {
-            let a = pop_pv(stk)
-            if a.kind == PValKind.RedLoad {
-                has_trap = true
-                break
-            }
-            var uk = PValKind.Other
-            var ua = 0
-            if op == compiler.OP_UNARY_NEG && a.kind == PValKind.Const {
-                uk = PValKind.Const; ua = -a.a
-            } else if op == compiler.OP_UNARY_NEG && a.kind == PValKind.FConst {
-                uk = PValKind.FConst; ua = (-Float.from_bits(a.a)).to_bits()
-            }
-            stk.push(PVal { kind = uk, a = ua, b = 0, c = 0 })
-        } else if op.match(compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT | compiler.OP_BIN_SUB |
-            compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT | compiler.OP_BIN_MUL | compiler.OP_MUL_INT |
-            compiler.OP_MUL_FLOAT | compiler.OP_BIN_DIV | compiler.OP_BIN_FLOORDIV | compiler.OP_BIN_MOD |
-            compiler.OP_BIN_POW | compiler.OP_BIN_AND | compiler.OP_BIN_OR | compiler.OP_BIN_XOR |
-            compiler.OP_BIN_LSHIFT | compiler.OP_BIN_RSHIFT | compiler.OP_CMP | compiler.OP_LT_INT |
-            compiler.OP_LT_FLOAT) {
-            if !step_prange_binop(op, pc, precheck, red_slot, red_jty, stk) {
-                has_trap = true; break
-            }
-        } else if op == compiler.OP_LOAD_SUBSCR {
-            let idx = pop_pv(stk); let cont = pop_pv(stk)
-            if cont.kind != PValKind.Cont || !(pc < len(precheck.safe_subscr_pc) && precheck.safe_subscr_pc[pc]) {
-                bounds_ok = false; break
-            }
-            let bi = find_int_in(buf_slots, cont.a)
-            if bi < 0 {
-                bounds_ok = false
-                break
-            }
-            buf_is_read[bi] = true
-            if !(idx.kind == PValKind.IvOff && idx.a == 0) {
-                buf_read_shifted[bi] = true
-            }
-            stk.push(PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 })
-        } else if op == compiler.OP_STORE_SUBSCR {
-            let idx = pop_pv(stk); let cont = pop_pv(stk); let val = pop_pv(stk)
-            if val.kind == PValKind.RedLoad || cont.kind != PValKind.Cont {
-                index_inj = false
-                break
-            }
-            if !(pc < len(precheck.safe_subscr_pc) && precheck.safe_subscr_pc[pc]) {
-                bounds_ok = false
-                break
-            }
-            let bi = find_int_in(buf_slots, cont.a)
-            if bi < 0 {
-                bounds_ok = false
-                break
-            }
-            has_write = true
-            buf_is_write[bi] = true
-            if idx.kind == PValKind.IvOff {
-                if !buf_write_off_seen[bi] {
-                    buf_write_off_seen[bi] = true
-                    buf_write_off_val[bi] = idx.a
-                } else if buf_write_off_val[bi] != idx.a || buf_write_2d[bi] {
-                    index_inj = false; break
-                }
-            } else if idx.kind == PValKind.Affine2d {
-                buf_write_2d[bi] = true
-                if buf_write_off_seen[bi] {
-                    index_inj = false
-                    break
-                }
-            } else {
-                index_inj = false; break
-            }
-        } else if op.match(compiler.OP_LOAD_GLOBAL | compiler.OP_LOAD_ATTR | compiler.OP_LOAD_ATTR_CACHED |
-            compiler.OP_CALL) {
-            if !step_prange_global_or_call(op, arg, names_ptr, names_len, gdict, stk) {
-                has_trap = true; break
-            }
-        } else if op == compiler.OP_GET_ITER {
-            let r = pop_pv(stk)
-            if pc + 1 < len(inner_iter_pv) {
-                if r.kind == PValKind.RangeSpec {
-                    inner_iter_pv[pc + 1] = PVal { kind = PValKind.InnerIv, a = r.a, b = r.b, c = r.c }
-                } else {
-                    inner_iter_pv[pc + 1] = PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 }
-                }
-            }
-        } else if op.match(compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST) {
-            if !canon.eligible[pc] {
-                has_trap = true
-                break
-            }
-            let ivp = if pc < len(inner_iter_pv) {
-                inner_iter_pv[pc]
-            } else {
-                PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 }
-            }
-            stk.push(ivp)
-        } else if op.match(compiler.OP_JUMP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE) {
-            if op != compiler.OP_JUMP {
-                let c = pop_pv(stk)
-                if c.kind == PValKind.RedLoad {
-                    has_trap = true
-                    break
-                }
-            }
-        } else {
-            has_trap = true; break
+        if !analyze_prange_step_op(
+            consts_ptr, consts_len, names_ptr, names_len, gdict, nlocals, nb,
+            pc, op, arg, precheck, canon, buf_slots, has_red, red_slot, red_jty,
+            loc_pv, inner_iter_pv, stk,
+            buf_is_read, buf_is_write, buf_read_shifted, buf_write_off_seen, buf_write_off_val, buf_write_2d,
+            bounds_ok, index_inj, has_trap, has_write, red_valid_updates,
+        ) {
+            break
         }
         pc += 1
     }
 
-    if has_red && (red_valid_updates == 0 || red_valid_updates != body_write_cnt[red_slot]) {
+    if has_red
+        && (red_slot < 0 || red_slot >= nlocals || red_valid_updates == 0 || red_valid_updates != body_write_cnt[red_slot]) {
         has_trap = true
     }
 
     // Check static same-buffer shifted read/write aliasing AND collect cross-buffer runtime alias pairs!
+    if len(buf_is_read) < nb || len(buf_is_write) < nb || len(buf_read_shifted) < nb
+        || len(buf_write_off_seen) < nb || len(buf_write_off_val) < nb || len(buf_write_2d) < nb {
+        return PrangeLoopSpec.invalid()
+    }
     var alias_a List[Int] = []
     var alias_b List[Int] = []
     var bi = 0
@@ -790,6 +862,18 @@ impl KbcBuilder {
         if !spec.is_valid() { return false }
 
         let layout = spec.build_ctx_layout()
+        let nb = len(spec.buf_slots)
+        let n_scl = len(spec.invar_scalar_slots)
+        let n_al = len(spec.alias_pairs_a)
+        let n_ls = len(local_slots)
+        if len(local_len_slots) < n_ls || len(spec.buf_jtys) < nb
+            || len(layout.buf_ptr_offs) < nb || len(layout.buf_len_offs) < nb
+            || len(spec.invar_scalar_jtys) < n_scl || len(layout.scl_offs) < n_scl
+            || len(spec.alias_pairs_b) < n_al
+            || (spec.has_red && (spec.red_slot < 0 || spec.red_slot >= n_ls))
+            || (spec.iv_live_out && (spec.iv_slot < 0 || spec.iv_slot >= n_ls)) {
+            return false
+        }
         let par_idx = len(par_workers)
         let wfb = match lower_prange_worker_to_kbc(
             co, gdict, f"pivot_jit_par_w{par_idx}", local_tys, precheck, canon, spec, layout,
@@ -816,11 +900,13 @@ impl KbcBuilder {
         // Runtime guard: non-empty (`start < stop`) AND all potentially aliasing buffer pairs byte-range disjoint!
         var par_ok = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, start_vid, stop_vid, MK_A0_A1_VID)
         var ai = 0
-        while ai < len(spec.alias_pairs_a) {
+        while ai < n_al {
             let ba = spec.alias_pairs_a[ai]
             let bb_i = spec.alias_pairs_b[ai]
+            if ba < 0 || ba >= nb || bb_i < 0 || bb_i >= nb { return false }
             let sla = spec.buf_slots[ba]
             let slb = spec.buf_slots[bb_i]
+            if sla < 0 || sla >= n_ls || slb < 0 || slb >= n_ls { return false }
             let dpa = self.load_ty(local_slots[sla], K_TY_PTR, 8)
             let lna = self.load_ty(local_len_slots[sla], K_TY_I64, 8)
             let dpb = self.load_ty(local_slots[slb], K_TY_PTR, 8)
@@ -846,26 +932,30 @@ impl KbcBuilder {
         self.store_ty(ctx_slot, amask_v, 8)
 
         var bi = 0
-        while bi < len(spec.buf_slots) {
+        while bi < nb {
             let sl = spec.buf_slots[bi]
-            let dp = self.load_ty(local_slots[sl], K_TY_PTR, 8)
-            let ln = self.load_ty(local_len_slots[sl], K_TY_I64, 8)
-            let dp_dst = self.ptr_add_off(ctx_slot, layout.buf_ptr_offs[bi])
-            let ln_dst = self.ptr_add_off(ctx_slot, layout.buf_len_offs[bi])
-            self.store_ty(dp_dst, dp, 8)
-            self.store_ty(ln_dst, ln, 8)
+            if sl >= 0 && sl < n_ls {
+                let dp = self.load_ty(local_slots[sl], K_TY_PTR, 8)
+                let ln = self.load_ty(local_len_slots[sl], K_TY_I64, 8)
+                let dp_dst = self.ptr_add_off(ctx_slot, layout.buf_ptr_offs[bi])
+                let ln_dst = self.ptr_add_off(ctx_slot, layout.buf_len_offs[bi])
+                self.store_ty(dp_dst, dp, 8)
+                self.store_ty(ln_dst, ln, 8)
+            }
             bi += 1
         }
         var si = 0
-        while si < len(spec.invar_scalar_slots) {
+        while si < n_scl {
             let sl = spec.invar_scalar_slots[si]
-            let s_dst = self.ptr_add_off(ctx_slot, layout.scl_offs[si])
-            if spec.invar_scalar_jtys[si] == JTY_FLOAT {
-                let fv = self.load_ty(local_slots[sl], K_TY_F64, 8)
-                self.store_ty(s_dst, fv, 8)
-            } else {
-                let iv = self.load_ty(local_slots[sl], K_TY_I64, 8)
-                self.store_ty(s_dst, iv, 8)
+            if sl >= 0 && sl < n_ls {
+                let s_dst = self.ptr_add_off(ctx_slot, layout.scl_offs[si])
+                if spec.invar_scalar_jtys[si] == JTY_FLOAT {
+                    let fv = self.load_ty(local_slots[sl], K_TY_F64, 8)
+                    self.store_ty(s_dst, fv, 8)
+                } else {
+                    let iv = self.load_ty(local_slots[sl], K_TY_I64, 8)
+                    self.store_ty(s_dst, iv, 8)
+                }
             }
             si += 1
         }

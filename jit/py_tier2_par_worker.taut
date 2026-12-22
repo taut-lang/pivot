@@ -190,6 +190,313 @@ fn lower_worker_call(
     Ok(true)
 }
 
+fn lower_worker_step_op(
+    consts_ptr Int,
+    consts_len Int,
+    names_ptr Int,
+    names_len Int,
+    nlocals Int,
+    ins_len Int,
+    local_tys List[Int],
+    precheck Tier2PrecheckPlan,
+    canon CanonLoopPlan,
+    spec PrangeLoopSpec,
+    hdr_bb Int,
+    iv_vid Int,
+    buf_dp_vid List[Int],
+    buf_len_vid List[Int],
+    inv_scl_vid List[Int],
+    local_slots List[Int],
+    pc_to_bb List[Int],
+    pc Int,
+    op Int,
+    arg Int,
+    inout wfb KbcBuilder,
+    inout canon_slot_vid List[Int],
+    inout inner_canon_iv List[Int],
+    inout inner_canon_stop List[Int],
+    inout inner_scope_end List[Int],
+    inout inner_scope_slot List[Int],
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if nlocals <= 0 || ins_len <= 0
+        || len(local_tys) < nlocals || len(buf_dp_vid) < nlocals || len(buf_len_vid) < nlocals
+        || len(inv_scl_vid) < nlocals || len(local_slots) < nlocals || len(canon_slot_vid) < nlocals
+        || len(pc_to_bb) <= ins_len || len(inner_canon_iv) <= ins_len || len(inner_canon_stop) <= ins_len
+        || len(canon.eligible) <= ins_len || len(canon.end_pc) <= ins_len || len(canon.iv_slot) <= ins_len
+        || pc < 0 || pc >= ins_len {
+        return Err("worker invariant mismatch")
+    }
+    match op {
+        compiler.OP_NOP => { return Ok(1) }
+        compiler.OP_LOAD_CONST => {
+            if arg < 0 || arg >= consts_len { return Err("worker bad const") }
+            let cv = runtime.read_i64(consts_ptr, arg * 8)
+            if runtime.val_is_float(cv) {
+                let fv = runtime.val_as_float(cv)
+                stk.push(mk_jv_cf(wfb.const_f64(fv), fv))
+            } else if runtime.val_is_bool(cv) {
+                stk.push(mk_jv(wfb.const_i64(if cv == runtime.VAL_TRUE { 1 } else { 0 }), JTY_BOOL))
+            } else if runtime.py_is_int(cv) && !runtime.py_is_bigint_mp(cv) {
+                let iv = runtime.py_as_int(cv)
+                stk.push(mk_jv_ci(wfb.const_i64(iv), iv))
+            } else {
+                return Err("worker unsupported const")
+            }
+        }
+        compiler.OP_LOAD_FAST => {
+            if arg < 0 || arg >= nlocals { return Err("worker bad local") }
+            if canon_slot_vid[arg] >= 0 {
+                stk.push(mk_jv(canon_slot_vid[arg], JTY_INT))
+            } else if inv_scl_vid[arg] >= 0 {
+                stk.push(mk_jv(inv_scl_vid[arg], local_tys[arg]))
+            } else if buf_dp_vid[arg] >= 0 {
+                stk.push(mk_cont(local_tys[arg], arg, 0))
+            } else if local_slots[arg] >= 0 {
+                let lt = local_tys[arg]
+                if lt == JTY_FLOAT {
+                    stk.push(mk_jv(wfb.load_ty(local_slots[arg], K_TY_F64, 8), JTY_FLOAT))
+                } else {
+                    stk.push(mk_jv(wfb.load_ty(local_slots[arg], K_TY_I64, 8), lt))
+                }
+            } else {
+                return Err("worker unmapped local load")
+            }
+        }
+        compiler.OP_STORE_FAST => {
+            if arg < 0 || arg >= nlocals || local_slots[arg] < 0 || len(stk) == 0 {
+                return Err("worker bad store_fast")
+            }
+            let jv = pop_jv(stk)
+            let lt = local_tys[arg]
+            if lt == JTY_FLOAT {
+                let fv = wfb.to_f64_vid(jv)
+                wfb.store_ty(local_slots[arg], fv, 8)
+            } else {
+                let iv = if jv.jty == JTY_FLOAT {
+                    wfb.emit(K_OP_FPTOSI, K_FLAG_NONE, K_TY_I64, 0, jv.vid, 0, MK_A0_VID)
+                } else { jv.vid }
+                wfb.store_ty(local_slots[arg], iv, 8)
+            }
+        }
+        compiler.OP_POP_TOP => { discard pop_jv(stk) }
+        compiler.OP_DUP_TOP => {
+            if len(stk) == 0 { return Err("worker stack underflow") }
+            let top = stk[len(stk) - 1]
+            stk.push(top)
+        }
+        compiler.OP_ROT_TWO => {
+            if len(stk) < 2 { return Err("worker stack underflow") }
+            let a = pop_jv(stk)
+            let b = pop_jv(stk)
+            stk.push(a)
+            stk.push(b)
+        }
+        compiler.OP_DUP_TOP_TWO => {
+            if len(stk) < 2 { return Err("worker stack underflow") }
+            let a = stk[len(stk) - 2]
+            let b = stk[len(stk) - 1]
+            stk.push(a)
+            stk.push(b)
+        }
+        compiler.OP_ROT_THREE => {
+            if len(stk) < 3 { return Err("worker stack underflow") }
+            let t = pop_jv(stk)
+            let m = pop_jv(stk)
+            let b = pop_jv(stk)
+            stk.push(t)
+            stk.push(b)
+            stk.push(m)
+        }
+        compiler.OP_UNARY_NEG => {
+            let a = pop_jv(stk)
+            if a.jty == JTY_FLOAT {
+                stk.push(mk_jv(wfb.emit(K_OP_FNEG, K_FLAG_NONE, K_TY_F64, 0, a.vid, 0, MK_A0_VID), JTY_FLOAT))
+            } else {
+                let zv = wfb.const_i64(0)
+                stk.push(mk_jv(wfb.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, zv, a.vid, MK_A0_A1_VID), JTY_INT))
+            }
+        }
+        compiler.OP_UNARY_POS => {
+            let a = pop_jv(stk)
+            stk.push(if a.jty == JTY_BOOL { mk_jv(a.vid, JTY_INT) } else { a })
+        }
+        compiler.OP_UNARY_NOT => {
+            let a = pop_jv(stk)
+            let nv = wfb.emit_py_unary_not(a)?
+            stk.push(nv)
+        }
+        compiler.OP_UNARY_INVERT => {
+            let a = pop_jv(stk)
+            let m1 = wfb.const_i64(-1)
+            stk.push(mk_jv(wfb.emit(K_OP_XOR, K_FLAG_NONE, K_TY_I64, 0, a.vid, m1, MK_A0_A1_VID), JTY_INT))
+        }
+        compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT | compiler.OP_BIN_SUB
+            | compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT | compiler.OP_BIN_MUL | compiler.OP_MUL_INT
+            | compiler.OP_MUL_FLOAT | compiler.OP_BIN_DIV | compiler.OP_BIN_POW | compiler.OP_BIN_FLOORDIV
+            | compiler.OP_BIN_MOD | compiler.OP_BIN_AND | compiler.OP_BIN_OR | compiler.OP_BIN_XOR
+            | compiler.OP_BIN_LSHIFT | compiler.OP_BIN_RSHIFT | compiler.OP_CMP | compiler.OP_LT_INT
+            | compiler.OP_LT_FLOAT => {
+            discard lower_worker_binop(wfb, op, arg, pc, precheck, stk)?
+        }
+        compiler.OP_LOAD_SUBSCR => {
+            let idx = pop_jv(stk)
+            let cont = pop_jv(stk)
+            if cont.special != 10 || cont.aux_a < 0 || cont.aux_a >= nlocals || buf_dp_vid[cont.aux_a] < 0 {
+                return Err("worker bad load_subscr")
+            }
+            let dp = buf_dp_vid[cont.aux_a]
+            if cont.jty == JTY_LIST_F64 || cont.jty == JTY_ARR_F64 {
+                let sh3 = wfb.const_i64(3)
+                let off = wfb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
+                let ep = wfb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                stk.push(mk_jv(wfb.load_ty(ep, K_TY_F64, 8), JTY_FLOAT))
+            } else if cont.jty == JTY_ARR_F32 {
+                let sh2 = wfb.const_i64(2)
+                let off = wfb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh2, MK_A0_A1_VID)
+                let ep = wfb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                let f32v = wfb.load_ty(ep, K_TY_F32, 4)
+                stk.push(mk_jv(wfb.emit(K_OP_FEXT, K_FLAG_NONE, K_TY_F64, 0, f32v, 0, MK_A0_VID), JTY_FLOAT))
+            } else if cont.jty == JTY_ARR_I64 {
+                let sh3 = wfb.const_i64(3)
+                let off = wfb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
+                let ep = wfb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                stk.push(mk_jv(wfb.load_ty(ep, K_TY_I64, 8), JTY_INT))
+            } else if cont.jty == JTY_BYTES || cont.jty == JTY_BYTEARRAY {
+                let ep = wfb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, idx.vid, MK_A0_A1_VID)
+                let b8 = wfb.load_ty(ep, K_TY_I8, 1)
+                stk.push(mk_jv(wfb.emit(K_OP_ZEXT, K_FLAG_NONE, K_TY_I64, 0, b8, 0, MK_A0_VID), JTY_INT))
+            } else { return Err("worker unsupported buf kind") }
+        }
+        compiler.OP_STORE_SUBSCR => {
+            let idx = pop_jv(stk)
+            let cont = pop_jv(stk)
+            let val = pop_jv(stk)
+            if cont.special != 10 || cont.aux_a < 0 || cont.aux_a >= nlocals || buf_dp_vid[cont.aux_a] < 0 {
+                return Err("worker bad store_subscr")
+            }
+            let dp = buf_dp_vid[cont.aux_a]
+            if cont.jty == JTY_LIST_F64 || cont.jty == JTY_ARR_F64 {
+                let fv = wfb.to_f64_vid(val)
+                let sh3 = wfb.const_i64(3)
+                let off = wfb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
+                let ep = wfb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                wfb.store_ty(ep, fv, 8)
+            } else if cont.jty == JTY_ARR_F32 {
+                let fv = wfb.to_f64_vid(val)
+                let f32v = wfb.emit(K_OP_FTRUNC, K_FLAG_NONE, K_TY_F32, 0, fv, 0, MK_A0_VID)
+                let sh2 = wfb.const_i64(2)
+                let off = wfb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh2, MK_A0_A1_VID)
+                let ep = wfb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                wfb.store_ty(ep, f32v, 4)
+            } else if cont.jty == JTY_ARR_I64 {
+                let sh3 = wfb.const_i64(3)
+                let off = wfb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
+                let ep = wfb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                wfb.store_ty(ep, val.vid, 8)
+            } else if cont.jty == JTY_BYTEARRAY {
+                let ep = wfb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, idx.vid, MK_A0_A1_VID)
+                let b8 = wfb.emit(K_OP_TRUNC, K_FLAG_NONE, K_TY_I8, 0, val.vid, 0, MK_A0_VID)
+                wfb.store_ty(ep, b8, 1)
+            } else { return Err("worker unsupported store buf kind") }
+        }
+        compiler.OP_LOAD_GLOBAL => {
+            if arg < 0 || arg >= names_len { return Err("worker bad global") }
+            let gn = runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8))
+            let sp = match gn {
+                "range" => 1
+                "float" => 2
+                "int" => 3
+                "abs" => 4
+                "len" => 5
+                "math" => 6
+                "sqrt" => 7
+                "min" => 13
+                "max" => 14
+                "fabs" => 15
+                "floor" => 16
+                "ceil" => 17
+                _ => -1
+            }
+            if sp < 0 { return Err("worker unsupported global") }
+            stk.push(mk_spec(sp, -1, -1, -1))
+        }
+        compiler.OP_LOAD_ATTR | compiler.OP_LOAD_ATTR_CACHED => {
+            if arg < 0 || arg >= names_len { return Err("worker bad attr") }
+            let obj = pop_jv(stk)
+            let an = runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8))
+            if obj.special != 6 { return Err("worker unsupported attr") }
+            let sp = match an {
+                "sqrt" => 7
+                "fabs" => 15
+                "floor" => 16
+                "ceil" => 17
+                _ => -1
+            }
+            if sp < 0 { return Err("worker unsupported math attr") }
+            stk.push(mk_spec(sp, -1, -1, -1))
+        }
+        compiler.OP_CALL => {
+            discard lower_worker_call(wfb, arg, buf_len_vid, stk)?
+        }
+        compiler.OP_GET_ITER => {
+            let r = pop_jv(stk)
+            let fpc = pc + 1
+            if r.special != 19 || fpc >= ins_len || !canon.eligible[fpc] || pc_to_bb[fpc] < 0 {
+                return Err("worker non-canonical inner loop")
+            }
+            inner_canon_iv[fpc] = wfb.add_block_param(pc_to_bb[fpc], K_TY_I64)
+            inner_canon_stop[fpc] = r.aux_b
+            wfb.emit_jmp_args(pc_to_bb[fpc], [r.aux_a])
+        }
+        compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST => {
+            let iepc = canon.end_pc[pc]
+            let jsl = canon.iv_slot[pc]
+            if inner_canon_iv[pc] < 0 || iepc < 0 || iepc > ins_len || pc_to_bb[iepc] < 0 || pc_to_bb[pc + 1] < 0
+                || jsl < 0 || jsl >= nlocals {
+                return Err("worker invalid inner FOR_ITER")
+            }
+            let icond = wfb.emit(
+                K_OP_ICMP,
+                K_FLAG_NONE,
+                K_TY_I1,
+                K_ICMP_SLT,
+                inner_canon_iv[pc],
+                inner_canon_stop[pc],
+                MK_A0_A1_VID
+            )
+            wfb.emit_br(icond, pc_to_bb[pc + 1], pc_to_bb[iepc])
+            wfb.switch_to(pc_to_bb[pc + 1])
+            canon_slot_vid[jsl] = inner_canon_iv[pc]
+            inner_scope_end.push(iepc)
+            inner_scope_slot.push(jsl)
+            return Ok(2)
+        }
+        compiler.OP_JUMP => {
+            if arg == spec.for_pc {
+                wfb.emit_canon_counted_latch(iv_vid, hdr_bb)
+            } else if arg >= spec.for_pc + 2 && arg < spec.end_pc && arg < ins_len && inner_canon_iv[arg] >= 0 {
+                wfb.emit_canon_counted_latch(inner_canon_iv[arg], pc_to_bb[arg])
+            } else if arg >= spec.for_pc + 2 && arg <= spec.end_pc && arg <= ins_len && pc_to_bb[arg] >= 0 {
+                wfb.emit_jmp(pc_to_bb[arg])
+            } else { return Err("worker bad jump target") }
+        }
+        compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE => {
+            let c = pop_jv(stk)
+            if arg < spec.for_pc + 2 || arg > spec.end_pc || arg > ins_len || pc_to_bb[arg] < 0
+                || pc_to_bb[pc + 1] < 0 {
+                return Err("worker bad cond jump")
+            }
+            discard wfb.emit_py_truthy_branch(c, op == compiler.OP_POP_JUMP_IF_TRUE, pc_to_bb[arg], pc_to_bb[pc + 1])?
+        }
+        // @allow(wildcard_match: Int opcode dispatch; unsupported worker opcodes fail closed)
+        _ => {
+            return Err(f"worker unsupported opcode {op}")
+        }
+    }
+    Ok(1)
+}
+
 /// Lower a verified `PrangeLoopSpec` ONCE into a standalone Kova `-O3` canonical 2-block slice worker:
 ///   `fn pivot_jit_par_w{k}(ctx_ptr: ptr, chunk_start: i64, chunk_end: i64, tid: i64) -> i64`
 /// Zero deopt paths, zero `env_ptr`, zero PyObject access — every thread auto-vectorizes to `v128` SIMD!
@@ -210,6 +517,11 @@ pub fn lower_prange_worker_to_kbc(
     let names_ptr = runtime.read_i64(co, compiler.CODE_OFF_NAMES_PTR)
     let names_len = runtime.read_i64(co, compiler.CODE_OFF_NAMES_LEN)
     let nlocals = len(local_tys)
+    if ins_len <= 0 || ins_len > 65536 || nlocals <= 0
+        || spec.for_pc < 0 || spec.for_pc + 2 > ins_len || spec.end_pc <= spec.for_pc + 2 || spec.end_pc > ins_len
+        || spec.iv_slot < 0 || spec.iv_slot >= nlocals {
+        return Err("worker invalid range or locals")
+    }
 
     var wfb = KbcBuilder.new(worker_name, [K_TY_PTR, K_TY_I64, K_TY_I64, K_TY_I64], [K_TY_I64])
     let ctx_vid = wfb.param_vid(0)
@@ -224,33 +536,40 @@ pub fn lower_prange_worker_to_kbc(
     var local_slots = List.filled(nlocals, -1)
 
     var bi = 0
-    while bi < len(spec.buf_slots) {
+    while bi < len(spec.buf_slots) && bi < len(layout.buf_ptr_offs) && bi < len(layout.buf_len_offs) {
         let sl = spec.buf_slots[bi]
-        let p_off = wfb.ptr_add_off(ctx_vid, layout.buf_ptr_offs[bi])
-        let l_off = wfb.ptr_add_off(ctx_vid, layout.buf_len_offs[bi])
-        buf_dp_vid[sl] = wfb.load_ty(p_off, K_TY_PTR, 8)
-        buf_len_vid[sl] = wfb.load_ty(l_off, K_TY_I64, 8)
+        if sl >= 0 && sl < nlocals {
+            let p_off = wfb.ptr_add_off(ctx_vid, layout.buf_ptr_offs[bi])
+            let l_off = wfb.ptr_add_off(ctx_vid, layout.buf_len_offs[bi])
+            buf_dp_vid[sl] = wfb.load_ty(p_off, K_TY_PTR, 8)
+            buf_len_vid[sl] = wfb.load_ty(l_off, K_TY_I64, 8)
+        }
         bi += 1
     }
     var si = 0
-    while si < len(spec.invar_scalar_slots) {
+    while si < len(spec.invar_scalar_slots) && si < len(spec.invar_scalar_jtys) && si < len(layout.scl_offs) {
         let sl = spec.invar_scalar_slots[si]
-        let sp = wfb.ptr_add_off(ctx_vid, layout.scl_offs[si])
-        if spec.invar_scalar_jtys[si] == JTY_FLOAT {
-            inv_scl_vid[sl] = wfb.load_ty(sp, K_TY_F64, 8)
-        } else {
-            inv_scl_vid[sl] = wfb.load_ty(sp, K_TY_I64, 8)
+        if sl >= 0 && sl < nlocals {
+            let sp = wfb.ptr_add_off(ctx_vid, layout.scl_offs[si])
+            if spec.invar_scalar_jtys[si] == JTY_FLOAT {
+                inv_scl_vid[sl] = wfb.load_ty(sp, K_TY_F64, 8)
+            } else {
+                inv_scl_vid[sl] = wfb.load_ty(sp, K_TY_I64, 8)
+            }
         }
         si += 1
     }
     let z_i = wfb.const_i64(0)
     let z_f = wfb.const_f64(0.0)
     for _, sc_sl in spec.scratch_slots {
-        let s8 = wfb.stack_slot8()
-        local_slots[sc_sl] = s8
-        if local_tys[sc_sl] == JTY_FLOAT { wfb.store_ty(s8, z_f, 8) } else { wfb.store_ty(s8, z_i, 8) }
+        if sc_sl >= 0 && sc_sl < nlocals {
+            let s8 = wfb.stack_slot8()
+            local_slots[sc_sl] = s8
+            if local_tys[sc_sl] == JTY_FLOAT { wfb.store_ty(s8, z_f, 8) } else { wfb.store_ty(s8, z_i, 8) }
+        }
     }
     if spec.has_red {
+        if spec.red_slot < 0 || spec.red_slot >= nlocals { return Err("worker bad red_slot") }
         let r8 = wfb.stack_slot8()
         local_slots[spec.red_slot] = r8
         if spec.red_jty == JTY_FLOAT { wfb.store_ty(r8, z_f, 8) } else { wfb.store_ty(r8, z_i, 8) }
@@ -289,7 +608,7 @@ pub fn lower_prange_worker_to_kbc(
     let cond0 = wfb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, iv_vid, end_vid, MK_A0_A1_VID)
     wfb.emit_br(cond0, pc_to_bb[spec.for_pc + 2], exit_bb)
 
-    var canon_slot_vid = List.filled(if nlocals > 0 { nlocals } else { 1 }, -1)
+    var canon_slot_vid = List.filled(nlocals, -1)
     canon_slot_vid[spec.iv_slot] = iv_vid
     var inner_canon_iv = List.filled(ins_len + 1, -1)
     var inner_canon_stop = List.filled(ins_len + 1, -1)
@@ -300,15 +619,16 @@ pub fn lower_prange_worker_to_kbc(
     pc = spec.for_pc + 2
     while pc < spec.end_pc {
         var se = len(inner_scope_end) - 1
-        while se >= 0 {
+        while se >= 0 && se < len(inner_scope_slot) {
             if inner_scope_end[se] == pc {
                 let isl = inner_scope_slot[se]
-                if isl >= 0 && isl < len(canon_slot_vid) { canon_slot_vid[isl] = -1 }
+                if isl >= 0 && isl < nlocals && isl < len(canon_slot_vid) { canon_slot_vid[isl] = -1 }
                 inner_scope_end[se] = -1
                 inner_scope_slot[se] = -1
             }
             se -= 1
         }
+        if pc < 0 || pc >= len(pc_to_bb) { break }
         if pc_to_bb[pc] >= 0 {
             if pc > spec.for_pc + 2 && !wfb.is_sealed() { wfb.emit_jmp(pc_to_bb[pc]) }
             wfb.switch_to(pc_to_bb[pc])
@@ -325,239 +645,14 @@ pub fn lower_prange_worker_to_kbc(
         let raw_op = compiler.decode_op(raw)
         let arg = compiler.decode_arg(raw)
         let op = if raw_op == compiler.OP_INPLACE_OP { inplace_bin_to_op(arg) } else { raw_op }
-
-        if op == compiler.OP_NOP {
-            pc += 1; continue
-        } else if op == compiler.OP_LOAD_CONST {
-            if arg < 0 || arg >= consts_len { return Err("worker bad const") }
-            let cv = runtime.read_i64(consts_ptr, arg * 8)
-            if runtime.val_is_float(cv) {
-                let fv = runtime.val_as_float(cv)
-                stk.push(mk_jv_cf(wfb.const_f64(fv), fv))
-            } else if runtime.val_is_bool(cv) {
-                stk.push(mk_jv(wfb.const_i64(if cv == runtime.VAL_TRUE { 1 } else { 0 }), JTY_BOOL))
-            } else if runtime.py_is_int(cv) && !runtime.py_is_bigint_mp(cv) {
-                let iv = runtime.py_as_int(cv)
-                stk.push(mk_jv_ci(wfb.const_i64(iv), iv))
-            } else {
-                return Err("worker unsupported const")
-            }
-        } else if op == compiler.OP_LOAD_FAST {
-            if arg < 0 || arg >= nlocals { return Err("worker bad local") }
-            if canon_slot_vid[arg] >= 0 {
-                stk.push(mk_jv(canon_slot_vid[arg], JTY_INT))
-            } else if inv_scl_vid[arg] >= 0 {
-                stk.push(mk_jv(inv_scl_vid[arg], local_tys[arg]))
-            } else if buf_dp_vid[arg] >= 0 {
-                stk.push(mk_cont(local_tys[arg], arg, 0))
-            } else if local_slots[arg] >= 0 {
-                let lt = local_tys[arg]
-                if lt == JTY_FLOAT {
-                    stk.push(mk_jv(wfb.load_ty(local_slots[arg], K_TY_F64, 8), JTY_FLOAT))
-                } else {
-                    stk.push(mk_jv(wfb.load_ty(local_slots[arg], K_TY_I64, 8), lt))
-                }
-            } else {
-                return Err("worker unmapped local load")
-            }
-        } else if op == compiler.OP_STORE_FAST {
-            if arg < 0 || arg >= nlocals || local_slots[arg] < 0 || len(stk) == 0 {
-                return Err("worker bad store_fast")
-            }
-            let jv = pop_jv(stk)
-            let lt = local_tys[arg]
-            if lt == JTY_FLOAT {
-                let fv = wfb.to_f64_vid(jv)
-                wfb.store_ty(local_slots[arg], fv, 8)
-            } else {
-                let iv = if jv.jty == JTY_FLOAT {
-                    wfb.emit(K_OP_FPTOSI, K_FLAG_NONE, K_TY_I64, 0, jv.vid, 0, MK_A0_VID)
-                } else { jv.vid }
-                wfb.store_ty(local_slots[arg], iv, 8)
-            }
-        } else if op == compiler.OP_POP_TOP {
-            discard pop_jv(stk)
-        } else if op == compiler.OP_DUP_TOP {
-            if len(stk) == 0 { return Err("worker stack underflow") }
-            let top = stk[len(stk) - 1]
-            stk.push(top)
-        } else if op == compiler.OP_ROT_TWO {
-            if len(stk) < 2 { return Err("worker stack underflow") }
-            let a = pop_jv(stk)
-            let b = pop_jv(stk)
-            stk.push(a)
-            stk.push(b)
-        } else if op == compiler.OP_DUP_TOP_TWO {
-            if len(stk) < 2 { return Err("worker stack underflow") }
-            let a = stk[len(stk) - 2]
-            let b = stk[len(stk) - 1]
-            stk.push(a)
-            stk.push(b)
-        } else if op == compiler.OP_ROT_THREE {
-            if len(stk) < 3 { return Err("worker stack underflow") }
-            let t = pop_jv(stk)
-            let m = pop_jv(stk)
-            let b = pop_jv(stk)
-            stk.push(t)
-            stk.push(b)
-            stk.push(m)
-        } else if op == compiler.OP_UNARY_NEG {
-            let a = pop_jv(stk)
-            if a.jty == JTY_FLOAT {
-                stk.push(mk_jv(wfb.emit(K_OP_FNEG, K_FLAG_NONE, K_TY_F64, 0, a.vid, 0, MK_A0_VID), JTY_FLOAT))
-            } else {
-                let zv = wfb.const_i64(0)
-                stk.push(mk_jv(wfb.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, zv, a.vid, MK_A0_A1_VID), JTY_INT))
-            }
-        } else if op == compiler.OP_UNARY_POS {
-            let a = pop_jv(stk)
-            stk.push(if a.jty == JTY_BOOL { mk_jv(a.vid, JTY_INT) } else { a })
-        } else if op == compiler.OP_UNARY_NOT {
-            let a = pop_jv(stk)
-            let nv = wfb.emit_py_unary_not(a)?
-            stk.push(nv)
-        } else if op == compiler.OP_UNARY_INVERT {
-            let a = pop_jv(stk)
-            let m1 = wfb.const_i64(-1)
-            stk.push(mk_jv(wfb.emit(K_OP_XOR, K_FLAG_NONE, K_TY_I64, 0, a.vid, m1, MK_A0_A1_VID), JTY_INT))
-        } else if op.match(compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT | compiler.OP_BIN_SUB |
-            compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT | compiler.OP_BIN_MUL | compiler.OP_MUL_INT |
-            compiler.OP_MUL_FLOAT | compiler.OP_BIN_DIV | compiler.OP_BIN_POW | compiler.OP_BIN_FLOORDIV |
-            compiler.OP_BIN_MOD | compiler.OP_BIN_AND | compiler.OP_BIN_OR | compiler.OP_BIN_XOR |
-            compiler.OP_BIN_LSHIFT | compiler.OP_BIN_RSHIFT | compiler.OP_CMP | compiler.OP_LT_INT |
-            compiler.OP_LT_FLOAT) {
-            discard lower_worker_binop(wfb, op, arg, pc, precheck, stk)?
-        } else if op == compiler.OP_LOAD_SUBSCR {
-            let idx = pop_jv(stk)
-            let cont = pop_jv(stk)
-            if cont.special != 10 || buf_dp_vid[cont.aux_a] < 0 { return Err("worker bad load_subscr") }
-            let dp = buf_dp_vid[cont.aux_a]
-            if cont.jty == JTY_LIST_F64 || cont.jty == JTY_ARR_F64 {
-                let sh3 = wfb.const_i64(3)
-                let off = wfb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
-                let ep = wfb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
-                stk.push(mk_jv(wfb.load_ty(ep, K_TY_F64, 8), JTY_FLOAT))
-            } else if cont.jty == JTY_ARR_F32 {
-                let sh2 = wfb.const_i64(2)
-                let off = wfb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh2, MK_A0_A1_VID)
-                let ep = wfb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
-                let f32v = wfb.load_ty(ep, K_TY_F32, 4)
-                stk.push(mk_jv(wfb.emit(K_OP_FEXT, K_FLAG_NONE, K_TY_F64, 0, f32v, 0, MK_A0_VID), JTY_FLOAT))
-            } else if cont.jty == JTY_ARR_I64 {
-                let sh3 = wfb.const_i64(3)
-                let off = wfb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
-                let ep = wfb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
-                stk.push(mk_jv(wfb.load_ty(ep, K_TY_I64, 8), JTY_INT))
-            } else if cont.jty == JTY_BYTES || cont.jty == JTY_BYTEARRAY {
-                let ep = wfb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, idx.vid, MK_A0_A1_VID)
-                let b8 = wfb.load_ty(ep, K_TY_I8, 1)
-                stk.push(mk_jv(wfb.emit(K_OP_ZEXT, K_FLAG_NONE, K_TY_I64, 0, b8, 0, MK_A0_VID), JTY_INT))
-            } else { return Err("worker unsupported buf kind") }
-        } else if op == compiler.OP_STORE_SUBSCR {
-            let idx = pop_jv(stk)
-            let cont = pop_jv(stk)
-            let val = pop_jv(stk)
-            if cont.special != 10 || buf_dp_vid[cont.aux_a] < 0 { return Err("worker bad store_subscr") }
-            let dp = buf_dp_vid[cont.aux_a]
-            if cont.jty == JTY_LIST_F64 || cont.jty == JTY_ARR_F64 {
-                let fv = wfb.to_f64_vid(val)
-                let sh3 = wfb.const_i64(3)
-                let off = wfb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
-                let ep = wfb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
-                wfb.store_ty(ep, fv, 8)
-            } else if cont.jty == JTY_ARR_F32 {
-                let fv = wfb.to_f64_vid(val)
-                let f32v = wfb.emit(K_OP_FTRUNC, K_FLAG_NONE, K_TY_F32, 0, fv, 0, MK_A0_VID)
-                let sh2 = wfb.const_i64(2)
-                let off = wfb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh2, MK_A0_A1_VID)
-                let ep = wfb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
-                wfb.store_ty(ep, f32v, 4)
-            } else if cont.jty == JTY_ARR_I64 {
-                let sh3 = wfb.const_i64(3)
-                let off = wfb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
-                let ep = wfb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
-                wfb.store_ty(ep, val.vid, 8)
-            } else if cont.jty == JTY_BYTEARRAY {
-                let ep = wfb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, idx.vid, MK_A0_A1_VID)
-                let b8 = wfb.emit(K_OP_TRUNC, K_FLAG_NONE, K_TY_I8, 0, val.vid, 0, MK_A0_VID)
-                wfb.store_ty(ep, b8, 1)
-            } else { return Err("worker unsupported store buf kind") }
-        } else if op == compiler.OP_LOAD_GLOBAL {
-            if arg < 0 || arg >= names_len { return Err("worker bad global") }
-            let gn = runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8))
-            if gn == "range" { stk.push(mk_spec(1, -1, -1, -1)) }
-            else if gn == "float" { stk.push(mk_spec(2, -1, -1, -1)) }
-            else if gn == "int" { stk.push(mk_spec(3, -1, -1, -1)) }
-            else if gn == "abs" { stk.push(mk_spec(4, -1, -1, -1)) }
-            else if gn == "len" { stk.push(mk_spec(5, -1, -1, -1)) }
-            else if gn == "math" { stk.push(mk_spec(6, -1, -1, -1)) }
-            else if gn == "sqrt" { stk.push(mk_spec(7, -1, -1, -1)) }
-            else if gn == "min" { stk.push(mk_spec(13, -1, -1, -1)) }
-            else if gn == "max" { stk.push(mk_spec(14, -1, -1, -1)) }
-            else if gn == "fabs" { stk.push(mk_spec(15, -1, -1, -1)) }
-            else if gn == "floor" { stk.push(mk_spec(16, -1, -1, -1)) }
-            else if gn == "ceil" { stk.push(mk_spec(17, -1, -1, -1)) }
-            else { return Err("worker unsupported global") }
-        } else if op == compiler.OP_LOAD_ATTR || op == compiler.OP_LOAD_ATTR_CACHED {
-            let obj = pop_jv(stk)
-            let an = runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8))
-            if obj.special == 6 {
-                if an == "sqrt" { stk.push(mk_spec(7, -1, -1, -1)) }
-                else if an == "fabs" { stk.push(mk_spec(15, -1, -1, -1)) }
-                else if an == "floor" { stk.push(mk_spec(16, -1, -1, -1)) }
-                else if an == "ceil" { stk.push(mk_spec(17, -1, -1, -1)) }
-                else { return Err("worker unsupported math attr") }
-            } else { return Err("worker unsupported attr") }
-        } else if op == compiler.OP_CALL {
-            discard lower_worker_call(wfb, arg, buf_len_vid, stk)?
-        } else if op == compiler.OP_GET_ITER {
-            let r = pop_jv(stk)
-            let fpc = pc + 1
-            if r.special != 19 || !canon.eligible[fpc] || pc_to_bb[fpc] < 0 {
-                return Err("worker non-canonical inner loop")
-            }
-            inner_canon_iv[fpc] = wfb.add_block_param(pc_to_bb[fpc], K_TY_I64)
-            inner_canon_stop[fpc] = r.aux_b
-            wfb.emit_jmp_args(pc_to_bb[fpc], [r.aux_a])
-        } else if op.match(compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST) {
-            let iepc = canon.end_pc[pc]
-            let jsl = canon.iv_slot[pc]
-            if inner_canon_iv[pc] < 0 || iepc < 0 || pc_to_bb[iepc] < 0 || pc_to_bb[pc + 1] < 0 {
-                return Err("worker invalid inner FOR_ITER")
-            }
-            let icond = wfb.emit(
-                K_OP_ICMP,
-                K_FLAG_NONE,
-                K_TY_I1,
-                K_ICMP_SLT,
-                inner_canon_iv[pc],
-                inner_canon_stop[pc],
-                MK_A0_A1_VID
-            )
-            wfb.emit_br(icond, pc_to_bb[pc + 1], pc_to_bb[iepc])
-            wfb.switch_to(pc_to_bb[pc + 1])
-            canon_slot_vid[jsl] = inner_canon_iv[pc]
-            inner_scope_end.push(iepc)
-            inner_scope_slot.push(jsl)
-            pc += 2; continue
-        } else if op == compiler.OP_JUMP {
-            if arg == spec.for_pc {
-                wfb.emit_canon_counted_latch(iv_vid, hdr_bb)
-            } else if arg >= spec.for_pc + 2 && arg < spec.end_pc && inner_canon_iv[arg] >= 0 {
-                wfb.emit_canon_counted_latch(inner_canon_iv[arg], pc_to_bb[arg])
-            } else if arg >= spec.for_pc + 2 && arg <= spec.end_pc && pc_to_bb[arg] >= 0 {
-                wfb.emit_jmp(pc_to_bb[arg])
-            } else { return Err("worker bad jump target") }
-        } else if op == compiler.OP_POP_JUMP_IF_FALSE || op == compiler.OP_POP_JUMP_IF_TRUE {
-            let c = pop_jv(stk)
-            if arg < spec.for_pc + 2 || arg > spec.end_pc || pc_to_bb[arg] < 0 || pc_to_bb[pc + 1] < 0 {
-                return Err("worker bad cond jump")
-            }
-            discard wfb.emit_py_truthy_branch(c, op == compiler.OP_POP_JUMP_IF_TRUE, pc_to_bb[arg], pc_to_bb[pc + 1])?
-        } else {
-            return Err(f"worker unsupported opcode {op}")
-        }
-        pc += 1
+        let step_inc = lower_worker_step_op(
+            consts_ptr, consts_len, names_ptr, names_len, nlocals, ins_len,
+            local_tys, precheck, canon, spec, hdr_bb, iv_vid,
+            buf_dp_vid, buf_len_vid, inv_scl_vid, local_slots, pc_to_bb,
+            pc, op, arg, wfb, canon_slot_vid, inner_canon_iv, inner_canon_stop,
+            inner_scope_end, inner_scope_slot, stk,
+        )?
+        pc += step_inc
     }
 
     // Latch back to canonical outer `hdr_bb(iv + 1)`
@@ -568,6 +663,7 @@ pub fn lower_prange_worker_to_kbc(
     // Exit block: publish per-worker partial reduction sum to 64B-aligned slot `ctx + red_base + tid * 64`!
     wfb.switch_to(exit_bb)
     if spec.has_red {
+        if spec.red_slot < 0 || spec.red_slot >= nlocals { return Err("worker bad red_slot") }
         let base_p = wfb.ptr_add_off(ctx_vid, layout.red_base_off)
         let sh6 = wfb.const_i64(6)
         let toff = wfb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, tid_vid, sh6, MK_A0_A1_VID)
