@@ -167,18 +167,8 @@ pub fn py_val_hash(v Int) Int {
         if k == KIND_TUPLE {
             let cached = read_i64(p, 56)
             if cached != 0 { return cached }
-            let n = read_len(p, OFF_OB_SIZE)
-            let items = read_i64(p, 48)
-            var h UInt64 = 0x345678u64
-            var i = 0
-            while i < n {
-                let eh = wrapping { py_val_hash(read_i64(items, i * 8)).wrapping_as(UInt64) }
-                h = wrapping { (h ^ eh) * 1000003u64 }
-                i += 1
-            }
-            let res = (h & 0x7FFFFFFFFFFFFFFFu64).as(Int)
-            let fin = if res == 0 { 1 } else { res }
-            write_i64(p, 56, fin)
+            let fin = py_tuple_xxhash(read_i64(p, 48), read_len(p, OFF_OB_SIZE))
+            if fin != 0 && !exc_occurred() { write_i64(p, 56, fin) }
             return fin
         }
         if k == KIND_PATH {
@@ -352,6 +342,10 @@ pub fn py_val_eq(a Int, b Int) Bool {
             write_i64(rt_ctrl(), CTRL_EQ_DEPTH, eqd)
             return res
         }
+        if ka == KIND_CODE_VIEW && kb == KIND_CODE_VIEW { return py_code_view_eq(pa, pb) }
+        if py_dict_view_kind(a) >= 0 || py_dict_view_kind(b) >= 0 {
+            return py_dict_view_eq_set(a, b)
+        }
         if ka == KIND_TUPLE && kb == KIND_TUPLE {
             let la = read_len(pa, OFF_OB_SIZE)
             let lb = read_len(pb, OFF_OB_SIZE)
@@ -493,51 +487,9 @@ pub fn py_val_eq(a Int, b Int) Bool {
         || (val_is_ptr(b) && obj_kind(val_as_ptr(b)) == KIND_DECIMAL && py_is_int(a)) {
         return py_decimal_cmp(a, b) == 0
     }
-    if val_is_ptr(a) && obj_kind(val_as_ptr(a)) == KIND_INSTANCE {
-        match py_lookup_special_method(a, "__eq__") {
-            Some(m) => {
-                let r = py_call_reentrant_exc(m, [b], 0)
-                py_decref(m)
-                match r {
-                    Ok(rv) => {
-                        if rv != py_notimpl_val() {
-                            let ok = truthy_or_set_exc(rv)
-                            py_decref(rv)
-                            return ok
-                        }
-                        py_decref(rv)
-                    }
-                    Err(ev) => {
-                        exc_set(ev)
-                        return false
-                    }
-                }
-            }
-            None => {}
-        }
-    }
-    if val_is_ptr(b) && obj_kind(val_as_ptr(b)) == KIND_INSTANCE {
-        match py_lookup_special_method(b, "__eq__") {
-            Some(m) => {
-                let r = py_call_reentrant_exc(m, [a], 0)
-                py_decref(m)
-                match r {
-                    Ok(rv) => {
-                        if rv != py_notimpl_val() {
-                            let ok = truthy_or_set_exc(rv)
-                            py_decref(rv)
-                            return ok
-                        }
-                        py_decref(rv)
-                    }
-                    Err(ev) => {
-                        exc_set(ev)
-                        return false
-                    }
-                }
-            }
-            None => {}
-        }
+    match py_inst_eq_dispatch(a, b) {
+        Some(ok) => { return ok }
+        None => {}
     }
     // Unwrap builtin tuple/str/float/list/dict/set subclass backing values (`namedtuple`, `_CallList`, `StrEnum`)
     var ua = 0
@@ -858,15 +810,20 @@ pub fn py_val_to_repr(v Int) Text {
         if !py_repr_enter(p) { return "[...]" }
         let n = read_len(p, OFF_OB_SIZE)
         let items = read_i64(p, 48)
+        let dvk = py_dict_view_kind(v)
         var tb = text.TextBuilder.new()
-        tb.push("[")
+        if dvk == 0 { tb.push("dict_keys([") }
+        else if dvk == 1 { tb.push("dict_values([") }
+        else if dvk == 2 { tb.push("dict_items([") }
+        else { tb.push("[") }
         var i = 0
         while i < n {
             if i > 0 { tb.push(", ") }
             tb.push(py_val_to_repr(read_i64(items, i * 8)))
+            if exc_occurred() { break }
             i += 1
         }
-        tb.push("]")
+        tb.push(if dvk >= 0 { "])" } else { "]" })
         py_repr_leave(p)
         return tb.finish()
     }
@@ -880,6 +837,7 @@ pub fn py_val_to_repr(v Int) Text {
         while i < n {
             if i > 0 { tb.push(", ") }
             tb.push(py_val_to_repr(read_i64(items, i * 8)))
+            if exc_occurred() { break }
             i += 1
         }
         if n == 1 { tb.push(",") }
@@ -891,8 +849,9 @@ pub fn py_val_to_repr(v Int) Text {
         if !py_repr_enter(p) { return "{...}" }
         let used = read_len(p, 56)
         let ents = read_i64(p, 48)
+        let is_mp = (read_i64(p, OFF_OB_META) & DICT_META_PROXY) != 0
         var tb = text.TextBuilder.new()
-        tb.push("{")
+        tb.push(if is_mp { "mappingproxy({" } else { "{" })
         var i = 0
         var emitted = 0
         while i < used {
@@ -908,7 +867,7 @@ pub fn py_val_to_repr(v Int) Text {
             }
             i += 1
         }
-        tb.push("}")
+        tb.push(if is_mp { "})" } else { "}" })
         py_repr_leave(p)
         return tb.finish()
     }
@@ -1376,9 +1335,12 @@ pub fn py_type_name(v Int) Text {
             KIND_STR => "str"
             KIND_BYTES => "bytes"
             KIND_BYTEARRAY => "bytearray"
-            KIND_LIST => "list"
+            KIND_LIST => {
+                let dvk = py_dict_view_kind(v)
+                if dvk == 0 { "dict_keys" } else if dvk == 1 { "dict_values" } else if dvk == 2 { "dict_items" } else { "list" }
+            }
             KIND_TUPLE => "tuple"
-            KIND_DICT => "dict"
+            KIND_DICT => if (read_i64(p, OFF_OB_META) & DICT_META_PROXY) != 0 { "mappingproxy" } else { "dict" }
             KIND_SET => "set"
             KIND_RANGE => "range"
             KIND_SLICE => "slice"

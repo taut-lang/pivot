@@ -92,6 +92,10 @@ pub fn py_instance_raw_getattr(obj Int, name Text) Option[Int] {
         }
         None => {}
     }
+    match py_inst_slot_get(p, name) {
+        Some(sv) => { return Some(sv) }
+        None => {}
+    }
     let idict = read_i64(p, 48)
     match py_dict_get_str(idict, name) {
         Some(v) => { return Some(v) }
@@ -400,6 +404,16 @@ pub fn py_instance_raw_setattr(obj Int, name Text, val Int) Result[Int, Text] {
         if old_cls != 0 { py_decref(old_cls) }
         return Ok(VAL_NONE)
     }
+    if name == "__dict__" {
+        if !val_is_ptr(val) || obj_kind(val_as_ptr(val)) != KIND_DICT {
+            return Err(f"TypeError: __dict__ must be set to a dictionary, not a '{py_type_name(val)}'")
+        }
+        let old_d = read_i64(p, 48)
+        py_incref(val)
+        write_i64(p, 48, val)
+        if old_d != 0 { py_decref(old_d) }
+        return Ok(VAL_NONE)
+    }
     let cls = read_i64(p, 40)
     match py_class_lookup(cls, name) {
         Some(cv) => {
@@ -453,7 +467,11 @@ pub fn py_instance_raw_setattr(obj Int, name Text, val Int) Result[Int, Text] {
         let cname = py_str_to_text(read_i64(val_as_ptr(cls), 40))
         return Err(f"AttributeError: '{cname}' object has no attribute '{name}' and no __dict__ for setting new attributes")
     }
-    py_dict_set_str(read_i64(p, 48), name, val)
+    if py_class_has_slot(cls, name) {
+        py_inst_slot_set(p, name, val)
+    } else {
+        py_dict_set_str(read_i64(p, 48), name, val)
+    }
     write_i64(p, 56, wrapping { read_i64(p, 56) + 1 })
     Ok(VAL_NONE)
 }
@@ -485,79 +503,6 @@ pub fn py_instance_full_setattr(obj Int, name Text, val Int) Result[Int, Text] {
         None => {}
     }
     py_instance_raw_setattr(obj, name, val)
-}
-
-pub fn py_instance_raw_delattr(obj Int, name Text) Result[Int, Text] {
-    let p = val_as_ptr(obj)
-    let cls = read_i64(p, 40)
-    match py_class_lookup(cls, name) {
-        Some(cv) => {
-            if val_is_ptr(cv) && obj_kind(val_as_ptr(cv)) == KIND_PROPERTY {
-                let fdel = read_i64(val_as_ptr(cv), 56)
-                py_decref(cv)
-                if fdel == VAL_NONE {
-                    return Err(f"AttributeError: property '{name}' has no deleter")
-                }
-                match py_call_reentrant_exc(fdel, [obj], 0) {
-                    Ok(rv) => {
-                        py_decref(rv)
-                        return Ok(VAL_NONE)
-                    }
-                    Err(ev) => {
-                        let msg = py_exc_format(ev)
-                        exc_set(ev)
-                        return Err(msg)
-                    }
-                }
-            }
-            // P1-18: Route `del obj.x` through data descriptor `__delete__(descr, obj)`!
-            if val_is_ptr(cv) && obj_kind(val_as_ptr(cv)) == KIND_INSTANCE {
-                let dcls = read_i64(val_as_ptr(cv), 40)
-                match py_class_lookup(dcls, "__delete__") {
-                    Some(df) => {
-                        let r = py_call_reentrant_exc(df, [cv, obj], 0)
-                        py_decref(df)
-                        py_decref(cv)
-                        match r {
-                            Ok(rv) => {
-                                py_decref(rv)
-                                return Ok(VAL_NONE)
-                            }
-                            Err(ev) => {
-                                let msg = py_exc_format(ev)
-                                exc_set(ev)
-                                return Err(msg)
-                            }
-                        }
-                    }
-                    None => {
-                        // Data descriptor with `__set__` but no `__delete__` raises AttributeError!
-                        match py_class_lookup(dcls, "__set__") {
-                            Some(sf) => {
-                                py_decref(sf)
-                                py_decref(cv)
-                                return Err("AttributeError: __delete__")
-                            }
-                            None => {}
-                        }
-                    }
-                }
-            }
-            py_decref(cv)
-        }
-        None => {}
-    }
-    let k = py_str_new(name)
-    let del_res = py_dict_del(read_i64(p, 48), k)
-    py_decref(k)
-    match del_res {
-        Some(old) => {
-            py_decref(old)
-            write_i64(p, 56, wrapping { read_i64(p, 56) + 1 })
-            Ok(VAL_NONE)
-        }
-        None => Err(f"AttributeError: '{py_type_name(obj)}' object has no attribute '{name}'")
-    }
 }
 
 pub fn py_delattr_val(obj Int, name Text) Result[Int, Text] {
@@ -1010,6 +955,10 @@ pub fn call_m3_obj_method(
                 return Ok(ex)
             }
         }
+        if len(kw_names) > 0 && val_is_ptr(cls) && obj_kind(val_as_ptr(cls)) == KIND_CLASS
+            && py_class_inherits_builtin(cls, B_TUPLE) {
+            return Err("TypeError: tuple() takes no keyword arguments")
+        }
         let inst = py_instance_new(cls)
         var rest List[Int] = []
         var i = 1
@@ -1121,6 +1070,44 @@ pub fn py_invoke_set_name(cls Int) Result[Int, Text] {
     }
     py_decref(keys)
     Ok(VAL_NONE)
+}
+
+pub fn py_func_defaults_val(p Int, fd Int) Int {
+    if fd != 0 {
+        match py_dict_get_str(fd, "__defaults__") {
+            Some(v) => { return v }
+            None => {}
+        }
+    }
+    let defs = read_i64(p, 56)
+    if defs == 0 || !val_is_ptr(defs) { return VAL_NONE }
+    let co = read_i64(p, 40)
+    if co == 0 {
+        py_incref(defs)
+        return defs
+    }
+    let argcount = read_i64(co, 64)
+    let pos_count = argcount - ((read_i64(co, 72) >> 16) & 65535)
+    let ndef = py_tuple_len(defs)
+    let def_start = argcount - ndef
+    var pos_defs List[Int] = []
+    var slot = def_start
+    while slot < pos_count {
+        let di = slot - def_start
+        if di >= 0 && di < ndef {
+            let dv = py_tuple_get_borrowed(defs, di)
+            if dv != VAL_UNBOUND { pos_defs.push(dv) }
+        }
+        slot += 1
+    }
+    if len(pos_defs) == 0 { return VAL_NONE }
+    let out = py_tuple_new(len(pos_defs))
+    var i = 0
+    while i < len(pos_defs) {
+        py_tuple_set_init(out, i, pos_defs[i])
+        i += 1
+    }
+    out
 }
 
 pub fn py_func_kwdefaults_val(p Int, fd Int) Int {

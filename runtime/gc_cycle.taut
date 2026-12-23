@@ -264,6 +264,8 @@ fn gc_collect_children(obj_h ObjPtr, inout out List[Int]) {
         gc_visit_child_val(read_i64(obj, 48), out)
         let bp = read_i64(obj, 64)
         if bp != 0 { gc_visit_child_val(bp, out) }
+        let sp = read_i64(obj, 72)
+        if sp != 0 { gc_visit_child_val(sp, out) }
     } else if k == KIND_CELL {
         gc_visit_child_val(read_i64(obj, 40), out)
     } else if k == KIND_FUNC {
@@ -302,6 +304,8 @@ fn gc_collect_children(obj_h ObjPtr, inout out List[Int]) {
     } else if k == KIND_MEMVIEW {
         let ow = read_i64(obj, 56)
         if ow != 0 { gc_visit_child_val(val_ptr(ow), out) }
+        let st = read_i64(obj, 72)
+        if st != 0 { gc_visit_child_val(st, out) }
     }
 }
 
@@ -343,10 +347,13 @@ fn gc_clear_unreachable_obj(obj_h ObjPtr) {
     } else if k == KIND_INSTANCE {
         let dp = read_i64(obj, 48)
         let bp = read_i64(obj, 64)
+        let sp = read_i64(obj, 72)
         write_i64(obj, 48, 0)
         write_i64(obj, 64, 0)
+        write_i64(obj, 72, 0)
         if dp != 0 { py_decref(dp) }
         if bp != 0 { py_decref(bp) }
+        if sp != 0 { py_decref(sp) }
     } else if k == KIND_CELL {
         let cv = read_i64(obj, 40)
         write_i64(obj, 40, VAL_UNBOUND)
@@ -412,11 +419,20 @@ fn gc_clear_unreachable_obj(obj_h ObjPtr) {
         py_decref(c)
     } else if k == KIND_MEMVIEW {
         let ow = read_i64(obj, 56)
+        let st = read_i64(obj, 72)
         write_i64(obj, 56, 0)
+        write_i64(obj, 72, 0)
         write_i64(obj, OFF_OB_SIZE, 0)
         write_i64(obj, 64, read_i64(obj, 64) | 2)
         if ow != 0 { py_decref_ptr(ow) }
+        if st != 0 { py_decref(st) }
     }
+}
+
+pub fn gc_init_module_attrs(dgc Int) {
+    let g_list = py_list_new(0)
+    py_dict_set_str(dgc, "garbage", g_list)
+    py_decref(g_list)
 }
 
 /// Runs a full trial-deletion cycle collection pass and returns the number of unreachable
@@ -428,6 +444,8 @@ pub fn gc_collect() Int {
     if ctrl.atomic_load64(CTRL_ACTIVE_THREADS) > 1 {
         return 0
     }
+    qsbr_reclaim_all()
+    brc_drain_current_thread()
     let st = gc_ensure_state(ctrl)
     var objs List[Int] = []
     gc_lock(st)
@@ -543,10 +561,126 @@ pub fn gc_collect() Int {
     let ng = len(garbage)
     if ng == 0 { return 0 }
 
+    // PEP 442: invalidate weakrefs to unreachable cyclic garbage BEFORE running finalizers
     i = 0
     while i < ng {
         py_weakref_invalidate_target(garbage[i])
-        gc_clear_unreachable_obj(ObjPtr.from_raw(garbage[i]))
+        i += 1
+    }
+
+    // Step 3a (PEP 442): Run `__del__` finalizers on unreachable cycle instances before clearing
+    var any_finalized = false
+    i = 0
+    while i < ng {
+        let gp = garbage[i]
+        if obj_kind(gp) == KIND_INSTANCE {
+            let meta = atomic_load64(gp, OFF_OB_META).wrapping_as(UInt64)
+            if (meta & 0x100000000u64) == 0u64 {
+                let cls = read_i64(gp, 40)
+                if cls != 0 && val_is_ptr(cls) && obj_kind(val_as_ptr(cls)) == KIND_CLASS {
+                    match py_class_lookup(cls, "__del__") {
+                        Some(df) => {
+                            atomic_store64(gp, OFF_OB_META, (meta | 0x100000000u64).wrapping_as(Int))
+                            any_finalized = true
+                            let saved_e = if exc_occurred() { let e0 = exc_get(); py_incref(e0); exc_clear(); e0 } else { 0 }
+                            let dr = py_call_reentrant_exc(df, [val_ptr(gp)], 0)
+                            match dr {
+                                Ok(rv) => { py_decref(rv) }
+                                Err(ev) => {
+                                    py_invoke_unraisablehook(ev, "", df)
+                                    py_decref(ev)
+                                }
+                            }
+                            py_decref(df)
+                            if saved_e != 0 { exc_set(saved_e) }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    // Step 3b (PEP 442): Detect resurrection via trial deletion on `garbage` if any finalizer ran
+    var resurrected = List.filled(ng, false)
+    if any_finalized {
+        var gcap = 16
+        while gcap < ng * 2 && gcap < 16777216 { gcap = gcap * 2 }
+        var gmkeys = List.filled(gcap, 0)
+        var gmvals = List.filled(gcap, -1)
+        let gmask = gcap - 1
+        var g_refs = List.filled(ng, 0)
+        i = 0
+        while i < ng {
+            let gp = garbage[i]
+            g_refs[i] = wrapping { py_refcount_ptr(gp) - 1 }
+            var slot = gc_hash_ptr(ObjPtr.from_raw(gp), gmask)
+            var probes = 0
+            while probes < gcap && slot >= 0 && slot < gcap && gmkeys[slot] != 0 {
+                slot = clamp_nonneg_len(wrapping { slot + 1 } & gmask)
+                probes += 1
+            }
+            if slot >= 0 && slot < gcap {
+                gmkeys[slot] = gp
+                gmvals[slot] = i
+            }
+            i += 1
+        }
+        i = 0
+        while i < ng {
+            children.clear()
+            gc_collect_children(ObjPtr.from_raw(garbage[i]), children)
+            var ci = 0
+            while ci < len(children) {
+                match gc_map_find(gmkeys, gmvals, gcap, ObjPtr.from_raw(children[ci])) {
+                    Some(j) => {
+                        if j >= 0 && j < ng { g_refs[j] = wrapping { g_refs[j] - 1 } }
+                    }
+                    None => {}
+                }
+                ci += 1
+            }
+            i += 1
+        }
+        var rq List[Int] = []
+        i = 0
+        while i < ng {
+            if g_refs[i] > 0 {
+                resurrected[i] = true
+                rq.push(i)
+            }
+            i += 1
+        }
+        var rqh = 0
+        while rqh < len(rq) {
+            let u = rq[rqh]
+            rqh += 1
+            children.clear()
+            gc_collect_children(ObjPtr.from_raw(garbage[u]), children)
+            var ci = 0
+            while ci < len(children) {
+                match gc_map_find(gmkeys, gmvals, gcap, ObjPtr.from_raw(children[ci])) {
+                    Some(v) => {
+                        if v >= 0 && v < ng && !resurrected[v] {
+                            resurrected[v] = true
+                            rq.push(v)
+                        }
+                    }
+                    None => {}
+                }
+                ci += 1
+            }
+        }
+    }
+
+    var reclaimed = 0
+    i = 0
+    while i < ng {
+        if !resurrected[i] {
+            gc_clear_unreachable_obj(ObjPtr.from_raw(garbage[i]))
+            reclaimed += 1
+        }
         i += 1
     }
     i = 0
@@ -554,5 +688,5 @@ pub fn gc_collect() Int {
         py_decref_ptr(garbage[i])
         i += 1
     }
-    ng
+    reclaimed
 }
