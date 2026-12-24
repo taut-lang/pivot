@@ -32,6 +32,8 @@ pub const M10_IO_SIO_INIT    Int = 2699
 pub const M10_IO_BIO_INIT    Int = 2700
 pub const M10_IO_GETVALUE    Int = 2701
 pub const M10_IO_GETBUFFER   Int = 2702
+pub const M10_IO_READINTO    Int = 2703
+pub const M10_IO_PEEK        Int = 2704
 pub const M10_POLL_REGISTER  Int = 2705
 pub const M10_POLL_UNREG     Int = 2706
 pub const M10_POLL_MODIFY    Int = 2707
@@ -55,10 +57,16 @@ pub const M10_TLOC_NEW         Int = 2737
 pub const M10_TLOC_GETATTR     Int = 2738
 pub const M10_TLOC_SETATTR     Int = 2739
 pub const M10_TLOC_DELATTR     Int = 2740
+pub const M10_IO_BASE_TELL     Int = 2741
+pub const M10_IO_BASE_DEL      Int = 2742
+pub const M10_IO_READINTO1     Int = 2743
+pub const M10_IO_BASE_ITER     Int = 2744
+pub const M10_IO_BASE_NEXT     Int = 2745
 
 fn io_bind_common(ns Int) {
     let pairs = [
-        ("read", M10_IO_READ), ("read1", M10_IO_READ), ("readinto", M10_IO_READ),
+        ("read", M10_IO_READ), ("read1", M10_IO_READ),
+        ("readinto", M10_IO_READINTO), ("readinto1", M10_IO_READINTO1), ("peek", M10_IO_PEEK),
         ("readline", M10_IO_READLINE), ("readlines", M10_IO_READLINES),
         ("write", M10_IO_WRITE), ("writelines", M10_IO_WRITELINES),
         ("flush", M10_IO_FLUSH), ("close", M10_IO_CLOSE), ("fileno", M10_IO_FILENO),
@@ -277,11 +285,13 @@ pub fn call_m10_io_wrapper_method(
         let buf = args[0]
         var enc = if len(args) >= 2 && args[1] != VAL_NONE { py_str_to_text(args[1]) } else { "utf-8" }
         var errs = if len(args) >= 3 && args[2] != VAL_NONE { py_str_to_text(args[2]) } else { "strict" }
+        var nl_v = if len(args) >= 4 { args[3] } else { VAL_NONE }
         var lb = false
         var ki = 0
         while ki < len(kw_names) && ki < len(kw_vals) {
             if kw_names[ki] == "encoding" && kw_vals[ki] != VAL_NONE { enc = py_str_to_text(kw_vals[ki]) }
             if kw_names[ki] == "errors" && kw_vals[ki] != VAL_NONE { errs = py_str_to_text(kw_vals[ki]) }
+            if kw_names[ki] == "newline" { nl_v = kw_vals[ki] }
             if kw_names[ki] == "line_buffering" { lb = py_val_truthy(kw_vals[ki]) }
             ki += 1
         }
@@ -292,7 +302,8 @@ pub fn call_m10_io_wrapper_method(
         py_dict_set_str(id, "line_buffering", val_bool(lb))
         let ev = py_str_new(enc); py_dict_set_str(id, "encoding", ev); py_decref(ev)
         let erv = py_str_new(errs); py_dict_set_str(id, "errors", erv); py_decref(erv)
-        let nl = py_str_new("\n"); py_dict_set_str(id, "newlines", VAL_NONE); py_decref(nl)
+        py_dict_set_str(id, "newlines", VAL_NONE)
+        py_dict_set_str(id, "_newline", nl_v)
         match py_getattr_opt(buf, "name") {
             Some(nv) => {
                 py_dict_set_str(id, "name", nv)
@@ -369,16 +380,25 @@ pub fn call_m10_io_wrapper_method(
         return Err("ValueError: I/O operation on closed file.")
     }
     let res = if mid == M10_IO_READ {
-        let rv = io_delegate_call(inner, "read", args)
+        let rv = io_wrapper_read_buf(id, inner, args)
         match rv {
             Ok(v) => io_decode_if_text(id, v)
             Err(e) => Err(e)
         }
+    } else if mid == M10_IO_READINTO || mid == M10_IO_READINTO1 {
+        io_wrapper_readinto(id, inner, args, mid == M10_IO_READINTO1)
+    } else if mid == M10_IO_PEEK {
+        io_wrapper_peek(id, inner, args)
     } else if mid == M10_IO_READLINE {
-        let rv = io_delegate_call(inner, "readline", args)
-        match rv {
-            Ok(v) => io_decode_if_text(id, v)
-            Err(e) => Err(e)
+        let custom_nl = io_text_custom_newline(id)
+        if !custom_nl.is_empty() {
+            io_text_readline_custom_nl(id, inner, custom_nl, args)
+        } else {
+            let rv = io_wrapper_readline_buf(id, inner, args)
+            match rv {
+                Ok(v) => io_decode_if_text(id, v)
+                Err(e) => Err(e)
+            }
         }
     } else if mid == M10_IO_READLINES {
         let out = py_list_new(8)
@@ -418,8 +438,24 @@ pub fn call_m10_io_wrapper_method(
                     let clen = py_str_char_len(val_as_ptr(args[0]))
                     let enc = io_get_str_attr(id, "encoding", "utf-8")
                     let errs = io_get_str_attr(id, "errors", "strict")
-                    match py_str_encode_codec(s, enc, errs) {
+                    let el = to_ascii_lower(enc).replace_all("-", "_")
+                    let bom_done = match py_dict_get_str(id, "_bom_written") {
+                        Some(bv) => {
+                            let d = bv == VAL_TRUE
+                            py_decref(bv)
+                            d
+                        }
+                        None => false
+                    }
+                    let eff_enc = if bom_done && el.match("utf_16" | "utf16" | "u16") { "utf-16-le" }
+                    else if bom_done && el.match("utf_32" | "utf32" | "u32") { "utf-32-le" }
+                    else { enc }
+                    match py_str_encode_codec(s, eff_enc, errs) {
                         Ok(bv) => {
+                            if !bom_done && clen > 0
+                                && el.match("utf_16" | "utf16" | "u16" | "utf_32" | "utf32" | "u32") {
+                                py_dict_set_str(id, "_bom_written", VAL_TRUE)
+                            }
                             let wr = io_delegate_call(inner, "write", [bv])
                             py_decref(bv)
                             match wr {
@@ -472,8 +508,8 @@ pub fn call_m10_io_wrapper_method(
         }
     } else if mid == M10_IO_FLUSH { io_delegate_call(inner, "flush", []) }
     else if mid == M10_IO_FILENO { io_delegate_call(inner, "fileno", []) }
-    else if mid == M10_IO_SEEK { io_delegate_call(inner, "seek", args) }
-    else if mid == M10_IO_TELL { io_delegate_call(inner, "tell", []) }
+    else if mid == M10_IO_SEEK { io_wrapper_seek_buf(id, inner, args) }
+    else if mid == M10_IO_TELL { io_wrapper_tell_buf(id, inner) }
     else if mid == M10_IO_TRUNCATE { io_delegate_call(inner, "truncate", args) }
     else if mid == M10_IO_READABLE { io_delegate_call(inner, "readable", []) }
     else if mid == M10_IO_WRITABLE { io_delegate_call(inner, "writable", []) }
@@ -918,6 +954,32 @@ pub fn call_m10_io_base_and_inl_method(
         let cr = io_delegate_call(self_val, "close", [])?
         py_decref(cr)
         return Ok(VAL_FALSE)
+    }
+    if mid == M10_IO_BASE_TELL {
+        return io_delegate_call(self_val, "seek", [py_int_val(0), py_int_val(1)])
+    }
+    if mid == M10_IO_BASE_ITER || mid == M10_IO_BASE_NEXT {
+        return io_base_iter_next_impl(mid, self_val)
+    }
+    if mid == M10_IO_BASE_DEL {
+        let is_cl = match py_getattr_opt(self_val, "closed") {
+            Some(cv) => {
+                let b = py_val_truthy(cv)
+                py_decref(cv)
+                b
+            }
+            None => {
+                exc_clear()
+                true
+            }
+        }
+        if !is_cl {
+            match io_delegate_call(self_val, "close", []) {
+                Ok(rv) => { py_decref(rv) }
+                Err(e) => { return Err(e) }
+            }
+        }
+        return Ok(VAL_NONE)
     }
     if mid == M10_STAT_RES_INIT {
         let ip = val_as_ptr(self_val)

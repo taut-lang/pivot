@@ -40,6 +40,154 @@ fn vm_gen_mark_done(gen_ptr runtime.GenPtr, pc Int, sp Int, result_val Int) {
     gen_ptr.write_i64(runtime.GEN_OFF_RESULT, result_val)
     if old_rv != 0 { runtime.py_decref(old_rv) }
     gen_ptr.write_i64(runtime.GEN_OFF_TRY_BUF, 0)
+    // Release generator frame locals immediately upon exhaustion (matches CPython frame clear)
+    let lbuf = gen_ptr.read_i64(runtime.GEN_OFF_LBUF)
+    let nloc = gen_ptr.read_i64(runtime.GEN_OFF_NLOCALS)
+    if lbuf != 0 && nloc > 0 {
+        var i = 0
+        while i < nloc {
+            let lv = runtime.read_i64(lbuf, i * 8)
+            if lv != runtime.VAL_UNBOUND && lv != 0 {
+                runtime.write_i64(lbuf, i * 8, runtime.VAL_UNBOUND)
+                runtime.py_decref(lv)
+            }
+            i += 1
+        }
+    }
+}
+
+fn vm_unpack_builtin_exact_len(seq Int) Int {
+    if !runtime.val_is_ptr(seq) { return -1 }
+    let p = runtime.val_as_ptr(seq)
+    let k = runtime.obj_kind(p)
+    if k == runtime.KIND_STR { return runtime.py_str_char_len(p) }
+    if k.match(
+        runtime.KIND_TUPLE | runtime.KIND_LIST | runtime.KIND_DICT | runtime.KIND_BYTES
+        | runtime.KIND_BYTEARRAY | runtime.KIND_SET | runtime.KIND_FROZENSET
+    ) {
+        return runtime.read_i64(p, runtime.OFF_OB_SIZE)
+    }
+    -1
+}
+
+pub fn vm_unpack_seq_items_impl(seq Int, expected Int) Result[List[Int], Text] {
+    var items List[Int] = []
+    let it = match runtime.py_iter_new(seq) {
+        Ok(v) => v
+        Err(_) => {
+            runtime.exc_clear()
+            return Err(f"TypeError: cannot unpack non-iterable {runtime.py_type_name(seq)} object")
+        }
+    }
+    var too_many = false
+    while true {
+        match vm_iter_next(it) {
+            Ok(Some(v)) => {
+                if len(items) >= expected {
+                    runtime.py_decref(v)
+                    too_many = true
+                    break
+                }
+                items.push(v)
+            }
+            Ok(None) => { break }
+            Err(e) => {
+                var j = 0
+                while j < len(items) {
+                    runtime.py_decref(items[j])
+                    j += 1
+                }
+                runtime.py_decref(it)
+                return Err(e)
+            }
+        }
+    }
+    runtime.py_decref(it)
+    if too_many {
+        var j = 0
+        while j < len(items) {
+            runtime.py_decref(items[j])
+            j += 1
+        }
+        let exact = vm_unpack_builtin_exact_len(seq)
+        if exact >= 0 {
+            return Err(f"ValueError: too many values to unpack (expected {expected}, got {exact})")
+        }
+        return Err(f"ValueError: too many values to unpack (expected {expected})")
+    }
+    if len(items) < expected {
+        let got = len(items)
+        var j = 0
+        while j < got {
+            runtime.py_decref(items[j])
+            j += 1
+        }
+        return Err(f"ValueError: not enough values to unpack (expected {expected}, got {got})")
+    }
+    Ok(items)
+}
+
+pub fn vm_list_index_int(idx Int) Result[Int, Text] {
+    if runtime.py_is_int(idx) { return Ok(runtime.py_as_int(idx)) }
+    match runtime.py_try_index(idx) {
+        Some(v) => Ok(v)
+        None => {
+            if runtime.exc_occurred() { return Err(runtime.py_exc_format(runtime.exc_get())) }
+            Err(f"TypeError: list indices must be integers or slices, not {runtime.py_type_name(idx)}")
+        }
+    }
+}
+
+pub fn vm_list_del_slice(lst Int, sl_v Int) Result[Int, Text] {
+    let lp = runtime.val_as_ptr(lst)
+    let n = runtime.read_i64(lp, runtime.OFF_OB_SIZE)
+    let sp = runtime.val_as_ptr(sl_v)
+    let (lo, hi_raw, step) = runtime.py_slice_adjust(sp, n)?
+    if step == 1 {
+        let empty = runtime.py_list_new(0)
+        let r = vm_list_set_slice(lst, sl_v, empty)
+        runtime.py_decref(empty)
+        return r
+    }
+    var del_set = List.filled(n, false)
+    var si = lo
+    while (step > 0 && si < hi_raw) || (step < 0 && si > hi_raw) {
+        if si >= 0 && si < n { del_set[si] = true }
+        si += step
+    }
+    var kept List[Int] = []
+    var i = 0
+    while i < n {
+        if !del_set[i] {
+            let v = runtime.py_list_get_fast(lst, i)
+            runtime.py_incref(v)
+            kept.push(v)
+        }
+        i += 1
+    }
+    runtime.py_list_clear(lst)
+    i = 0
+    while i < len(kept) {
+        runtime.py_list_append(lst, kept[i])
+        runtime.py_decref(kept[i])
+        i += 1
+    }
+    Ok(runtime.VAL_NONE)
+}
+
+pub fn vm_try_inst_radd(a_in Int, b_in Int) Result[Option[Int], Text] {
+    if runtime.val_is_ptr(b_in) && runtime.obj_kind(runtime.val_as_ptr(b_in)) == runtime.KIND_INSTANCE {
+        match runtime.py_lookup_special_method(b_in, "__radd__") {
+            Some(rm) => {
+                let rr = vm_call_value(rm, [a_in], [], [])?
+                runtime.py_decref(rm)
+                if rr != runtime.py_notimpl_val() { return Ok(Some(rr)) }
+                runtime.py_decref(rr)
+            }
+            None => {}
+        }
+    }
+    Ok(None)
 }
 
 fn vm_exec_load_global(
@@ -51,27 +199,33 @@ fn vm_exec_load_global(
     gdict runtime.DictVal,
     active_cls runtime.ClassScopeVal,
     bdict runtime.DictVal,
+    ctrl runtime.RtCtrlPtr,
 ) (Int, Bool) {
     let nval = names_ptr.read_i64(arg * 8)
     let acls = active_cls.val()
     let gd = gdict.val()
+    let st_only = ctrl.atomic_load64(runtime.CTRL_ACTIVE_THREADS) <= 1
     let src_g = if aux == 1 && !active_cls.is_absent() && runtime.val_is_ptr(acls)
         && runtime.obj_kind(runtime.val_as_ptr(acls)) == runtime.KIND_DICT { acls } else { gd }
     var v = if runtime.val_is_ptr(src_g)
         && runtime.obj_kind(runtime.val_as_ptr(src_g)) == runtime.KIND_DICT {
-        runtime.py_dict_get_raw(src_g, nval)
+        if st_only { runtime.py_dict_get_st(src_g, nval) } else { runtime.py_dict_get_raw(src_g, nval) }
     } else {
         vm_global_load_custom(src_g, nval) ?? runtime.VAL_UNBOUND
     }
     if v == runtime.VAL_UNBOUND && !active_cls.is_absent() && runtime.val_is_ptr(acls)
         && runtime.obj_kind(runtime.val_as_ptr(acls)) == runtime.KIND_DICT {
-        v = runtime.py_dict_get_raw(acls, nval)
+        v = if st_only { runtime.py_dict_get_st(acls, nval) } else { runtime.py_dict_get_raw(acls, nval) }
     }
     if v != runtime.VAL_UNBOUND {
         stk.write_slot(sp_in, v)
         return (sp_in + 1, false)
     }
-    let bv = runtime.py_dict_get_raw(bdict.val(), nval)
+    let bv = if st_only {
+        runtime.py_dict_get_st(bdict.val(), nval)
+    } else {
+        runtime.py_dict_get_raw(bdict.val(), nval)
+    }
     if bv != runtime.VAL_UNBOUND {
         stk.write_slot(sp_in, bv)
         return (sp_in + 1, false)
@@ -442,7 +596,13 @@ fn vm_exec_call_method_op(
                 runtime.py_decref(mfn)
             }
             None => {
-                vm_set_err(f"AttributeError: '{runtime.py_type_name(obj)}' object has no attribute '{mname}'")
+                if !runtime.exc_occurred() {
+                    if runtime.val_is_ptr(obj) && runtime.obj_kind(runtime.val_as_ptr(obj)) == runtime.KIND_MODULE {
+                        vm_set_err(runtime.py_module_missing_attr_err(runtime.val_as_ptr(obj), mname))
+                    } else {
+                        vm_set_err(f"AttributeError: '{runtime.py_type_name(obj)}' object has no attribute '{mname}'")
+                    }
+                }
             }
         }
     }
@@ -591,4 +751,627 @@ fn vm_unwind_try_handler(
         runtime.py_decref(stk.read_slot(sp))
     }
     (sp, h_pc, next_try_sp)
+}
+
+fn vm_try_dotted_exc_err(prefix Text, clean Text) Bool {
+    if !prefix.contains(".") { return false }
+    let segs = prefix.split(".")
+    if len(segs) != 2 { return false }
+    let mname = segs[0]
+    let ename = segs[1]
+    let mods = runtime.read_i64(runtime.rt_ctrl(), runtime.CTRL_MODULES_DICT)
+    if mods == 0 { return false }
+    var mval = runtime.py_dict_get_str(mods, mname) ?? 0
+    if mval == 0 { mval = runtime.py_dict_get_str(mods, f"_{mname}") ?? 0 }
+    if mval == 0 || !runtime.val_is_ptr(mval) || runtime.obj_kind(runtime.val_as_ptr(mval)) != runtime.KIND_MODULE {
+        if mval != 0 { runtime.py_decref(mval) }
+        return false
+    }
+    var ok = false
+    match runtime.py_dict_get_str(runtime.py_module_dict(mval), ename) {
+        Some(cls_v) => {
+            if runtime.val_is_ptr(cls_v) && runtime.obj_kind(runtime.val_as_ptr(cls_v)) == runtime.KIND_CLASS {
+                let ev = runtime.py_exc_new_with_cls(runtime.EXC_EXCEPTION, cls_v, ename, clean)
+                runtime.exc_set(ev)
+                ok = true
+            }
+            runtime.py_decref(cls_v)
+        }
+        None => {}
+    }
+    runtime.py_decref(mval)
+    ok
+}
+
+pub fn vm_build_slice_from_vals(v_start Int, v_stop Int, v_step Int) Int {
+    let s1_ok = v_start == runtime.VAL_NONE || runtime.val_is_small_int(v_start)
+    let s2_ok = v_stop == runtime.VAL_NONE || runtime.val_is_small_int(v_stop)
+    let s3_ok = v_step == runtime.VAL_NONE || runtime.val_is_small_int(v_step)
+    if !s1_ok || !s2_ok || !s3_ok {
+        let sl = runtime.py_slice_new_vals(v_start, v_stop, v_step)
+        runtime.py_decref(v_start)
+        runtime.py_decref(v_stop)
+        runtime.py_decref(v_step)
+        return sl
+    }
+    let f1 = if v_start != runtime.VAL_NONE { 1 } else { 0 }
+    let f2 = if v_stop != runtime.VAL_NONE { 2 } else { 0 }
+    let f3 = if v_step != runtime.VAL_NONE { 4 } else { 0 }
+    let sl = runtime.py_slice_new(
+        if f1 != 0 { runtime.py_as_int(v_start) } else { 0 },
+        if f2 != 0 { runtime.py_as_int(v_stop) } else { 0 },
+        if f3 != 0 { runtime.py_as_int(v_step) } else { 1 },
+        f1 | f2 | f3,
+    )
+    runtime.py_decref(v_start)
+    runtime.py_decref(v_stop)
+    runtime.py_decref(v_step)
+    sl
+}
+
+// Synchronous PEP 492 `OP_AWAIT` delegation when driven directly via `coro.send` / `coro.throw` / `coro.close`
+// (outside `asyncio.run`). Returns `(new_sp, new_pc, did_yield, has_err, yielded_val)`.
+fn vm_exec_await_sync(
+    stk runtime.StackBufPtr,
+    sp_in Int,
+    pc_in Int,
+    gen_ptr runtime.GenPtr,
+) (Int, Int, Bool, Bool, Int) {
+    var sp = sp_in
+    let active_del = if !gen_ptr.is_null() { gen_ptr.read_i64(128) } else { 0 }
+    var sub_it = 0
+    var send_v = runtime.VAL_NONE
+    if active_del != 0 {
+        gen_ptr.write_i64(128, 0)
+        sp -= 1
+        send_v = stk.read_slot(sp)
+        sub_it = stk.read_slot(sp - 1)
+    } else {
+        let aw = stk.read_slot(sp - 1)
+        if runtime.val_is_ptr(aw)
+            && (runtime.obj_kind(runtime.val_as_ptr(aw)).match(runtime.KIND_COROUTINE | runtime.KIND_GENERATOR)
+            || (runtime.obj_kind(runtime.val_as_ptr(aw)) == runtime.KIND_OP_CALLABLE
+                && runtime.read_i64(runtime.val_as_ptr(aw), 40) == runtime.OPCALL_AGEN_AWAIT)) {
+            sub_it = aw
+        } else {
+            let aw_m = match runtime.lookup_type_special_bound(aw, "__await__") {
+                Ok(Some(m)) => m
+                Ok(None) => runtime.py_getattr_opt(aw, "__await__") ?? 0
+                Err(e) => {
+                    runtime.py_decref(aw)
+                    sp -= 1
+                    if !runtime.exc_occurred() { vm_set_err(e) }
+                    return (sp, pc_in, false, true, runtime.VAL_NONE)
+                }
+            }
+            if aw_m == 0 {
+                let tn = runtime.py_type_name(aw)
+                runtime.py_decref(aw)
+                sp -= 1
+                vm_set_err(f"TypeError: object {tn} can't be used in 'await' expression")
+                return (sp, pc_in, false, true, runtime.VAL_NONE)
+            }
+            let ar = vm_call_value(aw_m, [], [], [])
+            runtime.py_decref(aw_m)
+            runtime.py_decref(aw)
+            match ar {
+                Ok(it) => {
+                    sub_it = it
+                    stk.write_slot(sp - 1, sub_it)
+                }
+                Err(e) => {
+                    sp -= 1
+                    if !runtime.exc_occurred() { vm_set_err(e) }
+                    return (sp, pc_in, false, true, runtime.VAL_NONE)
+                }
+            }
+        }
+    }
+    if runtime.val_is_ptr(sub_it)
+        && runtime.obj_kind(runtime.val_as_ptr(sub_it)) == runtime.KIND_OP_CALLABLE
+        && runtime.read_i64(runtime.val_as_ptr(sub_it), 40) == runtime.OPCALL_AGEN_AWAIT {
+        let sp_sub = runtime.val_as_ptr(sub_it)
+        let ag = runtime.read_i64(sp_sub, 48)
+        let st_l = runtime.read_i64(sp_sub, 56)
+        let ag_mode = runtime.py_as_int(runtime.py_list_get_fast(st_l, 0))
+        let init_v = runtime.py_list_get_fast(st_l, 1)
+        let started = runtime.py_as_int(runtime.py_list_get_fast(st_l, 2))
+        let agp = runtime.val_as_ptr(ag)
+        var step_res Result[(Bool, Int), Text] = Ok((false, runtime.VAL_NONE))
+        if started == 0 {
+            discard runtime.py_list_set(st_l, 2, runtime.py_int_val(1))
+            if ag_mode == 0 {
+                step_res = vm_gen_step_full(ag, init_v, 0)
+            } else if ag_mode == 1 {
+                let ag_st = runtime.read_i64(agp, 88)
+                if ag_st == 0 || ag_st == 2 {
+                    runtime.write_i64(agp, 88, 2)
+                    runtime.py_incref(init_v)
+                    runtime.exc_set(init_v)
+                    step_res = Err(runtime.py_exc_format(init_v))
+                } else {
+                    step_res = vm_gen_step_full(ag, init_v, 1)
+                }
+            } else {
+                let ag_st = runtime.read_i64(agp, 88)
+                if ag_st == 0 || ag_st == 2 {
+                    runtime.write_i64(agp, 88, 2)
+                    step_res = Ok((false, runtime.VAL_NONE))
+                } else {
+                    step_res = vm_gen_step_full(ag, runtime.VAL_NONE, 2)
+                }
+            }
+        } else {
+            step_res = vm_gen_step_full(ag, send_v, 0)
+        }
+        runtime.py_decref(send_v)
+        match step_res {
+            Ok((is_y, yv)) => {
+                if is_y && runtime.read_i64(agp, 128) != 0 {
+                    if !gen_ptr.is_null() { gen_ptr.write_i64(128, sub_it) }
+                    return (sp, pc_in - 1, true, false, yv)
+                }
+                if is_y {
+                    if ag_mode == 2 {
+                        runtime.py_decref(yv)
+                        runtime.py_decref(sub_it)
+                        sp -= 1
+                        vm_set_err("RuntimeError: async generator ignored GeneratorExit")
+                        return (sp, pc_in, false, true, runtime.VAL_NONE)
+                    }
+                    runtime.py_decref(sub_it)
+                    stk.write_slot(sp - 1, yv)
+                    return (sp, pc_in, false, false, runtime.VAL_NONE)
+                }
+                runtime.py_decref(yv)
+                runtime.py_decref(sub_it)
+                if ag_mode == 2 {
+                    stk.write_slot(sp - 1, runtime.VAL_NONE)
+                    return (sp, pc_in, false, false, runtime.VAL_NONE)
+                }
+                sp -= 1
+                runtime.exc_set(runtime.py_exc_new(runtime.EXC_STOP_ASYNC_ITER, ""))
+                return (sp, pc_in, false, true, runtime.VAL_NONE)
+            }
+            Err(e) => {
+                runtime.py_decref(sub_it)
+                if ag_mode == 2 && runtime.exc_occurred()
+                    && (runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_GEN_EXIT)
+                    || runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_STOP_ASYNC_ITER)) {
+                    runtime.exc_clear()
+                    stk.write_slot(sp - 1, runtime.VAL_NONE)
+                    return (sp, pc_in, false, false, runtime.VAL_NONE)
+                }
+                sp -= 1
+                if !runtime.exc_occurred() { vm_set_err(e) }
+                return (sp, pc_in, false, true, runtime.VAL_NONE)
+            }
+        }
+    }
+    if runtime.val_is_ptr(sub_it)
+        && runtime.obj_kind(runtime.val_as_ptr(sub_it)).match(runtime.KIND_COROUTINE | runtime.KIND_GENERATOR) {
+        match vm_gen_step_full(sub_it, send_v, 0) {
+            Ok((is_y, yv)) => {
+                runtime.py_decref(send_v)
+                if is_y {
+                    if !gen_ptr.is_null() { gen_ptr.write_i64(128, sub_it) }
+                    return (sp, pc_in - 1, true, false, yv)
+                }
+                runtime.py_decref(sub_it)
+                stk.write_slot(sp - 1, yv)
+                return (sp, pc_in, false, false, runtime.VAL_NONE)
+            }
+            Err(e) => {
+                runtime.py_decref(send_v)
+                runtime.py_decref(sub_it)
+                sp -= 1
+                if !runtime.exc_occurred() { vm_set_err(e) }
+                return (sp, pc_in, false, true, runtime.VAL_NONE)
+            }
+        }
+    }
+    // Generic iterator returned by `__await__()`
+    var step_r Result[Int, Text] = Err("TypeError: __await__() returned non-iterator")
+    if send_v != runtime.VAL_NONE {
+        match runtime.py_getattr_opt(sub_it, "send") {
+            Some(sm) => {
+                step_r = vm_call_value(sm, [send_v], [], [])
+                runtime.py_decref(sm)
+            }
+            None => { step_r = Err(f"AttributeError: '{runtime.py_type_name(sub_it)}' object has no attribute 'send'") }
+        }
+    } else if runtime.val_is_ptr(sub_it) && runtime.obj_kind(runtime.val_as_ptr(sub_it)) == runtime.KIND_ITER {
+        match runtime.py_iter_next_fallible(sub_it) {
+            Ok(Some(yv)) => { step_r = Ok(yv) }
+            Ok(None) => {
+                let se = runtime.py_exc_new(runtime.EXC_STOP_ITER, "")
+                runtime.exc_set(se)
+                step_r = Err("StopIteration")
+            }
+            Err(e) => { step_r = Err(e) }
+        }
+    } else {
+        match runtime.py_getattr_opt(sub_it, "__next__") {
+            Some(nm) => {
+                step_r = vm_call_value(nm, [], [], [])
+                runtime.py_decref(nm)
+            }
+            None => { step_r = Err("TypeError: __await__() returned non-iterator") }
+        }
+    }
+    runtime.py_decref(send_v)
+    match step_r {
+        Ok(yv) => {
+            if !gen_ptr.is_null() { gen_ptr.write_i64(128, sub_it) }
+            (sp, pc_in - 1, true, false, yv)
+        }
+        Err(e) => {
+            if runtime.exc_occurred()
+                && runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_STOP_ITER) {
+                let ev = runtime.exc_get()
+                let sv = runtime.read_i64(runtime.val_as_ptr(ev), 72)
+                let ret_v = if sv != 0 { sv } else { runtime.VAL_NONE }
+                runtime.py_incref(ret_v)
+                runtime.exc_clear()
+                runtime.py_decref(sub_it)
+                stk.write_slot(sp - 1, ret_v)
+                return (sp, pc_in, false, false, runtime.VAL_NONE)
+            }
+            runtime.py_decref(sub_it)
+            sp -= 1
+            if !runtime.exc_occurred() { vm_set_err(e) }
+            (sp, pc_in, false, true, runtime.VAL_NONE)
+        }
+    }
+}
+
+fn vm_parse_dec_pos(s Text) Int {
+    var acc = 0
+    var i = 0
+    while i < s.len() {
+        let b = s.byte_at(i)
+        if b < 48 || b > 57 { break }
+        if acc < 100000000 { acc = acc * 10 + (b - 48) }
+        i += 1
+    }
+    acc
+}
+
+pub fn vm_percent_fmt_impl(fmt Text, arg Int, is_bytes Bool) Result[Text, Text] {
+    var vals List[Int] = []
+    var tup_src = 0
+    var is_mapping = false
+    if runtime.val_is_ptr(arg) {
+        let ak = runtime.obj_kind(runtime.val_as_ptr(arg))
+        if ak == runtime.KIND_TUPLE {
+            tup_src = arg
+            runtime.py_incref(tup_src)
+        } else if ak == runtime.KIND_DICT {
+            is_mapping = true
+        } else if ak == runtime.KIND_INSTANCE {
+            match runtime.py_dict_get_str(runtime.read_i64(runtime.val_as_ptr(arg), 48), "__tuple_val__") {
+                Some(tv) => { tup_src = tv }
+                None => {}
+            }
+        }
+    }
+    if tup_src != 0 {
+        let tn = runtime.py_tuple_len(tup_src)
+        var ti = 0
+        while ti < tn {
+            vals.push(runtime.py_tuple_get_borrowed(tup_src, ti))
+            ti += 1
+        }
+    } else {
+        vals.push(arg)
+    }
+    var tb = text.TextBuilder.new()
+    let n = fmt.len()
+    var i = 0
+    var ai = 0
+    var used_key = false
+    while i < n {
+        if fmt.byte_at(i) != 37 {
+            tb.push_byte(fmt.byte_at(i))
+            i += 1
+            continue
+        }
+        if i + 1 >= n {
+            if tup_src != 0 { runtime.py_decref(tup_src) }
+            return Err("ValueError: incomplete format")
+        }
+        i += 1
+        if fmt.byte_at(i) == 37 {
+            tb.push_byte(37)
+            i += 1
+            continue
+        }
+        var has_key = false
+        var key_name = ""
+        if fmt.byte_at(i) == 40 {
+            let ks = i + 1
+            var ke = ks
+            while ke < n && fmt.byte_at(ke) != 41 { ke += 1 }
+            if ke >= n {
+                if tup_src != 0 { runtime.py_decref(tup_src) }
+                return Err("ValueError: incomplete format key")
+            }
+            key_name = fmt[ks..ke]
+            has_key = true
+            used_key = true
+            i = ke + 1
+        }
+        var flags_s = text.TextBuilder.new()
+        while i < n && fmt.byte_at(i).match(35 | 48 | 45 | 32 | 43) {
+            flags_s.push_byte(fmt.byte_at(i)); i += 1
+        }
+        var width_val = 0
+        var has_width = false
+        var width_ovf = false
+        if i < n && fmt.byte_at(i) == 42 {
+            has_width = true
+            if ai < len(vals) {
+                if runtime.py_is_bigint_mp(vals[ai]) { width_ovf = true } else { width_val = runtime.py_as_int(vals[ai]) }
+                ai += 1
+            }
+            i += 1
+        } else {
+            let ws = i
+            while i < n && fmt.byte_at(i) >= 48 && fmt.byte_at(i) <= 57 { i += 1 }
+            if i > ws {
+                has_width = true
+                width_val = vm_parse_dec_pos(fmt[ws..i])
+            }
+        }
+        var prec_val = 0
+        var has_prec = false
+        var prec_ovf = false
+        if i < n && fmt.byte_at(i) == 46 {
+            has_prec = true
+            i += 1
+            if i < n && fmt.byte_at(i) == 42 {
+                if ai < len(vals) {
+                    if runtime.py_is_bigint_mp(vals[ai]) { prec_ovf = true } else { prec_val = runtime.py_as_int(vals[ai]) }
+                    ai += 1
+                }
+                i += 1
+            } else {
+                let ps = i
+                while i < n && fmt.byte_at(i) >= 48 && fmt.byte_at(i) <= 57 { i += 1 }
+                if i > ps { prec_val = vm_parse_dec_pos(fmt[ps..i]) }
+            }
+        }
+        if i < n && fmt.byte_at(i).match(104 | 108 | 76) { i += 1 }
+        if i >= n {
+            if tup_src != 0 { runtime.py_decref(tup_src) }
+            return Err("ValueError: incomplete format")
+        }
+        let conv_idx = i
+        let conv = fmt.byte_at(i)
+        i += 1
+        if width_ovf || width_val > 10000000 {
+            if tup_src != 0 { runtime.py_decref(tup_src) }
+            return Err("OverflowError: width too big")
+        }
+        if prec_ovf || prec_val > 10000000 {
+            if tup_src != 0 { runtime.py_decref(tup_src) }
+            return Err("OverflowError: precision too big")
+        }
+        var cur_v = runtime.VAL_NONE
+        var owned = false
+        if has_key {
+            let kv = if is_bytes { runtime.py_bytes_from_text(key_name) } else { runtime.py_str_new(key_name) }
+            let sr = vm_load_subscr(arg, kv)
+            runtime.py_decref(kv)
+            match sr {
+                Ok(v) => {
+                    cur_v = v
+                    owned = true
+                }
+                Err(e) => {
+                    if tup_src != 0 { runtime.py_decref(tup_src) }
+                    return Err(e)
+                }
+            }
+        } else {
+            if ai >= len(vals) {
+                if tup_src != 0 { runtime.py_decref(tup_src) }
+                return Err("TypeError: not enough arguments for format string")
+            }
+            cur_v = vals[ai]; ai += 1
+        }
+        let fl = flags_s.finish()
+        let left_al = fl.contains("-") || width_val < 0
+        let abs_w = if width_val < 0 { -width_val } else { width_val }
+        let sgn_b = if fl.contains("+") { 43 } else if fl.contains(" ") { 32 } else { 0 }
+        let alt = fl.contains("#")
+        let zpad = !left_al && fl.contains("0")
+        let wd_s = if has_width && abs_w > 0 { f"{abs_w}" } else { "" }
+        let pr_s = if has_prec { f".{if prec_val < 0 { 0 } else { prec_val }}" } else { "" }
+        let al_s = if left_al { "<" } else { ">" }
+
+        if conv == 114 || conv == 97 { // %r / %a
+            let raw0 = runtime.py_val_to_repr(cur_v)
+            let raw = if conv == 97 || is_bytes { runtime.py_ascii_escape_text(raw0) } else { raw0 }
+            if !has_width && !has_prec {
+                tb.push(raw)
+            } else {
+                let sv = runtime.py_str_new(raw)
+                let fr = runtime.py_format_val_checked(sv, f"{al_s}{wd_s}{pr_s}s")
+                runtime.py_decref(sv)
+                match fr {
+                    Ok(fs) => { tb.push(fs) }
+                    Err(e) => {
+                        if owned { runtime.py_decref(cur_v) }
+                        if tup_src != 0 { runtime.py_decref(tup_src) }
+                        return Err(e)
+                    }
+                }
+            }
+        } else if conv == 115 || (is_bytes && conv == 98) { // %s (and %b for bytes)
+            let raw = if is_bytes {
+                match runtime.py_bytes_from_percent_b(cur_v) {
+                    Ok(bs) => bs
+                    Err(e) => {
+                        if owned { runtime.py_decref(cur_v) }
+                        if tup_src != 0 { runtime.py_decref(tup_src) }
+                        return Err(e)
+                    }
+                }
+            } else {
+                runtime.py_val_to_str(cur_v)
+            }
+            if !has_width && !has_prec {
+                tb.push(raw)
+            } else {
+                let cut = if has_prec && prec_val >= 0 && prec_val < raw.len() { raw[0..prec_val] } else { raw }
+                if abs_w <= cut.len() {
+                    tb.push(cut)
+                } else {
+                    let pad = abs_w - cut.len()
+                    if left_al {
+                        tb.push(cut); var k = 0; while k < pad {
+                            tb.push_byte(32)
+                            k += 1
+                        }
+                    } else {
+                        var k = 0; while k < pad { tb.push_byte(32); k += 1 }; tb.push(cut)
+                    }
+                }
+            }
+        } else if conv == 99 { // %c
+            var ch_s = ""
+            if is_bytes {
+                if runtime.py_is_int(cur_v) {
+                    if runtime.py_is_bigint_mp(cur_v) {
+                        if owned { runtime.py_decref(cur_v) }; if tup_src != 0 { runtime.py_decref(tup_src) }
+                        return Err("OverflowError: %c arg not in range(256)")
+                    }
+                    let cv = runtime.py_as_int(cur_v)
+                    if cv < 0 || cv > 255 {
+                        if owned { runtime.py_decref(cur_v) }; if tup_src != 0 { runtime.py_decref(tup_src) }
+                        return Err("OverflowError: %c arg not in range(256)")
+                    }
+                    var cb = text.TextBuilder.new(); cb.push_byte(cv); ch_s = cb.finish()
+                } else if runtime.val_is_ptr(cur_v)
+                    && runtime.obj_kind(runtime.val_as_ptr(cur_v)).match(runtime.KIND_BYTES | runtime.KIND_BYTEARRAY) {
+                    let cp = runtime.val_as_ptr(cur_v)
+                    let cn = runtime.read_i64(cp, runtime.OFF_OB_SIZE)
+                    if cn != 1 {
+                        if owned { runtime.py_decref(cur_v) }; if tup_src != 0 { runtime.py_decref(tup_src) }
+                        return Err(f"TypeError: %c requires an integer in range(256) or a single byte, not a bytes object of length {cn}")
+                    }
+                    var cb = text.TextBuilder.new(); cb.push_byte(runtime.read_u8(runtime.read_i64(cp, 48), 0)); ch_s = cb.finish()
+                } else {
+                    let tn = runtime.py_type_name(cur_v)
+                    if owned { runtime.py_decref(cur_v) }; if tup_src != 0 { runtime.py_decref(tup_src) }
+                    return Err(f"TypeError: %c requires an integer in range(256) or a single byte, not {tn}")
+                }
+            } else {
+                if runtime.py_is_int(cur_v) {
+                    if runtime.py_is_bigint_mp(cur_v) {
+                        if owned { runtime.py_decref(cur_v) }; if tup_src != 0 { runtime.py_decref(tup_src) }
+                        return Err("OverflowError: %c arg not in range(0x110000)")
+                    }
+                    let cv = runtime.py_as_int(cur_v)
+                    if cv < 0 || cv >= 0x110000 {
+                        if owned { runtime.py_decref(cur_v) }; if tup_src != 0 { runtime.py_decref(tup_src) }
+                        return Err("OverflowError: %c arg not in range(0x110000)")
+                    }
+                    match runtime.py_utf8_chr(cv) {
+                        Ok(cs) => {
+                            ch_s = runtime.py_str_to_text(cs)
+                            runtime.py_decref(cs)
+                        }
+                        Err(e) => {
+                            if owned { runtime.py_decref(cur_v) }
+                            if tup_src != 0 { runtime.py_decref(tup_src) }
+                            return Err(e)
+                        }
+                    }
+                } else if runtime.val_is_ptr(cur_v) && runtime.obj_kind(runtime.val_as_ptr(cur_v)) == runtime.KIND_STR {
+                    let cl = runtime.py_str_char_len(runtime.val_as_ptr(cur_v))
+                    if cl != 1 {
+                        if owned { runtime.py_decref(cur_v) }; if tup_src != 0 { runtime.py_decref(tup_src) }
+                        return Err(f"TypeError: %c requires an int or a unicode character, not a string of length {cl}")
+                    }
+                    ch_s = runtime.py_str_to_text(cur_v)
+                } else {
+                    let tn = runtime.py_type_name(cur_v)
+                    if owned { runtime.py_decref(cur_v) }; if tup_src != 0 { runtime.py_decref(tup_src) }
+                    return Err(f"TypeError: %c requires an int or a unicode character, not {tn}")
+                }
+            }
+            if abs_w <= 1 {
+                tb.push(ch_s)
+            } else {
+                let pad = abs_w - 1
+                if left_al {
+                    tb.push(ch_s); var k = 0; while k < pad {
+                        tb.push_byte(32)
+                        k += 1
+                    }
+                } else {
+                    var k = 0; while k < pad { tb.push_byte(32); k += 1 }; tb.push(ch_s)
+                }
+            }
+        } else if conv.match(100 | 105 | 117 | 120 | 88 | 111) {
+            let is_hex_oct = conv.match(120 | 88 | 111)
+            let ok_arg = if is_hex_oct {
+                runtime.py_is_int(cur_v) || runtime.py_try_index(cur_v).is_some()
+            } else {
+                runtime.py_is_int(cur_v) || runtime.py_is_float(cur_v) || runtime.py_try_index(cur_v).is_some()
+            }
+            if !ok_arg {
+                let tn = runtime.py_type_name(cur_v)
+                let req = if is_hex_oct { "an integer" } else { "a real number" }
+                if owned { runtime.py_decref(cur_v) }; if tup_src != 0 { runtime.py_decref(tup_src) }
+                return Err(f"TypeError: %{fmt[conv_idx..conv_idx + 1]} format: {req} is required, not {tn}")
+            }
+            let base = if conv == 120 || conv == 88 { 16 } else if conv == 111 { 8 } else { 10 }
+            let ir = runtime.py_percent_fmt_int_prec(
+                cur_v, base, conv == 88, alt, sgn_b, zpad, left_al, abs_w, has_prec, prec_val
+            )
+            match ir {
+                Ok(s) => { tb.push(s) }
+                Err(e) => {
+                    if owned { runtime.py_decref(cur_v) }
+                    if tup_src != 0 { runtime.py_decref(tup_src) }
+                    return Err(e)
+                }
+            }
+        } else if conv.match(102 | 70 | 101 | 69 | 103 | 71) {
+            if !runtime.py_is_int(cur_v) && !runtime.py_is_float(cur_v) && runtime.py_try_index(cur_v).is_none() {
+                let tn = runtime.py_type_name(cur_v)
+                if owned { runtime.py_decref(cur_v) }; if tup_src != 0 { runtime.py_decref(tup_src) }
+                let msg = if is_bytes { f"TypeError: float argument required, not {tn}" } else { f"TypeError: must be real number, not {tn}" }
+                return Err(msg)
+            }
+            let al_f = if left_al { "<" } else { "" }
+            let sgn_f = if sgn_b == 43 { "+" } else if sgn_b == 32 { " " } else { "" }
+            let alt_f = if alt { "#" } else { "" }
+            let z_f = if zpad { "0" } else { "" }
+            let spec = f"{al_f}{sgn_f}{alt_f}{z_f}{wd_s}{pr_s}{fmt[conv_idx..conv_idx + 1]}"
+            match runtime.py_format_val_checked(cur_v, spec) {
+                Ok(fs) => { tb.push(fs) }
+                Err(e) => {
+                    if owned { runtime.py_decref(cur_v) }
+                    if tup_src != 0 { runtime.py_decref(tup_src) }
+                    return Err(e)
+                }
+            }
+        } else {
+            let hx = runtime.format_int_base(conv, 16, false)
+            if owned { runtime.py_decref(cur_v) }
+            if tup_src != 0 { runtime.py_decref(tup_src) }
+            return Err(f"ValueError: unsupported format character '{fmt[conv_idx..conv_idx + 1]}' (0x{hx}) at index {conv_idx}")
+        }
+        if owned { runtime.py_decref(cur_v) }
+    }
+    if tup_src != 0 { runtime.py_decref(tup_src) }
+    if !used_key && !is_mapping && ai < len(vals) {
+        let kind_s = if is_bytes { "bytes" } else { "string" }
+        return Err(f"TypeError: not all arguments converted during {kind_s} formatting")
+    }
+    Ok(tb.finish())
 }

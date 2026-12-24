@@ -1,0 +1,627 @@
+// runtime/stdlib_abc.taut — Complete CPython 3.14 `_abc` C-Accelerator Module
+
+import std.text
+
+@static_global
+var G_ABC_INVAL_COUNTER Int = 1
+
+fn abc_counter_get() Int { unsafe { G_ABC_INVAL_COUNTER } }
+fn abc_counter_bump() { unsafe { G_ABC_INVAL_COUNTER = wrapping { G_ABC_INVAL_COUNTER + 1 } } }
+
+pub const S_M10_ABC_GET_DUMP  Int = 2410
+pub const S_M10_ABC_RST_REG   Int = 2411
+pub const S_M10_ABC_RST_CACHE Int = 2412
+
+fn abc_is_class_obj(v Int) Bool {
+    if !val_is_ptr(v) { return false }
+    let p = val_as_ptr(v)
+    let k = obj_kind(p)
+    if k == KIND_CLASS { return true }
+    if k == KIND_BUILTIN {
+        let bid = read_i64(p, 40)
+        return py_builtin_is_type(bid) || bid == B_TYPE_PROXY
+    }
+    false
+}
+
+fn abc_ensure_set(cls Int, key Text) Int {
+    let cd = read_i64(val_as_ptr(cls), 56)
+    match py_dict_get_str(cd, key) {
+        Some(s) => {
+            if val_is_ptr(s) && obj_kind(val_as_ptr(s)) == KIND_SET { return s }
+            py_decref(s)
+        }
+        None => {}
+    }
+    let ns = py_set_new()
+    py_dict_set_str(cd, key, ns)
+    ns
+}
+
+fn abc_val_is_abstract(v Int) Result[Bool, Text] {
+    if !val_is_ptr(v) { return Ok(false) }
+    exc_clear()
+    match py_getattr_opt(v, "__isabstractmethod__") {
+        Some(av) => {
+            let r = py_val_truthy_fallible(av)
+            py_decref(av)
+            r
+        }
+        None => {
+            if exc_occurred() {
+                if py_exc_matches_id(exc_get(), EXC_ATTR_ERROR) {
+                    exc_clear()
+                    return Ok(false)
+                }
+                let msg = py_exc_format(exc_get())
+                return Err(msg)
+            }
+            Ok(false)
+        }
+    }
+}
+
+pub fn py_abc_init_impl(cls Int) Result[Int, Text] {
+    if !val_is_ptr(cls) || obj_kind(val_as_ptr(cls)) != KIND_CLASS { return Ok(VAL_NONE) }
+    let cp = val_as_ptr(cls)
+    let cd = read_i64(cp, 56)
+    let abs_set = py_set_new()
+    // 1. Check direct class namespace items
+    let keys = py_dict_keys_list(cd)
+    let kn = py_list_len(keys)
+    var i = 0
+    while i < kn {
+        let ek = py_list_get_fast(keys, i)
+        match py_dict_get_opt(cd, ek) {
+            Some(ev) => {
+                let ab_r = abc_val_is_abstract(ev)
+                py_decref(ev)
+                match ab_r {
+                    Ok(true) => { py_dict_set(abs_set, ek, VAL_NONE) }
+                    Ok(false) => {}
+                    Err(e) => {
+                        py_decref(keys)
+                        py_decref(abs_set)
+                        return Err(e)
+                    }
+                }
+            }
+            None => {}
+        }
+        i += 1
+    }
+    py_decref(keys)
+    // 2. Check inherited `__abstractmethods__` from direct bases
+    let bases = read_i64(cp, 48)
+    if bases != 0 && val_is_ptr(bases) && obj_kind(val_as_ptr(bases)) == KIND_TUPLE {
+        let nb = py_tuple_len(bases)
+        var bi = 0
+        while bi < nb {
+            let b = py_tuple_get_borrowed(bases, bi)
+            if val_is_ptr(b) && obj_kind(val_as_ptr(b)) == KIND_CLASS {
+                exc_clear()
+                match py_getattr_opt(b, "__abstractmethods__") {
+                    Some(bam) => {
+                        match py_iter_new(bam) {
+                            Ok(it) => {
+                                while true {
+                                    match py_iter_next_fallible(it) {
+                                        Ok(Some(nm_v)) => {
+                                            if val_is_ptr(nm_v) && obj_kind(val_as_ptr(nm_v)) == KIND_STR {
+                                                let nm_s = py_str_to_text(nm_v)
+                                                exc_clear()
+                                                match py_getattr_opt(cls, nm_s) {
+                                                    Some(cur_v) => {
+                                                        let ab_r = abc_val_is_abstract(cur_v)
+                                                        py_decref(cur_v)
+                                                        match ab_r {
+                                                            Ok(true) => { py_dict_set(abs_set, nm_v, VAL_NONE) }
+                                                            Ok(false) => {}
+                                                            Err(e) => {
+                                                                py_decref(nm_v); py_decref(it); py_decref(bam); py_decref(abs_set)
+                                                                return Err(e)
+                                                            }
+                                                        }
+                                                    }
+                                                    None => { exc_clear() }
+                                                }
+                                            }
+                                            py_decref(nm_v)
+                                        }
+                                        Ok(None) => { break }
+                                        Err(e) => {
+                                            py_decref(it)
+                                            py_decref(bam)
+                                            py_decref(abs_set)
+                                            return Err(e)
+                                        }
+                                    }
+                                }
+                                py_decref(it)
+                            }
+                            Err(_) => { exc_clear() }
+                        }
+                        py_decref(bam)
+                    }
+                    None => { exc_clear() }
+                }
+            }
+            bi += 1
+        }
+    }
+    // Convert abs_set to frozenset
+    let fz = py_frozenset_from_set(abs_set)
+    py_decref(abs_set)
+    py_dict_set_str(cd, "__abstractmethods__", fz)
+    py_decref(fz)
+    let reg = py_set_new(); py_dict_set_str(cd, "_abc_registry", reg); py_decref(reg)
+    let cache = py_set_new(); py_dict_set_str(cd, "_abc_cache", cache); py_decref(cache)
+    let ncache = py_set_new(); py_dict_set_str(cd, "_abc_negative_cache", ncache); py_decref(ncache)
+    py_dict_set_str(cd, "_abc_negative_cache_version", py_int_val(abc_counter_get()))
+    Ok(VAL_NONE)
+}
+
+fn py_frozenset_from_set(s Int) Int {
+    match call_core_builtin(B_FROZENSET, [s], [], []) {
+        Ok(fz) => fz
+        Err(_) => {
+            exc_clear()
+            py_dict_copy(s)
+        }
+    }
+}
+
+pub fn py_abc_get_cache_token() Int {
+    py_int_val(abc_counter_get())
+}
+
+pub fn py_register_direct_subclass(cls Int, bases_tup Int) {
+    if !val_is_ptr(bases_tup) || obj_kind(val_as_ptr(bases_tup)) != KIND_TUPLE { return }
+    let nb = py_tuple_len(bases_tup)
+    var i = 0
+    while i < nb {
+        let b = py_tuple_get_borrowed(bases_tup, i)
+        if val_is_ptr(b) && obj_kind(val_as_ptr(b)) == KIND_CLASS {
+            let bd = read_i64(val_as_ptr(b), 56)
+            let lst = match py_dict_get_str(bd, "__pivot_subclasses__") {
+                Some(v) => {
+                    if val_is_ptr(v) && obj_kind(val_as_ptr(v)) == KIND_LIST {
+                        v
+                    } else {
+                        py_decref(v)
+                        let nl = py_list_new(4)
+                        py_dict_set_str(bd, "__pivot_subclasses__", nl)
+                        nl
+                    }
+                }
+                None => {
+                    let nl = py_list_new(4)
+                    py_dict_set_str(bd, "__pivot_subclasses__", nl)
+                    nl
+                }
+            }
+            match py_weakref_new_checked(cls, 0, false) {
+                Ok(wr) => {
+                    py_list_append(lst, wr)
+                    py_decref(wr)
+                }
+                Err(_) => { exc_clear() }
+            }
+            py_decref(lst)
+        }
+        i += 1
+    }
+}
+
+pub fn py_get_direct_subclasses(cls Int) Int {
+    let out = py_list_new(4)
+    if !val_is_ptr(cls) || obj_kind(val_as_ptr(cls)) != KIND_CLASS { return out }
+    let cd = read_i64(val_as_ptr(cls), 56)
+    match py_dict_get_str(cd, "__pivot_subclasses__") {
+        Some(lst) => {
+            if val_is_ptr(lst) && obj_kind(val_as_ptr(lst)) == KIND_LIST {
+                let n = py_list_len(lst)
+                var i = 0
+                while i < n {
+                    let wr = py_list_get_fast(lst, i)
+                    if val_is_ptr(wr) && obj_kind(val_as_ptr(wr)) == KIND_WEAKREF {
+                        let tp = read_i64(val_as_ptr(wr), 40)
+                        if tp != 0 {
+                            let tv = val_ptr(tp)
+                            py_list_append(out, tv)
+                        }
+                    }
+                    i += 1
+                }
+            }
+            py_decref(lst)
+        }
+        None => {}
+    }
+    out
+}
+
+fn abc_call_issubclass(sub Int, target Int) Result[Bool, Text] {
+    if !abc_is_class_obj(target) {
+        return Err("TypeError: issubclass() arg 2 must be a class, a tuple of classes, or a union")
+    }
+    if sub == target { return Ok(true) }
+    if val_is_ptr(target) && obj_kind(val_as_ptr(target)) == KIND_CLASS {
+        let meta = read_i64(val_as_ptr(target), 80)
+        if meta != 0 && val_is_ptr(meta) && obj_kind(val_as_ptr(meta)) == KIND_CLASS {
+            match py_class_lookup(meta, "__subclasscheck__") {
+                Some(sc) => {
+                    let r = py_call_reentrant_exc(sc, [target, sub], 0)
+                    py_decref(sc)
+                    match r {
+                        Ok(rv) => {
+                            let b = py_val_truthy(rv)
+                            py_decref(rv)
+                            return Ok(b)
+                        }
+                        Err(ev) => {
+                            let msg = py_exc_format(ev)
+                            exc_set(ev)
+                            return Err(msg)
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    Ok(py_issubclass_raw(sub, target))
+}
+
+pub fn py_abc_register_impl(cls Int, sub Int) Result[Int, Text] {
+    if !abc_is_class_obj(sub) {
+        return Err("TypeError: Can only register classes")
+    }
+    if abc_call_issubclass(sub, cls)? {
+        py_incref(sub)
+        return Ok(sub)
+    }
+    if abc_call_issubclass(cls, sub)? {
+        return Err("RuntimeError: Refusing to create an inheritance cycle")
+    }
+    let reg = abc_ensure_set(cls, "_abc_registry")
+    py_dict_set(reg, sub, VAL_NONE)
+    py_decref(reg)
+    abc_counter_bump()
+    py_incref(sub)
+    Ok(sub)
+}
+
+pub fn py_abc_subclasscheck_impl(cls Int, sub Int) Result[Int, Text] {
+    if !abc_is_class_obj(sub) {
+        return Err("TypeError: issubclass() arg 1 must be a class")
+    }
+    if !val_is_ptr(cls) || obj_kind(val_as_ptr(cls)) != KIND_CLASS {
+        return Ok(val_bool(py_issubclass_raw(sub, cls)))
+    }
+    let cd = read_i64(val_as_ptr(cls), 56)
+    let cache = abc_ensure_set(cls, "_abc_cache")
+    if py_dict_contains(cache, sub) {
+        py_decref(cache)
+        return Ok(VAL_TRUE)
+    }
+    let ncache = abc_ensure_set(cls, "_abc_negative_cache")
+    let nver = match py_dict_get_str(cd, "_abc_negative_cache_version") {
+        Some(v) => {
+            let x = py_as_int(v)
+            py_decref(v)
+            x
+        }
+        None => 0
+    }
+    if nver < abc_counter_get() {
+        let fresh = py_set_new()
+        py_dict_set_str(cd, "_abc_negative_cache", fresh)
+        py_dict_set_str(cd, "_abc_negative_cache_version", py_int_val(abc_counter_get()))
+        py_decref(ncache)
+        py_decref(fresh)
+    } else if py_dict_contains(ncache, sub) {
+        py_decref(cache); py_decref(ncache)
+        return Ok(VAL_FALSE)
+    } else {
+        py_decref(ncache)
+    }
+    // 1. Call `cls.__subclasshook__(sub)`
+    exc_clear()
+    match py_getattr_opt(cls, "__subclasshook__") {
+        Some(hook) => {
+            let hr = py_call_reentrant_exc(hook, [sub], 0)
+            py_decref(hook)
+            match hr {
+                Ok(hv) => {
+                    if hv != py_notimpl_val() {
+                        let ok_b = py_val_truthy(hv)
+                        py_decref(hv)
+                        if ok_b {
+                            py_dict_set(cache, sub, VAL_NONE)
+                            py_decref(cache)
+                            return Ok(VAL_TRUE)
+                        }
+                        let nc2 = abc_ensure_set(cls, "_abc_negative_cache")
+                        py_dict_set(nc2, sub, VAL_NONE)
+                        py_decref(nc2); py_decref(cache)
+                        return Ok(VAL_FALSE)
+                    }
+                    py_decref(hv)
+                }
+                Err(ev) => {
+                    py_decref(cache)
+                    let msg = py_exc_format(ev)
+                    exc_set(ev)
+                    return Err(msg)
+                }
+            }
+        }
+        None => { exc_clear() }
+    }
+    // 2. Direct MRO subclass
+    if py_issubclass_raw(sub, cls) {
+        py_dict_set(cache, sub, VAL_NONE)
+        py_decref(cache)
+        return Ok(VAL_TRUE)
+    }
+    // 3. Subclass of any registered virtual subclass
+    let reg = abc_ensure_set(cls, "_abc_registry")
+    let rkeys = py_dict_keys_list(reg)
+    let rn = py_list_len(rkeys)
+    var ri = 0
+    while ri < rn {
+        let rcls = py_list_get_fast(rkeys, ri)
+        match abc_call_issubclass(sub, rcls) {
+            Ok(true) => {
+                py_dict_set(cache, sub, VAL_NONE)
+                py_decref(rkeys); py_decref(reg); py_decref(cache)
+                return Ok(VAL_TRUE)
+            }
+            Ok(false) => {}
+            Err(e) => {
+                py_decref(rkeys); py_decref(reg); py_decref(cache)
+                return Err(e)
+            }
+        }
+        ri += 1
+    }
+    py_decref(rkeys); py_decref(reg)
+    // 4. Subclass of any direct subclass (`cls.__subclasses__()`)
+    exc_clear()
+    match py_getattr_opt(cls, "__subclasses__") {
+        Some(sf) => {
+            let sr = py_call_reentrant_exc(sf, [], 0)
+            py_decref(sf)
+            match sr {
+                Ok(slist) => {
+                    match py_iter_new(slist) {
+                        Ok(it) => {
+                            while true {
+                                match py_iter_next_fallible(it) {
+                                    Ok(Some(scls)) => {
+                                        let sr_sub = abc_call_issubclass(sub, scls)
+                                        py_decref(scls)
+                                        match sr_sub {
+                                            Ok(true) => {
+                                                py_dict_set(cache, sub, VAL_NONE)
+                                                py_decref(it); py_decref(slist); py_decref(cache)
+                                                return Ok(VAL_TRUE)
+                                            }
+                                            Ok(false) => {}
+                                            Err(e) => {
+                                                py_decref(it); py_decref(slist); py_decref(cache)
+                                                return Err(e)
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => { break }
+                                    Err(e) => {
+                                        py_decref(it); py_decref(slist); py_decref(cache)
+                                        return Err(e)
+                                    }
+                                }
+                            }
+                            py_decref(it)
+                            py_decref(slist)
+                        }
+                        Err(e) => {
+                            py_decref(slist); py_decref(cache)
+                            return Err(e)
+                        }
+                    }
+                }
+                Err(ev) => {
+                    py_decref(cache)
+                    let msg = py_exc_format(ev)
+                    exc_set(ev)
+                    return Err(msg)
+                }
+            }
+        }
+        None => {
+            if exc_occurred() {
+                py_decref(cache)
+                return Err(py_exc_format(exc_get()))
+            }
+        }
+    }
+    let nc3 = abc_ensure_set(cls, "_abc_negative_cache")
+    py_dict_set(nc3, sub, VAL_NONE)
+    py_decref(nc3); py_decref(cache)
+    Ok(VAL_FALSE)
+}
+
+pub fn py_abc_instancecheck_impl(cls Int, inst Int) Result[Int, Text] {
+    if !val_is_ptr(cls) || obj_kind(val_as_ptr(cls)) != KIND_CLASS {
+        return Ok(val_bool(py_isinstance_check_raw(inst, cls)))
+    }
+    let subtype = call_core_builtin(B_TYPE, [inst], [], [])?
+    exc_clear()
+    let subclass = match py_getattr_opt(inst, "__class__") {
+        Some(sc) => sc
+        None => {
+            if exc_occurred() {
+                if py_exc_matches_id(exc_get(), EXC_ATTR_ERROR) {
+                    exc_clear()
+                } else {
+                    py_decref(subtype)
+                    return Err(py_exc_format(exc_get()))
+                }
+            }
+            py_incref(subtype)
+            subtype
+        }
+    }
+    let cache = abc_ensure_set(cls, "_abc_cache")
+    if py_dict_contains(cache, subclass) {
+        py_decref(cache); py_decref(subclass); py_decref(subtype)
+        return Ok(VAL_TRUE)
+    }
+    py_decref(cache)
+    if subtype == subclass {
+        let cd = read_i64(val_as_ptr(cls), 56)
+        let nver = match py_dict_get_str(cd, "_abc_negative_cache_version") {
+            Some(v) => {
+                let x = py_as_int(v)
+                py_decref(v)
+                x
+            }
+            None => 0
+        }
+        if nver == abc_counter_get() {
+            let nc = abc_ensure_set(cls, "_abc_negative_cache")
+            let hit = py_dict_contains(nc, subclass)
+            py_decref(nc)
+            if hit {
+                py_decref(subclass); py_decref(subtype)
+                return Ok(VAL_FALSE)
+            }
+        }
+        let r = abc_call_issubclass(subclass, cls)
+        py_decref(subclass); py_decref(subtype)
+        return Ok(val_bool(r?))
+    }
+    let r1 = abc_call_issubclass(subclass, cls)
+    match r1 {
+        Ok(true) => {
+            py_decref(subclass)
+            py_decref(subtype)
+            return Ok(VAL_TRUE)
+        }
+        Ok(false) => {}
+        Err(e) => {
+            py_decref(subclass)
+            py_decref(subtype)
+            return Err(e)
+        }
+    }
+    let r2 = abc_call_issubclass(subtype, cls)
+    py_decref(subclass); py_decref(subtype)
+    Ok(val_bool(r2?))
+}
+
+pub fn py_abc_get_dump_impl(cls Int) Result[Int, Text] {
+    if !val_is_ptr(cls) || obj_kind(val_as_ptr(cls)) != KIND_CLASS {
+        return Err("TypeError: _get_dump() expects a class")
+    }
+    let cd = read_i64(val_as_ptr(cls), 56)
+    let reg = abc_ensure_set(cls, "_abc_registry")
+    let cache = abc_ensure_set(cls, "_abc_cache")
+    let ncache = abc_ensure_set(cls, "_abc_negative_cache")
+    let nver = py_dict_get_str(cd, "_abc_negative_cache_version") ?? py_int_val(0)
+    let tup = py_tuple_new(4)
+    py_tuple_set_init(tup, 0, reg); py_decref(reg)
+    py_tuple_set_init(tup, 1, cache); py_decref(cache)
+    py_tuple_set_init(tup, 2, ncache); py_decref(ncache)
+    py_tuple_set_init(tup, 3, nver); py_decref(nver)
+    Ok(tup)
+}
+
+pub fn py_abc_reset_impl(cls Int, reset_reg Bool) Result[Int, Text] {
+    if !val_is_ptr(cls) || obj_kind(val_as_ptr(cls)) != KIND_CLASS { return Ok(VAL_NONE) }
+    let cd = read_i64(val_as_ptr(cls), 56)
+    if reset_reg {
+        let s = py_set_new(); py_dict_set_str(cd, "_abc_registry", s); py_decref(s)
+    } else {
+        let s1 = py_set_new(); py_dict_set_str(cd, "_abc_cache", s1); py_decref(s1)
+        let s2 = py_set_new(); py_dict_set_str(cd, "_abc_negative_cache", s2); py_decref(s2)
+    }
+    Ok(VAL_NONE)
+}
+
+pub fn py_format_abstract_err(cname Text, unimpl List[Text]) Text {
+    // Sort names for deterministic CPython error formatting
+    var names = unimpl
+    var i = 0
+    while i < len(names) {
+        var j = i + 1
+        while j < len(names) {
+            if names[j] < names[i] {
+                let tmp = names[i]; names[i] = names[j]; names[j] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    var tb = text.TextBuilder.new()
+    tb.push(f"TypeError: Can't instantiate abstract class {cname} without an implementation for abstract method")
+    if len(names) > 1 { tb.push("s") }
+    tb.push(" ")
+    var k = 0
+    while k < len(names) {
+        if k > 0 { tb.push(", ") }
+        tb.push(f"'{names[k]}'")
+        k += 1
+    }
+    tb.finish()
+}
+
+pub fn py_class_unimplemented_abstracts(cls_val Int) List[Text] {
+    var out List[Text] = []
+    if !val_is_ptr(cls_val) { return out }
+    let cp = val_as_ptr(cls_val)
+    if obj_kind(cp) != KIND_CLASS { return out }
+    // CPython only blocks instantiation based on `__abstractmethods__` on the class (set by ABCMeta or user).
+    let cd0 = read_i64(cp, 56)
+    if cd0 != 0 && val_is_ptr(cd0) {
+        match py_dict_get_str(cd0, "__abstractmethods__") {
+            Some(am) => {
+                match py_iter_new(am) {
+                    Ok(it) => {
+                        while true {
+                            match py_iter_next_fallible(it) {
+                                Ok(Some(nv)) => {
+                                    if val_is_ptr(nv) && obj_kind(val_as_ptr(nv)) == KIND_STR {
+                                        out.push(py_str_to_text(nv))
+                                    }
+                                    py_decref(nv)
+                                }
+                                Ok(None) => { break }
+                                Err(_) => {
+                                    exc_clear()
+                                    break
+                                }
+                            }
+                        }
+                        py_decref(it)
+                    }
+                    Err(_) => { exc_clear() }
+                }
+                py_decref(am)
+                return out
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+pub fn py_check_not_abstract(cls Int) Result[Int, Text] {
+    let unimpl = py_class_unimplemented_abstracts(cls)
+    if len(unimpl) > 0 {
+        let cname = py_str_to_text(read_i64(val_as_ptr(cls), 40))
+        return Err(py_format_abstract_err(cname, unimpl))
+    }
+    Ok(0)
+}

@@ -523,32 +523,38 @@ pure fn match_char_class(spec Text, neg Int, b_in Int, icase Bool, ascii_only Bo
         if c0 == 92 && i + 1 < n {
             let e = spec.byte_at(i + 1)
             if e == 100 {
-                if is_re_digit(b_in) { matched = true }
+                let ok_d = if !ascii_only { py_unicode_nd_digit(b_in) >= 0 } else { is_re_digit(b_in) }
+                if ok_d { matched = true }
                 i += 2
                 continue
             }
             if e == 68 {
-                if !is_re_digit(b_in) { matched = true }
+                let ok_d = if !ascii_only { py_unicode_nd_digit(b_in) >= 0 } else { is_re_digit(b_in) }
+                if !ok_d { matched = true }
                 i += 2
                 continue
             }
             if e == 119 {
-                if is_re_word(b_in, ascii_only) { matched = true }
+                let ok_w = is_re_word(b_in, ascii_only) || (!ascii_only && py_unicode_nd_digit(b_in) >= 0)
+                if ok_w { matched = true }
                 i += 2
                 continue
             }
             if e == 87 {
-                if !is_re_word(b_in, ascii_only) { matched = true }
+                let ok_w = is_re_word(b_in, ascii_only) || (!ascii_only && py_unicode_nd_digit(b_in) >= 0)
+                if !ok_w { matched = true }
                 i += 2
                 continue
             }
             if e == 115 {
-                if is_re_space(b_in) { matched = true }
+                let ok_s = if !ascii_only { py_is_py_ws_cp(b_in) } else { is_re_space(b_in) }
+                if ok_s { matched = true }
                 i += 2
                 continue
             }
             if e == 83 {
-                if !is_re_space(b_in) { matched = true }
+                let ok_s = if !ascii_only { py_is_py_ws_cp(b_in) } else { is_re_space(b_in) }
+                if !ok_s { matched = true }
                 i += 2
                 continue
             }
@@ -639,7 +645,8 @@ pure fn re_eval(prog ReProg, nid Int, s Text, st MatchState, depth Int) List[Mat
     if k == RN_CLASS {
         if st.pos < s.len() {
             let cb = s.byte_at(st.pos)
-            if match_char_class(nd.chars, nd.aux, cb, icase, is_bytes || (prog.flags & RE_FLAG_ASCII) != 0) {
+            let cp = if !is_bytes && cb >= 128 { utf8_decode_at_text(s, st.pos) } else { cb }
+            if match_char_class(nd.chars, nd.aux, cp, icase, is_bytes || (prog.flags & RE_FLAG_ASCII) != 0) {
                 let step0 = if !is_bytes && cb >= 128 { utf8_seq_len(cb) } else { 1 }
                 let rem = s.len() - st.pos
                 let step = if step0 > rem { rem } else { step0 }
@@ -697,6 +704,36 @@ pure fn re_eval(prog ReProg, nid Int, s Text, st MatchState, depth Int) List[Mat
         var cur List[MatchState] = [st]
         var ki = 0
         while ki < len(nd.kids) {
+            // Fast O(N) zero-backtrack path for `[^c]*c` / `[^c]+c` (e.g. `[^}]*\}`)
+            if ki + 1 < len(nd.kids) {
+                let qn = prog.nodes[nd.kids[ki]]
+                let ln = prog.nodes[nd.kids[ki + 1]]
+                if qn.kind == RN_QUANT && ln.kind == RN_LIT && !icase && qn.a >= 0 && qn.a < len(prog.nodes) {
+                    let cn = prog.nodes[qn.a]
+                    if cn.kind == RN_CLASS && cn.aux != 0 && cn.chars.len() == 1 && cn.chars.byte_at(0) == ln.aux {
+                        let qmin = qn.aux >> 16
+                        let qmax = (qn.aux >> 1) & 32767
+                        let stop_b = ln.aux
+                        let slen = s.len()
+                        var nxt_f List[MatchState] = []
+                        var ci = 0
+                        while ci < len(cur) {
+                            let c0 = cur[ci]
+                            var p2 = c0.pos
+                            while p2 < slen && s.byte_at(p2) != stop_b { p2 += 1 }
+                            let span = p2 - c0.pos
+                            if p2 < slen && span >= qmin && span <= qmax {
+                                nxt_f.push(MatchState { pos = p2 + 1, gstart = c0.gstart, gend = c0.gend })
+                            }
+                            ci += 1
+                        }
+                        cur = nxt_f
+                        if len(cur) == 0 { return [] }
+                        ki += 2
+                        continue
+                    }
+                }
+            }
             var nxt List[MatchState] = []
             var ci = 0
             while ci < len(cur) {
@@ -859,7 +896,7 @@ pub fn py_match_new_gi(src Text, ms MatchState, groupindex Int) Int {
 }
 
 pub fn py_match_new_full(src Text, ms MatchState, groupindex Int, is_bytes Bool) Int {
-    let obj = obj_alloc(KIND_MATCH, 64)
+    let obj = obj_alloc(KIND_MATCH, 72)
     write_i64(obj, 40, py_re_make_val(src, is_bytes))
     let spans = py_list_new(len(ms.gstart))
     var i = 0
@@ -874,6 +911,7 @@ pub fn py_match_new_full(src Text, ms MatchState, groupindex Int, is_bytes Bool)
     write_i64(obj, 48, spans)
     if groupindex != 0 { py_incref(groupindex) }
     write_i64(obj, 56, groupindex)
+    write_i64(obj, 64, 0)
     val_ptr(obj)
 }
 
@@ -1057,9 +1095,21 @@ fn re_expand_repl(repl Text, s Text, ms MatchState, gi Int) Text {
     tb.finish()
 }
 
-fn re_do_sub_full(pat Text, flags Int, gi Int, repl_val Int, s Text, max_cnt Int) Result[(Int, Int), Text] {
+fn re_do_sub_full(
+    pat Text,
+    flags Int,
+    gi Int,
+    repl_val Int,
+    s Text,
+    max_cnt Int,
+    src_val Int,
+    re_val Int,
+) Result[(Int, Int), Text] {
     let is_bytes = (flags & RE_FLAG_BYTES) != 0
     let prog = compile_re_prog_flags(pat, flags)
+    let use_src = src_val != 0 && val_is_ptr(src_val)
+        && obj_kind(val_as_ptr(src_val)).match(KIND_STR | KIND_BYTES | KIND_BYTEARRAY)
+    let lit_b = if !re_prog_has_anchors_or_backref(prog) { re_prog_leading_lit(prog) } else { -1 }
     var is_str_repl = false
     var repl_str = ""
     if val_is_ptr(repl_val) {
@@ -1079,12 +1129,23 @@ fn re_do_sub_full(pat Text, flags Int, gi Int, repl_val Int, s Text, max_cnt Int
             tb.push(s[pos..slen])
             break
         }
+        if lit_b >= 0 && lit_b <= 127 && pos < slen && s.byte_at(pos) != lit_b {
+            let start_skip = pos
+            while pos < slen && s.byte_at(pos) != lit_b { pos += 1 }
+            tb.push(s[start_skip..pos])
+            if pos >= slen { break }
+        }
         match re_run_at(prog, s, pos) {
             Some(ms) => {
                 if is_str_repl {
                     tb.push(re_expand_repl(repl_str, s, ms, gi))
                 } else {
-                    let mv = py_match_new_full(s, ms, gi, is_bytes)
+                    let mv = if use_src {
+                        py_match_new_src(src_val, ms, gi)
+                    } else {
+                        py_match_new_full(s, ms, gi, is_bytes)
+                    }
+                    if re_val != 0 { py_match_set_re(mv, re_val) }
                     match py_call_reentrant_exc(repl_val, [mv], 0) {
                         Ok(rv) => {
                             py_decref(mv)
@@ -1140,7 +1201,7 @@ fn re_do_sub_full(pat Text, flags Int, gi Int, repl_val Int, s Text, max_cnt Int
 }
 
 fn re_do_sub(pat Text, repl_val Int, s Text, max_cnt Int) Result[Int, Text] {
-    let (sv, _) = re_do_sub_full(pat, 0, 0, repl_val, s, max_cnt)?
+    let (sv, _) = re_do_sub_full(pat, 0, 0, repl_val, s, max_cnt, 0, 0)?
     Ok(sv)
 }
 
@@ -1228,23 +1289,44 @@ pub fn call_re_method(mid Int, self_val Int, args List[Int]) Result[Int, Text] {
         let gi = read_i64(p, 56)
         if mid.match(M_RE_P_MATCH | M_RE_P_SEARCH | M_RE_P_FULLMATCH) {
             if len(args) < 1 { return Err("TypeError: missing required argument 'string'") }
-            let (s_txt, s_is_b) = py_re_val_to_text(args[0])?
-            if pat_is_b != s_is_b {
-                return Err(if pat_is_b { "TypeError: cannot use a bytes pattern on a string-like object" } else { "TypeError: cannot use a string pattern on a bytes-like object" })
-            }
             if len(args) >= 2 && py_is_bigint_mp(args[1]) {
                 return Err("OverflowError: Python int too large to convert to C ssize_t")
             }
             let st_char = if len(args) >= 2 { py_as_int(args[1]) } else { 0 }
-            let st_byte = if !s_is_b && st_char > 0 && val_is_ptr(args[0])
-                && obj_kind(val_as_ptr(args[0])) == KIND_STR {
-                let sp0 = val_as_ptr(args[0])
-                py_str_char_to_byte_raw(read_i64(sp0, 48), read_len(sp0, OFF_OB_SIZE), st_char)
+            let a0 = args[0]
+            let a0_is_str = val_is_ptr(a0) && obj_kind(val_as_ptr(a0)) == KIND_STR
+            let a0_is_buf = val_is_ptr(a0) && obj_kind(val_as_ptr(a0)).match(KIND_BYTES | KIND_BYTEARRAY)
+            if (a0_is_str || a0_is_buf) && pat_is_b != a0_is_buf {
+                return Err(if pat_is_b { "TypeError: cannot use a bytes pattern on a string-like object" } else { "TypeError: cannot use a string pattern on a bytes-like object" })
+            }
+            let st_byte = if a0_is_str && st_char > 0 {
+                let sp0 = val_as_ptr(a0)
+                if py_str_is_ascii_ptr(sp0) {
+                    let bn0 = read_len(sp0, OFF_OB_SIZE)
+                    if st_char > bn0 { bn0 } else { st_char }
+                } else {
+                    py_str_char_to_byte_raw(read_i64(sp0, 48), read_len(sp0, OFF_OB_SIZE), st_char)
+                }
             } else {
                 st_char
             }
             let mode = if mid == M_RE_P_MATCH { 1 } else if mid == M_RE_P_FULLMATCH { 2 } else { 0 }
-            return Ok(re_do_match_flags(pat, fl, gi, s_txt, mode, st_byte))
+            if mode == 0 && (a0_is_str || a0_is_buf) {
+                match re_search_raw_obj(pat, fl, gi, a0, st_byte) {
+                    Some(mv) => {
+                        py_match_set_re(mv, self_val)
+                        return Ok(mv)
+                    }
+                    None => {}
+                }
+            }
+            let (s_txt, s_is_b) = py_re_val_to_text(a0)?
+            if pat_is_b != s_is_b {
+                return Err(if pat_is_b { "TypeError: cannot use a bytes pattern on a string-like object" } else { "TypeError: cannot use a string pattern on a bytes-like object" })
+            }
+            let mv = re_do_match_flags(pat, fl, gi, s_txt, mode, st_byte)
+            py_match_set_re(mv, self_val)
+            return Ok(mv)
         }
         if mid == M_RE_P_FINDALL {
             let (s_txt, s_is_b) = py_re_val_to_text(args[0])?
@@ -1277,7 +1359,7 @@ pub fn call_re_method(mid Int, self_val Int, args List[Int]) Result[Int, Text] {
             let (s_txt, s_is_b) = py_re_val_to_text(args[1])?
             if pat_is_b != s_is_b { return Err("TypeError: cannot mix str and bytes pattern/string") }
             let cnt = if len(args) >= 3 { py_as_int(args[2]) } else { 0 }
-            let (rv, n_sub) = re_do_sub_full(pat, fl, gi, args[0], s_txt, cnt)?
+            let (rv, n_sub) = re_do_sub_full(pat, fl, gi, args[0], s_txt, cnt, args[1], self_val)?
             if mid == M_RE_P_SUBN {
                 let tup = py_tuple_new(2)
                 py_tuple_set_init(tup, 0, rv)
@@ -1293,107 +1375,5 @@ pub fn call_re_method(mid Int, self_val Int, args List[Int]) Result[Int, Text] {
             return Ok(re_do_split_flags(pat, fl, s_txt))
         }
     }
-    let src_v0 = read_i64(p, 40)
-    let (src, src_is_b) = py_re_val_to_text(src_v0)?
-    let spans = read_i64(p, 48)
-    let gi = read_i64(p, 56)
-    let nsp = py_list_len(spans)
-    if mid == M_RE_M_GROUPS {
-        let def_v = if len(args) >= 1 { args[0] } else { VAL_NONE }
-        let tup = py_tuple_new(if nsp > 1 { nsp - 1 } else { 0 })
-        var i = 1
-        while i < nsp {
-            let sp = py_list_get_fast(spans, i)
-            let gs = py_as_int(py_tuple_get_borrowed(sp, 0))
-            let ge = py_as_int(py_tuple_get_borrowed(sp, 1))
-            let v = if gs >= 0 && ge >= gs { py_re_make_val(src[gs..ge], src_is_b) } else { py_incref(def_v); def_v }
-            py_tuple_set_init(tup, i - 1, v)
-            py_decref(v)
-            i += 1
-        }
-        return Ok(tup)
-    }
-    if mid == M_RE_M_GROUPDICT {
-        let def_v = if len(args) >= 1 { args[0] } else { VAL_NONE }
-        let out = py_dict_new()
-        if gi != 0 && val_is_ptr(gi) && obj_kind(val_as_ptr(gi)) == KIND_DICT {
-            let gip = val_as_ptr(gi)
-            let used = read_len(gip, 56)
-            let ents = read_i64(gip, 48)
-            var i = 0
-            while i < used {
-                if i < 0 || i >= 134217728 { break }
-                let ek = read_i64(ents, i * 24 + 8)
-                if ek != VAL_UNBOUND {
-                    let gid = py_as_int(read_i64(ents, i * 24 + 16))
-                    var mv = def_v
-                    var owned = false
-                    if gid >= 0 && gid < nsp {
-                        let sp = py_list_get_fast(spans, gid)
-                        let gs = py_as_int(py_tuple_get_borrowed(sp, 0))
-                        let ge = py_as_int(py_tuple_get_borrowed(sp, 1))
-                        if gs >= 0 && ge >= gs {
-                            mv = py_re_make_val(src[gs..ge], src_is_b)
-                            owned = true
-                        }
-                    }
-                    py_dict_set(out, ek, mv)
-                    if owned { py_decref(mv) }
-                }
-                i += 1
-            }
-        }
-        return Ok(out)
-    }
-    if mid == M_RE_M_GROUP && len(args) > 1 {
-        let tup = py_tuple_new(len(args))
-        var ai = 0
-        while ai < len(args) {
-            let rv = call_re_method(M_RE_M_GROUP, self_val, [args[ai]])?
-            py_tuple_set_init(tup, ai, rv)
-            py_decref(rv)
-            ai += 1
-        }
-        return Ok(tup)
-    }
-    var gid = 0
-    if len(args) >= 1 {
-        if val_is_ptr(args[0]) && obj_kind(val_as_ptr(args[0])) == KIND_STR {
-            if gi != 0 {
-                match py_dict_get_opt(gi, args[0]) {
-                    Some(gv) => {
-                        gid = py_as_int(gv)
-                        py_decref(gv)
-                    }
-                    None => { return Err("IndexError: no such group") }
-                }
-            } else {
-                return Err("IndexError: no such group")
-            }
-        } else {
-            gid = py_as_int(args[0])
-        }
-    }
-    if gid < 0 || gid >= nsp { return Err("IndexError: no such group") }
-    let sp = py_list_get_fast(spans, gid)
-    let gs = py_as_int(py_tuple_get_borrowed(sp, 0))
-    let ge = py_as_int(py_tuple_get_borrowed(sp, 1))
-    if mid == M_RE_M_GROUP {
-        if gs < 0 { return Ok(VAL_NONE) }
-        return Ok(py_re_make_val(src[gs..ge], src_is_b))
-    }
-    let src_p = val_as_ptr(src_v0)
-    let src_dp = read_i64(src_p, 48)
-    let src_bn = read_len(src_p, OFF_OB_SIZE)
-    let cs = if gs < 0 { -1 } else if src_is_b { gs } else { py_str_byte_to_char_raw(src_dp, src_bn, gs) }
-    let ce = if ge < 0 { -1 } else if src_is_b { ge } else { py_str_byte_to_char_raw(src_dp, src_bn, ge) }
-    if mid == M_RE_M_START { return Ok(py_int_val(cs)) }
-    if mid == M_RE_M_END { return Ok(py_int_val(ce)) }
-    if mid == M_RE_M_SPAN {
-        let out_sp = py_tuple_new(2)
-        py_tuple_set_init(out_sp, 0, py_int_val(cs))
-        py_tuple_set_init(out_sp, 1, py_int_val(ce))
-        return Ok(out_sp)
-    }
-    Err("RuntimeError: unknown re method")
+    call_re_match_method_fast(mid, self_val, args)
 }

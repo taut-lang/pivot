@@ -78,15 +78,22 @@ fn expat_push_utf8(inout tb text.TextBuilder, cp Int) {
     }
 }
 
-fn expat_unescape(s Text) Text {
+fn expat_unescape_with(pd Int, s Text) Text {
     let n = clamp_nonneg_len(s.len())
+    var ents = 0
+    if pd != 0 {
+        match py_dict_get_str(pd, "_entities") {
+            Some(ed) => { ents = ed }
+            None => {}
+        }
+    }
     var tb = text.TextBuilder.new()
     var i = 0
     while i < n {
         let b = s.byte_at(i)
         if b == 38 { // '&'
             var semi = i + 1
-            while semi < n && semi < i + 16 && s.byte_at(semi) != 59 { semi += 1 }
+            while semi < n && semi < i + 64 && s.byte_at(semi) != 59 { semi += 1 }
             if semi < n && s.byte_at(semi) == 59 {
                 let ent = s[i + 1..semi]
                 if ent == "amp" {
@@ -151,11 +158,23 @@ fn expat_unescape(s Text) Text {
                         continue
                     }
                 }
+                if ents != 0 {
+                    match py_dict_get_str(ents, ent) {
+                        Some(ev) => {
+                            tb.push(py_str_to_text(ev))
+                            py_decref(ev)
+                            i = semi + 1
+                            continue
+                        }
+                        None => {}
+                    }
+                }
             }
         }
         tb.push_byte(b)
         i += 1
     }
+    if ents != 0 { py_decref(ents) }
     tb.finish()
 }
 
@@ -338,7 +357,7 @@ fn expat_parse_xml(pd Int, data Text, isfinal Bool) Result[Int, Text] {
             }
             if emit_end > lt_start {
                 expat_update_pos(pd, data, lt_start, emit_end, line, col)
-                let chunk = expat_unescape(data[lt_start..emit_end])
+                let chunk = expat_unescape_with(pd, data[lt_start..emit_end])
                 if !chunk.is_empty() && py_list_len(stack) > 0 {
                     let cv = py_str_new(chunk)
                     let cr = expat_call_handler(pd, "CharacterDataHandler", [cv])
@@ -471,21 +490,22 @@ fn expat_parse_xml(pd Int, data Text, isfinal Bool) Result[Int, Text] {
                 i = next_i
                 continue
             }
-            // DOCTYPE (handle optional internal subset `[...]` and `<!ENTITY` check)
+            // DOCTYPE (handle `<!DOCTYPE name [PUBLIC/SYSTEM ...] [internal subset]>`)
             var dp = i + 2
             var depth = 1
             var in_q = 0
-            var saw_entity = false
+            var subset_start = -1
+            var subset_end = -1
             while dp < n && depth > 0 {
                 let ch = data.byte_at(dp)
                 if in_q != 0 {
                     if ch == in_q { in_q = 0 }
                 } else {
                     if ch == 34 || ch == 39 { in_q = ch }
-                    else if ch == 60 {
-                        depth += 1
-                        if dp + 8 < n && data[dp..dp + 8] == "<!ENTITY" { saw_entity = true }
-                    } else if ch == 62 { depth -= 1 }
+                    else if ch == 91 && depth == 1 && subset_start < 0 { subset_start = dp + 1 }
+                    else if ch == 93 && depth == 1 && subset_start >= 0 && subset_end < 0 { subset_end = dp }
+                    else if ch == 60 { depth += 1 }
+                    else if ch == 62 { depth -= 1 }
                 }
                 dp += 1
             }
@@ -497,20 +517,12 @@ fn expat_parse_xml(pd Int, data Text, isfinal Bool) Result[Int, Text] {
                 py_decref(stack); py_decref(ns_stack); py_decref(decl_stack)
                 return expat_raise_err(pd, "unclosed DOCTYPE", line, col)
             }
-            if saw_entity {
-                let en = py_str_new("entity")
-                let er = expat_call_handler(
-                    pd,
-                    "EntityDeclHandler",
-                    [en, VAL_FALSE, VAL_NONE, VAL_NONE, VAL_NONE, VAL_NONE, VAL_NONE]
-                )
-                py_decref(en)
-                match er {
-                    Ok(_) => {}
-                    Err(e) => {
-                        py_decref(stack); py_decref(ns_stack); py_decref(decl_stack)
-                        return Err(e)
-                    }
+            let dtr = expat_fire_doctype(pd, data, i, dp, subset_start, subset_end)
+            match dtr {
+                Ok(_) => {}
+                Err(e) => {
+                    py_decref(stack); py_decref(ns_stack); py_decref(decl_stack)
+                    return Err(e)
                 }
             }
             expat_update_pos(pd, data, i, dp, line, col)
@@ -659,7 +671,7 @@ fn expat_parse_xml(pd Int, data Text, isfinal Bool) Result[Int, Text] {
                 incomplete_tag = true
                 break
             }
-            raw_attrs.push((aname, expat_unescape(data[vs0..p])))
+            raw_attrs.push((aname, expat_unescape_with(pd, data[vs0..p])))
             p += 1
         }
         if incomplete_tag {
@@ -783,13 +795,255 @@ fn expat_parse_xml(pd Int, data Text, isfinal Bool) Result[Int, Text] {
     Ok(py_int_val(1))
 }
 
+fn expat_read_quoted(s Text, pos_in Int, lim Int) (Bool, Text, Int) {
+    var p = pos_in
+    while p < lim && expat_is_ws(s.byte_at(p)) { p += 1 }
+    if p >= lim { return (false, "", p) }
+    let q = s.byte_at(p)
+    if q != 34 && q != 39 { return (false, "", p) }
+    p += 1
+    let st = p
+    while p < lim && s.byte_at(p) != q { p += 1 }
+    if p >= lim { return (false, "", p) }
+    (true, s[st..p], p + 1)
+}
+
+fn expat_read_word(s Text, pos_in Int, lim Int) (Text, Int) {
+    var p = pos_in
+    while p < lim && expat_is_ws(s.byte_at(p)) { p += 1 }
+    let st = p
+    while p < lim && !expat_is_ws(s.byte_at(p)) && s.byte_at(p) != 62 && s.byte_at(p) != 91 { p += 1 }
+    (s[st..p], p)
+}
+
+fn expat_fire_doctype(pd Int, data Text, dt_start Int, dt_end Int, sub_st Int, sub_en Int) Result[Int, Text] {
+    let hdr_lim = if sub_st > 0 { sub_st - 1 } else { dt_end - 1 }
+    var p = dt_start + 2
+    while p < hdr_lim && !expat_is_ws(data.byte_at(p)) { p += 1 }
+    let (dname, p1) = expat_read_word(data, p, hdr_lim)
+    p = p1
+    let (kw, p2) = expat_read_word(data, p, hdr_lim)
+    var pub_v = VAL_NONE
+    var sys_v = VAL_NONE
+    if kw == "PUBLIC" {
+        let (ok1, ps, p3) = expat_read_quoted(data, p2, hdr_lim)
+        if ok1 {
+            pub_v = py_str_new(ps)
+            let (ok2, ss, _) = expat_read_quoted(data, p3, hdr_lim)
+            if ok2 { sys_v = py_str_new(ss) }
+        }
+    } else if kw == "SYSTEM" {
+        let (ok1, ss, _) = expat_read_quoted(data, p2, hdr_lim)
+        if ok1 { sys_v = py_str_new(ss) }
+    }
+    let has_sub = sub_st >= 0 && sub_en >= sub_st
+    let dn_v = py_str_new(dname)
+    let sr = expat_call_handler(pd, "StartDoctypeDeclHandler", [dn_v, sys_v, pub_v, val_bool(has_sub)])
+    py_decref(dn_v)
+    if pub_v != VAL_NONE { py_decref(pub_v) }
+    if sys_v != VAL_NONE { py_decref(sys_v) }
+    discard sr?
+    if has_sub {
+        var sp = sub_st
+        while sp < sub_en {
+            if data.byte_at(sp) != 60 {
+                sp += 1
+                continue
+            }
+            if sp + 3 < sub_en && data[sp..sp + 4] == "<!--" {
+                var ce = sp + 4
+                while ce + 2 < sub_en
+                    && !(data.byte_at(ce) == 45 && data.byte_at(ce + 1) == 45 && data.byte_at(ce + 2) == 62) {
+                    ce += 1
+                }
+                sp = if ce + 2 < sub_en { ce + 3 } else { sub_en }
+                continue
+            }
+            var de = sp + 1
+            var iq = 0
+            while de < sub_en {
+                let c = data.byte_at(de)
+                if iq != 0 {
+                    if c == iq { iq = 0 }
+                } else {
+                    if c == 34 || c == 39 { iq = c }
+                    else if c == 62 { break }
+                }
+                de += 1
+            }
+            if sp + 8 < de && data[sp..sp + 8] == "<!ENTITY" {
+                var ep = sp + 8
+                while ep < de && expat_is_ws(data.byte_at(ep)) { ep += 1 }
+                var is_param = false
+                if ep < de && data.byte_at(ep) == 37 {
+                    is_param = true
+                    ep += 1
+                }
+                let (enm, ep2) = expat_read_word(data, ep, de)
+                let (ok_val, eval_s, _) = expat_read_quoted(data, ep2, de)
+                var val_v = VAL_NONE
+                var esys_v = VAL_NONE
+                var epub_v = VAL_NONE
+                var enot_v = VAL_NONE
+                if ok_val {
+                    let expanded = expat_unescape_with(pd, eval_s)
+                    val_v = py_str_new(expanded)
+                    if !is_param && !enm.is_empty() {
+                        let ents = match py_dict_get_str(pd, "_entities") {
+                            Some(ed) => ed
+                            None => {
+                                let nd = py_dict_new()
+                                py_dict_set_str(pd, "_entities", nd)
+                                nd
+                            }
+                        }
+                        py_dict_set_str(ents, enm, val_v)
+                        py_decref(ents)
+                    }
+                } else {
+                    let (ekw, ep3) = expat_read_word(data, ep2, de)
+                    var ep_next = ep3
+                    if ekw == "PUBLIC" {
+                        let (okp, ps, ep4) = expat_read_quoted(data, ep3, de)
+                        if okp { epub_v = py_str_new(ps) }
+                        let (oks, ss, ep5) = expat_read_quoted(data, ep4, de)
+                        if oks { esys_v = py_str_new(ss) }
+                        ep_next = ep5
+                    } else if ekw == "SYSTEM" {
+                        let (oks, ss, ep4) = expat_read_quoted(data, ep3, de)
+                        if oks { esys_v = py_str_new(ss) }
+                        ep_next = ep4
+                    }
+                    let (nkw, ep6) = expat_read_word(data, ep_next, de)
+                    if nkw == "NDATA" {
+                        let (nnm, _) = expat_read_word(data, ep6, de)
+                        if !nnm.is_empty() { enot_v = py_str_new(nnm) }
+                    }
+                }
+                let en_v = py_str_new(enm)
+                let er = expat_call_handler(
+                    pd,
+                    "EntityDeclHandler",
+                    [en_v, val_bool(is_param), val_v, VAL_NONE, esys_v, epub_v, enot_v]
+                )
+                py_decref(en_v)
+                if val_v != VAL_NONE { py_decref(val_v) }
+                if esys_v != VAL_NONE { py_decref(esys_v) }
+                if epub_v != VAL_NONE { py_decref(epub_v) }
+                if enot_v != VAL_NONE { py_decref(enot_v) }
+                discard er?
+            } else if sp + 10 < de && data[sp..sp + 10] == "<!NOTATION" {
+                let (nnm, np2) = expat_read_word(data, sp + 10, de)
+                let (nkw, np3) = expat_read_word(data, np2, de)
+                var npub_v = VAL_NONE
+                var nsys_v = VAL_NONE
+                if nkw == "PUBLIC" {
+                    let (okp, ps, np4) = expat_read_quoted(data, np3, de)
+                    if okp { npub_v = py_str_new(ps) }
+                    let (oks, ss, _) = expat_read_quoted(data, np4, de)
+                    if oks { nsys_v = py_str_new(ss) }
+                } else if nkw == "SYSTEM" {
+                    let (oks, ss, _) = expat_read_quoted(data, np3, de)
+                    if oks { nsys_v = py_str_new(ss) }
+                }
+                let nn_v = py_str_new(nnm)
+                let nr = expat_call_handler(pd, "NotationDeclHandler", [nn_v, VAL_NONE, nsys_v, npub_v])
+                py_decref(nn_v)
+                if npub_v != VAL_NONE { py_decref(npub_v) }
+                if nsys_v != VAL_NONE { py_decref(nsys_v) }
+                discard nr?
+            } else if sp + 9 < de && data[sp..sp + 9] == "<!ELEMENT" {
+                let (el_nm, ep2) = expat_read_word(data, sp + 9, de)
+                let spec = data[ep2..de].trim()
+                let ctype = if spec == "EMPTY" { 1 }
+                else if spec == "ANY" { 2 }
+                else if spec.contains("#PCDATA") { 3 }
+                else if spec.contains("|") { 5 }
+                else { 6 }
+                let mod_t = py_tuple_new(4)
+                py_tuple_set_init(mod_t, 0, py_int_val(ctype))
+                py_tuple_set_init(mod_t, 1, py_int_val(0))
+                py_tuple_set_init(mod_t, 2, VAL_NONE)
+                let empty_t = py_tuple_new(0)
+                py_tuple_set_init(mod_t, 3, empty_t); py_decref(empty_t)
+                let el_v = py_str_new(el_nm)
+                let er = expat_call_handler(pd, "ElementDeclHandler", [el_v, mod_t])
+                py_decref(el_v); py_decref(mod_t)
+                discard er?
+            }
+            sp = if de < sub_en { de + 1 } else { sub_en }
+        }
+    }
+    discard expat_call_handler(pd, "EndDoctypeDeclHandler", [])?
+    Ok(0)
+}
+
 fn expat_val_to_text(v Int) Result[Text, Text] {
     if val_is_ptr(v) && obj_kind(val_as_ptr(v)) == KIND_STR {
         return Ok(py_str_to_text(v))
     }
     let (okb, dp, blen, _, _) = py_get_buffer_info(v)
     if okb {
-        let sv = py_str_from_bytes_raw(dp, blen)
+        var dec_enc = ""
+        var st = 0
+        if blen >= 4 {
+            let b0 = read_u8(dp, 0); let b1 = read_u8(dp, 1); let b2 = read_u8(dp, 2); let b3 = read_u8(dp, 3)
+            if b0 == 0 && b1 == 0 && b2 == 0xFE && b3 == 0xFF {
+                dec_enc = "utf-32-be"
+                st = 4
+            }
+            else if b0 == 0xFF && b1 == 0xFE && b2 == 0 && b3 == 0 {
+                dec_enc = "utf-32-le"
+                st = 4
+            }
+            else if b0 == 0 && b1 == 0 && b2 == 0 && b3 == 0x3C { dec_enc = "utf-32-be" }
+            else if b0 == 0x3C && b1 == 0 && b2 == 0 && b3 == 0 { dec_enc = "utf-32-le" }
+        }
+        if dec_enc.is_empty() && blen >= 3 {
+            if read_u8(dp, 0) == 0xEF && read_u8(dp, 1) == 0xBB && read_u8(dp, 2) == 0xBF { st = 3 }
+        }
+        if dec_enc.is_empty() && blen >= 2 {
+            let b0 = read_u8(dp, 0); let b1 = read_u8(dp, 1)
+            if b0 == 0xFF && b1 == 0xFE {
+                dec_enc = "utf-16-le"
+                st = 2
+            }
+            else if b0 == 0xFE && b1 == 0xFF {
+                dec_enc = "utf-16-be"
+                st = 2
+            }
+            else if b0 == 0x3C && b1 == 0 { dec_enc = "utf-16-le" }
+            else if b0 == 0 && b1 == 0x3C { dec_enc = "utf-16-be" }
+        }
+        if !dec_enc.is_empty() {
+            let sv = py_bytes_decode_codec(addr_add(dp, st), blen - st, dec_enc, "strict")?
+            let t = py_str_to_text(sv)
+            py_decref(sv)
+            return Ok(t)
+        }
+        // Check XML declaration for explicit `encoding="..."` before defaulting to strict UTF-8
+        var xml_enc = "utf-8"
+        let rem_n = blen - st
+        if rem_n >= 20 && read_u8(dp, st) == 60 && read_u8(dp, st + 1) == 63 {
+            let probe_n = if rem_n < 128 { rem_n } else { 128 }
+            var hdr_tb = text.TextBuilder.new()
+            var hi = 0
+            while hi < probe_n {
+                let hb = read_u8(dp, st + hi)
+                hdr_tb.push_byte(if hb < 128 { hb } else { 63 })
+                if hb == 62 { break }
+                hi += 1
+            }
+            let hdr_s = hdr_tb.finish()
+            match hdr_s.find("encoding=") {
+                Some(ep) => {
+                    let (ok_e, ev_s, _) = expat_read_quoted(hdr_s, ep + 9, hdr_s.len())
+                    if ok_e && !ev_s.is_empty() { xml_enc = ev_s }
+                }
+                None => {}
+            }
+        }
+        let sv = py_bytes_decode_codec(addr_add(dp, st), blen - st, xml_enc, "strict")?
         let t = py_str_to_text(sv)
         py_decref(sv)
         return Ok(t)

@@ -1,0 +1,344 @@
+// runtime/stdlib_io_buf.taut — Buffered `_io` Wrapper `peek`, `read`, `readinto`, `readline`, `seek`, `tell`
+
+fn io_get_peek_buf(id Int) Int {
+    match py_dict_get_str(id, "_peek_buf") {
+        Some(v) => {
+            if val_is_ptr(v) && obj_kind(val_as_ptr(v)) == KIND_BYTES
+                && read_len(val_as_ptr(v), OFF_OB_SIZE) > 0 {
+                return v
+            }
+            py_decref(v)
+            0
+        }
+        None => 0
+    }
+}
+
+fn io_clear_peek_buf(id Int) {
+    let eb = py_bytes_new_raw(0, 0)
+    py_dict_set_str(id, "_peek_buf", eb)
+    py_decref(eb)
+}
+
+fn io_concat_bytes(a Int, b Int) Result[Int, Text] {
+    let (oka, dpa, la, _, _) = py_get_buffer_info(a)
+    let (okb, dpb, lb, _, _) = py_get_buffer_info(b)
+    if !oka || !okb { return Err("TypeError: expected bytes-like object from stream") }
+    let tot = la + lb
+    let buf = mem_alloc(if tot > 0 { tot } else { 1 })
+    if la > 0 { mem_copy(buf, dpa, la) }
+    if lb > 0 { mem_copy(addr_add(buf, la), dpb, lb) }
+    let out = py_bytes_new_raw(buf, tot)
+    mem_free(buf)
+    Ok(out)
+}
+
+pub fn io_wrapper_peek(id Int, inner Int, args List[Int]) Result[Int, Text] {
+    let cur = io_get_peek_buf(id)
+    if cur != 0 { return Ok(cur) }
+    let sz = if len(args) >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { 0 }
+    let want = if sz > 0 { sz } else { 4096 }
+    let chunk = io_delegate_call(inner, "read", [py_int_val(want)])?
+    if val_is_ptr(chunk) && obj_kind(val_as_ptr(chunk)) == KIND_BYTES
+        && read_len(val_as_ptr(chunk), OFF_OB_SIZE) > 0 {
+        py_dict_set_str(id, "_peek_buf", chunk)
+    }
+    Ok(chunk)
+}
+
+pub fn io_wrapper_read_buf(id Int, inner Int, args List[Int]) Result[Int, Text] {
+    if len(args) >= 1 && args[0] != VAL_NONE && !py_is_int(args[0]) {
+        if py_try_index(args[0]).is_none() {
+            return Err(f"TypeError: argument should be integer or None, not '{py_type_name(args[0])}'")
+        }
+    }
+    let cur = io_get_peek_buf(id)
+    if cur == 0 { return io_delegate_call(inner, "read", args) }
+    let req = if len(args) >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
+    if req == 0 {
+        py_decref(cur)
+        return Ok(py_bytes_new_raw(0, 0))
+    }
+    let cp = val_as_ptr(cur)
+    let plen = read_len(cp, OFF_OB_SIZE)
+    let dp = read_i64(cp, 48)
+    if req > 0 && req <= plen {
+        let out = py_bytes_new_raw(dp, req)
+        if req < plen {
+            let rem = py_bytes_new_raw(addr_add(dp, req), plen - req)
+            py_dict_set_str(id, "_peek_buf", rem)
+            py_decref(rem)
+        } else {
+            io_clear_peek_buf(id)
+        }
+        py_decref(cur)
+        return Ok(out)
+    }
+    io_clear_peek_buf(id)
+    let rargs = if req < 0 { [] } else { [py_int_val(req - plen)] }
+    match io_delegate_call(inner, "read", rargs) {
+        Ok(rest) => {
+            let joined = io_concat_bytes(cur, rest)
+            py_decref(cur)
+            py_decref(rest)
+            joined
+        }
+        Err(e) => {
+            py_decref(cur)
+            Err(e)
+        }
+    }
+}
+
+pub fn io_wrapper_readinto(id Int, inner Int, args List[Int], is_read1 Bool) Result[Int, Text] {
+    if len(args) < 1 { return Err("TypeError: readinto() takes exactly one argument") }
+    let (ok, dst_dp, dst_len, _, ro) = py_get_buffer_info(args[0])
+    if !ok || ro { return Err("TypeError: readinto() argument must be read-write bytes-like object") }
+    if dst_len == 0 { return Ok(py_int_val(0)) }
+    let req = if is_read1 && dst_len > 131072 { 131072 } else { dst_len }
+    let got = io_wrapper_read_buf(id, inner, [py_int_val(req)])?
+    let (okg, gdp, gn, _, _) = py_get_buffer_info(got)
+    if !okg {
+        py_decref(got)
+        return Err("TypeError: read() returned non-bytes-like object")
+    }
+    let take = if gn < dst_len { gn } else { dst_len }
+    if take > 0 { mem_copy(dst_dp, gdp, take) }
+    py_decref(got)
+    Ok(py_int_val(take))
+}
+
+pub fn py_io_set_mode_bits(io_v Int, mode Text) {
+    if !val_is_ptr(io_v) { return }
+    let p = val_as_ptr(io_v)
+    let is_plus = mode.contains("+")
+    let code = if mode.contains("x") {
+        if is_plus { 8 } else { 4 }
+    } else if mode.contains("a") {
+        if is_plus { 7 } else { 3 }
+    } else if mode.contains("w") {
+        if is_plus { 6 } else { 2 }
+    } else {
+        if is_plus { 5 } else { 1 }
+    }
+    let old = read_i64(p, 80) & (~240)
+    write_i64(p, 80, old | (code << 4))
+}
+
+pub pure fn py_io_mode_text(flags Int, is_bin Bool) Text {
+    let code = (flags >> 4) & 15
+    if code == 1 { return if is_bin { "rb" } else { "r" } }
+    if code == 2 { return if is_bin { "wb" } else { "w" } }
+    if code == 3 { return if is_bin { "ab" } else { "a" } }
+    if code == 4 { return if is_bin { "xb" } else { "x" } }
+    if code == 5 { return if is_bin { "r+b" } else { "r+" } }
+    if code == 6 { return if is_bin { "w+b" } else { "w+" } }
+    if code == 7 { return if is_bin { "a+b" } else { "a+" } }
+    if code == 8 { return if is_bin { "x+b" } else { "x+" } }
+    if (flags & 1) != 0 { return if is_bin { "wb" } else { "w" } }
+    if is_bin { "rb" } else { "r" }
+}
+
+pub pure fn py_io_is_write_only(flags Int) Bool {
+    let code = (flags >> 4) & 15
+    code.match(2 | 3 | 4)
+}
+
+pub fn io_text_custom_newline(id Int) Text {
+    let is_t = match py_dict_get_str(id, "_is_text") {
+        Some(tv) => {
+            let b = tv == VAL_TRUE
+            py_decref(tv)
+            b
+        }
+        None => false
+    }
+    if !is_t { return "" }
+    match py_dict_get_str(id, "_newline") {
+        Some(nv) => {
+            let s = if val_is_ptr(nv) && obj_kind(val_as_ptr(nv)) == KIND_STR { py_str_to_text(nv) } else { "" }
+            py_decref(nv)
+            if s == "\r" || s == "\r\n" { s } else { "" }
+        }
+        None => ""
+    }
+}
+
+pub fn io_text_readline_custom_nl(id Int, inner Int, nl Text, args List[Int]) Result[Int, Text] {
+    let lim = if len(args) >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
+    var buf_s = match py_dict_get_str(id, "_txt_buf") {
+        Some(tv) => {
+            let s = if val_is_ptr(tv) && obj_kind(val_as_ptr(tv)) == KIND_STR { py_str_to_text(tv) } else { "" }
+            py_decref(tv)
+            s
+        }
+        None => ""
+    }
+    while true {
+        match buf_s.find(nl) {
+            Some(pos) => {
+                let end_i = pos + nl.len()
+                let cut = if lim >= 0 && lim < end_i { lim } else { end_i }
+                let out_s = buf_s[0..cut]
+                let rem_s = buf_s[cut..buf_s.len()]
+                let rv = py_str_new(rem_s)
+                py_dict_set_str(id, "_txt_buf", rv); py_decref(rv)
+                return Ok(py_str_new(out_s))
+            }
+            None => {}
+        }
+        if lim >= 0 && buf_s.len() >= lim {
+            let out_s = buf_s[0..lim]
+            let rem_s = buf_s[lim..buf_s.len()]
+            let rv = py_str_new(rem_s)
+            py_dict_set_str(id, "_txt_buf", rv); py_decref(rv)
+            return Ok(py_str_new(out_s))
+        }
+        let raw = io_wrapper_read_buf(id, inner, [py_int_val(8192)])?
+        let dec = io_decode_if_text(id, raw)?
+        let chunk = py_str_to_text(dec)
+        py_decref(dec)
+        if chunk.is_empty() {
+            let es = py_str_new("")
+            py_dict_set_str(id, "_txt_buf", es); py_decref(es)
+            return Ok(py_str_new(buf_s))
+        }
+        buf_s = f"{buf_s}{chunk}"
+    }
+    Ok(py_str_new(""))
+}
+
+pub fn io_wrapper_readline_buf(id Int, inner Int, args List[Int]) Result[Int, Text] {
+    let cur = io_get_peek_buf(id)
+    if cur == 0 { return io_delegate_call(inner, "readline", args) }
+    let lim = if len(args) >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
+    let cp = val_as_ptr(cur)
+    let plen = read_len(cp, OFF_OB_SIZE)
+    let dp = read_i64(cp, 48)
+    var i = 0
+    let max_i = if lim >= 0 && lim < plen { lim } else { plen }
+    var hit_nl = false
+    while i < max_i {
+        let b = read_u8(dp, i)
+        i += 1
+        if b == 10 {
+            hit_nl = true
+            break
+        }
+    }
+    if hit_nl || (lim >= 0 && i >= lim) {
+        let out = py_bytes_new_raw(dp, i)
+        if i < plen {
+            let rem = py_bytes_new_raw(addr_add(dp, i), plen - i)
+            py_dict_set_str(id, "_peek_buf", rem)
+            py_decref(rem)
+        } else {
+            io_clear_peek_buf(id)
+        }
+        py_decref(cur)
+        return Ok(out)
+    }
+    io_clear_peek_buf(id)
+    let rargs = if lim < 0 { [] } else { [py_int_val(lim - plen)] }
+    match io_delegate_call(inner, "readline", rargs) {
+        Ok(rest) => {
+            let joined = io_concat_bytes(cur, rest)
+            py_decref(cur)
+            py_decref(rest)
+            joined
+        }
+        Err(e) => {
+            py_decref(cur)
+            Err(e)
+        }
+    }
+}
+
+pub fn io_wrapper_seek_buf(id Int, inner Int, args List[Int]) Result[Int, Text] {
+    let cur = io_get_peek_buf(id)
+    var plen = 0
+    if cur != 0 {
+        plen = read_len(val_as_ptr(cur), OFF_OB_SIZE)
+        py_decref(cur)
+        io_clear_peek_buf(id)
+    }
+    if plen > 0 && len(args) >= 2 && py_as_int(args[1]) == 1 {
+        let adj = py_int_val(py_as_int(args[0]) - plen)
+        let r = io_delegate_call(inner, "seek", [adj, args[1]])
+        py_decref(adj)
+        return r
+    }
+    io_delegate_call(inner, "seek", args)
+}
+
+pub fn io_wrapper_tell_buf(id Int, inner Int) Result[Int, Text] {
+    let pv = io_delegate_call(inner, "tell", [])?
+    let cur = io_get_peek_buf(id)
+    if cur != 0 {
+        let plen = read_len(val_as_ptr(cur), OFF_OB_SIZE)
+        py_decref(cur)
+        if py_is_int(pv) {
+            let adj = py_int_val(py_as_int(pv) - plen)
+            py_decref(pv)
+            return Ok(adj)
+        }
+    }
+    Ok(pv)
+}
+
+pub fn py_bio_readline_impl(p Int, args List[Int]) Result[Int, Text] {
+    if (read_i64(p, 80) & 8) != 0 { return py_io_fd_readline(p, true) }
+    let cur_len = read_len(p, OFF_OB_SIZE)
+    let pos = read_len(p, 64)
+    let buf = read_i64(p, 48)
+    let lim = if len(args) >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
+    var end = pos
+    while end < cur_len {
+        if lim >= 0 && end - pos >= lim { break }
+        let b = read_u8(buf, end)
+        end += 1
+        if b == 10 { break }
+    }
+    let out = py_bytes_new_raw(addr_add(buf, pos), if end > pos { end - pos } else { 0 })
+    write_i64(p, 64, end)
+    Ok(out)
+}
+
+pub fn py_io_readlines_impl(self_val Int, is_b Bool) Result[Int, Text] {
+    let out = py_list_new(8)
+    while true {
+        let ln = call_m2_method(if is_b { M_BIO_READLINE } else { M_SIO_READLINE }, self_val, [], [], [])?
+        let lsz = read_len(val_as_ptr(ln), OFF_OB_SIZE)
+        if lsz == 0 {
+            py_decref(ln)
+            break
+        }
+        py_list_append(out, ln)
+        py_decref(ln)
+    }
+    Ok(out)
+}
+
+pub fn io_base_iter_next_impl(mid Int, self_val Int) Result[Int, Text] {
+    if mid == M10_IO_BASE_ITER {
+        match py_getattr_opt(self_val, "closed") {
+            Some(cv) => {
+                let cl = py_val_truthy(cv)
+                py_decref(cv)
+                if cl { return Err("ValueError: I/O operation on closed file.") }
+            }
+            None => {}
+        }
+        py_incref(self_val)
+        return Ok(self_val)
+    }
+    let ln = io_delegate_call(self_val, "readline", [])?
+    let empty = val_is_ptr(ln) && read_len(val_as_ptr(ln), OFF_OB_SIZE) == 0
+    if empty {
+        py_decref(ln)
+        let se = py_exc_new(EXC_STOP_ITER, "")
+        exc_set(se)
+        return Err("StopIteration")
+    }
+    Ok(ln)
+}

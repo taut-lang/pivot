@@ -81,7 +81,8 @@ pub fn py_seq_getitem(obj Int, idx Int) Result[Int, Text] {
     let k = obj_kind(p)
     if val_is_ptr(idx) && obj_kind(val_as_ptr(idx)) == KIND_SLICE {
         let sp = val_as_ptr(idx)
-        let n = read_len(p, OFF_OB_SIZE)
+        if k == KIND_RANGE { return py_range_slice_full(obj, sp) }
+        let n = if k == KIND_STR { py_str_char_len(p) } else { read_len(p, OFF_OB_SIZE) }
         let (lo, hi, step) = py_slice_adjust(sp, n)?
         if k == KIND_TUPLE {
             var tmp List[Int] = []
@@ -103,15 +104,11 @@ pub fn py_seq_getitem(obj Int, idx Int) Result[Int, Text] {
             var i = lo
             while (step > 0 && i < hi) || (step < 0 && i > hi) {
                 let it = py_list_get(obj, i)?
-                py_list_append(out, it)
-                py_decref(it)
-                i += step
+                py_list_append(out, it); py_decref(it); i += step
             }
             return Ok(out)
         }
-        if k == KIND_STR {
-            return Ok(py_str_char_slice_ptr(p, read_i64(sp, 40), read_i64(sp, 48), read_i64(sp, 56), read_i64(sp, 64)))
-        }
+        if k == KIND_STR { return Ok(py_str_char_slice_adj(p, lo, hi, step)) }
         if k == KIND_BYTES || k == KIND_BYTEARRAY {
             let dp = read_i64(p, 48)
             let ba = py_bytearray_new(0)
@@ -123,14 +120,18 @@ pub fn py_seq_getitem(obj Int, idx Int) Result[Int, Text] {
             if k == KIND_BYTES {
                 let bp = val_as_ptr(ba)
                 let res = py_bytes_new_raw(read_i64(bp, 48), read_i64(bp, OFF_OB_SIZE))
-                py_decref(ba)
-                return Ok(res)
+                py_decref(ba); return Ok(res)
             }
             return Ok(ba)
         }
     }
     let (idx_i, _) = py_number_index_pair(idx)?
-    let raw_idx = py_as_int(idx_i)
+    if k == KIND_RANGE {
+        let r = py_range_getitem_mp(obj, idx_i)
+        py_decref(idx_i)
+        return r
+    }
+    let raw_idx = if py_is_bigint_mp(idx_i) { -2147483648 } else { py_as_int(idx_i) }
     py_decref(idx_i)
     if k == KIND_TUPLE { return py_tuple_get(obj, raw_idx) }
     if k == KIND_LIST { return py_list_get(obj, raw_idx) }
@@ -824,7 +825,7 @@ pub fn py_iter_new(target Int) Result[Int, Text] {
     }
     if k == KIND_TEMPLATE {
         let lst = py_template_iter_list(target)
-        return Ok(alloc_iter_obj(lst, 0, 0, 0, 0, false))
+        return Ok(alloc_iter_obj(lst, 0, 11, 0, 0, false))
     }
     if k == KIND_CLASS {
         let meta = read_i64(p, 80)
@@ -953,6 +954,18 @@ pub fn py_iter_next_fallible(it Int) Result[Option[Int], Text] {
             Err(msg) => { return Err(msg) }
         }
     }
+    if ik == KIND_BYTESIO || ik == KIND_STRINGIO {
+        match py_io_next_self(it) {
+            Ok(ln) => { return Ok(Some(ln)) }
+            Err(e) => {
+                if e == "StopIteration" {
+                    exc_clear()
+                    return Ok(None)
+                }
+                return Err(e)
+            }
+        }
+    }
     if ik == KIND_INSTANCE {
         match py_lookup_special_method(it, "__next__") {
             Some(m) => {
@@ -978,13 +991,8 @@ pub fn py_iter_next_fallible(it Int) Result[Option[Int], Text] {
         return Err(f"TypeError: '{py_type_name(it)}' object is not an iterator")
     }
     let mode = read_i64(ip, 56)
-    if mode == 8 { return Ok(None) }
     let tgt0 = read_i64(ip, 40)
-    if tgt0 == 0 {
-        write_i64(ip, 56, 8)
-        return Ok(None)
-    }
-    if val_is_ptr(tgt0) && obj_kind(val_as_ptr(tgt0)) == KIND_RANGE {
+    if tgt0 != 0 && val_is_ptr(tgt0) && obj_kind(val_as_ptr(tgt0)) == KIND_RANGE {
         let tp0 = val_as_ptr(tgt0)
         if read_i64(tp0, 64) != 0 {
             let cur_v = read_i64(ip, 64)
@@ -1009,6 +1017,13 @@ pub fn py_iter_next_fallible(it Int) Result[Option[Int], Text] {
         }
         write_i64(ip, 48, wrapping { cur + step })
         return Ok(Some(py_int_val(cur)))
+    }
+    if mode == 8 { return Ok(None) }
+    if mode == 13 { return Ok(py_iter_repeat_step(ip)) }
+    if mode == 12 { return py_iter_chain_step(ip) }
+    if tgt0 == 0 {
+        write_i64(ip, 56, 8)
+        return Ok(None)
     }
     if mode == 9 {
         // Live `reversed(list)` cursor (tracks mutations and permanently exhausts on OOB/underflow!)
@@ -1366,85 +1381,4 @@ pub fn py_iter_next_builtin(it Int) Option[Int] {
             None
         }
     }
-}
-
-/// CPython `__length_hint__` on built-in iterators (`KIND_ITER`), governed by `abi.abi_iter_remaining_len`.
-/// Returns `Some(n)` when an exact or estimated remaining count is known, `None` for open-ended iterators.
-pub fn py_iter_length_hint(it Int) Option[Int] {
-    if !val_is_ptr(it) { return None }
-    let ip = val_as_ptr(it)
-    if obj_kind(ip) != KIND_ITER { return None }
-    let mode = read_i64(ip, 56)
-    if mode == 8 { return Some(0) }
-    let tgt = read_i64(ip, 40)
-    if tgt == 0 || !val_is_ptr(tgt) { return Some(0) }
-    let tp = val_as_ptr(tgt)
-    let tk = obj_kind(tp)
-    if tk == KIND_RANGE {
-        let cur = read_i64(ip, 48)
-        let stop = read_i64(tp, 48)
-        let step = read_i64(ip, 56)
-        if step > 0 {
-            if cur >= stop { return Some(0) }
-            let diff = stop - cur
-            return Some((diff + step - 1) / step)
-        }
-        if step < 0 {
-            if cur <= stop { return Some(0) }
-            let diff = cur - stop
-            let pstep = 0 - step
-            return Some((diff + pstep - 1) / pstep)
-        }
-        return Some(0)
-    }
-    if mode == 8 { return Some(0) }
-    if mode == 9 {
-        let cur = read_i64(ip, 48)
-        let n9 = read_len(tp, OFF_OB_SIZE)
-        if cur < 0 || cur >= n9 { return Some(0) }
-        return Some(cur + 1)
-    }
-    // Modes 2..7 are lazy wrappers (enumerate/zip/map/filter/readline/callable) without a fixed array cursor
-    if mode >= 2 { return None }
-    if mode == 0 {
-        let orig_d = read_i64(ip, 64)
-        if orig_d != 0 && val_is_ptr(orig_d) {
-            let odp = val_as_ptr(orig_d)
-            let odk = obj_kind(odp)
-            let exp_v = read_i64(ip, 72)
-            if odk == KIND_DEQUE {
-                let cur_v = read_i64(odp, 80)
-                if abi.abi_iter_version_valid(exp_v, cur_v) == 0 { return Some(0) }
-            } else if odk == KIND_DICT || odk == KIND_SET {
-                let cur_sh = atomic_load64(odp, 88)
-                if abi.abi_iter_version_valid(exp_v, cur_sh) == 0 { return Some(0) }
-            }
-        }
-        let pos_raw = read_len(ip, 48)
-        let pos = if pos_raw < 0 { 0 } else if pos_raw > 1073741824 { 1073741824 } else { pos_raw }
-        if tk.match(KIND_LIST | KIND_TUPLE | KIND_BYTES | KIND_BYTEARRAY | KIND_MEMVIEW | KIND_ARRAY |
-            KIND_STRUCT_ARRAY) {
-            let n_raw = read_len(tp, OFF_OB_SIZE)
-            let tot = if n_raw < 0 { 0 } else if n_raw > 1073741824 { 1073741824 } else { n_raw }
-            return Some(abi.abi_iter_remaining_len(tot, pos))
-        }
-        if tk == KIND_STR {
-            let blen = read_len(tp, OFF_OB_SIZE)
-            if pos >= blen { return Some(0) }
-            let dp = read_i64(tp, 48)
-            var i = pos
-            var cnt = 0
-            while i < blen {
-                let b = read_u8(dp, i)
-                var step = 1
-                if b >= 0xF0 && i + 4 <= blen { step = 4 }
-                else if b >= 0xE0 && i + 3 <= blen { step = 3 }
-                else if b >= 0xC0 && i + 2 <= blen { step = 2 }
-                i += step
-                cnt += 1
-            }
-            return Some(cnt)
-        }
-    }
-    None
 }
