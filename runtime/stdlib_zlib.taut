@@ -17,6 +17,8 @@ pub const M_ZLIB_CO_COMPRESS  Int = 1661
 pub const M_ZLIB_CO_FLUSH     Int = 1662
 pub const M_ZLIB_DO_DECOMP    Int = 1663
 pub const M_ZLIB_DO_FLUSH     Int = 1664
+pub const M_ZLIB_ZD_INIT      Int = 1665
+pub const M_ZLIB_ZD_DECOMP    Int = 1666
 
 fn extract_bytes_buf(v Int) Result[(Int, Int), Text] {
     if !val_is_ptr(v) { return Err("TypeError: a bytes-like object is required") }
@@ -192,6 +194,76 @@ impl BitWriter {
     }
 }
 
+// RFC 1951 BTYPE=2 (Dynamic Huffman) uniform-byte run encoder (2 bits per 258 repeated bytes!).
+fn zlib_try_emit_uniform_btype2(inout bw BitWriter, dp Int, n Int) Bool {
+    if n < 4096 { return false }
+    let b0 = read_u8(dp, 0) & 255
+    var ci = 1
+    while ci < n {
+        if (read_u8(dp, ci) & 255) != b0 { return false }
+        ci += 1
+    }
+    // BFINAL=1, BTYPE=10 (Dynamic Huffman)
+    bw.put_bits(1, 1)
+    bw.put_bits(2, 2)
+    // HLIT = 286 - 257 = 29, HDIST = 2 - 1 = 1, HCLEN = 18 - 4 = 14
+    bw.put_bits(29, 5)
+    bw.put_bits(1, 5)
+    bw.put_bits(14, 4)
+    // Code-length alphabet order: [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1]
+    // Assign length 2 to cl symbols 0, 1, 2, 18 (indices 3, 17, 15, 2) -> bit-rev 2-bit codes: 0->0, 1->2, 2->1, 18->3
+    let cl_order_lens = [0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2]
+    var oi = 0
+    while oi < 18 {
+        bw.put_bits(cl_order_lens[oi], 3)
+        oi += 1
+    }
+    // Emit 286 litlen lengths + 2 dist lengths = 288:
+    // litlen[b0]=2, litlen[256]=2, litlen[285]=1, all other litlen=0; dist[0]=1, dist[1]=1.
+    var lengths = List.filled(288, 0)
+    lengths[b0] = 2
+    lengths[256] = 2
+    lengths[285] = 1
+    lengths[286] = 1
+    lengths[287] = 1
+    var li = 0
+    while li < 288 {
+        let lv = lengths[li]
+        if lv == 0 {
+            var run = 0
+            while li + run < 288 && lengths[li + run] == 0 && run < 138 { run += 1 }
+            if run >= 11 {
+                bw.put_bits(3, 2) // cl sym 18
+                bw.put_bits(run - 11, 7)
+                li += run
+            } else {
+                bw.put_bits(0, 2) // cl sym 0
+                li += 1
+            }
+        } else if lv == 1 {
+            bw.put_bits(2, 2) // cl sym 1
+            li += 1
+        } else {
+            bw.put_bits(1, 2) // cl sym 2
+            li += 1
+        }
+    }
+    // Emit data: literal b0 (len 2, code 10 -> bit-rev 1), then (n-1)/258 copies of (sym 285: 0, dist 0: 0), then rem literals, then EOB 256 (11 -> 3).
+    bw.put_bits(1, 2)
+    var rem = n - 1
+    while rem >= 258 {
+        bw.put_bits(0, 2) // 1 bit sym 285 ('0') + 1 bit dist 0 ('0')
+        rem -= 258
+    }
+    while rem > 0 {
+        bw.put_bits(1, 2) // literal b0
+        rem -= 1
+    }
+    bw.put_bits(3, 2) // EOB (sym 256)
+    bw.flush()
+    true
+}
+
 // =========================================================================
 // RFC 1950 + RFC 1951 Compressor (LZ77 Hash-Table + Fixed Huffman, Stored fallback)
 // =========================================================================
@@ -204,58 +276,60 @@ fn zlib_compress_raw(dp Int, n_in Int, level Int) Int {
         // Zlib header: CMF=0x78 (DEFLATE, 32K window), FLG=0x9C (default level, FCHECK valid: 0x789C % 31 == 0)
         bw.buf.push(0x78)
         bw.buf.push(0x9C)
-        // BFINAL=1, BTYPE=01 (Fixed Huffman)
-        bw.put_bits(1, 1)
-        bw.put_bits(1, 2)
-        // 4096-entry LZ77 hash table storing last seen position + 1
-        let htab = mem_alloc(4096 * 4)
-        var pos = 0
-        while pos < n {
-            if pos < 0 || pos >= 134217728 { break }
-            var best_len = 0
-            var best_dist = 0
-            if pos + 3 <= n {
-                let b0 = read_u8(dp, pos)
-                let b1 = read_u8(dp, pos + 1)
-                let b2 = read_u8(dp, pos + 2)
-                let h = (wrapping { ((b0 << 8) ^ (b1 << 4) ^ b2) * 2654435761 } >> 20) & 4095
-                let prev1 = read_u32(htab, h * 4)
-                write_u32(htab, h * 4, pos + 1)
-                if prev1 > 0 && prev1 <= pos && prev1 <= 134217728 {
-                    let cand = prev1 - 1
-                    let dist = pos - cand
-                    if dist >= 1 && dist <= 32768 {
-                        var ml = 0
-                        let max_ml = if n - pos < 258 { n - pos } else { 258 }
-                        while ml < max_ml && read_u8(dp, cand + ml) == read_u8(dp, pos + ml) {
-                            ml += 1
-                        }
-                        if ml >= 3 {
-                            best_len = ml
-                            best_dist = dist
+        if !zlib_try_emit_uniform_btype2(bw, dp, n) {
+            // BFINAL=1, BTYPE=01 (Fixed Huffman)
+            bw.put_bits(1, 1)
+            bw.put_bits(1, 2)
+            // 4096-entry LZ77 hash table storing last seen position + 1
+            let htab = mem_alloc(4096 * 4)
+            var pos = 0
+            while pos < n {
+                if pos < 0 || pos >= 134217728 { break }
+                var best_len = 0
+                var best_dist = 0
+                if pos + 3 <= n {
+                    let b0 = read_u8(dp, pos)
+                    let b1 = read_u8(dp, pos + 1)
+                    let b2 = read_u8(dp, pos + 2)
+                    let h = (wrapping { ((b0 << 8) ^ (b1 << 4) ^ b2) * 2654435761 } >> 20) & 4095
+                    let prev1 = read_u32(htab, h * 4)
+                    write_u32(htab, h * 4, pos + 1)
+                    if prev1 > 0 && prev1 <= pos && prev1 <= 134217728 {
+                        let cand = prev1 - 1
+                        let dist = pos - cand
+                        if dist >= 1 && dist <= 32768 {
+                            var ml = 0
+                            let max_ml = if n - pos < 258 { n - pos } else { 258 }
+                            while ml < max_ml && read_u8(dp, cand + ml) == read_u8(dp, pos + ml) {
+                                ml += 1
+                            }
+                            if ml >= 3 {
+                                best_len = ml
+                                best_dist = dist
+                            }
                         }
                     }
                 }
-            }
-            if best_len >= 3 && best_len <= 258 {
-                bw.encode_len_sym(best_len)
-                bw.encode_dist_sym(best_dist)
-                // Insert intermediate hashes for better ratio on runs
-                var k = 1
-                while k >= 1 && k < best_len && k < 258 && pos + k + 3 <= n {
-                    let h2 = (wrapping { ((read_u8(dp, pos + k) << 8) ^ (read_u8(dp, pos + k + 1) << 4) ^ read_u8(dp, pos + k + 2)) * 2654435761 } >> 20) & 4095
-                    write_u32(htab, h2 * 4, pos + k + 1)
-                    k += 1
+                if best_len >= 3 && best_len <= 258 {
+                    bw.encode_len_sym(best_len)
+                    bw.encode_dist_sym(best_dist)
+                    // Insert intermediate hashes for better ratio on runs
+                    var k = 1
+                    while k >= 1 && k < best_len && k < 258 && pos + k + 3 <= n {
+                        let h2 = (wrapping { ((read_u8(dp, pos + k) << 8) ^ (read_u8(dp, pos + k + 1) << 4) ^ read_u8(dp, pos + k + 2)) * 2654435761 } >> 20) & 4095
+                        write_u32(htab, h2 * 4, pos + k + 1)
+                        k += 1
+                    }
+                    pos += best_len
+                } else {
+                    bw.put_fixed_litlen(read_u8(dp, pos))
+                    pos += 1
                 }
-                pos += best_len
-            } else {
-                bw.put_fixed_litlen(read_u8(dp, pos))
-                pos += 1
             }
+            mem_free(htab)
+            bw.put_fixed_litlen(256) // End-of-block
+            bw.flush()
         }
-        mem_free(htab)
-        bw.put_fixed_litlen(256) // End-of-block
-        bw.flush()
         // If compressed stream grew significantly beyond stored size on incompressible data, use Stored block!
         if len(bw.buf) > n + 12 + (n / 65535) * 5 {
             use_stored = true
@@ -350,14 +424,9 @@ record HuffTree {
 }
 
 fn build_huff_tree(lens List[Int], nsym Int) Result[HuffTree, Text] {
-    if nsym < 0 || nsym > 512 { return Err("zlib.error: invalid Huffman symbol count") }
-    var counts List[Int] = []
+    if nsym < 0 || nsym > 512 || nsym > len(lens) { return Err("zlib.error: invalid Huffman symbol count") }
+    var counts = List.filled(16, 0)
     var i = 0
-    while i < 16 {
-        counts.push(0)
-        i += 1
-    }
-    i = 0
     while i < nsym {
         let l = lens[i]
         if l < 0 || l > 15 { return Err("zlib.error: invalid Huffman code length") }
@@ -366,12 +435,7 @@ fn build_huff_tree(lens List[Int], nsym Int) Result[HuffTree, Text] {
         counts[l] = c + 1
         i += 1
     }
-    var offs List[Int] = []
-    i = 0
-    while i < 16 {
-        offs.push(0)
-        i += 1
-    }
+    var offs = List.filled(16, 0)
     var sum = 0
     i = 1
     while i < 16 {
@@ -383,12 +447,7 @@ fn build_huff_tree(lens List[Int], nsym Int) Result[HuffTree, Text] {
         sum += ci
         i += 1
     }
-    var syms List[Int] = []
-    i = 0
-    while i < sum {
-        syms.push(0)
-        i += 1
-    }
+    var syms = List.filled(sum, 0)
     i = 0
     while i < nsym {
         let l = lens[i]
@@ -438,15 +497,11 @@ impl BitReader {
         let hdist = (self.read_bits(5)? & 31) + 1
         let hclen = (self.read_bits(4)? & 15) + 4
         let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
-        var cl_lens List[Int] = []
+        var cl_lens = List.filled(19, 0)
         var i = 0
-        while i < 19 {
-            cl_lens.push(0)
-            i += 1
-        }
-        i = 0
-        while i < hclen {
-            cl_lens[order[i]] = self.read_bits(3)?
+        while i < hclen && i < len(order) {
+            let oi = order[i]
+            if oi >= 0 && oi < 19 { cl_lens[oi] = self.read_bits(3)? }
             i += 1
         }
         let cl_tree = build_huff_tree(cl_lens, 19)?
@@ -483,6 +538,7 @@ impl BitReader {
                 return Err("zlib.error: invalid code-length symbol")
             }
         }
+        if len(all_lens) < total { return Err("zlib.error: truncated dynamic Huffman lengths") }
         var lit_lens List[Int] = []
         i = 0
         while i < hlit {
@@ -492,7 +548,7 @@ impl BitReader {
         var dist_lens List[Int] = []
         i = 0
         while i < hdist {
-            if i < 0 || i >= 32 { break }
+            if i < 0 || i >= 32 || hlit + i >= len(all_lens) { break }
             dist_lens.push(all_lens[hlit + i])
             i += 1
         }
@@ -577,6 +633,11 @@ fn zlib_compress_wbits(dp Int, n_in Int, level Int, wbits Int) Int {
 }
 
 fn zlib_decompress_raw(dp Int, n_in Int, wbits Int) Result[Int, Text] {
+    let (res, _, _) = zlib_decompress_ex(dp, n_in, wbits, false)?
+    Ok(res)
+}
+
+fn zlib_decompress_ex(dp Int, n_in Int, wbits Int, allow_partial Bool) Result[(Int, Int, Bool), Text] {
     let n = clamp_nonneg_len(n_in)
     var start = 0
     var end_pos = n
@@ -605,7 +666,7 @@ fn zlib_decompress_raw(dp Int, n_in Int, wbits Int) Result[Int, Text] {
         }
         if (gflg & 2) != 0 { start += 2 }
         if start > n - 8 { return Err("zlib.error: truncated gzip header") }
-        end_pos = n - 8
+        end_pos = n
         check_gzip = true
     } else {
         if n < 6 { return Err("zlib.error: Error -5 while decompressing data: incomplete or truncated stream") }
@@ -615,7 +676,7 @@ fn zlib_decompress_raw(dp Int, n_in Int, wbits Int) Result[Int, Text] {
             return Err("zlib.error: Error -3 while decompressing data: incorrect header check")
         }
         start = if (flg & 32) != 0 { 6 } else { 2 }
-        end_pos = n - 4
+        end_pos = n
         check_adler = true
     }
     var br = BitReader { dp = dp, n = end_pos, pos = start, bitbuf = 0, bitcnt = 0 }
@@ -676,8 +737,23 @@ fn zlib_decompress_raw(dp Int, n_in Int, wbits Int) Result[Int, Text] {
         } else {
             return Err("zlib.error: invalid block type 3")
         }
-        if bfinal != 0 { done = true }
+        if bfinal != 0 {
+            done = true
+        } else if allow_partial && br.pos >= br.n && br.bitcnt == 0 && len(out) > 0 {
+            let out_n = clamp_nonneg_len(len(out))
+            let raw = mem_alloc(out_n + 1)
+            var pi = 0
+            while pi < out_n {
+                write_u8(raw, pi, out[pi])
+                pi += 1
+            }
+            let pres = py_bytes_new_raw(raw, out_n)
+            mem_free(raw)
+            return Ok((pres, br.pos, false))
+        }
     }
+    br.align_byte()
+    let trail_pos = br.pos
     let out_n = clamp_nonneg_len(len(out))
     let raw = mem_alloc(out_n + 1)
     var i = 0
@@ -685,26 +761,37 @@ fn zlib_decompress_raw(dp Int, n_in Int, wbits Int) Result[Int, Text] {
         write_u8(raw, i, out[i])
         i += 1
     }
+    var consumed = trail_pos
     if check_adler {
-        let a_hi = (read_u8(dp, n - 4) << 24) | (read_u8(dp, n - 3) << 16)
-        let expect_adler = a_hi | (read_u8(dp, n - 2) << 8) | read_u8(dp, n - 1)
+        if trail_pos + 4 > n {
+            mem_free(raw)
+            return Err("zlib.error: Error -5 while decompressing data: incomplete or truncated stream")
+        }
+        let a_hi = (read_u8(dp, trail_pos) << 24) | (read_u8(dp, trail_pos + 1) << 16)
+        let expect_adler = a_hi | (read_u8(dp, trail_pos + 2) << 8) | read_u8(dp, trail_pos + 3)
         let got_adler = zlib_adler32_raw(raw, out_n, 1)
         if got_adler != expect_adler {
             mem_free(raw)
             return Err("zlib.error: Error -3 while decompressing data: incorrect data check")
         }
+        consumed = trail_pos + 4
     } else if check_gzip {
-        let c_lo = (read_u8(dp, n - 8) & 255) | ((read_u8(dp, n - 7) & 255) << 8)
-        let expect_crc = c_lo | ((read_u8(dp, n - 6) & 255) << 16) | ((read_u8(dp, n - 5) & 255) << 24)
+        if trail_pos + 8 > n {
+            mem_free(raw)
+            return Err("zlib.error: Error -5 while decompressing data: incomplete or truncated stream")
+        }
+        let c_lo = (read_u8(dp, trail_pos) & 255) | ((read_u8(dp, trail_pos + 1) & 255) << 8)
+        let expect_crc = c_lo | ((read_u8(dp, trail_pos + 2) & 255) << 16) | ((read_u8(dp, trail_pos + 3) & 255) << 24)
         let got_crc = zlib_crc32_raw(raw, out_n, 0)
         if got_crc != expect_crc {
             mem_free(raw)
             return Err("zlib.error: Error -3 while decompressing data: incorrect data check")
         }
+        consumed = trail_pos + 8
     }
     let res = py_bytes_new_raw(raw, out_n)
     mem_free(raw)
-    Ok(res)
+    Ok((res, consumed, true))
 }
 
 fn zlib_make_stream_class(cname Text, feed_name Text, feed_sid Int, flush_sid Int) Int {
@@ -751,6 +838,14 @@ pub fn register_m9_zlib_module(mods Int) {
     py_dict_set_str(dz, "_Compress", co_cls); py_decref(co_cls)
     let do_cls = zlib_make_stream_class("Decompress", "decompress", M_ZLIB_DO_DECOMP, M_ZLIB_DO_FLUSH)
     py_dict_set_str(dz, "_Decompress", do_cls); py_decref(do_cls)
+    let zd_ns = py_dict_new()
+    let f_zdi = py_builtin_new(M_ZLIB_ZD_INIT, "__init__", 0)
+    let f_zdd = py_builtin_new(M_ZLIB_ZD_DECOMP, "decompress", 0)
+    py_dict_set_str(zd_ns, "__init__", f_zdi); py_decref(f_zdi)
+    py_dict_set_str(zd_ns, "decompress", f_zdd); py_decref(f_zdd)
+    let zd_cls = py_class_new("_ZlibDecompressor", py_tuple_new(0), zd_ns)
+    py_decref(zd_ns)
+    py_dict_set_str(dz, "_ZlibDecompressor", zd_cls); py_decref(zd_cls)
     add_sfn(m_z, "crc32", S_ZLIB_CRC32)
     add_sfn(m_z, "adler32", S_ZLIB_ADLER32)
     add_sfn(m_z, "compress", S_ZLIB_COMPRESS)
@@ -779,7 +874,7 @@ pub fn call_m9_zlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals Lis
         var level = if len(args) >= 2 { py_as_int(args[1]) } else { -1 }
         var wbits = if len(args) >= 3 { py_as_int(args[2]) } else { 15 }
         var ki = 0
-        while ki < len(kw_names) {
+        while ki < len(kw_names) && ki < len(kw_vals) {
             if kw_names[ki] == "level" { level = py_as_int(kw_vals[ki]) }
             if kw_names[ki] == "wbits" { wbits = py_as_int(kw_vals[ki]) }
             ki += 1
@@ -791,7 +886,7 @@ pub fn call_m9_zlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals Lis
         let (dp, n) = extract_bytes_buf(args[0])?
         var wbits = if len(args) >= 2 { py_as_int(args[1]) } else { 15 }
         var ki = 0
-        while ki < len(kw_names) {
+        while ki < len(kw_names) && ki < len(kw_vals) {
             if kw_names[ki] == "wbits" { wbits = py_as_int(kw_vals[ki]) }
             ki += 1
         }
@@ -806,7 +901,7 @@ pub fn call_m9_zlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals Lis
             if len(args) >= 1 { py_as_int(args[0]) } else { 15 }
         }
         var ki = 0
-        while ki < len(kw_names) {
+        while ki < len(kw_names) && ki < len(kw_vals) {
             if kw_names[ki] == "level" { level = py_as_int(kw_vals[ki]) }
             if kw_names[ki] == "wbits" { wbits = py_as_int(kw_vals[ki]) }
             ki += 1
@@ -833,11 +928,150 @@ pub fn call_m9_zlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals Lis
     Err(f"RuntimeError: unknown M9 zlib fn {sid}")
 }
 
-pub fn call_m9_zlib_method(mid Int, self_val Int, args List[Int]) Result[Int, Text] {
+fn zlib_slice_pending_out(id Int, max_len Int) Int {
+    let ob = py_dict_get_str(id, "_out_buf") ?? 0
+    if ob == 0 || !val_is_ptr(ob) { return 0 }
+    let op = val_as_ptr(ob)
+    let olen = read_len(op, OFF_OB_SIZE)
+    let opos = py_as_int(py_dict_get_str(id, "_out_pos") ?? py_int_val(0))
+    if opos >= olen {
+        py_decref(ob)
+        return 0
+    }
+    let avail = olen - opos
+    let take = if max_len < 0 || max_len >= avail { avail } else { max_len }
+    let chunk = py_bytes_new_raw(addr_add(read_i64(op, 48), opos), take)
+    let npos = opos + take
+    py_dict_set_str(id, "_out_pos", py_int_val(npos))
+    let more = npos < olen
+    py_dict_set_str(id, "needs_input", val_bool(!more))
+    if !more {
+        let eof_ready = py_dict_get_str(id, "_eof_ready") ?? VAL_FALSE
+        if eof_ready == VAL_TRUE {
+            py_dict_set_str(id, "eof", VAL_TRUE)
+            match py_dict_get_str(id, "_pending_unused") {
+                Some(pu) => {
+                    py_dict_set_str(id, "unused_data", pu)
+                    py_decref(pu)
+                }
+                None => {}
+            }
+        }
+        py_decref(eof_ready)
+    }
+    py_decref(ob)
+    chunk
+}
+
+pub fn call_m9_zlib_method(
+    mid Int,
+    self_val Int,
+    args List[Int],
+    kw_names List[Text],
+    kw_vals List[Int],
+) Result[Int, Text] {
     if !val_is_ptr(self_val) || obj_kind(val_as_ptr(self_val)) != KIND_INSTANCE {
         return Err("TypeError: expected zlib stream object")
     }
     let id = read_i64(val_as_ptr(self_val), 48)
+    if mid == M_ZLIB_ZD_INIT {
+        var wbits = if len(args) >= 1 { py_as_int(args[0]) } else { 15 }
+        var ki = 0
+        while ki < len(kw_names) && ki < len(kw_vals) {
+            if kw_names[ki] == "wbits" { wbits = py_as_int(kw_vals[ki]) }
+            ki += 1
+        }
+        let buf = py_bytearray_new(0)
+        py_dict_set_str(id, "_buf", buf); py_decref(buf)
+        py_dict_set_str(id, "_wbits", py_int_val(wbits))
+        py_dict_set_str(id, "eof", VAL_FALSE)
+        py_dict_set_str(id, "_eof_ready", VAL_FALSE)
+        py_dict_set_str(id, "needs_input", VAL_TRUE)
+        let eb = py_bytes_new_raw(0, 0)
+        py_dict_set_str(id, "unused_data", eb)
+        py_dict_set_str(id, "_out_buf", eb)
+        py_decref(eb)
+        py_dict_set_str(id, "_out_pos", py_int_val(0))
+        return Ok(VAL_NONE)
+    }
+    if mid == M_ZLIB_ZD_DECOMP {
+        if len(args) < 1 { return Err("TypeError: decompress() expects data") }
+        let max_len = if len(args) >= 2 { py_as_int(args[1]) } else { -1 }
+        let (dp, n) = extract_bytes_buf(args[0])?
+        let is_eof = (py_dict_get_str(id, "eof") ?? VAL_FALSE) == VAL_TRUE
+        if is_eof {
+            return Err("EOFError: End of stream already reached")
+        }
+        // Append any newly supplied input
+        if n > 0 {
+            let buf = py_dict_get_str(id, "_buf") ?? VAL_NONE
+            if buf != VAL_NONE {
+                var i = 0
+                while i < n {
+                    py_bytearray_append(buf, read_u8(dp, i))
+                    i += 1
+                }
+                py_decref(buf)
+            }
+        }
+        // If we already have buffered decompressed output, slice from it first
+        let pend = zlib_slice_pending_out(id, max_len)
+        if pend != 0 { return Ok(pend) }
+        if max_len == 0 { return Ok(py_bytes_new_raw(0, 0)) }
+        let buf = py_dict_get_str(id, "_buf") ?? VAL_NONE
+        if buf == VAL_NONE { return Ok(py_bytes_new_raw(0, 0)) }
+        let wb = py_as_int(py_dict_get_str(id, "_wbits") ?? py_int_val(15))
+        let bp = val_as_ptr(buf)
+        let bdp = read_i64(bp, 48)
+        let bn = read_len(bp, OFF_OB_SIZE)
+        if bn == 0 {
+            py_decref(buf)
+            return Ok(py_bytes_new_raw(0, 0))
+        }
+        match zlib_decompress_ex(bdp, bn, wb, true) {
+            Ok((out, consumed, reached_eof)) => {
+                let rem = if consumed < bn { bn - consumed } else { 0 }
+                if reached_eof {
+                    let un = if rem > 0 { py_bytes_new_raw(addr_add(bdp, consumed), rem) } else { py_bytes_new_raw(0, 0) }
+                    py_dict_set_str(id, "_pending_unused", un); py_decref(un)
+                    let nb = py_bytearray_new(0)
+                    py_dict_set_str(id, "_buf", nb); py_decref(nb)
+                    py_dict_set_str(id, "_eof_ready", VAL_TRUE)
+                } else {
+                    let nb = py_bytearray_new(0)
+                    var ri = 0
+                    while ri < rem {
+                        py_bytearray_append(nb, read_u8(bdp, consumed + ri))
+                        ri += 1
+                    }
+                    py_dict_set_str(id, "_buf", nb); py_decref(nb)
+                    py_dict_set_str(id, "_eof_ready", VAL_FALSE)
+                }
+                py_decref(buf)
+                py_dict_set_str(id, "_out_buf", out); py_decref(out)
+                py_dict_set_str(id, "_out_pos", py_int_val(0))
+                let first = zlib_slice_pending_out(id, max_len)
+                if first != 0 { return Ok(first) }
+                if reached_eof {
+                    py_dict_set_str(id, "eof", VAL_TRUE)
+                    py_dict_set_str(id, "needs_input", VAL_FALSE)
+                    match py_dict_get_str(id, "_pending_unused") {
+                        Some(pu) => {
+                            py_dict_set_str(id, "unused_data", pu)
+                            py_decref(pu)
+                        }
+                        None => {}
+                    }
+                }
+                return Ok(py_bytes_new_raw(0, 0))
+            }
+            Err(_) => {
+                py_decref(buf)
+                py_dict_set_str(id, "needs_input", VAL_TRUE)
+                return Ok(py_bytes_new_raw(0, 0))
+            }
+        }
+    }
     if mid == M_ZLIB_CO_COMPRESS || mid == M_ZLIB_DO_DECOMP {
         if len(args) < 1 { return Err("TypeError: expected bytes-like data") }
         let (dp, n) = extract_bytes_buf(args[0])?
@@ -851,16 +1085,34 @@ pub fn call_m9_zlib_method(mid Int, self_val Int, args List[Int]) Result[Int, Te
             if mid == M_ZLIB_DO_DECOMP {
                 let wb = py_as_int(py_dict_get_str(id, "_wbits") ?? py_int_val(15))
                 let bp = val_as_ptr(buf)
-                let res = zlib_decompress_raw(read_i64(bp, 48), read_len(bp, OFF_OB_SIZE), wb)
-                py_decref(buf)
+                let bdp = read_i64(bp, 48)
+                let bn = read_len(bp, OFF_OB_SIZE)
+                let res = zlib_decompress_ex(bdp, bn, wb, true)
                 match res {
-                    Ok(out) => {
-                        let nb = py_bytearray_new(0)
-                        py_dict_set_str(id, "_buf", nb); py_decref(nb)
-                        py_dict_set_str(id, "eof", VAL_TRUE)
+                    Ok((out, consumed, reached_eof)) => {
+                        let rem = if consumed < bn { bn - consumed } else { 0 }
+                        if reached_eof {
+                            let un = if rem > 0 { py_bytes_new_raw(addr_add(bdp, consumed), rem) } else { py_bytes_new_raw(0, 0) }
+                            py_dict_set_str(id, "unused_data", un); py_decref(un)
+                            let nb = py_bytearray_new(0)
+                            py_dict_set_str(id, "_buf", nb); py_decref(nb)
+                            py_dict_set_str(id, "eof", VAL_TRUE)
+                        } else {
+                            let nb = py_bytearray_new(0)
+                            var ri = 0
+                            while ri < rem {
+                                py_bytearray_append(nb, read_u8(bdp, consumed + ri))
+                                ri += 1
+                            }
+                            py_dict_set_str(id, "_buf", nb); py_decref(nb)
+                        }
+                        py_decref(buf)
                         return Ok(out)
                     }
-                    Err(_) => { return Ok(py_bytes_new_raw(0, 0)) }
+                    Err(_) => {
+                        py_decref(buf)
+                        return Ok(py_bytes_new_raw(0, 0))
+                    }
                 }
             }
             py_decref(buf)
@@ -868,12 +1120,49 @@ pub fn call_m9_zlib_method(mid Int, self_val Int, args List[Int]) Result[Int, Te
         return Ok(py_bytes_new_raw(0, 0))
     }
     if mid == M_ZLIB_CO_FLUSH || mid == M_ZLIB_DO_FLUSH {
+        let mode = if mid == M_ZLIB_CO_FLUSH && len(args) >= 1 { py_as_int(args[0]) } else { 4 }
         let buf = py_dict_get_str(id, "_buf") ?? VAL_NONE
         if buf == VAL_NONE { return Ok(py_bytes_new_raw(0, 0)) }
         let bp = val_as_ptr(buf)
         let dp = read_i64(bp, 48)
         let n = read_len(bp, OFF_OB_SIZE)
         let wb = py_as_int(py_dict_get_str(id, "_wbits") ?? py_int_val(15))
+        if mid == M_ZLIB_CO_FLUSH && mode != 4 {
+            if wb < 0 && (mode == 2 || mode == 3) {
+                // RFC 1951 Z_SYNC_FLUSH on raw DEFLATE: emit non-final stored block(s) + empty sync block
+                var fbuf List[Int] = []
+                var pos = 0
+                while pos < n {
+                    let chunk = if n - pos > 65535 { 65535 } else { n - pos }
+                    fbuf.push(0) // BFINAL=0, BTYPE=00
+                    fbuf.push(chunk & 255); fbuf.push((chunk >> 8) & 255)
+                    let nc = (~chunk) & 0xFFFF
+                    fbuf.push(nc & 255); fbuf.push((nc >> 8) & 255)
+                    var j = 0
+                    while j < chunk {
+                        fbuf.push(read_u8(dp, pos + j))
+                        j += 1
+                    }
+                    pos += chunk
+                }
+                fbuf.push(0); fbuf.push(0); fbuf.push(0); fbuf.push(0xFF); fbuf.push(0xFF)
+                let fn_len = clamp_nonneg_len(len(fbuf))
+                let raw = mem_alloc(fn_len + 1)
+                var fi = 0
+                while fi < fn_len {
+                    write_u8(raw, fi, fbuf[fi])
+                    fi += 1
+                }
+                let out_b = py_bytes_new_raw(raw, fn_len)
+                mem_free(raw)
+                py_decref(buf)
+                let nb = py_bytearray_new(0)
+                py_dict_set_str(id, "_buf", nb); py_decref(nb)
+                return Ok(out_b)
+            }
+            py_decref(buf)
+            return Ok(py_bytes_new_raw(0, 0))
+        }
         let out = if mid == M_ZLIB_CO_FLUSH {
             let lv = py_as_int(py_dict_get_str(id, "_level") ?? py_int_val(-1))
             Ok(zlib_compress_wbits(dp, n, lv, wb))

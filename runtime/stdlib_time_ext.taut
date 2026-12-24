@@ -1,0 +1,486 @@
+// runtime/stdlib_time_ext.taut — CPython 3.14 `time` Completeness:
+// Real POSIX `clock_gettime` (`process_time`, `thread_time`), `get_clock_info`,
+// `strptime`, `sleep` validation, strict 9-tuple bounds & 4-digit/negative year formatting.
+
+import std.ffi
+import std.sync
+import std.text
+import std.time as stime
+
+@target(os = "macos")
+extern "C" fn clock_gettime(clk_id Int32, ts_buf MutPtr[Int64]) Int32
+@target(os = "macos")
+extern "C" fn utimensat(dirfd CInt, path CStr, times Ptr[Int64], flags CInt) CInt
+@target(os = "linux")
+extern "C" fn clock_gettime(clk_id Int32, ts_buf MutPtr[Int64]) Int32
+@target(os = "linux")
+extern "C" fn utimensat(dirfd CInt, path CStr, times Ptr[Int64], flags CInt) CInt
+
+@ffi.repr(Int32)
+pub enum TimeExtStdId {
+    ProcessTime   = 2400
+    ProcessTimeNs = 2401
+    ThreadTime    = 2402
+    ThreadTimeNs  = 2403
+    GetClockInfo  = 2404
+    Strptime      = 2405
+    TimeNs        = 2406
+    OsUtime       = 2407
+}
+
+const TIME_MINYEAR_C Int = -2147481748 // -2^31 + 1900
+const TIME_MAXYEAR_C Int = 2147483647  // INT_MAX
+
+@target(os = "macos")
+fn posix_clock_ns(is_thread Bool) Int {
+    let cid = if is_thread { 16i32 } else { 12i32 } // CLOCK_THREAD_CPUTIME_ID / CLOCK_PROCESS_CPUTIME_ID on macOS
+    let buf = mem_alloc(16)
+    write_i64(buf, 0, 0)
+    write_i64(buf, 8, 0)
+    let rc = unsafe { clock_gettime(cid, buf.as(MutPtr[Int64])) }
+    let sec = read_i64(buf, 0)
+    let nsec = read_i64(buf, 8)
+    mem_free(buf)
+    if rc != 0 { return stime.monotonic_ns() }
+    wrapping { sec * 1000000000 + nsec }
+}
+
+@target(os = "linux")
+fn posix_clock_ns(is_thread Bool) Int {
+    let cid = if is_thread { 3i32 } else { 2i32 } // Linux CLOCK_THREAD_CPUTIME_ID / CLOCK_PROCESS_CPUTIME_ID
+    let buf = mem_alloc(16)
+    write_i64(buf, 0, 0)
+    write_i64(buf, 8, 0)
+    let rc = unsafe { clock_gettime(cid, buf.as(MutPtr[Int64])) }
+    let sec = read_i64(buf, 0)
+    let nsec = read_i64(buf, 8)
+    mem_free(buf)
+    if rc != 0 { return stime.monotonic_ns() }
+    wrapping { sec * 1000000000 + nsec }
+}
+
+@target(os = "windows")
+fn posix_clock_ns(_is_thread Bool) Int {
+    stime.monotonic_ns()
+}
+
+pub fn py_time_process_time_ns() Int { posix_clock_ns(false) }
+pub fn py_time_thread_time_ns() Int { posix_clock_ns(true) }
+
+@target(os = "macos")
+pub fn py_time_realtime_ns() Int {
+    let buf = mem_alloc(16)
+    write_i64(buf, 0, 0)
+    write_i64(buf, 8, 0)
+    let rc = unsafe { clock_gettime(0i32, buf.as(MutPtr[Int64])) }
+    let sec = read_i64(buf, 0)
+    let nsec = read_i64(buf, 8)
+    mem_free(buf)
+    if rc != 0 { return time_now_epoch_sec() * 1000000000 }
+    wrapping { sec * 1000000000 + nsec }
+}
+
+@target(os = "linux")
+pub fn py_time_realtime_ns() Int {
+    let buf = mem_alloc(16)
+    write_i64(buf, 0, 0)
+    write_i64(buf, 8, 0)
+    let rc = unsafe { clock_gettime(0i32, buf.as(MutPtr[Int64])) }
+    let sec = read_i64(buf, 0)
+    let nsec = read_i64(buf, 8)
+    mem_free(buf)
+    if rc != 0 { return time_now_epoch_sec() * 1000000000 }
+    wrapping { sec * 1000000000 + nsec }
+}
+
+@target(os = "windows")
+pub fn py_time_realtime_ns() Int {
+    wrapping { time_now_epoch_sec() * 1000000000 }
+}
+
+pub fn py_time_sleep_checked(args List[Int]) Result[Int, Text] {
+    if len(args) != 1 { return Err(f"TypeError: time.sleep() takes exactly one argument ({len(args)} given)") }
+    let a = args[0]
+    var secs = 0.0
+    if py_is_float(a) {
+        secs = py_as_float(a)
+    } else if py_is_int(a) {
+        if py_is_bigint_mp(a) { return Err("OverflowError: sleep length is too large") }
+        secs = py_as_int(a).as(Float64)
+    } else if val_is_ptr(a) && obj_kind(val_as_ptr(a)) == KIND_INSTANCE {
+        match py_int_enum_raw_val(a) {
+            Some(iv) => {
+                let ok_mp = py_is_bigint_mp(iv)
+                let iv_n = py_as_int(iv)
+                py_decref(iv)
+                if ok_mp { return Err("OverflowError: sleep length is too large") }
+                secs = iv_n.as(Float64)
+            }
+            None => {
+                match py_getattr_opt(a, "__index__") {
+                    Some(m) => {
+                        let r = py_call_reentrant_exc(m, [], 0)
+                        py_decref(m)
+                        match r {
+                            Ok(iv) => {
+                                if !py_is_int(iv) {
+                                    py_decref(iv)
+                                    return Err("TypeError: __index__ returned non-int")
+                                }
+                                secs = py_as_int(iv).as(Float64)
+                                py_decref(iv)
+                            }
+                            Err(ev) => {
+                                let msg = py_exc_format(ev)
+                                exc_set(ev)
+                                return Err(msg)
+                            }
+                        }
+                    }
+                    None => {
+                        return Err(f"TypeError: '{py_type_name(a)}' object cannot be interpreted as an integer or float")
+                    }
+                }
+            }
+        }
+    } else {
+        return Err(f"TypeError: '{py_type_name(a)}' object cannot be interpreted as an integer or float")
+    }
+    if secs != secs { return Err("ValueError: sleep length must be non-negative") }
+    if secs < 0.0 { return Err("ValueError: sleep length must be non-negative") }
+    if secs > 1e12 { return Err("OverflowError: sleep length is too large") }
+    let ms = (secs * 1000.0).trunc_as_int().unwrap_or(0)
+    if ms > 0 { sync.sleep_ms(ms) }
+    Ok(VAL_NONE)
+}
+
+pub fn py_time_get_clock_info(args List[Int]) Result[Int, Text] {
+    if len(args) != 1 { return Err("TypeError: get_clock_info() takes exactly 1 argument") }
+    if !val_is_ptr(args[0]) || obj_kind(val_as_ptr(args[0])) != KIND_STR {
+        return Err("TypeError: get_clock_info() argument 1 must be str")
+    }
+    let name = py_str_to_text(args[0])
+    var imp = ""
+    var mono = false
+    var adj = false
+    var res = 1e-9
+    if name == "time" {
+        imp = "clock_gettime(CLOCK_REALTIME)"
+        mono = false
+        adj = true
+        res = 1e-6
+    } else if name == "monotonic" || name == "perf_counter" {
+        imp = "clock_gettime(CLOCK_UPTIME_RAW)"
+        mono = true
+        adj = false
+        res = 1e-9
+    } else if name == "process_time" {
+        imp = "clock_gettime(CLOCK_PROCESS_CPUTIME_ID)"
+        mono = true
+        adj = false
+        res = 1e-6
+    } else if name == "thread_time" {
+        imp = "clock_gettime(CLOCK_THREAD_CPUTIME_ID)"
+        mono = true
+        adj = false
+        res = 1e-6
+    } else {
+        return Err("ValueError: unknown clock")
+    }
+    let sns_cls = py_make_simple_namespace_class()
+    let inst = py_instance_new(sns_cls)
+    py_decref(sns_cls)
+    let id = read_i64(val_as_ptr(inst), 48)
+    let iv = py_str_new(imp)
+    py_dict_set_str(id, "implementation", iv); py_decref(iv)
+    py_dict_set_str(id, "monotonic", val_bool(mono))
+    py_dict_set_str(id, "adjustable", val_bool(adj))
+    py_dict_set_str(id, "resolution", val_float(res))
+    Ok(inst)
+}
+
+pub fn py_time_strptime(args List[Int]) Result[Int, Text] {
+    if len(args) < 1 || len(args) > 2 {
+        return Err("TypeError: strptime() takes 1 or 2 arguments")
+    }
+    if !val_is_ptr(args[0]) || obj_kind(val_as_ptr(args[0])) != KIND_STR {
+        return Err(f"TypeError: strptime() argument 1 must be str, not {py_type_name(args[0])}")
+    }
+    let fmt_v = if len(args) >= 2 {
+        if !val_is_ptr(args[1]) || obj_kind(val_as_ptr(args[1])) != KIND_STR {
+            return Err(f"TypeError: strptime() argument 2 must be str, not {py_type_name(args[1])}")
+        }
+        py_incref(args[1])
+        args[1]
+    } else {
+        py_str_new("%a %b %d %H:%M:%S %Y")
+    }
+    let imp_fn = match py_dict_get_str(init_builtins_dict(), "__import__") {
+        Some(f) => f
+        None => {
+            py_decref(fmt_v)
+            return Err("ImportError: __import__ unavailable")
+        }
+    }
+    let mname = py_str_new("_strptime")
+    let mr = py_call_reentrant_exc(imp_fn, [mname], 0)
+    py_decref(mname); py_decref(imp_fn)
+    match mr {
+        Ok(mod_v) => {
+            match py_getattr_opt(mod_v, "_strptime_time") {
+                Some(fn_v) => {
+                    let r = py_call_reentrant_exc(fn_v, [args[0], fmt_v], 0)
+                    py_decref(fn_v); py_decref(mod_v); py_decref(fmt_v)
+                    match r {
+                        Ok(tv) => Ok(tv)
+                        Err(ev) => {
+                            let msg = py_exc_format(ev)
+                            exc_set(ev)
+                            Err(msg)
+                        }
+                    }
+                }
+                None => {
+                    py_decref(mod_v); py_decref(fmt_v)
+                    Err("AttributeError: module '_strptime' has no attribute '_strptime_time'")
+                }
+            }
+        }
+        Err(ev) => {
+            py_decref(fmt_v)
+            let msg = py_exc_format(ev); exc_set(ev); Err(msg)
+        }
+    }
+}
+
+pub fn py_time_validate_tm9(vals List[Int]) Result[List[Int], Text] {
+    if len(vals) < 9 { return Err("TypeError: Tuple or struct_time argument required") }
+    var out = vals
+    let y = out[0]
+    if y < TIME_MINYEAR_C || y > TIME_MAXYEAR_C {
+        return Err("OverflowError: signed integer is out of range")
+    }
+    if out[1] == 0 { out[1] = 1 }
+    if out[1] < 1 || out[1] > 12 { return Err("ValueError: month out of range") }
+    if out[2] == 0 { out[2] = 1 }
+    if out[2] < 1 || out[2] > 31 { return Err("ValueError: day of month out of range") }
+    if out[3] < 0 || out[3] > 23 { return Err("ValueError: hour out of range") }
+    if out[4] < 0 || out[4] > 59 { return Err("ValueError: minute out of range") }
+    if out[5] < 0 || out[5] > 61 { return Err("ValueError: seconds out of range") }
+    if out[6] == -1 { out[6] = 6 }
+    if out[6] < 0 || out[6] > 6 { return Err("ValueError: day of week out of range") }
+    if out[7] == 0 { out[7] = 1 }
+    if out[7] < 1 || out[7] > 366 { return Err("ValueError: day of year out of range") }
+    Ok(out)
+}
+
+pub fn py_time_fmt_year(y Int, width Int) Text {
+    if width <= 0 { return f"{y}" }
+    if y < 0 {
+        let neg_s = f"{-y}"
+        if neg_s.len() + 1 >= width { return f"-{neg_s}" }
+        var tb = text.TextBuilder.new()
+        tb.push_byte(45)
+        var p = width - 1 - neg_s.len()
+        while p > 0 {
+            tb.push_byte(48)
+            p -= 1
+        }
+        tb.push(neg_s)
+        return tb.finish()
+    }
+    m10_pad_z(y, width)
+}
+
+@target(os = "macos")
+fn os_utimensat_path(
+    path Text,
+    has_times Bool,
+    a_sec Int,
+    a_nsec Int,
+    m_sec Int,
+    m_nsec Int,
+    follow_symlinks Bool,
+) Int {
+    let flags = if follow_symlinks { 0i32 } else { 0x20i32 } // AT_SYMLINK_NOFOLLOW on Darwin
+    if !has_times {
+        return unsafe { utimensat(-2i32, path.as_cstr_ptr().as(CStr), 0.as(Ptr[Int64]), flags).as(Int) }
+    }
+    let buf = mem_alloc(32)
+    write_i64(buf, 0, a_sec)
+    write_i64(buf, 8, a_nsec)
+    write_i64(buf, 16, m_sec)
+    write_i64(buf, 24, m_nsec)
+    let rc = unsafe { utimensat(-2i32, path.as_cstr_ptr().as(CStr), buf.as(Ptr[Int64]), flags).as(Int) }
+    mem_free(buf)
+    rc
+}
+
+@target(os = "linux")
+fn os_utimensat_path(
+    path Text,
+    has_times Bool,
+    a_sec Int,
+    a_nsec Int,
+    m_sec Int,
+    m_nsec Int,
+    follow_symlinks Bool,
+) Int {
+    let flags = if follow_symlinks { 0i32 } else { 0x100i32 } // AT_SYMLINK_NOFOLLOW on Linux
+    if !has_times {
+        return unsafe { utimensat(-100i32, path.as_cstr_ptr().as(CStr), 0.as(Ptr[Int64]), flags).as(Int) }
+    }
+    let buf = mem_alloc(32)
+    write_i64(buf, 0, a_sec)
+    write_i64(buf, 8, a_nsec)
+    write_i64(buf, 16, m_sec)
+    write_i64(buf, 24, m_nsec)
+    let rc = unsafe { utimensat(-100i32, path.as_cstr_ptr().as(CStr), buf.as(Ptr[Int64]), flags).as(Int) }
+    mem_free(buf)
+    rc
+}
+
+@target(os = "windows")
+fn os_utimensat_path(
+    _path Text,
+    _has_times Bool,
+    _a_sec Int,
+    _a_nsec Int,
+    _m_sec Int,
+    _m_nsec Int,
+    _follow_symlinks Bool,
+) Int {
+    0
+}
+
+pure fn utime_split_ns(ns Int) (Int, Int) {
+    let q = ns / 1000000000
+    let r = ns % 1000000000
+    if r < 0 { (q - 1, r + 1000000000) } else { (q, r) }
+}
+
+pure fn utime_split_sec_f64(secs Float64) (Int, Int) {
+    let sec = secs.trunc_as_int().unwrap_or(0)
+    var frac = secs - sec.as(Float64)
+    var s_adj = sec
+    if frac < 0.0 {
+        s_adj = wrapping { s_adj - 1 }
+        frac = frac + 1.0
+    }
+    var nsec = (frac * 1000000000.0).trunc_as_int().unwrap_or(0)
+    if nsec < 0 { nsec = 0 }
+    if nsec >= 1000000000 { nsec = 999999999 }
+    (s_adj, nsec)
+}
+
+fn utime_extract_pair(pair_v Int) Result[(Int, Int), Text] {
+    if !val_is_ptr(pair_v) { return Err("TypeError: utime: times/ns must be a 2-tuple") }
+    let pk = obj_kind(val_as_ptr(pair_v))
+    if pk == KIND_TUPLE && py_tuple_len(pair_v) == 2 {
+        return Ok((py_tuple_get_borrowed(pair_v, 0), py_tuple_get_borrowed(pair_v, 1)))
+    }
+    if pk == KIND_LIST && py_list_len(pair_v) == 2 {
+        let a = py_list_get(pair_v, 0)?
+        let b = py_list_get(pair_v, 1)?
+        py_decref(a)
+        py_decref(b)
+        return Ok((a, b))
+    }
+    Err("TypeError: utime: times/ns must be a 2-tuple")
+}
+
+fn py_os_utime_impl(args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    if len(args) < 1 { return Err("TypeError: utime() missing required argument 'path'") }
+    let path = py_val_to_path_text(args[0])
+    var times_v = if len(args) >= 2 { args[1] } else { VAL_NONE }
+    var ns_v = VAL_NONE
+    var follow_symlinks = true
+    var ki = 0
+    while ki < len(kw_names) && ki < len(kw_vals) {
+        let kn = kw_names[ki]
+        if kn == "times" { times_v = kw_vals[ki] }
+        else if kn == "ns" { ns_v = kw_vals[ki] }
+        else if kn == "follow_symlinks" { follow_symlinks = py_val_truthy(kw_vals[ki]) }
+        ki += 1
+    }
+    if times_v != VAL_NONE && ns_v != VAL_NONE {
+        return Err("ValueError: utime: you may specify either 'times' or 'ns' but not both")
+    }
+    var has_times = false
+    var a_sec = 0
+    var a_nsec = 0
+    var m_sec = 0
+    var m_nsec = 0
+    if ns_v != VAL_NONE {
+        let (av, mv) = utime_extract_pair(ns_v)?
+        let (as0, an0) = utime_split_ns(py_as_int(av))
+        let (ms0, mn0) = utime_split_ns(py_as_int(mv))
+        a_sec = as0; a_nsec = an0; m_sec = ms0; m_nsec = mn0
+        has_times = true
+    } else if times_v != VAL_NONE {
+        let (av, mv) = utime_extract_pair(times_v)?
+        let (as0, an0) = utime_split_sec_f64(py_as_float(av))
+        let (ms0, mn0) = utime_split_sec_f64(py_as_float(mv))
+        a_sec = as0; a_nsec = an0; m_sec = ms0; m_nsec = mn0
+        has_times = true
+    }
+    let rc = os_utimensat_path(path, has_times, a_sec, a_nsec, m_sec, m_nsec, follow_symlinks)
+    if rc != 0 {
+        return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path}'")
+    }
+    Ok(VAL_NONE)
+}
+
+pub fn call_time_ext_fn(sid Int, args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    let Some(op) = TimeExtStdId.from_tag(sid.wrapping_as(Int32)) else {
+        return Err(f"RuntimeError: unknown time ext fn {sid}")
+    }
+    match op {
+        TimeExtStdId.ProcessTime => Ok(val_float((py_time_process_time_ns().as(Float64)) / 1000000000.0))
+        TimeExtStdId.ProcessTimeNs => Ok(py_int_val(py_time_process_time_ns()))
+        TimeExtStdId.ThreadTime => Ok(val_float((py_time_thread_time_ns().as(Float64)) / 1000000000.0))
+        TimeExtStdId.ThreadTimeNs => Ok(py_int_val(py_time_thread_time_ns()))
+        TimeExtStdId.GetClockInfo => py_time_get_clock_info(args)
+        TimeExtStdId.Strptime => py_time_strptime(args)
+        TimeExtStdId.TimeNs => Ok(py_int_val(py_time_realtime_ns()))
+        TimeExtStdId.OsUtime => py_os_utime_impl(args, kw_names, kw_vals)
+    }
+}
+
+pub fn py_time_gmtime_checked(args List[Int]) Result[Int, Text] {
+    let sec = if len(args) >= 1 && args[0] != VAL_NONE {
+        if py_is_float(args[0]) {
+            let fv = py_as_float(args[0])
+            if fv != fv || fv > 6.7e16 || fv < -6.7e16 {
+                return Err("OverflowError: timestamp out of range for platform time_t")
+            }
+            match fv.as?(Int) {
+                Some(iv) => iv
+                None => { return Err("OverflowError: timestamp out of range for platform time_t") }
+            }
+        } else if py_is_bigint_mp(args[0]) {
+            return Err("OverflowError: Python int too large to convert to C long")
+        } else if py_is_int(args[0]) {
+            let iv = py_as_int(args[0])
+            if iv > 67768036191676799 || iv < -67768040609740800 {
+                return Err("OverflowError: timestamp out of range for platform time_t")
+            }
+            iv
+        } else {
+            return Err("TypeError: an integer or float is required")
+        }
+    } else {
+        time_now_epoch_sec()
+    }
+    Ok(time_make_struct_time(sec))
+}
+
+pub pure fn py_time_iso_week(y Int, m Int, d Int) (Int, Int) {
+    let days = tm_days_from_civil(y, m, d)
+    let wd = ((days + 3) % 7 + 7) % 7 // 0=Mon..6=Sun
+    let thu_days = days + (3 - wd)
+    let (iso_y, _, _, _, _, _, _, _, _) = epoch_to_tm_parts(thu_days * 86400)
+    let jan1_days = tm_days_from_civil(iso_y, 1, 1)
+    let iso_w = (thu_days - jan1_days) / 7 + 1
+    (iso_y, iso_w)
+}

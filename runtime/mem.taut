@@ -276,20 +276,32 @@ pub const REF_SHARED_SHIFT  Int = 2
 // `current_tid()` (`pthread_self()` / `GetCurrentThreadId()`) with zero env lookup!
 @target(os = "macos")
 pub fn current_tid() Int {
+    let cached = tls_tid_get()
+    if cached != 0 { return cached }
     let t = unsafe { pthread_self().as_int() }
-    if t == 0 { 1 } else { t }
+    let res = if t == 0 { 1 } else { t }
+    tls_tid_set(res)
+    res
 }
 
 @target(os = "linux")
 pub fn current_tid() Int {
+    let cached = tls_tid_get()
+    if cached != 0 { return cached }
     let t = unsafe { pthread_self().as_int() }
-    if t == 0 { 1 } else { t }
+    let res = if t == 0 { 1 } else { t }
+    tls_tid_set(res)
+    res
 }
 
 @target(os = "windows")
 pub fn current_tid() Int {
+    let cached = tls_tid_get()
+    if cached != 0 { return cached }
     let t = unsafe { GetCurrentThreadId().as(Int) }
-    if t == 0 { 1 } else { t }
+    let res = if t == 0 { 1 } else { t }
+    tls_tid_set(res)
+    res
 }
 
 @target(os = "macos")
@@ -305,47 +317,6 @@ fn set_env_ro_cstr(k CStr, v Text) {
 @target(os = "windows")
 fn set_env_ro_cstr(k CStr, v Text) {
     unsafe { discard _putenv_s(k, v.as_cstr_ptr().as(CStr)) }
-}
-
-fn parse_hex_u64_at(base Ptr[UInt8], off Int) (Bool, Int) {
-    let addr = base.as(USize)
-    var acc UInt64 = 0u64
-    var i = 0
-    while i < 16 {
-        let b = unsafe { (wrapping { addr + (off + i).as(USize) }).as(Ptr[UInt8]).read().as(Int) } & 255
-        if b == 0 { return (false, 0) }
-        let d = if b >= 48 && b <= 57 { b - 48 }
-        else if b >= 97 && b <= 102 { b - 87 }
-        else if b >= 65 && b <= 70 { b - 55 }
-        else { return (false, 0) }
-        acc = (acc << 4u64) | (d.as(UInt64))
-        i += 1
-    }
-    (true, acc.wrapping_as(Int))
-}
-
-fn parse_pid_hex_ptr_cstr(p CStr, cur_pid Int) Int {
-    if (p.as(USize)) == 0usize { return 0 }
-    let base = p.as(Ptr[UInt8])
-    let (ok_pid, pid_v) = parse_hex_u64_at(base, 0)
-    let sep = unsafe { (wrapping { base.as(USize) + 16usize }).as(Ptr[UInt8]).read().as(Int) } & 255
-    if !ok_pid || pid_v != cur_pid || sep != 58 { return 0 }
-    let (ok_addr, addr_v) = parse_hex_u64_at(base, 17)
-    if !ok_addr { return 0 }
-    addr_v
-}
-
-fn fmt_hex_ptr(addr Int) Text {
-    let hx = "0123456789abcdef"
-    let u = addr.wrapping_as(UInt64)
-    var out = ""
-    var sh = 60
-    while sh >= 0 {
-        let nib = ((u >> (sh.as(UInt64))) & 15u64).as(Int)
-        out = f"{out}{hx[nib..nib + 1]}"
-        sh -= 4
-    }
-    out
 }
 
 pub fn mem_alloc(size Int) Int {
@@ -737,6 +708,8 @@ fn exc_tb_remove_on_destroy(exc_ptr ObjPtr) {
 }
 
 fn destroy_py_obj_safe(obj Int) {
+    if destroy_leaf_fast(obj) { return }
+    if py_try_finalize_instance_resurrect(obj) { return }
     py_weakref_invalidate_target(obj)
     if obj_kind(obj) == KIND_EXCEPTION {
         exc_tb_remove_on_destroy(ObjPtr.from_raw(obj))
@@ -829,12 +802,15 @@ pub fn os_thread_join(h Int) {
 pub fn rt_bind_thread_ctrl(_ctrl Int) {}
 
 pub fn rt_ctrl() Int {
-    // Zero-heap `.rodata` C-string lookup via Wave 1 `c"PIVOT_RT_CTRL"`, scoped strictly to current PID
-    // so forked/exec'd child `pivot` processes NEVER dereference a parent process's dead virtual address!
+    let cached = rt_ctrl_cached_get()
+    if cached != 0 { return cached }
     let cur_pid = os_getpid_raw()
     let ep = unsafe { getenv(c"PIVOT_RT_CTRL") }
     let existing = parse_pid_hex_ptr_cstr(ep, cur_pid)
-    if existing != 0 { return existing }
+    if existing != 0 {
+        rt_ctrl_cached_set(existing)
+        return existing
+    }
     let ctrl = mem_alloc(CTRL_BLOCK_SIZE)
     write_i64(ctrl, CTRL_NEXT_TID, 1)
     write_i64(ctrl, CTRL_QSBR_EPOCH, 1)
@@ -845,7 +821,15 @@ pub fn rt_ctrl() Int {
     write_i64(ctrl, CTRL_THREAD_EPOCHS, 0)
     write_i64(ctrl, CTRL_THREAD_SLOTS, seg0)
     set_env_ro_cstr(c"PIVOT_RT_CTRL", f"{fmt_hex_ptr(cur_pid)}:{fmt_hex_ptr(ctrl)}")
+    rt_ctrl_cached_set(ctrl)
     ctrl
+}
+
+pub fn rt_rebind_ctrl_after_fork(ctrl Int) {
+    let cur_pid = os_getpid_raw()
+    atomic_store64(ctrl, CTRL_ACTIVE_THREADS, 1)
+    set_env_ro_cstr(c"PIVOT_RT_CTRL", f"{fmt_hex_ptr(cur_pid)}:{fmt_hex_ptr(ctrl)}")
+    tls_reset_after_fork(ctrl)
 }
 
 // Search/claim a unique slot in a single 256-slot segment using `abi.abi_qsbr_slot_idx`.
@@ -947,6 +931,8 @@ pub fn thread_exit_qsbr() {
     }
     discard ctrl.atomic_add64(CTRL_THREAD_EPOCH, 1)
     discard ctrl.atomic_add64(CTRL_ACTIVE_THREADS, -1)
+    tls_slot_set(0)
+    tls_drain_pools_on_exit()
 }
 
 pub fn qsbr_quiescent_state() {
@@ -1004,6 +990,8 @@ pub fn py_unlock2(a Int, b Int) {
 // Per-OS-thread exception state stored in segmented lock-free tid-indexed slot table (zero GIL!)
 // + linked stack of handled exceptions (`+24`) preserving outer exceptions across nested `except` (P1-21).
 pub fn exc_get_c(ctrl Int) Int {
+    let cs = tls_slot_get()
+    if cs != 0 { return atomic_load64(cs, TSLOT_OFF_CUR_EXC) }
     let s_addr = tid_slot_addr_c(RtCtrlPtr.from_raw(ctrl), current_tid())
     if s_addr.is_null() { return 0 }
     s_addr.atomic_load64(TSLOT_OFF_CUR_EXC)
@@ -1012,13 +1000,17 @@ pub fn exc_get_c(ctrl Int) Int {
 pub fn exc_set_c(ctrl Int, v Int) {
     let s_addr = tid_slot_addr_c(RtCtrlPtr.from_raw(ctrl), current_tid())
     if s_addr.is_null() { return }
+    let old = s_addr.atomic_load64(TSLOT_OFF_CUR_EXC)
     s_addr.atomic_store64(TSLOT_OFF_CUR_EXC, v)
+    if old != 0 && old != v { py_decref(old) }
 }
 
 pub fn exc_clear_c(ctrl Int) {
     let s_addr = tid_slot_addr_c(RtCtrlPtr.from_raw(ctrl), current_tid())
     if s_addr.is_null() { return }
+    let old = s_addr.atomic_load64(TSLOT_OFF_CUR_EXC)
     s_addr.atomic_store64(TSLOT_OFF_CUR_EXC, 0)
+    if old != 0 { py_decref(old) }
 }
 
 pub fn exc_handled_get() Int {
@@ -1034,7 +1026,6 @@ pub fn exc_enter_except() {
     if s_addr.is_null() { return }
     let cur = s_addr.atomic_load64(TSLOT_OFF_CUR_EXC)
     let prev_head = s_addr.atomic_load64(TSLOT_OFF_HANDLED_EXC)
-    if cur != 0 { py_incref(cur) }
     let node = mem_alloc(16)
     write_i64(node, 0, cur)
     write_i64(node, 8, prev_head)
@@ -1250,6 +1241,18 @@ impl QsbrLockGuard {
         atomic_store32(ctrl, CTRL_QSBR_LOCK, 0)
         QsbrDetachedList { head = to_free }
     }
+
+    pub fn drain_all_and_release(self) QsbrDetachedList {
+        let ctrl = self.ctrl
+        var to_free = 0
+        if atomic_load64(ctrl, CTRL_ACTIVE_THREADS) <= 1 {
+            to_free = read_i64(ctrl, CTRL_RETIRE_HEAD)
+            write_i64(ctrl, CTRL_RETIRE_HEAD, 0)
+            write_i64(ctrl, CTRL_RETIRE_COUNT, 0)
+        }
+        atomic_store32(ctrl, CTRL_QSBR_LOCK, 0)
+        QsbrDetachedList { head = to_free }
+    }
 }
 
 impl QsbrDetachedList {
@@ -1280,6 +1283,16 @@ fn qsbr_retire_or_free(obj Int) {
     // Multi-threaded QSBR path: `@linear` detach-before-unlock enforces non-reentrant teardown
     let guard = qsbr_lock_acquire(ctrl)
     let detached = guard.enqueue_and_release(obj)
+    detached.destroy_all()
+}
+
+/// Reclaim any objects still sitting in the QSBR retire queue once back in single-threaded mode.
+pub fn qsbr_reclaim_all() {
+    let ctrl = rt_ctrl()
+    if atomic_load64(ctrl, CTRL_ACTIVE_THREADS) > 1 { return }
+    if read_i64(ctrl, CTRL_RETIRE_HEAD) == 0 { return }
+    let guard = qsbr_lock_acquire(ctrl)
+    let detached = guard.drain_all_and_release()
     detached.destroy_all()
 }
 

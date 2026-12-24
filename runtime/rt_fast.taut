@@ -1,0 +1,578 @@
+// runtime/rt_fast.taut — Zero-Env Process/Thread-Local Fast Caches, Per-Thread VM Frame/Stack/Locals Pools,
+// Leaf-Scalar Direct Teardown, and Entry-Verified Infallible OSR Dict/List Helpers.
+
+import std.ffi
+import pivot.abi
+
+fn parse_hex_u64_at(base Ptr[UInt8], off Int) (Bool, Int) {
+    let addr = base.as(USize)
+    var acc UInt64 = 0u64
+    var i = 0
+    while i < 16 {
+        let b = unsafe { (wrapping { addr + (off + i).as(USize) }).as(Ptr[UInt8]).read().as(Int) } & 255
+        if b == 0 { return (false, 0) }
+        let d = if b >= 48 && b <= 57 { b - 48 }
+        else if b >= 97 && b <= 102 { b - 87 }
+        else if b >= 65 && b <= 70 { b - 55 }
+        else { return (false, 0) }
+        acc = (acc << 4u64) | (d.as(UInt64))
+        i += 1
+    }
+    (true, acc.wrapping_as(Int))
+}
+
+fn parse_pid_hex_ptr_cstr(p CStr, cur_pid Int) Int {
+    if (p.as(USize)) == 0usize { return 0 }
+    let base = p.as(Ptr[UInt8])
+    let (ok_pid, pid_v) = parse_hex_u64_at(base, 0)
+    let sep = unsafe { (wrapping { base.as(USize) + 16usize }).as(Ptr[UInt8]).read().as(Int) } & 255
+    if !ok_pid || pid_v != cur_pid || sep != 58 { return 0 }
+    let (ok_addr, addr_v) = parse_hex_u64_at(base, 17)
+    if !ok_addr { return 0 }
+    addr_v
+}
+
+fn fmt_hex_ptr(addr Int) Text {
+    let hx = "0123456789abcdef"
+    let u = addr.wrapping_as(UInt64)
+    var out = ""
+    var sh = 60
+    while sh >= 0 {
+        let nib = ((u >> (sh.as(UInt64))) & 15u64).as(Int)
+        out = f"{out}{hx[nib..nib + 1]}"
+        sh -= 4
+    }
+    out
+}
+
+@static_global
+var G_RT_CTRL Int = 0
+
+@thread_local
+var TLS_TID Int = 0
+
+@thread_local
+var TLS_SLOT Int = 0
+
+@thread_local
+var TLS_STK_FREE Int = 0
+
+@thread_local
+var TLS_STK_CNT Int = 0
+
+@thread_local
+var TLS_LBUF_FREE Int = 0
+
+@thread_local
+var TLS_LBUF_CNT Int = 0
+
+@thread_local
+var TLS_FRAME_FREE Int = 0
+
+@thread_local
+var TLS_FRAME_CNT Int = 0
+
+@thread_local
+var TLS_TUP_FREE Int = 0
+
+@thread_local
+var TLS_TUP_CNT Int = 0
+
+const VM_POOL_MAX_DEPTH Int = 32
+const VM_POOL_LBUF_SLOTS Int = 16
+const VM_POOL_TUP_MAX Int = 16
+
+pub const LIST_META_ALL_STR Int = 0x10000000 // bit 28: verified homogeneous KIND_STR list (cleared on any mutation)
+
+fn rt_ctrl_cached_get() Int {
+    unsafe { G_RT_CTRL }
+}
+
+fn rt_ctrl_cached_set(c Int) {
+    unsafe { G_RT_CTRL = c }
+}
+
+fn tls_tid_get() Int {
+    unsafe { TLS_TID }
+}
+
+fn tls_tid_set(t Int) {
+    unsafe { TLS_TID = t }
+}
+
+fn tls_slot_get() Int {
+    unsafe { TLS_SLOT }
+}
+
+fn tls_slot_set(s Int) {
+    unsafe { TLS_SLOT = s }
+}
+
+fn tls_reset_after_fork(ctrl Int) {
+    unsafe {
+        G_RT_CTRL = ctrl
+        TLS_TID = 0
+        TLS_SLOT = 0
+        TLS_CTX_DICT = 0
+    }
+}
+
+fn tls_drain_pools_on_exit() {
+    ctx_thread_cleanup()
+    var stk_h = unsafe { TLS_STK_FREE }
+    unsafe {
+        TLS_STK_FREE = 0
+        TLS_STK_CNT = 0
+    }
+    while stk_h != 0 {
+        let nxt = read_i64(stk_h, 0)
+        mem_free(stk_h)
+        stk_h = nxt
+    }
+    var lb_h = unsafe { TLS_LBUF_FREE }
+    unsafe {
+        TLS_LBUF_FREE = 0
+        TLS_LBUF_CNT = 0
+    }
+    while lb_h != 0 {
+        let nxt = read_i64(lb_h, 0)
+        mem_free(lb_h)
+        lb_h = nxt
+    }
+    var fr_h = unsafe { TLS_FRAME_FREE }
+    unsafe {
+        TLS_FRAME_FREE = 0
+        TLS_FRAME_CNT = 0
+    }
+    while fr_h != 0 {
+        let nxt = read_i64(fr_h, 0)
+        mem_free(fr_h)
+        fr_h = nxt
+    }
+    var tp_h = unsafe { TLS_TUP_FREE }
+    unsafe {
+        TLS_TUP_FREE = 0
+        TLS_TUP_CNT = 0
+    }
+    while tp_h != 0 {
+        let nxt = read_i64(tp_h, 0)
+        mem_free(tp_h)
+        tp_h = nxt
+    }
+}
+
+pub fn vm_pool_alloc_stk256() Int {
+    let head = unsafe { TLS_STK_FREE }
+    if head != 0 {
+        let nxt = read_i64(head, 0)
+        let cnt = unsafe { TLS_STK_CNT }
+        unsafe {
+            TLS_STK_FREE = nxt
+            TLS_STK_CNT = if cnt > 0 { cnt - 1 } else { 0 }
+        }
+        return head
+    }
+    mem_alloc_raw(256 * 8)
+}
+
+pub fn vm_pool_free_stk256(p Int) {
+    if p == 0 { return }
+    let cnt = unsafe { TLS_STK_CNT }
+    if cnt < VM_POOL_MAX_DEPTH {
+        let head = unsafe { TLS_STK_FREE }
+        write_i64(p, 0, head)
+        unsafe {
+            TLS_STK_FREE = p
+            TLS_STK_CNT = cnt + 1
+        }
+        return
+    }
+    mem_free(p)
+}
+
+pub fn vm_pool_alloc_lbuf(nlocals Int) Int {
+    let nl = clamp_nonneg_len(nlocals)
+    if nl <= VM_POOL_LBUF_SLOTS {
+        let head = unsafe { TLS_LBUF_FREE }
+        var buf = 0
+        if head != 0 {
+            let nxt = read_i64(head, 0)
+            let cnt = unsafe { TLS_LBUF_CNT }
+            unsafe {
+                TLS_LBUF_FREE = nxt
+                TLS_LBUF_CNT = if cnt > 0 { cnt - 1 } else { 0 }
+            }
+            buf = head
+        } else {
+            buf = mem_alloc_raw(VM_POOL_LBUF_SLOTS * 8)
+        }
+        let init_n = if nl < 8 { 8 } else { nl }
+        var i = 0
+        while i < init_n {
+            write_i64(buf, i * 8, VAL_UNBOUND)
+            i += 1
+        }
+        return buf
+    }
+    let buf = mem_alloc_raw(nl * 8)
+    var i = 0
+    while i < nl {
+        write_i64(buf, i * 8, VAL_UNBOUND)
+        i += 1
+    }
+    buf
+}
+
+pub fn vm_pool_free_lbuf(p Int, nlocals Int) {
+    if p == 0 { return }
+    let nl = clamp_nonneg_len(nlocals)
+    if nl <= VM_POOL_LBUF_SLOTS {
+        let cnt = unsafe { TLS_LBUF_CNT }
+        if cnt < VM_POOL_MAX_DEPTH {
+            let head = unsafe { TLS_LBUF_FREE }
+            write_i64(p, 0, head)
+            unsafe {
+                TLS_LBUF_FREE = p
+                TLS_LBUF_CNT = cnt + 1
+            }
+            return
+        }
+    }
+    mem_free(p)
+}
+
+fn vm_pool_alloc_frame() Int {
+    let head = unsafe { TLS_FRAME_FREE }
+    if head != 0 {
+        let nxt = read_i64(head, 0)
+        let cnt = unsafe { TLS_FRAME_CNT }
+        unsafe {
+            TLS_FRAME_FREE = nxt
+            TLS_FRAME_CNT = if cnt > 0 { cnt - 1 } else { 0 }
+        }
+        return head
+    }
+    mem_alloc_raw(FRAME_SIZE)
+}
+
+fn vm_pool_free_frame(p Int) {
+    if p == 0 { return }
+    let cnt = unsafe { TLS_FRAME_CNT }
+    if cnt < VM_POOL_MAX_DEPTH {
+        let head = unsafe { TLS_FRAME_FREE }
+        write_i64(p, 0, head)
+        unsafe {
+            TLS_FRAME_FREE = p
+            TLS_FRAME_CNT = cnt + 1
+        }
+        return
+    }
+    mem_free(p)
+}
+
+fn vm_pool_alloc_tup4() Int {
+    let head = unsafe { TLS_TUP_FREE }
+    if head != 0 {
+        let nxt = read_i64(head, 0)
+        let cnt = unsafe { TLS_TUP_CNT }
+        unsafe {
+            TLS_TUP_FREE = nxt
+            TLS_TUP_CNT = if cnt > 0 { cnt - 1 } else { 0 }
+        }
+        return head
+    }
+    mem_alloc_raw(96)
+}
+
+fn py_tuple_new_inline4(sz Int) Int {
+    let obj = vm_pool_alloc_tup4()
+    write_i64(obj, OFF_OB_TID, current_tid())
+    write_u32(obj, OFF_OB_REF_LOCAL, 1)
+    write_u32(obj, OFF_OB_MUTEX, 0)
+    write_i64(obj, OFF_OB_REF_SHARED, 0)
+    write_i64(obj, OFF_OB_TYPE, 0)
+    write_i64(obj, OFF_OB_META, KIND_TUPLE)
+    gc_track(obj)
+    let items = if sz > 0 { addr_add(obj, 64) } else { 0 }
+    write_i64(obj, OFF_OB_SIZE, sz)
+    write_i64(obj, 48, items)
+    write_i64(obj, 56, 0)
+    val_ptr(obj)
+}
+
+fn vm_pool_free_tup4(p Int) {
+    if p == 0 { return }
+    let cnt = unsafe { TLS_TUP_CNT }
+    if cnt < VM_POOL_TUP_MAX {
+        let head = unsafe { TLS_TUP_FREE }
+        write_i64(p, 0, head)
+        unsafe {
+            TLS_TUP_FREE = p
+            TLS_TUP_CNT = cnt + 1
+        }
+        return
+    }
+    mem_free(p)
+}
+
+// Fast direct teardown for non-weakrefable, non-GC-tracked, child-free leaf scalar objects.
+// Avoids `rt_ctrl()`, weakref list check, GC table probe, and trashcan depth overhead completely.
+fn destroy_leaf_fast(obj Int) Bool {
+    let k = obj_kind(obj)
+    if k == KIND_STR {
+        let dp = read_i64(obj, 48)
+        if dp != 0 && dp != addr_add(obj, 64) { mem_free(dp) }
+        mem_free(obj)
+        return true
+    }
+    if k.match(KIND_INT_BIG | KIND_FLOAT_BOX | KIND_COMPLEX) {
+        mem_free(obj)
+        return true
+    }
+    if k == KIND_BYTES || k == KIND_BYTEARRAY {
+        let dp = read_i64(obj, 48)
+        if dp != 0 { mem_free(dp) }
+        mem_free(obj)
+        return true
+    }
+    false
+}
+
+// =========================================================================
+// Entry-Verified OSR Prechecks & Infallible Unlocked Dict/List Operations
+// (Zero post-mutation deopts -> preserves `verify_ir.taut` P0-05 100% unweakened!)
+// =========================================================================
+
+pub fn py_list_mark_all_str_st(lp Int) {
+    let meta = atomic_load64(lp, OFF_OB_META)
+    atomic_store64(lp, OFF_OB_META, meta | LIST_META_ALL_STR)
+}
+
+pub fn py_list_verify_all_str_st(lp Int) Bool {
+    if (atomic_load64(lp, OFF_OB_META) & LIST_META_ALL_STR) != 0 {
+        return true
+    }
+    let n = read_len(lp, OFF_OB_SIZE)
+    let items = read_i64(lp, 48)
+    var i = 0
+    while i < n {
+        let ev = read_i64(items, i * 8)
+        if !val_is_ptr(ev) || obj_kind(val_as_ptr(ev)) != KIND_STR {
+            return false
+        }
+        i += 1
+    }
+    py_list_mark_all_str_st(lp)
+    true
+}
+
+/// Pre-verify that `d` is a single-threaded `KIND_DICT` whose existing keys are all callback-free
+/// (`KIND_STR` or SmallInt) and whose existing values (if `check_int_vals`) are all SmallInts in `[-max_abs, max_abs]`.
+pub fn py_dict_verify_osr_safe_st(d Int, check_int_vals Bool, max_abs Int) Bool {
+    if !val_is_ptr(d) || obj_kind(val_as_ptr(d)) != KIND_DICT { return false }
+    let p = val_as_ptr(d)
+    let live = read_len(p, OFF_OB_SIZE)
+    if live == 0 { return true }
+    let used = read_len(p, 56)
+    let ents = read_i64(p, 48)
+    var i = 0
+    while i < used {
+        let ek = read_i64(ents, i * 24 + 8)
+        if ek != VAL_UNBOUND {
+            let key_ok = val_is_small_int(ek)
+                || (val_is_ptr(ek) && obj_kind(val_as_ptr(ek)) == KIND_STR)
+            if !key_ok { return false }
+            if check_int_vals {
+                let ev = read_i64(ents, i * 24 + 16)
+                if !val_is_small_int(ev) || val_is_bool(ev) { return false }
+                let iv = val_as_small_int(ev)
+                if iv < -max_abs || iv > max_abs { return false }
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+// Fast single-threaded string-key probe for pre-verified callback-free dicts (infallible!).
+fn dict_probe_str_fast_st(p Int, key Int, h Int) (Int, Int) {
+    let bkts = read_i64(p, 72)
+    let bcap_raw = read_len(p, 80)
+    let bcap = if bcap_raw < 1 { 1 } else { bcap_raw }
+    let ents = read_i64(p, 48)
+    let mask = bcap - 1
+    let kp = val_as_ptr(key)
+    var slot = clamp_nonneg_len(h & mask)
+    var first_tomb = -1
+    var probes = 0
+    while probes < bcap && slot >= 0 && slot < bcap {
+        let eidx = read_i64(bkts, slot * 8)
+        if eidx == -1 {
+            return (if first_tomb >= 0 { first_tomb } else { slot }, -1)
+        }
+        if eidx == -2 {
+            if first_tomb < 0 { first_tomb = slot }
+        } else if eidx >= 0 && eidx < 134217728 {
+            if read_i64(ents, eidx * 24) == h {
+                let ek = read_i64(ents, eidx * 24 + 8)
+                if ek == key { return (slot, eidx) }
+                if val_is_ptr(ek) && obj_kind(val_as_ptr(ek)) == KIND_STR
+                    && py_str_eq_ptr(val_as_ptr(ek), kp) {
+                    return (slot, eidx)
+                }
+            }
+        }
+        slot = clamp_nonneg_len(wrapping { slot + 1 } & mask)
+        probes += 1
+    }
+    (if first_tomb >= 0 { first_tomb } else { 0 }, -1)
+}
+
+// Fast single-threaded SmallInt-key probe for pre-verified callback-free dicts (infallible!).
+fn dict_probe_int_fast_st(p Int, key Int, h Int) (Int, Int) {
+    let bkts = read_i64(p, 72)
+    let bcap_raw = read_len(p, 80)
+    let bcap = if bcap_raw < 1 { 1 } else { bcap_raw }
+    let ents = read_i64(p, 48)
+    let mask = bcap - 1
+    var slot = clamp_nonneg_len(h & mask)
+    var first_tomb = -1
+    var probes = 0
+    while probes < bcap && slot >= 0 && slot < bcap {
+        let eidx = read_i64(bkts, slot * 8)
+        if eidx == -1 {
+            return (if first_tomb >= 0 { first_tomb } else { slot }, -1)
+        }
+        if eidx == -2 {
+            if first_tomb < 0 { first_tomb = slot }
+        } else if eidx >= 0 && eidx < 134217728 {
+            if read_i64(ents, eidx * 24) == h && read_i64(ents, eidx * 24 + 8) == key {
+                return (slot, eidx)
+            }
+        }
+        slot = clamp_nonneg_len(wrapping { slot + 1 } & mask)
+        probes += 1
+    }
+    (if first_tomb >= 0 { first_tomb } else { 0 }, -1)
+}
+
+/// Infallible single-probe string-key frequency counter increment for entry-verified OSR loops.
+pub fn py_dict_inc_str_i64_infallible_st(d Int, key Int, def_i Int, delta Int) Int {
+    let p = val_as_ptr(d)
+    let h = py_str_hash(val_as_ptr(key))
+    let used0 = read_len(p, 56)
+    let ecap0 = read_len(p, 64)
+    if used0 >= ecap0 {
+        let live = read_len(p, OFF_OB_SIZE)
+        let bcap = read_len(p, 80)
+        let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
+        dict_rehash_locked(p, next_bcap)
+    }
+    let (slot_r, eidx) = dict_probe_str_fast_st(p, key, h)
+    let ents = read_i64(p, 48)
+    if eidx >= 0 && eidx < 134217728 {
+        let old_v = read_i64(ents, eidx * 24 + 16)
+        let nv = val_as_small_int(old_v) + delta
+        write_i64(ents, eidx * 24 + 16, py_int_val(nv))
+        dict_bump_ver(p)
+        return 0
+    }
+    let used = read_len(p, 56)
+    let ecap = read_len(p, 64)
+    let bcap = read_len(p, 80)
+    if used < ecap && slot_r >= 0 && slot_r < bcap {
+        py_incref(key)
+        let bkts = read_i64(p, 72)
+        write_i64(ents, used * 24, h)
+        write_i64(ents, used * 24 + 8, key)
+        write_i64(ents, used * 24 + 16, py_int_val(def_i + delta))
+        write_i64(bkts, slot_r * 8, used)
+        write_i64(p, 56, used + 1)
+        let cur_sz = read_len(p, OFF_OB_SIZE)
+        write_i64(p, OFF_OB_SIZE, cur_sz + 1)
+        atomic_store64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
+        dict_bump_ver(p)
+    }
+    0
+}
+
+/// Fast non-atomic string-key move insert for freshly constructed unescaped dicts (e.g. JSON parser).
+pub fn py_dict_set_str_move_fresh_tid(d Int, key Int, val Int, tid Int) {
+    let p = val_as_ptr(d)
+    let h = py_str_hash(val_as_ptr(key))
+    let used0 = read_len(p, 56)
+    let ecap0 = read_len(p, 64)
+    if used0 >= ecap0 {
+        let live = read_len(p, OFF_OB_SIZE)
+        let bcap = read_len(p, 80)
+        let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
+        dict_rehash_locked(p, next_bcap)
+    }
+    let (slot_r, eidx) = dict_probe_str_fast_st(p, key, h)
+    let ents = read_i64(p, 48)
+    if eidx >= 0 && eidx < 134217728 {
+        let old_v = read_i64(ents, eidx * 24 + 16)
+        write_i64(ents, eidx * 24 + 16, val)
+        py_decref_tid(key, tid)
+        py_decref_tid(old_v, tid)
+        return
+    }
+    let used = read_len(p, 56)
+    let ecap = read_len(p, 64)
+    let bcap = read_len(p, 80)
+    if used < ecap && slot_r >= 0 && slot_r < bcap {
+        let bkts = read_i64(p, 72)
+        write_i64(ents, used * 24, h)
+        write_i64(ents, used * 24 + 8, key)
+        write_i64(ents, used * 24 + 16, val)
+        write_i64(bkts, slot_r * 8, used)
+        write_i64(p, 56, used + 1)
+        let cur_sz = read_len(p, OFF_OB_SIZE)
+        write_i64(p, OFF_OB_SIZE, cur_sz + 1)
+        write_i64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
+        return
+    }
+    py_decref_tid(key, tid)
+    py_decref_tid(val, tid)
+}
+
+/// Infallible single-threaded SmallInt-key -> SmallInt-val dict store for entry-verified OSR loops.
+pub fn py_dict_set_int_i64_infallible_st(d Int, k_i64 Int, v_i64 Int) Int {
+    let key = py_int_val(k_i64)
+    let val = py_int_val(v_i64)
+    let p = val_as_ptr(d)
+    let h = dict_hash_small_int(k_i64)
+    let used0 = read_len(p, 56)
+    let ecap0 = read_len(p, 64)
+    if used0 >= ecap0 {
+        let live = read_len(p, OFF_OB_SIZE)
+        let bcap = read_len(p, 80)
+        let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
+        dict_rehash_locked(p, next_bcap)
+    }
+    let (slot_r, eidx) = dict_probe_int_fast_st(p, key, h)
+    let ents = read_i64(p, 48)
+    if eidx >= 0 && eidx < 134217728 {
+        let old_v = read_i64(ents, eidx * 24 + 16)
+        write_i64(ents, eidx * 24 + 16, val)
+        dict_bump_ver(p)
+        if val_is_ptr(old_v) { py_decref(old_v) }
+        return 0
+    }
+    let used = read_len(p, 56)
+    let ecap = read_len(p, 64)
+    let bcap = read_len(p, 80)
+    if used < ecap && slot_r >= 0 && slot_r < bcap {
+        let bkts = read_i64(p, 72)
+        write_i64(ents, used * 24, h)
+        write_i64(ents, used * 24 + 8, key)
+        write_i64(ents, used * 24 + 16, val)
+        write_i64(bkts, slot_r * 8, used)
+        write_i64(p, 56, used + 1)
+        let cur_sz = read_len(p, OFF_OB_SIZE)
+        write_i64(p, OFF_OB_SIZE, cur_sz + 1)
+        atomic_store64(p, 88, dict_mix_shape_hash(read_i64(p, 88), h))
+        dict_bump_ver(p)
+    }
+    0
+}

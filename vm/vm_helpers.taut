@@ -37,6 +37,7 @@ pub fn vm_exec_call_ex(
     }
     var kwn List[Text] = []
     var kwv List[Int] = []
+    var kw_sub List[Int] = []
     let dicts = [base_kw, star_kw]
     var di = 0
     while di < 2 {
@@ -51,6 +52,10 @@ pub fn vm_exec_call_ex(
                 if ek != runtime.VAL_UNBOUND {
                     match runtime.py_try_str_text(ek) {
                         Some(ks) => {
+                            if runtime.val_is_ptr(ek)
+                                && runtime.obj_kind(runtime.val_as_ptr(ek)) == runtime.KIND_INSTANCE {
+                                kw_sub.push(ek)
+                            }
                             kwn.push(ks)
                             let ev = runtime.read_i64(ents, ei * 24 + 16)
                             runtime.py_incref(ev)
@@ -78,11 +83,13 @@ pub fn vm_exec_call_ex(
         }
         di += 1
     }
-    runtime.py_decref(base_pos)
-    runtime.py_decref(star_seq)
-    runtime.py_decref(base_kw)
-    runtime.py_decref(star_kw)
-    let res = vm_call_value(callee, pos, kwn, kwv)
+    let eq_r = vm_eval_kw_sub_eq(callee, kw_sub)
+    runtime.py_decref(base_pos); runtime.py_decref(star_seq)
+    runtime.py_decref(base_kw); runtime.py_decref(star_kw)
+    let res = match eq_r {
+        Ok(_) => vm_call_value(callee, pos, kwn, kwv)
+        Err(e) => Err(e)
+    }
     runtime.py_decref(callee)
     i = 0
     while i < len(pos) {
@@ -95,20 +102,6 @@ pub fn vm_exec_call_ex(
         i += 1
     }
     res
-}
-
-fn find_inherited_metaclass(bases Int) Int {
-    let nb = runtime.py_tuple_len(bases)
-    var i = 0
-    while i < nb {
-        let b = runtime.py_tuple_get_borrowed(bases, i)
-        if runtime.val_is_ptr(b) && runtime.obj_kind(runtime.val_as_ptr(b)) == runtime.KIND_CLASS {
-            let m = runtime.read_i64(runtime.val_as_ptr(b), 80)
-            if m != 0 { return m }
-        }
-        i += 1
-    }
-    0
 }
 
 pub fn vm_exec_build_class(
@@ -195,11 +188,24 @@ pub fn vm_exec_build_class(
                 let bbid = runtime.read_i64(runtime.val_as_ptr(bv), 40)
                 if bbid.match(runtime.B_BOOL | runtime.B_RANGE | runtime.B_SLICE | runtime.B_MEMVIEW |
                     runtime.S_TLIB_TEMPLATE | runtime.S_TLIB_INTERP)
-                    || (bbid == runtime.B_TYPE_PROXY && runtime.py_str_to_text(runtime.read_i64(runtime.val_as_ptr(bv), 48)).match("Template" | "Interpolation")) {
+                    || (bbid == runtime.B_TYPE_PROXY && runtime.py_str_to_text(runtime.read_i64(runtime.val_as_ptr(bv), 48)).match("Template" | "Interpolation" | "TemplateIter")) {
                     runtime.py_decref(classcell)
                     runtime.py_decref(cdict)
                     runtime.py_decref(bases)
                     return Err(f"TypeError: type '{runtime.py_str_to_text(runtime.read_i64(runtime.val_as_ptr(bv), 48))}' is not an acceptable base type")
+                }
+            }
+            if runtime.val_is_ptr(bv) && runtime.obj_kind(runtime.val_as_ptr(bv)) == runtime.KIND_CLASS {
+                match runtime.py_dict_get_str(runtime.read_i64(runtime.val_as_ptr(bv), 56), "_pivot_no_subclass") {
+                    Some(nv) => {
+                        runtime.py_decref(nv)
+                        let cname = runtime.py_str_to_text(runtime.read_i64(runtime.val_as_ptr(bv), 40))
+                        runtime.py_decref(classcell)
+                        runtime.py_decref(cdict)
+                        runtime.py_decref(bases)
+                        return Err(f"TypeError: type '{cname}' is not an acceptable base type")
+                    }
+                    None => {}
                 }
             }
             bi += 1
@@ -466,7 +472,7 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
                 runtime.exc_clear()
                 runtime.write_i64(gp, 128, 0)
                 if runtime.val_is_ptr(del_it)
-                    && runtime.obj_kind(runtime.val_as_ptr(del_it)) == runtime.KIND_GENERATOR {
+                    && runtime.obj_kind(runtime.val_as_ptr(del_it)).match(runtime.KIND_GENERATOR | runtime.KIND_COROUTINE) {
                     let dr = vm_gen_step_full(del_it, runtime.VAL_NONE, 2)
                     match dr {
                         Ok((_, rv)) => { runtime.py_decref(rv) }
@@ -506,7 +512,7 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
                 // mode == 1 (non-GeneratorExit throw): forward validated `throw_ev` to delegate first!
                 runtime.exc_clear()
                 if runtime.val_is_ptr(del_it)
-                    && runtime.obj_kind(runtime.val_as_ptr(del_it)) == runtime.KIND_GENERATOR {
+                    && runtime.obj_kind(runtime.val_as_ptr(del_it)).match(runtime.KIND_GENERATOR | runtime.KIND_COROUTINE) {
                     match vm_gen_step_full(del_it, throw_ev, 1) {
                         Ok((is_y, yv)) => {
                             runtime.py_decref(throw_ev)
@@ -651,6 +657,7 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
     }
 
     runtime.write_i64(gp, 88, 3)
+    let is_agen = runtime.py_is_async_gen(gen_val)
     let r = vm_exec_code(co, gdict, lbuf, nlocals, closure, gp, runtime.read_i64(fp, 96))
     match r {
         Ok(rv) => {
@@ -658,9 +665,9 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
                 // Generator returned `rv` -> StopIteration(value=rv)!
                 return Ok((false, rv))
             }
-            if mode == 2 {
+            if mode == 2 && (!is_agen || runtime.read_i64(gp, 128) == 0) {
                 runtime.py_decref(rv)
-                return Err("RuntimeError: generator ignored GeneratorExit")
+                return Err(if is_agen { "RuntimeError: async generator ignored GeneratorExit" } else { "RuntimeError: generator ignored GeneratorExit" })
             }
             Ok((true, rv))
         }
@@ -676,23 +683,35 @@ pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int),
             } else {
                 msg.starts_with("StopIteration")
             }
-            if mode == 2 && (is_gen_exit || is_stop_iter) {
+            let is_stop_async = is_agen && if runtime.exc_occurred() {
+                runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_STOP_ASYNC_ITER)
+            } else {
+                msg.starts_with("StopAsyncIteration")
+            }
+            if mode == 2 && (is_gen_exit || is_stop_iter || is_stop_async) {
                 runtime.exc_clear()
                 return Ok((false, runtime.VAL_NONE))
             }
-            if mode != 2 && is_stop_iter {
+            if mode != 2 && (is_stop_iter || is_stop_async) {
                 let orig = if runtime.exc_occurred() {
                     let e = runtime.exc_get()
                     runtime.py_incref(e)
                     e
                 } else {
-                    runtime.py_exc_new(runtime.EXC_STOP_ITER, "")
+                    runtime.py_exc_new(if is_stop_async { runtime.EXC_STOP_ASYNC_ITER } else { runtime.EXC_STOP_ITER }, "")
                 }
-                let re = runtime.py_exc_new(runtime.EXC_RUNTIME_ERROR, "generator raised StopIteration")
+                let rmsg = if is_stop_async {
+                    "async generator raised StopAsyncIteration"
+                } else if is_agen {
+                    "async generator raised StopIteration"
+                } else {
+                    "generator raised StopIteration"
+                }
+                let re = runtime.py_exc_new(runtime.EXC_RUNTIME_ERROR, rmsg)
                 runtime.py_exc_set_chain(re, orig, orig, true)
                 runtime.py_decref(orig)
                 runtime.exc_set(re)
-                return Err("RuntimeError: generator raised StopIteration")
+                return Err(f"RuntimeError: {rmsg}")
             }
             Err(msg)
         }
@@ -729,24 +748,7 @@ pub fn vm_map_contains_key(subj Int, key Int) Bool {
 }
 
 pub fn vm_unpack_seq_items(seq Int, expected Int) Result[List[Int], Text] {
-    var items List[Int] = []
-    let it = runtime.py_iter_new(seq)?
-    while true {
-        match runtime.py_iter_next_builtin(it) {
-            Some(v) => items.push(v)
-            None => { break }
-        }
-    }
-    runtime.py_decref(it)
-    if len(items) != expected {
-        var j = 0
-        while j < len(items) {
-            runtime.py_decref(items[j])
-            j += 1
-        }
-        return Err(f"ValueError: expected {expected} values to unpack, got {len(items)}")
-    }
-    Ok(items)
+    vm_unpack_seq_items_impl(seq, expected)
 }
 
 pub fn vm_import_from_helper(mod_v Int, sym Text, gdict Int) Result[Int, Text] {
@@ -835,6 +837,7 @@ pub fn vm_exit_with(ctx Int, has_exc Bool) Int {
                             if tr {
                                 rc = 1
                             } else if has_exc && ev != runtime.VAL_NONE {
+                                runtime.py_incref(ev)
                                 runtime.exc_set(ev)
                             }
                         }
@@ -879,6 +882,7 @@ fn vm_set_err(msg Text) {
         let parts = msg.split(":")
         let prefix = if len(parts) > 0 { parts[0].trim() } else { "" }
         if !prefix.is_empty() && !prefix.contains(" ") {
+            if vm_try_dotted_exc_err(prefix, clean) { return }
             match runtime.py_dict_get_str(runtime.init_builtins_dict(), prefix) {
                 Some(cls_v) => {
                     if runtime.val_is_ptr(cls_v) && runtime.obj_kind(runtime.val_as_ptr(cls_v)) == runtime.KIND_CLASS {
@@ -1062,23 +1066,13 @@ pub fn rebind_class_member(mv Int, cdict Int, gdict Int, cls Int) {
         rebind_class_func(runtime.read_i64(mp, 40), cdict, gdict, cls)
         rebind_class_func(runtime.read_i64(mp, 48), cdict, gdict, cls)
         rebind_class_func(runtime.read_i64(mp, 56), cdict, gdict, cls)
+    } else if mk == runtime.KIND_INSTANCE {
+        let bp = runtime.py_inst_get_backing_prop(mv)
+        if bp != 0 {
+            rebind_class_member(bp, cdict, gdict, cls)
+            runtime.py_decref(bp)
+        }
     }
-}
-
-pub fn vm_build_slice_from_vals(v_start Int, v_stop Int, v_step Int) Int {
-    let f1 = if v_start != runtime.VAL_NONE { 1 } else { 0 }
-    let f2 = if v_stop != runtime.VAL_NONE { 2 } else { 0 }
-    let f3 = if v_step != runtime.VAL_NONE { 4 } else { 0 }
-    let sl = runtime.py_slice_new(
-        if f1 != 0 { runtime.py_as_int(v_start) } else { 0 },
-        if f2 != 0 { runtime.py_as_int(v_stop) } else { 0 },
-        if f3 != 0 { runtime.py_as_int(v_step) } else { 1 },
-        f1 | f2 | f3,
-    )
-    runtime.py_decref(v_start)
-    runtime.py_decref(v_stop)
-    runtime.py_decref(v_step)
-    sl
 }
 
 pub pure fn vm_osr_should_promote(cur_tier Int, backedges Int) Bool {

@@ -431,6 +431,15 @@ pub fn py_object_reduce_ex(self_in Int, args List[Int], is_ex Bool) Result[Int, 
     if !val_is_ptr(obj) { return Err(f"TypeError: cannot reduce '{py_type_name(obj)}' object") }
     let p = val_as_ptr(obj)
     let k = obj_kind(p)
+    if k == KIND_BUILTIN && read_i64(p, 56) == 0 {
+        let nm = read_i64(p, 48); py_incref(nm); return Ok(nm)
+    }
+    if k == KIND_LIST && (read_i64(p, OFF_OB_META) & LIST_META_DICT_VIEW) != 0 {
+        return Err(f"TypeError: cannot pickle '{py_type_name(obj)}' object")
+    }
+    if k == KIND_ITER { return py_iter_reduce(obj) }
+    if k == KIND_RANGE { return py_range_reduce(p) }
+    if k == KIND_TEMPLATE || k == KIND_INTERP { return py_tlib_reduce(obj) }
     if k == KIND_SLICE {
         let s1 = py_slice_get_val(p, 0)
         let s2 = py_slice_get_val(p, 1)
@@ -596,9 +605,9 @@ pub fn py_object_reduce_ex(self_in Int, args List[Int], is_ex Bool) Result[Int, 
                 }
             }
             None => {
-                let id = read_i64(p, 48)
-                if id != 0 && py_dict_len(id) > 0 {
-                    state_v = py_dict_copy(id)
+                let sv = py_inst_default_getstate(obj)
+                if sv != VAL_NONE {
+                    state_v = sv
                     own_state = true
                 }
             }
@@ -914,7 +923,10 @@ pub fn py_exc_add_note(obj Int, note Int) Result[Int, Text] {
 pub pure fn py_builtin_module_name(bid Int) Text {
     if bid >= 2076 && bid <= 2095 { return "_json" }
     if bid >= 1950 && bid <= 1985 { return "_operator" }
-    if bid >= 2045 && bid <= 2059 { return "itertools" }
+    if bid >= 2045 && bid <= 2055 { return "itertools" }
+    if bid >= 2400 && bid <= 2406 { return "time" }
+    if bid >= 2410 && bid <= 2412 { return "_abc" }
+    if bid == S_TLIB_TEMPLATE || bid == S_TLIB_INTERP { return "string.templatelib" }
     if bid >= 1200 && bid <= 1229 { return "itertools" }
     if bid >= 1440 && bid <= 1459 { return "_bisect" }
     if bid >= 1420 && bid <= 1439 { return "_heapq" }
@@ -952,7 +964,10 @@ pub fn py_slice_adjust(sp Int, n Int) Result[(Int, Int, Int), Text] {
     if (fl_raw & 8) == 0 {
         let st = if (fl_raw & 4) != 0 { read_i64(sp, 56) } else { 1 }
         if (fl_raw & 4) != 0 && st == 0 { return Err("ValueError: slice step cannot be zero") }
-        return Ok(adjust_slice_indices(n, read_i64(sp, 40), read_i64(sp, 48), st, fl_raw))
+        let (lo0, hi0, st0) = adjust_slice_indices(n, read_i64(sp, 40), read_i64(sp, 48), st, fl_raw)
+        let lim0 = if n < 1073741824 { n + 1 } else { 1073741825 }
+        let st_c0 = if st0 > lim0 { lim0 } else if st0 < -lim0 { -lim0 } else { st0 }
+        return Ok((lo0, hi0, st_c0))
     }
     var s1 = 0
     var s2 = 0
@@ -962,34 +977,22 @@ pub fn py_slice_adjust(sp Int, n Int) Result[(Int, Int, Int), Text] {
     let v2 = read_i64(sp, 48)
     let v3 = read_i64(sp, 56)
     if v1 != VAL_NONE {
-        match py_try_index(v1) {
-            Some(iv) => {
-                s1 = iv
-                fl = fl | 1
-            }
-            None => { return Err("TypeError: slice indices must be integers or None or have an __index__ method") }
-        }
+        s1 = py_index_for_slice(v1)?
+        fl = fl | 1
     }
     if v2 != VAL_NONE {
-        match py_try_index(v2) {
-            Some(iv) => {
-                s2 = iv
-                fl = fl | 2
-            }
-            None => { return Err("TypeError: slice indices must be integers or None or have an __index__ method") }
-        }
+        s2 = py_index_for_slice(v2)?
+        fl = fl | 2
     }
     if v3 != VAL_NONE {
-        match py_try_index(v3) {
-            Some(iv) => {
-                s3 = iv
-                fl = fl | 4
-            }
-            None => { return Err("TypeError: slice indices must be integers or None or have an __index__ method") }
-        }
+        s3 = py_index_for_slice(v3)?
+        fl = fl | 4
     }
     if (fl & 4) != 0 && s3 == 0 { return Err("ValueError: slice step cannot be zero") }
-    Ok(adjust_slice_indices(n, s1, s2, s3, fl))
+    let (lo1, hi1, st1) = adjust_slice_indices(n, s1, s2, s3, fl)
+    let lim1 = if n < 1073741824 { n + 1 } else { 1073741825 }
+    let st_c1 = if st1 > lim1 { lim1 } else if st1 < -lim1 { -lim1 } else { st1 }
+    Ok((lo1, hi1, st_c1))
 }
 
 pub fn py_slice_hash_ptr(p Int) Int {
@@ -1085,31 +1088,7 @@ pub fn py_bound_method_repr(p Int) Text {
 }
 
 pub fn py_inst_default_repr(p Int) Text {
-    let cls = read_i64(p, 40)
-    let cname = py_str_to_text(read_i64(val_as_ptr(cls), 40))
-    let b64 = read_i64(p, 64)
-    if b64 != 0 && py_class_inherits_builtin(cls, S_COL_DEFAULTDICT) {
-        if !py_repr_enter(p) {
-            let ds = if py_dict_len(b64) == 0 { "{}" } else { "{...}" }
-            return f"{cname}(..., {ds})"
-        }
-        let fac = match py_dict_get_str(read_i64(p, 48), "default_factory") {
-            Some(fv) => fv
-            None => VAL_NONE
-        }
-        let fs = py_val_to_repr(fac)
-        if fac != VAL_NONE { py_decref(fac) }
-        let ds = py_val_to_repr(b64)
-        py_repr_leave(p)
-        return f"{cname}({fs}, {ds})"
-    }
-    if b64 != 0 && py_class_inherits_builtin(cls, B_DICT) {
-        if !py_repr_enter(p) { return "{...}" }
-        let ds = py_val_to_repr(b64)
-        py_repr_leave(p)
-        return ds
-    }
-    f"<{cname} object>"
+    py_inst_default_repr_ext(p)
 }
 
 pub fn py_code_positions_iter() Int {
@@ -1239,6 +1218,8 @@ pub fn py_module_kind_type_name(p Int) Text {
     if tag == TB_META_MAGIC { return "traceback" }
     if tag == FRAME_META_MAGIC { return "frame" }
     if tag == CODE_META_MAGIC { return "code" }
+    let nm = py_str_to_text(read_i64(p, 40))
+    if nm.match("<stdin>" | "<stdout>" | "<stderr>") { return "TextIOWrapper" }
     "module"
 }
 
@@ -1423,6 +1404,32 @@ pub fn vm_frame_clear_cached_local(node Int, co Int, slot Int) {
                     Some(old_v) => { py_decref(old_v) }
                     None => {}
                 }
+            }
+            py_decref(fl)
+        }
+        None => {}
+    }
+}
+
+pub fn vm_frame_clear_all_cached_locals(node Int) {
+    if node == 0 { return }
+    let cached = read_i64(node, 80)
+    if cached == 0 || !val_is_ptr(cached) { return }
+    let dfm = py_module_dict(cached)
+    match py_dict_get_str(dfm, "f_locals") {
+        Some(fl) => {
+            if val_is_ptr(fl) && obj_kind(val_as_ptr(fl)) == KIND_DICT {
+                let ks = py_dict_keys_list(fl)
+                let kn = py_list_len(ks)
+                var i = 0
+                while i < kn {
+                    match py_dict_del(fl, py_list_get_fast(ks, i)) {
+                        Some(ov) => { py_decref(ov) }
+                        None => {}
+                    }
+                    i += 1
+                }
+                py_decref(ks)
             }
             py_decref(fl)
         }

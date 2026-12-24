@@ -171,11 +171,41 @@ pub fn py_template_eq(a Int, b Int) Bool {
 // =========================================================================
 // 2. PEP 649 / 749 Deferred Annotations (`KIND_FWDREF = 74`, `annotationlib`)
 // =========================================================================
-// KIND_FWDREF (48B): +40 arg_str
-pub fn py_fwdref_new(arg_s Text) Int {
-    let obj = obj_alloc(KIND_FWDREF, 48)
+// KIND_FWDREF (64B): +40 arg_str, +48 owner_val (0 or owned), +56 is_class
+pub fn py_fwdref_new_full(arg_s Text, owner Int, is_cls Bool) Int {
+    let obj = obj_alloc(KIND_FWDREF, 64)
     write_i64(obj, 40, py_str_new(arg_s))
+    if owner != 0 { py_incref(owner) }
+    write_i64(obj, 48, owner)
+    write_i64(obj, 56, if is_cls { 1 } else { 0 })
     val_ptr(obj)
+}
+
+pub fn py_fwdref_new(arg_s Text) Int {
+    py_fwdref_new_full(arg_s, 0, false)
+}
+
+fn py_stamp_fwdref_owners(d Int, owner Int, is_cls Bool) {
+    if !val_is_ptr(d) || obj_kind(val_as_ptr(d)) != KIND_DICT || owner == 0 { return }
+    let dp = val_as_ptr(d)
+    let used = read_len(dp, 56)
+    let ents = read_i64(dp, 48)
+    var i = 0
+    while i < used {
+        let ek = read_i64(ents, i * 24 + 8)
+        if ek != VAL_UNBOUND {
+            let ev = read_i64(ents, i * 24 + 16)
+            if val_is_ptr(ev) && obj_kind(val_as_ptr(ev)) == KIND_FWDREF {
+                let fp = val_as_ptr(ev)
+                if read_i64(fp, 48) == 0 {
+                    py_incref(owner)
+                    write_i64(fp, 48, owner)
+                    write_i64(fp, 56, if is_cls { 1 } else { 0 })
+                }
+            }
+        }
+        i += 1
+    }
 }
 
 pub fn py_fwdref_repr(v Int) Text {
@@ -211,7 +241,10 @@ pub fn py_obj_get_annotations(obj Int, fmt Int) Result[Int, Text] {
             return Ok(empty)
         }
         if ann_fn != 0 {
-            return py_call_reentrant(ann_fn, [py_int_val(fmt)], 0)
+            let call_fmt = if fmt == 3 { -3 } else { fmt }
+            let res = py_call_reentrant(ann_fn, [py_int_val(call_fmt)], 0)?
+            if fmt == 3 { py_stamp_fwdref_owners(res, obj, false) }
+            return Ok(res)
         }
         return Ok(py_dict_new())
     }
@@ -235,9 +268,16 @@ pub fn py_obj_get_annotations(obj Int, fmt Int) Result[Int, Text] {
         }
         match py_dict_get_str(cdict, "__annotate__") {
             Some(afn) => {
-                let res = py_call_reentrant(afn, [py_int_val(fmt)], 0)
+                let call_fmt = if fmt == 3 { -3 } else { fmt }
+                let res = py_call_reentrant(afn, [py_int_val(call_fmt)], 0)
                 py_decref(afn)
-                return res
+                match res {
+                    Ok(rd) => {
+                        if fmt == 3 { py_stamp_fwdref_owners(rd, obj, true) }
+                        return Ok(rd)
+                    }
+                    Err(e) => { return Err(e) }
+                }
             }
             None => {
                 match py_dict_get_str(cdict, "__annotations__") {
@@ -506,6 +546,9 @@ pub fn lookup_m9_attr(obj Int, attr Text) Option[Int] {
         if attr == "values" {
             return Some(py_template_values_tuple(obj))
         }
+        if attr == "__reduce__" || attr == "__reduce_ex__" {
+            return Some(py_op_callable_new(OPCALL_OBJ_REDUCE, obj, 1, attr))
+        }
         return None
     }
     if k == KIND_INTERP {
@@ -521,12 +564,23 @@ pub fn lookup_m9_attr(obj Int, attr Text) Option[Int] {
         if attr == "format_spec" {
             let v = read_i64(p, 64); py_incref(v); return Some(v)
         }
+        if attr == "__reduce__" || attr == "__reduce_ex__" {
+            return Some(py_op_callable_new(OPCALL_OBJ_REDUCE, obj, 1, attr))
+        }
         return None
     }
     if k == KIND_FWDREF {
         if attr == "__forward_arg__" {
             let v = read_i64(p, 40); py_incref(v); return Some(v)
         }
+        if attr == "__owner__" {
+            let ow = read_i64(p, 48)
+            let out = if ow != 0 { ow } else { VAL_NONE }
+            py_incref(out)
+            return Some(out)
+        }
+        if attr == "__forward_module__" { return Some(VAL_NONE) }
+        if attr == "__forward_is_class__" { return Some(val_bool(read_i64(p, 56) != 0)) }
         return None
     }
     if k == KIND_TASKGROUP {
@@ -605,14 +659,22 @@ pub fn call_m9_stdlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals L
     }
     if sid == S_ANN_FWDREF {
         if len(args) < 1 { return Err("TypeError: ForwardRef() expects 1 argument") }
-        return Ok(py_fwdref_new(py_str_to_text(args[0])))
+        var owner = 0
+        var is_cls = false
+        var ki = 0
+        while ki < len(kw_names) && ki < len(kw_vals) {
+            if kw_names[ki] == "owner" && kw_vals[ki] != VAL_NONE { owner = kw_vals[ki] }
+            if kw_names[ki] == "is_class" { is_cls = py_val_truthy(kw_vals[ki]) }
+            ki += 1
+        }
+        return Ok(py_fwdref_new_full(py_str_to_text(args[0]), owner, is_cls))
     }
     if sid == S_ANN_GET {
         if len(args) < 1 { return Err("TypeError: get_annotations() expects an object") }
         var fmt = 1
         if len(args) >= 2 { fmt = py_as_int(args[1]) }
         var ki = 0
-        while ki < len(kw_names) {
+        while ki < len(kw_names) && ki < len(kw_vals) {
             if kw_names[ki] == "format" { fmt = py_as_int(kw_vals[ki]) }
             ki += 1
         }
@@ -731,16 +793,199 @@ pub fn call_m9_extra_method(
     kw_names List[Text],
     kw_vals List[Int]
 ) Result[Int, Text] {
-    discard kw_names
-    discard kw_vals
     if mid == M_URL_GETURL {
         return call_m9_net_typing_method(mid, self_val, args)
     }
     if mid >= 1620 && mid <= 1660 {
         return call_m9_sys_log_method(mid, self_val, args)
     }
-    if mid >= 1661 && mid <= 1664 {
-        return call_m9_zlib_method(mid, self_val, args)
+    if mid >= 1661 && mid <= 1669 {
+        return call_m9_zlib_method(mid, self_val, args, kw_names, kw_vals)
+    }
+    if mid >= 1670 && mid <= 1679 {
+        return call_structseq_and_sns_method(mid, self_val, args, kw_names, kw_vals)
+    }
+    if mid >= 1680 && mid <= 1699 {
+        return call_contextvars_method(mid, self_val, args, kw_names, kw_vals)
     }
     Err(f"RuntimeError: unknown M9 extra method {mid}")
+}
+
+pub fn py_tlib_reduce(obj Int) Result[Int, Text] {
+    let p = val_as_ptr(obj)
+    let k = obj_kind(p)
+    let cls = match py_type_of_stdlib_kind(k) {
+        Some(c) => c
+        None => {
+            if k == KIND_INTERP { py_builtin_new(S_TLIB_INTERP, "Interpolation", 0) }
+            else { py_builtin_new(S_TLIB_TEMPLATE, "Template", 0) }
+        }
+    }
+    if k == KIND_INTERP {
+        let at = py_tuple_new(4)
+        py_tuple_set_init(at, 0, read_i64(p, 40))
+        py_tuple_set_init(at, 1, read_i64(p, 48))
+        py_tuple_set_init(at, 2, read_i64(p, 56))
+        py_tuple_set_init(at, 3, read_i64(p, 64))
+        let res = py_tuple_new(2)
+        py_tuple_set_init(res, 0, cls)
+        py_tuple_set_init(res, 1, at)
+        py_decref(cls); py_decref(at)
+        return Ok(res)
+    }
+    let strs = read_i64(p, 40)
+    let ints = read_i64(p, 48)
+    let ns = py_tuple_len(strs)
+    let ni = py_tuple_len(ints)
+    var elems List[Int] = []
+    var i = 0
+    while i < ns {
+        let sv = py_tuple_get_borrowed(strs, i)
+        if py_str_len(sv) > 0 { elems.push(sv) }
+        if i < ni { elems.push(py_tuple_get_borrowed(ints, i)) }
+        i += 1
+    }
+    let at = py_tuple_new(len(elems))
+    var j = 0
+    while j < len(elems) {
+        py_tuple_set_init(at, j, elems[j])
+        j += 1
+    }
+    let res = py_tuple_new(2)
+    py_tuple_set_init(res, 0, cls)
+    py_tuple_set_init(res, 1, at)
+    py_decref(cls); py_decref(at)
+    Ok(res)
+}
+
+pub fn py_iter_repeat_new(args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    var has_obj = false
+    var obj_v = VAL_NONE
+    var has_times = false
+    var times_v = VAL_NONE
+    if len(args) >= 1 {
+        obj_v = args[0]
+        has_obj = true
+    }
+    if len(args) >= 2 {
+        times_v = args[1]
+        has_times = true
+    }
+    var ki = 0
+    while ki < len(kw_names) && ki < len(kw_vals) {
+        if kw_names[ki] == "object" {
+            obj_v = kw_vals[ki]
+            has_obj = true
+        }
+        else if kw_names[ki] == "times" {
+            times_v = kw_vals[ki]
+            has_times = true
+        }
+        else { return Err(f"TypeError: '{kw_names[ki]}' is an invalid keyword argument for repeat()") }
+        ki += 1
+    }
+    if !has_obj { return Err("TypeError: repeat() missing required argument 'object'") }
+    var rem = -1
+    if has_times && times_v != VAL_NONE {
+        let (iv, _) = py_number_index_pair(times_v)?
+        let n = if py_is_bigint_mp(iv) {
+            if py_bigint_cmp(iv, py_int_val(0)) < 0 { 0 } else { 9223372036854775807 }
+        } else { py_as_int(iv) }
+        py_decref(iv)
+        rem = if n < 0 { 0 } else { n }
+    }
+    let it = obj_alloc(KIND_ITER, 80)
+    py_incref(obj_v)
+    write_i64(it, 40, 0)
+    write_i64(it, 48, rem)
+    write_i64(it, 56, 13)
+    write_i64(it, 64, obj_v)
+    write_i64(it, 72, 0)
+    Ok(val_ptr(it))
+}
+
+pub fn py_iter_repeat_step(ip Int) Option[Int] {
+    let rem = read_i64(ip, 48)
+    if rem == 0 {
+        write_i64(ip, 56, 8)
+        return None
+    }
+    if rem > 0 { write_i64(ip, 48, rem - 1) }
+    let v = read_i64(ip, 64)
+    py_incref(v)
+    Some(v)
+}
+
+pub fn py_iter_chain_new(args List[Int], from_iterable Bool) Result[Int, Text] {
+    var outer = 0
+    if from_iterable {
+        if len(args) != 1 { return Err("TypeError: chain.from_iterable() takes exactly one argument") }
+        outer = py_iter_new(args[0])?
+    } else {
+        let tup = py_tuple_new(len(args))
+        var i = 0
+        while i < len(args) {
+            py_tuple_set_init(tup, i, args[i])
+            i += 1
+        }
+        outer = match py_iter_new(tup) {
+            Ok(it) => {
+                py_decref(tup)
+                it
+            }
+            Err(e) => {
+                py_decref(tup)
+                return Err(e)
+            }
+        }
+    }
+    let it = obj_alloc(KIND_ITER, 80)
+    write_i64(it, 40, 0)
+    write_i64(it, 48, 0)
+    write_i64(it, 56, 12)
+    write_i64(it, 64, outer)
+    write_i64(it, 72, 0)
+    Ok(val_ptr(it))
+}
+
+pub fn py_iter_chain_step(ip Int) Result[Option[Int], Text] {
+    while true {
+        let cur = read_i64(ip, 40)
+        if cur != 0 {
+            match py_iter_next_fallible(cur)? {
+                Some(v) => { return Ok(Some(v)) }
+                None => {
+                    py_decref(cur)
+                    write_i64(ip, 40, 0)
+                }
+            }
+        }
+        let outer = read_i64(ip, 64)
+        if outer == 0 {
+            write_i64(ip, 56, 8)
+            return Ok(None)
+        }
+        match py_iter_next_fallible(outer)? {
+            Some(next_src) => {
+                let next_it = match py_iter_new(next_src) {
+                    Ok(nit) => {
+                        py_decref(next_src)
+                        nit
+                    }
+                    Err(e) => {
+                        py_decref(next_src)
+                        return Err(e)
+                    }
+                }
+                write_i64(ip, 40, next_it)
+            }
+            None => {
+                py_decref(outer)
+                write_i64(ip, 64, 0)
+                write_i64(ip, 56, 8)
+                return Ok(None)
+            }
+        }
+    }
+    Ok(None)
 }

@@ -1,0 +1,530 @@
+// runtime/stdlib_contextvars.taut — Full PEP 567 & Python 3.14 `_contextvars` (`ContextVar`, `Context`, `Token`, `copy_context`)
+//
+// Per-thread active Context stored in `@thread_local var TLS_CTX_DICT` (0 = empty/lazy),
+// providing true multi-thread isolation, nested `Context.run()` re-entry guards, full
+// `collections.abc.Mapping` protocol on `Context`, and `Token` context manager (`__enter__`/`__exit__`).
+
+import std.ffi
+import std.text
+
+@ffi.repr(Int32)
+enum CtxMethodId {
+    Init     = 1680
+    GetItem  = 1681
+    Contains = 1682
+    Len      = 1683
+    Iter     = 1684
+    Get      = 1685
+    Keys     = 1686
+    Values   = 1687
+    Items    = 1688
+    Eq       = 1689
+    VarNew   = 1690
+}
+
+@ffi.repr(Int32)
+enum TokMethodId {
+    Repr        = 1691
+    Enter       = 1692
+    Exit        = 1693
+    Init        = 1694
+    MissingRepr = 1695
+}
+
+@thread_local var TLS_CTX_DICT Int = 0
+
+pub fn ctx_thread_cleanup() {
+    unsafe {
+        let d = TLS_CTX_DICT
+        if d != 0 {
+            TLS_CTX_DICT = 0
+            py_decref(d)
+        }
+    }
+}
+
+fn ctx_get_current_dict() Int {
+    unsafe {
+        var d = TLS_CTX_DICT
+        if d == 0 {
+            d = py_dict_new()
+            TLS_CTX_DICT = d
+        }
+        d
+    }
+}
+
+fn ctx_swap_current_dict(nd Int) Int {
+    unsafe {
+        let prev = TLS_CTX_DICT
+        TLS_CTX_DICT = nd
+        prev
+    }
+}
+
+fn ctx_dict_shallow_copy(src Int) Int {
+    let dst = py_dict_new()
+    if src == 0 || !val_is_ptr(src) || obj_kind(val_as_ptr(src)) != KIND_DICT { return dst }
+    let sp = val_as_ptr(src)
+    let used = read_len(sp, 56)
+    let ents = read_i64(sp, 48)
+    var i = 0
+    while i < used {
+        let ek = read_i64(ents, i * 24 + 8)
+        if ek != VAL_UNBOUND {
+            py_dict_set(dst, ek, read_i64(ents, i * 24 + 16))
+        }
+        i += 1
+    }
+    dst
+}
+
+fn ctx_get_mod_attr(name Text) Option[Int] {
+    let mods = read_i64(rt_ctrl(), CTRL_MODULES_DICT)
+    if mods == 0 { return None }
+    match py_dict_get_str(mods, "_contextvars") {
+        Some(m) => {
+            let r = py_dict_get_str(py_module_dict(m), name)
+            py_decref(m)
+            r
+        }
+        None => None
+    }
+}
+
+fn ctx_get_missing_singleton() Int {
+    match ctx_get_mod_attr("Token") {
+        Some(tcls) => {
+            let mv = py_dict_get_str(read_i64(val_as_ptr(tcls), 56), "MISSING") ?? VAL_NONE
+            py_decref(tcls)
+            mv
+        }
+        None => VAL_NONE
+    }
+}
+
+fn ctx_require_var(k Int) Result[Int, Text] {
+    if val_is_ptr(k) && obj_kind(val_as_ptr(k)) == KIND_CONTEXTVAR {
+        return Ok(k)
+    }
+    Err(f"TypeError: a ContextVar key was expected, got {py_val_to_repr(k)}")
+}
+
+fn ctx_get_map(ctx_obj Int) Int {
+    let id = read_i64(val_as_ptr(ctx_obj), 48)
+    match py_dict_get_str(id, "_map") {
+        Some(m) => m
+        None => {
+            let nm = py_dict_new()
+            py_dict_set_str(id, "_map", nm)
+            nm
+        }
+    }
+}
+
+pub fn py_contextvar_repr(p Int) Text {
+    let nm = py_val_to_repr(read_i64(p, 40))
+    if read_i64(p, 56) != 0 {
+        if !py_repr_enter(p) {
+            return f"<ContextVar name={nm} default=... at 0x{p:x}>"
+        }
+        let dr = py_val_to_repr(read_i64(p, 48))
+        py_repr_leave(p)
+        return f"<ContextVar name={nm} default={dr} at 0x{p:x}>"
+    }
+    f"<ContextVar name={nm} at 0x{p:x}>"
+}
+
+pub fn py_contextvar_create(args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    if len(args) != 1 {
+        return Err(f"TypeError: ContextVar() takes exactly 1 positional argument ({len(args)} given)")
+    }
+    let name_v = args[0]
+    let is_s = (val_is_ptr(name_v) && obj_kind(val_as_ptr(name_v)) == KIND_STR)
+        || is_inst_of_builtin(name_v, B_STR)
+    if !is_s {
+        return Err(f"TypeError: context variable name must be a str")
+    }
+    if !py_is_hashable(name_v) {
+        return Err(f"TypeError: unhashable type: '{py_type_name(name_v)}'")
+    }
+    var has_def = false
+    var def_v = VAL_NONE
+    var ki = 0
+    while ki < len(kw_names) && ki < len(kw_vals) {
+        if kw_names[ki] == "default" {
+            has_def = true
+            def_v = kw_vals[ki]
+        } else {
+            return Err(f"TypeError: '{kw_names[ki]}' is an invalid keyword argument for ContextVar()")
+        }
+        ki += 1
+    }
+    Ok(py_contextvar_new(name_v, has_def, def_v))
+}
+
+pub fn py_contextvar_get_impl(var_v Int, args List[Int]) Result[Int, Text] {
+    if len(args) > 1 { return Err("TypeError: ContextVar.get() takes at most 1 argument") }
+    let cur = ctx_get_current_dict()
+    match py_dict_get_opt(cur, var_v) {
+        Some(v) => { return Ok(v) }
+        None => {}
+    }
+    if len(args) == 1 {
+        py_incref(args[0])
+        return Ok(args[0])
+    }
+    let cp = val_as_ptr(var_v)
+    if read_i64(cp, 56) != 0 {
+        let v = read_i64(cp, 48)
+        py_incref(v)
+        return Ok(v)
+    }
+    Err(f"LookupError: {py_val_to_repr(var_v)}")
+}
+
+pub fn py_contextvar_set_impl(var_v Int, args List[Int]) Result[Int, Text] {
+    if len(args) != 1 { return Err("TypeError: ContextVar.set() takes exactly 1 argument") }
+    let cur = ctx_get_current_dict()
+    let prev = py_dict_get_opt(cur, var_v) ?? ctx_get_missing_singleton()
+    py_dict_set(cur, var_v, args[0])
+    match ctx_get_mod_attr("Token") {
+        Some(tcls) => {
+            let tok = py_instance_new(tcls)
+            py_decref(tcls)
+            let td = read_i64(val_as_ptr(tok), 48)
+            py_dict_set_str(td, "var", var_v)
+            py_dict_set_str(td, "old_value", prev)
+            py_dict_set_str(td, "_ctx", cur)
+            py_dict_set_str(td, "_used", VAL_FALSE)
+            py_decref(prev)
+            return Ok(tok)
+        }
+        None => {
+            py_decref(prev)
+            return Err("RuntimeError: _contextvars.Token missing")
+        }
+    }
+}
+
+pub fn py_contextvar_reset_impl(var_v Int, args List[Int]) Result[Int, Text] {
+    if len(args) != 1 { return Err("TypeError: ContextVar.reset() takes exactly 1 argument") }
+    let tok = args[0]
+    if !val_is_ptr(tok) || obj_kind(val_as_ptr(tok)) != KIND_INSTANCE {
+        return Err(f"TypeError: expected an instance of Token, got {py_val_to_repr(tok)}")
+    }
+    let td = read_i64(val_as_ptr(tok), 48)
+    let tvar = py_dict_get_str(td, "var") ?? 0
+    if tvar == 0 {
+        return Err(f"TypeError: expected an instance of Token, got {py_val_to_repr(tok)}")
+    }
+    let same_var = tvar == var_v
+    py_decref(tvar)
+    if !same_var {
+        return Err(f"ValueError: {py_val_to_repr(tok)} was created by a different ContextVar")
+    }
+    let used_v = py_dict_get_str(td, "_used") ?? VAL_FALSE
+    let already_used = used_v == VAL_TRUE
+    py_decref(used_v)
+    if already_used {
+        return Err(f"RuntimeError: {py_val_to_repr(tok)} has already been used once")
+    }
+    let cur = ctx_get_current_dict()
+    let tctx = py_dict_get_str(td, "_ctx") ?? 0
+    let same_ctx = tctx == cur
+    if tctx != 0 { py_decref(tctx) }
+    if !same_ctx {
+        return Err(f"ValueError: {py_val_to_repr(tok)} was created in a different Context")
+    }
+    py_dict_set_str(td, "_used", VAL_TRUE)
+    let old_v = py_dict_get_str(td, "old_value") ?? VAL_NONE
+    let miss = ctx_get_missing_singleton()
+    let is_miss = old_v == miss
+    py_decref(miss)
+    if is_miss {
+        match py_dict_del(cur, var_v) {
+            Some(prev) => { py_decref(prev) }
+            None => {}
+        }
+    } else {
+        py_dict_set(cur, var_v, old_v)
+    }
+    py_decref(old_v)
+    Ok(VAL_NONE)
+}
+
+pub fn py_context_copy_current() Result[Int, Text] {
+    match ctx_get_mod_attr("Context") {
+        Some(ccls) => {
+            let inst = py_instance_new(ccls)
+            py_decref(ccls)
+            let copied = ctx_dict_shallow_copy(ctx_get_current_dict())
+            let id = read_i64(val_as_ptr(inst), 48)
+            py_dict_set_str(id, "_map", copied); py_decref(copied)
+            py_dict_set_str(id, "_entered", VAL_FALSE)
+            return Ok(inst)
+        }
+        None => Ok(py_dict_new())
+    }
+}
+
+pub fn py_context_run_impl(
+    self_val Int,
+    args List[Int],
+    kw_names List[Text],
+    kw_vals List[Int],
+) Result[Int, Text] {
+    if len(args) < 1 {
+        return Err("TypeError: Context.run() missing 1 required positional argument: 'callable'")
+    }
+    let id = read_i64(val_as_ptr(self_val), 48)
+    let ent_v = py_dict_get_str(id, "_entered") ?? VAL_FALSE
+    let already = ent_v == VAL_TRUE
+    py_decref(ent_v)
+    if already {
+        return Err(f"RuntimeError: cannot enter context: {py_val_to_repr(self_val)} is already entered")
+    }
+    let cmap = ctx_get_map(self_val)
+    py_dict_set_str(id, "_entered", VAL_TRUE)
+    py_incref(cmap)
+    let prev_ctx = ctx_swap_current_dict(cmap)
+    var rest List[Int] = []
+    var i = 1
+    while i < len(args) {
+        rest.push(args[i])
+        i += 1
+    }
+    var kwd = 0
+    if len(kw_names) > 0 {
+        kwd = py_dict_new()
+        var ki = 0
+        while ki < len(kw_names) && ki < len(kw_vals) {
+            py_dict_set_str(kwd, kw_names[ki], kw_vals[ki])
+            ki += 1
+        }
+    }
+    let r = py_call_reentrant_exc(args[0], rest, kwd)
+    if kwd != 0 { py_decref(kwd) }
+    discard ctx_swap_current_dict(prev_ctx)
+    py_decref(cmap)
+    py_decref(cmap)
+    py_dict_set_str(id, "_entered", VAL_FALSE)
+    match r {
+        Ok(rv) => Ok(rv)
+        Err(ev) => {
+            let msg = py_exc_format(ev)
+            exc_set(ev)
+            Err(msg)
+        }
+    }
+}
+
+pub fn py_context_copy_impl(self_val Int) Result[Int, Text] {
+    if !val_is_ptr(self_val) || obj_kind(val_as_ptr(self_val)) != KIND_INSTANCE {
+        return Ok(py_dict_new())
+    }
+    let p = val_as_ptr(self_val)
+    let cmap = ctx_get_map(self_val)
+    let copied = ctx_dict_shallow_copy(cmap)
+    py_decref(cmap)
+    let inst = py_instance_new(read_i64(p, 40))
+    let id = read_i64(val_as_ptr(inst), 48)
+    py_dict_set_str(id, "_map", copied); py_decref(copied)
+    py_dict_set_str(id, "_entered", VAL_FALSE)
+    Ok(inst)
+}
+
+pub fn call_contextvars_method(
+    mid Int,
+    self_in Int,
+    args_in List[Int],
+    kw_names List[Text],
+    kw_vals List[Int],
+) Result[Int, Text] {
+    var self_val = self_in
+    var args = args_in
+    if self_val == 0 && len(args_in) >= 1 {
+        self_val = args_in[0]
+        var rest List[Int] = []
+        var ri = 1
+        while ri < len(args_in) {
+            rest.push(args_in[ri])
+            ri += 1
+        }
+        args = rest
+    }
+    if mid == CtxMethodId.VarNew.tag().as(Int) {
+        return py_contextvar_create(args, kw_names, kw_vals)
+    }
+    if mid == CtxMethodId.Init.tag().as(Int) {
+        if len(args) > 0 || len(kw_names) > 0 {
+            return Err("TypeError: Context() does not take any arguments")
+        }
+        let id = read_i64(val_as_ptr(self_val), 48)
+        let nm = py_dict_new()
+        py_dict_set_str(id, "_map", nm); py_decref(nm)
+        py_dict_set_str(id, "_entered", VAL_FALSE)
+        return Ok(VAL_NONE)
+    }
+    if mid == CtxMethodId.GetItem.tag().as(Int) {
+        if len(args) != 1 { return Err("TypeError: Context.__getitem__ takes 1 argument") }
+        let kv = ctx_require_var(args[0])?
+        let cmap = ctx_get_map(self_val)
+        let r = py_dict_get_opt(cmap, kv)
+        py_decref(cmap)
+        match r {
+            Some(v) => { return Ok(v) }
+            None => { return Err(f"KeyError: {py_val_to_repr(kv)}") }
+        }
+    }
+    if mid == CtxMethodId.Contains.tag().as(Int) {
+        if len(args) != 1 { return Err("TypeError: Context.__contains__ takes 1 argument") }
+        let kv = ctx_require_var(args[0])?
+        let cmap = ctx_get_map(self_val)
+        let has = py_dict_contains(cmap, kv)
+        py_decref(cmap)
+        return Ok(val_bool(has))
+    }
+    if mid == CtxMethodId.Len.tag().as(Int) {
+        let cmap = ctx_get_map(self_val)
+        let ln = py_dict_len(cmap)
+        py_decref(cmap)
+        return Ok(py_int_val(ln))
+    }
+    if mid == CtxMethodId.Iter.tag().as(Int) {
+        let cmap = ctx_get_map(self_val)
+        let ks = py_dict_keys_list(cmap)
+        py_decref(cmap)
+        let it = py_iter_new(ks)
+        py_decref(ks)
+        return it
+    }
+    if mid == CtxMethodId.Get.tag().as(Int) {
+        if len(args) < 1 || len(args) > 2 { return Err("TypeError: Context.get() takes 1 or 2 arguments") }
+        let kv = ctx_require_var(args[0])?
+        let def_v = if len(args) == 2 { args[1] } else { VAL_NONE }
+        let cmap = ctx_get_map(self_val)
+        let r = py_dict_get_opt(cmap, kv)
+        py_decref(cmap)
+        match r {
+            Some(v) => { return Ok(v) }
+            None => {
+                py_incref(def_v)
+                return Ok(def_v)
+            }
+        }
+    }
+    if mid == CtxMethodId.Keys.tag().as(Int) {
+        let cmap = ctx_get_map(self_val)
+        let r = py_dict_view_list_new(cmap, 0)
+        py_decref(cmap)
+        return Ok(r)
+    }
+    if mid == CtxMethodId.Values.tag().as(Int) {
+        let cmap = ctx_get_map(self_val)
+        let r = py_dict_view_list_new(cmap, 1)
+        py_decref(cmap)
+        return Ok(r)
+    }
+    if mid == CtxMethodId.Items.tag().as(Int) {
+        let cmap = ctx_get_map(self_val)
+        let r = py_dict_view_list_new(cmap, 2)
+        py_decref(cmap)
+        return Ok(r)
+    }
+    if mid == CtxMethodId.Eq.tag().as(Int) {
+        if len(args) != 1 || !val_is_ptr(args[0]) || obj_kind(val_as_ptr(args[0])) != KIND_INSTANCE {
+            return Ok(py_notimpl_val())
+        }
+        if read_i64(val_as_ptr(args[0]), 40) != read_i64(val_as_ptr(self_val), 40) {
+            return Ok(py_notimpl_val())
+        }
+        let m1 = ctx_get_map(self_val)
+        let m2 = ctx_get_map(args[0])
+        let eq = py_val_eq(m1, m2)
+        py_decref(m1); py_decref(m2)
+        return Ok(val_bool(eq))
+    }
+    if mid == TokMethodId.Init.tag().as(Int) {
+        return Err("TypeError: cannot create 'Token' instances")
+    }
+    if mid == TokMethodId.Repr.tag().as(Int) {
+        let p = val_as_ptr(self_val)
+        let td = read_i64(p, 48)
+        let tvar = py_dict_get_str(td, "var") ?? VAL_NONE
+        let used_v = py_dict_get_str(td, "_used") ?? VAL_FALSE
+        let vr = py_val_to_repr(tvar)
+        let used_s = if used_v == VAL_TRUE { " used" } else { "" }
+        if tvar != VAL_NONE { py_decref(tvar) }
+        py_decref(used_v)
+        return Ok(py_str_new(f"<Token{used_s} var={vr} at 0x{p:x}>"))
+    }
+    if mid == TokMethodId.Enter.tag().as(Int) {
+        py_incref(self_val)
+        return Ok(self_val)
+    }
+    if mid == TokMethodId.Exit.tag().as(Int) {
+        let td = read_i64(val_as_ptr(self_val), 48)
+        let tvar = py_dict_get_str(td, "var") ?? 0
+        if tvar != 0 {
+            let r = py_contextvar_reset_impl(tvar, [self_val])
+            py_decref(tvar)
+            discard r?
+        }
+        return Ok(VAL_FALSE)
+    }
+    if mid == TokMethodId.MissingRepr.tag().as(Int) {
+        return Ok(py_str_new("<Token.MISSING>"))
+    }
+    Err(f"RuntimeError: unknown contextvars method {mid}")
+}
+
+pub fn register_contextvars_module(mods Int) {
+    let m_cv = py_module_new("_contextvars")
+    let dcv = py_module_dict(m_cv)
+    let cv_d = py_dict_new()
+    reg_s(cv_d, "__new__", CtxMethodId.VarNew.tag().as(Int))
+    py_dict_set_str(cv_d, "_pivot_no_subclass", VAL_TRUE)
+    let cv_cls = py_class_new("ContextVar", py_tuple_new(0), cv_d)
+    py_decref(cv_d)
+    py_dict_set_str(dcv, "ContextVar", cv_cls); py_decref(cv_cls)
+
+    let ctx_d = py_dict_new()
+    reg_s(ctx_d, "__init__", CtxMethodId.Init.tag().as(Int))
+    reg_s(ctx_d, "run", M10_CTX_RUN)
+    reg_s(ctx_d, "copy", M10_CTX_COPY)
+    reg_s(ctx_d, "__getitem__", CtxMethodId.GetItem.tag().as(Int))
+    reg_s(ctx_d, "__contains__", CtxMethodId.Contains.tag().as(Int))
+    reg_s(ctx_d, "__len__", CtxMethodId.Len.tag().as(Int))
+    reg_s(ctx_d, "__iter__", CtxMethodId.Iter.tag().as(Int))
+    reg_s(ctx_d, "get", CtxMethodId.Get.tag().as(Int))
+    reg_s(ctx_d, "keys", CtxMethodId.Keys.tag().as(Int))
+    reg_s(ctx_d, "values", CtxMethodId.Values.tag().as(Int))
+    reg_s(ctx_d, "items", CtxMethodId.Items.tag().as(Int))
+    reg_s(ctx_d, "__eq__", CtxMethodId.Eq.tag().as(Int))
+    py_dict_set_str(ctx_d, "_pivot_no_subclass", VAL_TRUE)
+    let ctx_cls = py_class_new("Context", py_tuple_new(0), ctx_d)
+    py_decref(ctx_d)
+    py_dict_set_str(dcv, "Context", ctx_cls); py_decref(ctx_cls)
+
+    let miss_d = py_dict_new()
+    reg_s(miss_d, "__repr__", TokMethodId.MissingRepr.tag().as(Int))
+    let miss_cls = py_class_new("_TokenMissing", py_tuple_new(0), miss_d)
+    py_decref(miss_d)
+    let miss_obj = py_instance_new(miss_cls)
+    py_decref(miss_cls)
+
+    let tok_d = py_dict_new()
+    reg_s(tok_d, "__init__", TokMethodId.Init.tag().as(Int))
+    reg_s(tok_d, "__repr__", TokMethodId.Repr.tag().as(Int))
+    reg_s(tok_d, "__enter__", TokMethodId.Enter.tag().as(Int))
+    reg_s(tok_d, "__exit__", TokMethodId.Exit.tag().as(Int))
+    py_dict_set_str(tok_d, "MISSING", miss_obj); py_decref(miss_obj)
+    py_dict_set_str(tok_d, "_pivot_no_subclass", VAL_TRUE)
+    let tok_cls = py_class_new("Token", py_tuple_new(0), tok_d)
+    py_decref(tok_d)
+    py_dict_set_str(dcv, "Token", tok_cls); py_decref(tok_cls)
+    reg_s(dcv, "copy_context", S_M10_CTX_COPY)
+    py_dict_set_str(mods, "_contextvars", m_cv)
+    py_decref(m_cv)
+}

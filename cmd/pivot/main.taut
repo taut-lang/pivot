@@ -8,16 +8,18 @@
 //   --jit-stats  Print Tier-2 JIT & inline specialization statistics to stderr on exit
 //   --version    Print Pivot version, ABI, and no-GIL status
 
-import std.os.args
-import std.os.env
-import std.os.fs
+// Canonical `pivot.*` import order matches `tests/unit_test.taut` so both entrypoints assign
+// identical `pkg_id`s and reuse `fn_v89` verification cache entries across `test` and `build`.
 import std.os.io
-import std.text
 import pivot.abi
 import pivot.capi
 import pivot.jit
 import pivot.runtime
 import pivot.vm
+import std.os.args
+import std.os.env
+import std.os.fs
+import std.text
 
 fn dir_of_path(path Text) Text {
     var last_sep = -1
@@ -54,6 +56,12 @@ pub fn main() Int {
     var show_stats = env.Env.get("PIVOT_JIT_STATS").unwrap_or("") == "1"
     var stdlib_mode = abi.StdlibMountMode.Auto.tag().as(Int)
     var stdlib_dir = ""
+    var opt_level = 0
+    var ignore_env = 0
+    var safe_path = false
+    var is_module = false
+    var x_utf8 = -1
+    var xopts List[(Text, Option[Text])] = []
     var inline_code = ""
     var has_inline = false
     var script_path = ""
@@ -118,6 +126,7 @@ pub fn main() Int {
         }
         if a == "-m" && i + 1 < len(argv) {
             has_inline = true
+            is_module = true
             let mname = argv[i + 1]
             inline_code = f"import runpy\nrunpy._run_module_as_main('{mname}', True)\n"
             i += 2
@@ -125,17 +134,44 @@ pub fn main() Int {
         }
         if a.starts_with("-m") && a.len() > 2 {
             has_inline = true
+            is_module = true
             let mname = a[2..a.len()]
             inline_code = f"import runpy\nrunpy._run_module_as_main('{mname}', True)\n"
             i += 1
             continue
         }
-        if (a == "-W" || a == "-X") && i + 1 < len(argv) {
+        if a == "-W" && i + 1 < len(argv) {
             i += 2
             continue
         }
-        if a.starts_with("-W") || a.starts_with("-X") {
+        if a.starts_with("-W") {
             i += 1
+            continue
+        }
+        if (a == "-X" && i + 1 < len(argv)) || (a.starts_with("-X") && a.len() > 2) {
+            let xarg = if a == "-X" { argv[i + 1] } else { a[2..a.len()] }
+            var eq_pos = -1
+            var xi = 0
+            while xi < xarg.len() {
+                if xarg.byte_at(xi) == 61 {
+                    eq_pos = xi
+                    break
+                }
+                xi += 1
+            }
+            let xk = if eq_pos >= 0 { xarg[0..eq_pos] } else { xarg }
+            let xv_opt = if eq_pos >= 0 { Some(xarg[eq_pos + 1..xarg.len()]) } else { None }
+            xopts.push((xk, xv_opt))
+            if xk == "utf8" {
+                match xv_opt {
+                    None => { x_utf8 = 1 }
+                    Some(xv) => {
+                        if xv == "0" { x_utf8 = 0 }
+                        else if xv == "1" || xv.is_empty() { x_utf8 = 1 }
+                    }
+                }
+            }
+            i += if a == "-X" { 2 } else { 1 }
             continue
         }
         if a == "--" {
@@ -159,6 +195,14 @@ pub fn main() Int {
                 fi += 1
             }
             if ok_flags {
+                fi = 1
+                while fi < a.len() {
+                    let fc = a.byte_at(fi)
+                    if fc == 79 { opt_level += 1 }
+                    if fc == 69 || fc == 73 { ignore_env = 1 }
+                    if fc == 80 || fc == 73 { safe_path = true }
+                    fi += 1
+                }
                 i += 1
                 continue
             }
@@ -171,22 +215,49 @@ pub fn main() Int {
     vm.vm_init()
     capi.capi_init()
     runtime.os_ignore_sigpipe()
+    match runtime.apply_cli_runtime_config(opt_level, ignore_env, x_utf8, xopts) {
+        Ok(_) => {}
+        Err(e) => {
+            io.eprintln(e)
+            return 1
+        }
+    }
 
     let ctrl = runtime.rt_ctrl()
-    if len(argv) > 0 && !argv[0].is_empty() {
-        let a0 = argv[0]
-        let exe_p = if a0.starts_with("/") { a0 } else { f"{env.Env.cwd()}/{a0}" }
-        let mods_d = runtime.read_i64(ctrl, runtime.CTRL_MODULES_DICT)
-        if mods_d != 0 {
-            match runtime.py_dict_get_str(mods_d, "sys") {
-                Some(ms) => {
+    if !safe_path && ignore_env == 0 {
+        match env.Env.get("PYTHONSAFEPATH") {
+            Some(v) => { if !v.is_empty() { safe_path = true } }
+            None => {}
+        }
+    }
+    let mods_d = runtime.read_i64(ctrl, runtime.CTRL_MODULES_DICT)
+    if mods_d != 0 {
+        match runtime.py_dict_get_str(mods_d, "sys") {
+            Some(ms) => {
+                let sd = runtime.py_module_dict(ms)
+                if len(argv) > 0 && !argv[0].is_empty() {
+                    let a0 = argv[0]
+                    let exe_p = if a0.starts_with("/") { a0 } else { f"{env.Env.cwd()}/{a0}" }
                     let es = runtime.py_str_new(exe_p)
-                    runtime.py_dict_set_str(runtime.py_module_dict(ms), "executable", es)
+                    runtime.py_dict_set_str(sd, "executable", es)
                     runtime.py_decref(es)
-                    runtime.py_decref(ms)
                 }
-                None => {}
+                let p0 = if safe_path {
+                    runtime.VAL_NONE
+                } else if is_module {
+                    runtime.py_str_new(".")
+                } else if has_inline {
+                    runtime.py_str_new("")
+                } else if !script_path.is_empty() {
+                    runtime.py_str_new(dir_of_path(script_path))
+                } else {
+                    runtime.py_str_new("")
+                }
+                runtime.py_dict_set_str(sd, "_path0", p0)
+                if p0 != runtime.VAL_NONE { runtime.py_decref(p0) }
+                runtime.py_decref(ms)
             }
+            None => {}
         }
     }
     if no_jit {

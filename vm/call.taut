@@ -261,27 +261,31 @@ pub fn vm_call_pos_raw(callee Int, args_ptr Int, nargs Int, ctrl Int, bdict Int)
             let co = runtime.read_i64(p, 40)
             let flags = runtime.read_i64(co, compiler.CODE_OFF_FLAGS)
             let argcount = runtime.read_i64(co, compiler.CODE_OFF_ARGCOUNT)
-            let jit_on = runtime.read_i64(ctrl, runtime.CTRL_JIT_ENABLED) != 0
-            if (!jit_on || (flags & compiler.CODE_FLAG_NO_JIT) != 0)
-                && (flags
+            if (flags
                 & (compiler.CODE_FLAG_GENERATOR | compiler.CODE_FLAG_COROUTINE | compiler.CODE_FLAG_VARARG
                     | compiler.CODE_FLAG_KWARG)) == 0
                 && ((flags >> 16) & 65535) == 0
                 && nargs == argcount {
                 let gdict = runtime.read_i64(p, 48)
+                let jit_on = runtime.read_i64(ctrl, runtime.CTRL_JIT_ENABLED) != 0
+                if jit_on && (flags & compiler.CODE_FLAG_NO_JIT) == 0 {
+                    match jit.try_call_jit_raw(co, gdict, args_ptr, nargs) {
+                        Ok((true, jres)) => { return jres }
+                        Ok((false, _)) => {}
+                        Err(emsg) => {
+                            if !runtime.exc_occurred_c(ctrl) { vm_set_err(emsg) }
+                            return runtime.VAL_UNBOUND
+                        }
+                    }
+                }
                 let closure = runtime.read_i64(p, 64)
                 let nlocals = runtime.read_i64(co, compiler.CODE_OFF_NLOCALS)
-                let lcap = if nlocals < 8 { 8 } else { nlocals }
-                let lbuf = runtime.mem_alloc(lcap * 8)
+                let lbuf = runtime.vm_pool_alloc_lbuf(nlocals)
+                let cur_tid = runtime.current_tid()
                 var i = 0
-                while i < lcap {
-                    runtime.write_i64(lbuf, i * 8, runtime.VAL_UNBOUND)
-                    i += 1
-                }
-                i = 0
                 while i < nargs {
                     let av = runtime.read_i64(args_ptr, i * 8)
-                    runtime.py_incref(av)
+                    runtime.py_incref_tid(av, cur_tid)
                     runtime.write_i64(lbuf, i * 8, av)
                     i += 1
                 }
@@ -298,6 +302,48 @@ pub fn vm_call_pos_raw(callee Int, args_ptr Int, nargs Int, ctrl Int, bdict Int)
                 )
                 free_locals_buf(lbuf, nlocals)
                 return res
+            }
+        } else if k == runtime.KIND_BOUND_METHOD {
+            let fn_v = runtime.read_i64(p, 40)
+            let self_v = runtime.read_i64(p, 48)
+            if runtime.val_is_ptr(fn_v) && runtime.obj_kind(runtime.val_as_ptr(fn_v)) == runtime.KIND_FUNC {
+                let fp = runtime.val_as_ptr(fn_v)
+                let co = runtime.read_i64(fp, 40)
+                let flags = runtime.read_i64(co, compiler.CODE_OFF_FLAGS)
+                let argcount = runtime.read_i64(co, compiler.CODE_OFF_ARGCOUNT)
+                if (flags
+                    & (compiler.CODE_FLAG_GENERATOR | compiler.CODE_FLAG_COROUTINE | compiler.CODE_FLAG_VARARG
+                        | compiler.CODE_FLAG_KWARG)) == 0
+                    && ((flags >> 16) & 65535) == 0
+                    && nargs + 1 == argcount {
+                    let gdict = runtime.read_i64(fp, 48)
+                    let closure = runtime.read_i64(fp, 64)
+                    let nlocals = runtime.read_i64(co, compiler.CODE_OFF_NLOCALS)
+                    let lbuf = runtime.vm_pool_alloc_lbuf(nlocals)
+                    let cur_tid = runtime.current_tid()
+                    runtime.py_incref_tid(self_v, cur_tid)
+                    runtime.write_i64(lbuf, 0, self_v)
+                    var i = 0
+                    while i < nargs {
+                        let av = runtime.read_i64(args_ptr, i * 8)
+                        runtime.py_incref_tid(av, cur_tid)
+                        runtime.write_i64(lbuf, (i + 1) * 8, av)
+                        i += 1
+                    }
+                    let res = vm_exec_code_raw(
+                        runtime.CodePtr.from_raw(co),
+                        runtime.DictVal.from(gdict),
+                        runtime.LocalsBufPtr.from_raw(lbuf),
+                        nlocals,
+                        runtime.TupleVal.from(closure),
+                        runtime.GenPtr.null(),
+                        runtime.ClassScopeVal.from(runtime.read_i64(fp, runtime.FUNC_OFF_OWNER_CLS)),
+                        runtime.RtCtrlPtr.from_raw(ctrl),
+                        runtime.DictVal.from(bdict),
+                    )
+                    free_locals_buf(lbuf, nlocals)
+                    return res
+                }
             }
         }
     }
@@ -429,23 +475,51 @@ pub fn vm_call_value(callee Int, pos List[Int], kw_names List[Text], kw_vals Lis
         }
         if bid == runtime.B_TYPE_PROXY {
             let tn = runtime.py_str_to_text(runtime.read_i64(p, 48))
+            if tn == "cell" {
+                let init_v = if len(pos) >= 1 { pos[0] } else { runtime.VAL_UNBOUND }
+                return Ok(runtime.py_cell_new(init_v))
+            }
+            if tn == "function" {
+                return runtime.py_function_type_new(pos, kw_names, kw_vals)
+            }
             if tn == "module" {
-                let mn = if len(pos) >= 1 { runtime.py_str_to_text(pos[0]) } else { "" }
-                let m = runtime.py_module_new(mn)
-                let md = runtime.py_module_dict(m)
-                if len(pos) >= 2 {
-                    runtime.py_dict_set_str(md, "__doc__", pos[1])
+                let m = runtime.py_module_new_uninit()
+                match runtime.py_module_init_in_place(m, pos, kw_names, kw_vals) {
+                    Ok(_) => { return Ok(m) }
+                    Err(e) => {
+                        runtime.py_decref(m)
+                        return Err(e)
+                    }
                 }
-                var ki = 0
-                while ki < len(kw_names) && ki < len(kw_vals) {
-                    runtime.py_dict_set_str(md, kw_names[ki], kw_vals[ki])
-                    ki += 1
-                }
-                return Ok(m)
             }
             if tn == "mappingproxy" && len(pos) >= 1 {
-                runtime.py_incref(pos[0])
-                return Ok(pos[0])
+                let src = pos[0]
+                if runtime.val_is_ptr(src) && runtime.obj_kind(runtime.val_as_ptr(src)) == runtime.KIND_DICT {
+                    let mp = runtime.py_dict_new()
+                    let sp = runtime.val_as_ptr(src)
+                    let used = runtime.read_len(sp, 56)
+                    let ents = runtime.read_i64(sp, 48)
+                    var mi = 0
+                    while mi < used {
+                        let ek = runtime.read_i64(ents, mi * 24 + 8)
+                        if ek != runtime.VAL_UNBOUND {
+                            runtime.py_dict_set(mp, ek, runtime.read_i64(ents, mi * 24 + 16))
+                        }
+                        mi += 1
+                    }
+                    let mpp = runtime.val_as_ptr(mp)
+                    runtime.write_i64(
+                        mpp,
+                        runtime.OFF_OB_META,
+                        runtime.read_i64(mpp, runtime.OFF_OB_META) | runtime.DICT_META_PROXY
+                    )
+                    return Ok(mp)
+                }
+                if runtime.val_is_ptr(src) && runtime.obj_kind(runtime.val_as_ptr(src)) == runtime.KIND_INSTANCE {
+                    return Ok(runtime.py_make_mappingproxy_wrap(src))
+                }
+                runtime.py_incref(src)
+                return Ok(src)
             }
             if tn == "GenericAlias" && len(pos) >= 2 {
                 return Ok(runtime.py_make_generic_subscript(pos[0], pos[1]))
@@ -511,7 +585,21 @@ pub fn vm_call_value(callee Int, pos List[Int], kw_names List[Text], kw_vals Lis
             return vm_instantiate_class_direct(pos[0], sub_pos, kw_names, kw_vals)
         }
         if (bid >= 300 && bid < 500) || (bid >= 600 && bid < 700) || (bid >= 900 && bid < 1000)
-            || (bid >= 1500 && bid < 1600) || (bid >= 1800 && bid < 2400) {
+            || (bid >= 1500 && bid < 1600) || (bid >= 1800 && bid < 2500) {
+            if self_v != 0
+                && ((bid >= runtime.SockStdId.Init.tag().as(Int) && bid <= runtime.SockStdId.GetBlock.tag().as(Int))
+                || bid == runtime.SockStdId.RecvFrom.tag().as(Int)
+                || bid == runtime.SockStdId.SendTo.tag().as(Int)
+                || (bid >= runtime.ExpatStdId.Parse.tag().as(Int) && bid <= runtime.ExpatStdId.GetInput.tag().as(Int))
+                || (bid >= runtime.Bz2StdId.CompInit.tag().as(Int) && bid <= runtime.Bz2StdId.NoPickle.tag().as(Int))) {
+                var all_pos List[Int] = [self_v]
+                var pi = 0
+                while pi < len(pos) {
+                    all_pos.push(pos[pi])
+                    pi += 1
+                }
+                return runtime.call_stdlib_fn(bid, all_pos, kw_names, kw_vals)
+            }
             return runtime.call_stdlib_fn(bid, pos, kw_names, kw_vals)
         }
         if (bid >= 100 && bid < 300) || (bid >= 500 && bid < 600) || (bid >= 700 && bid < 900)
@@ -910,7 +998,7 @@ fn vm_instantiate_class_direct(callee Int, pos List[Int], kw_names List[Text], k
     let unimpl = runtime.py_class_unimplemented_abstracts(callee)
     if len(unimpl) > 0 {
         let cname = runtime.py_str_to_text(runtime.read_i64(p, 40))
-        return Err(f"TypeError: Can't instantiate abstract class {cname} without an implementation for abstract method '{unimpl[0]}'")
+        return Err(runtime.py_format_abstract_err(cname, unimpl))
     }
     // Check if this class inherits from any built-in Exception type
     let exc_base_id = class_exc_base_id(callee)
@@ -941,6 +1029,14 @@ fn vm_instantiate_class_direct(callee Int, pos List[Int], kw_names List[Text], k
                 }
                 inst = runtime.call_m3_obj_method(runtime.M_TYPE_NEW, 0, targs, kw_names, kw_vals)?
             } else {
+                if len(kw_names) > 0
+                    && (runtime.py_class_inherits_builtin(callee, runtime.B_TUPLE)
+                    || runtime.py_class_inherits_builtin(callee, runtime.B_FLOAT)) {
+                    match runtime.py_class_lookup(callee, "__init__") {
+                        Some(ifn) => { runtime.py_decref(ifn) }
+                        None => { return Err("TypeError: takes no keyword arguments") }
+                    }
+                }
                 inst = runtime.py_instance_new(callee)
                 match runtime.py_init_builtin_sub_inst(inst, callee, pos) {
                     Ok(_) => {}
@@ -957,7 +1053,9 @@ fn vm_instantiate_class_direct(callee Int, pos List[Int], kw_names List[Text], k
         match runtime.py_class_lookup(callee, "__init__") {
             Some(init_fn) => {
                 if runtime.val_is_ptr(init_fn) && runtime.obj_kind(runtime.val_as_ptr(init_fn)) == runtime.KIND_BUILTIN
-                    && runtime.read_i64(runtime.val_as_ptr(init_fn), 56) == 0 {
+                    && runtime.read_i64(runtime.val_as_ptr(init_fn), 56) == 0
+                    && !(runtime.read_i64(runtime.val_as_ptr(init_fn), 40) >= runtime.SockStdId.Init.tag().as(Int)
+                    && runtime.read_i64(runtime.val_as_ptr(init_fn), 40) <= runtime.SockStdId.GetBlock.tag().as(Int)) {
                     let bid = runtime.read_i64(runtime.val_as_ptr(init_fn), 40)
                     let rv = runtime.call_builtin_method(bid, inst, pos, kw_names, kw_vals)?
                     runtime.py_decref(rv)
@@ -974,7 +1072,11 @@ fn vm_instantiate_class_direct(callee Int, pos List[Int], kw_names List[Text], k
                     runtime.py_decref(init_fn)
                 }
             }
-            None => {}
+            None => {
+                if runtime.py_class_inherits_builtin(callee, runtime.B_PROPERTY) {
+                    discard runtime.py_property_init(inst, pos, kw_names, kw_vals)?
+                }
+            }
         }
     }
     Ok(inst)
@@ -1127,13 +1229,8 @@ fn vm_call_pyfunc(fn_val Int, pos List[Int], kw_names List[Text], kw_vals List[I
     let vars_ptr = runtime.read_i64(co, compiler.CODE_OFF_VARS_PTR)
     let flags = runtime.read_i64(co, compiler.CODE_OFF_FLAGS)
 
-    let lcap = if nlocals < 8 { 8 } else { nlocals }
-    let lbuf = runtime.mem_alloc(lcap * 8)
+    let lbuf = runtime.vm_pool_alloc_lbuf(nlocals)
     var i = 0
-    while i < lcap {
-        runtime.write_i64(lbuf, i * 8, runtime.VAL_UNBOUND)
-        i += 1
-    }
 
     let kwonly = (flags >> 16) & 65535
     let posonly = runtime.read_i64(co, compiler.CODE_OFF_POSONLY) & 0xFFFFFFFF
@@ -1234,17 +1331,13 @@ fn vm_call_pyfunc(fn_val Int, pos List[Int], kw_names List[Text], kw_vals List[I
         }
         ki += 1
     }
-    let fdict_kw = runtime.read_i64(fp, 128)
+    let kw_slot = runtime.read_i64(fp, runtime.FUNC_OFF_KWDEFAULTS)
     var has_kw_override = false
     var kw_ov = 0
-    if fdict_kw != 0 {
-        match runtime.py_dict_get_str(fdict_kw, "__kwdefaults__") {
-            Some(v) => {
-                has_kw_override = true
-                kw_ov = v
-            }
-            None => {}
-        }
+    if kw_slot != 0 {
+        has_kw_override = true
+        kw_ov = kw_slot
+        runtime.py_incref(kw_ov)
     }
     if defs != 0 && runtime.val_is_ptr(defs) {
         let ndef = runtime.py_tuple_len(defs)
@@ -1305,13 +1398,14 @@ fn vm_call_pyfunc(fn_val Int, pos List[Int], kw_names List[Text], kw_vals List[I
 
 pub fn free_locals_buf(lbuf Int, nlocals Int) {
     if lbuf == 0 { return }
+    let cur_tid = runtime.current_tid()
     var i = 0
     while i < nlocals {
         let v = runtime.read_i64(lbuf, i * 8)
-        if v != runtime.VAL_UNBOUND && v != 0 { runtime.py_decref(v) }
+        if v != runtime.VAL_UNBOUND && v != 0 { runtime.py_decref_tid(v, cur_tid) }
         i += 1
     }
-    runtime.mem_free(lbuf)
+    runtime.vm_pool_free_lbuf(lbuf, nlocals)
 }
 
 pub fn vm_gen_next(gen_val Int) Result[Option[Int], Text] {

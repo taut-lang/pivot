@@ -15,13 +15,7 @@ pub fn vm_list_set_slice(lst Int, sl_v Int, val_iter Int) Result[Int, Text] {
     let lp = runtime.val_as_ptr(lst)
     let n = runtime.read_i64(lp, runtime.OFF_OB_SIZE)
     let sp = runtime.val_as_ptr(sl_v)
-    let (lo, hi_raw, step) = runtime.adjust_slice_indices(
-        n,
-        runtime.read_i64(sp, 40),
-        runtime.read_i64(sp, 48),
-        runtime.read_i64(sp, 56),
-        runtime.read_i64(sp, 64),
-    )
+    let (lo, hi_raw, step) = runtime.py_slice_adjust(sp, n)?
     let hi = if hi_raw < lo { lo } else { hi_raw }
     var rep List[Int] = []
     let it = runtime.py_iter_new(val_iter)?
@@ -42,13 +36,21 @@ pub fn vm_list_set_slice(lst Int, sl_v Int, val_iter Int) Result[Int, Text] {
     }
     runtime.py_decref(it)
     if step != 1 {
-        // Extended slice assignment (same length)
+        var slen = 0
+        if step > 0 && lo < hi_raw { slen = (hi_raw - lo + step - 1) / step }
+        else if step < 0 && lo > hi_raw { slen = (lo - hi_raw + (0 - step) - 1) / (0 - step) }
+        if len(rep) != slen {
+            var ci = 0
+            while ci < len(rep) {
+                runtime.py_decref(rep[ci])
+                ci += 1
+            }
+            return Err(f"ValueError: attempt to assign sequence of size {len(rep)} to extended slice of size {slen}")
+        }
         var k = 0
         var idx = lo
         while (step > 0 && idx < hi_raw) || (step < 0 && idx > hi_raw) {
-            if k < len(rep) {
-                discard runtime.py_list_set(lst, idx, rep[k])?
-            }
+            discard runtime.py_list_set(lst, idx, rep[k])?
             k += 1
             idx += step
         }
@@ -456,9 +458,14 @@ pub fn vm_binop_int_m10(op Int, a Int, b Int) Result[Int, Text] {
     if op == compiler.OP_BIN_SUB || op == compiler.OP_SUB_INT { return Ok(runtime.py_int_sub_safe(a, b)) }
     if op == compiler.OP_BIN_MUL || op == compiler.OP_MUL_INT { return Ok(runtime.py_int_mul_safe(a, b)) }
     if op == compiler.OP_BIN_DIV {
-        let fb = runtime.py_as_float(b)
-        if fb == 0.0 { return Err("ZeroDivisionError: division by zero") }
-        return Ok(runtime.val_float(runtime.py_as_float(a) / fb))
+        if is_mp { return runtime.py_bigint_truediv(a, b) }
+        let ia = runtime.py_as_int(a)
+        let ib = runtime.py_as_int(b)
+        if ib == 0 { return Err("ZeroDivisionError: division by zero") }
+        if ia > 9007199254740992 || ia < -9007199254740992 || ib > 9007199254740992 || ib < -9007199254740992 {
+            return runtime.py_bigint_truediv(a, b)
+        }
+        return Ok(runtime.val_float(ia.as(Float64) / ib.as(Float64)))
     }
     if op == compiler.OP_BIN_FLOORDIV {
         if is_mp {
@@ -486,24 +493,21 @@ pub fn vm_binop_int_m10(op Int, a Int, b Int) Result[Int, Text] {
         }
         let fa = runtime.py_as_float(a)
         let fb = runtime.py_as_float(b)
-        if fa == 0.0 && fb < 0.0 {
-            return Err("ZeroDivisionError: 0.0 cannot be raised to a negative power")
-        }
-        return Ok(runtime.val_float(runtime.c_pow(fa, fb)))
+        return runtime.py_float_pow_val(fa, fb)
     }
     let both_bool = runtime.val_is_bool(a) && runtime.val_is_bool(b)
     if op == compiler.OP_BIN_AND {
-        if is_mp { return Ok(runtime.py_bigint_bitop(0, a, b)) }
+        if is_mp { return Ok(runtime.py_bigint_bitop(a, b, 0)) }
         let r = runtime.py_as_int(a) & runtime.py_as_int(b)
         return Ok(if both_bool { runtime.val_bool(r != 0) } else { runtime.py_int_val(r) })
     }
     if op == compiler.OP_BIN_OR {
-        if is_mp { return Ok(runtime.py_bigint_bitop(1, a, b)) }
+        if is_mp { return Ok(runtime.py_bigint_bitop(a, b, 1)) }
         let r = runtime.py_as_int(a) | runtime.py_as_int(b)
         return Ok(if both_bool { runtime.val_bool(r != 0) } else { runtime.py_int_val(r) })
     }
     if op == compiler.OP_BIN_XOR {
-        if is_mp { return Ok(runtime.py_bigint_bitop(2, a, b)) }
+        if is_mp { return Ok(runtime.py_bigint_bitop(a, b, 2)) }
         let r = runtime.py_as_int(a) ^ runtime.py_as_int(b)
         return Ok(if both_bool { runtime.val_bool(r != 0) } else { runtime.py_int_val(r) })
     }
@@ -540,9 +544,10 @@ pub fn vm_binop_complex_m10(op Int, a Int, b Int) Result[Int, Text] {
         return Ok(runtime.py_complex_new(ar * br - ai * bi, ar * bi + ai * br))
     }
     if op == compiler.OP_BIN_DIV {
-        let denom = br * br + bi * bi
-        if denom == 0.0 { return Err("ZeroDivisionError: complex division by zero") }
-        return Ok(runtime.py_complex_new((ar * br + ai * bi) / denom, (ai * br - ar * bi) / denom))
+        return runtime.py_complex_div_val(ar, ai, br, bi)
+    }
+    if op == compiler.OP_BIN_POW {
+        return runtime.py_complex_pow_val(ar, ai, br, bi)
     }
     Err("TypeError: unsupported operand type(s) for complex")
 }
@@ -700,7 +705,13 @@ pub fn vm_binop_extra_m10(op Int, a Int, b Int) Option[Result[Int, Text]] {
                 Some(m) => {
                     let r = vm_call_value(m, [a], [], [])
                     runtime.py_decref(m)
-                    return Some(r)
+                    match r {
+                        Ok(rv) => {
+                            if rv != runtime.py_notimpl_val() { return Some(Ok(rv)) }
+                            runtime.py_decref(rv)
+                        }
+                        Err(e) => { return Some(Err(e)) }
+                    }
                 }
                 None => {}
             }
@@ -857,7 +868,7 @@ pub fn vm_import_from_m10(mod_v Int, sym Text, gdict Int) Result[Int, Text] {
     }
     match runtime.py_getattr_opt(mod_v, sym) {
         Some(v) => { return Ok(v) }
-        None => {}
+        None => { runtime.exc_clear() }
     }
     // Submodule import fallback for `from pkg import submod`!
     if runtime.val_is_ptr(mod_v) && runtime.obj_kind(runtime.val_as_ptr(mod_v)) == runtime.KIND_MODULE {
@@ -882,7 +893,7 @@ pub fn vm_import_from_m10(mod_v Int, sym Text, gdict Int) Result[Int, Text] {
 // Re-entrant `compile()`, `exec()`, and `eval()` Hooks (P1-27)
 // =========================================================================
 pub fn vm_compile_from_rt(src_v Int, fn_v Int, mode_v Int, flags_i Int, dont_inherit_i Int, opt_i Int) Int {
-    let allowed_flags = 0x1FFB610
+    let allowed_flags = 0x1FFF610
     if flags_i < 0 || (flags_i & (~allowed_flags)) != 0 {
         vm_set_err("ValueError: compile(): unrecognised flags")
         return runtime.VAL_UNBOUND
@@ -944,6 +955,11 @@ pub fn vm_compile_from_rt(src_v Int, fn_v Int, mode_v Int, flags_i Int, dont_inh
     if (flags_i & 0x0400) != 0 {
         return vm_compile_to_py_ast(src, fname, mode, eff_future)
     }
+    if mode_code != 1 && vm_needs_dedent_incomplete(src, flags_i) {
+        vm_set_syntax_err_flags("SyntaxError: incomplete input", src, fname, flags_i)
+        return runtime.VAL_UNBOUND
+    }
+    if !vm_emit_compile_warnings(src, fname) { return runtime.VAL_UNBOUND }
     let co_res = if mode_code == 1 {
         compiler.compile_eval_expr(src, fname, opt_i, eff_future)
     } else {
@@ -951,7 +967,7 @@ pub fn vm_compile_from_rt(src_v Int, fn_v Int, mode_v Int, flags_i Int, dont_inh
     }
     match co_res {
         Err(e) => {
-            vm_set_syntax_err(e, src, fname)
+            vm_set_syntax_err_flags(e, src, fname, flags_i)
             runtime.VAL_UNBOUND
         }
         Ok(co) => {
@@ -998,6 +1014,10 @@ pub fn vm_exec_from_rt(src_v Int, gdict_in Int, ldict_in Int) Int {
     } else {
         exec_src = runtime.py_str_to_text(src_v)
         co_res = compiler.compile_source(exec_src, "<string>")
+    }
+    if !exec_src.is_empty() && !vm_emit_compile_warnings(exec_src, "<string>") {
+        if gdict_in == 0 { runtime.py_decref(gdict) }
+        return runtime.VAL_UNBOUND
     }
     match co_res {
         Err(e) => {
@@ -1073,6 +1093,10 @@ pub fn vm_eval_from_rt(src_v Int, gdict_in Int, ldict_in Int) Int {
         eval_src = runtime.py_str_to_text(src_v)
         co_res = compiler.compile_eval_expr(eval_src, "<string>", 0, 0)
     }
+    if !eval_src.is_empty() && !vm_emit_compile_warnings(eval_src, "<string>") {
+        if gdict_in == 0 { runtime.py_decref(gdict) }
+        return runtime.VAL_UNBOUND
+    }
     match co_res {
         Err(e) => {
             var real_e = e
@@ -1106,167 +1130,7 @@ pub fn vm_eval_from_rt(src_v Int, gdict_in Int, ldict_in Int) Int {
 // Full Python `%` String Formatting (`%(key)s`, `%r`, `%02d`, `%.3f`, `%%`)
 // =========================================================================
 pub fn str_percent_fmt_full(fmt Text, arg Int) Result[Text, Text] {
-    var vals List[Int] = []
-    var tup_src = 0
-    if runtime.val_is_ptr(arg) {
-        let ak = runtime.obj_kind(runtime.val_as_ptr(arg))
-        if ak == runtime.KIND_TUPLE {
-            tup_src = arg
-            runtime.py_incref(tup_src)
-        } else if ak == runtime.KIND_INSTANCE {
-            match runtime.py_dict_get_str(runtime.read_i64(runtime.val_as_ptr(arg), 48), "__tuple_val__") {
-                Some(tv) => { tup_src = tv }
-                None => {}
-            }
-        }
-    }
-    if tup_src != 0 {
-        let tn = runtime.py_tuple_len(tup_src)
-        var ti = 0
-        while ti < tn {
-            vals.push(runtime.py_tuple_get_borrowed(tup_src, ti))
-            ti += 1
-        }
-    } else {
-        vals.push(arg)
-    }
-    var tb = text.TextBuilder.new()
-    let n = fmt.len()
-    var i = 0
-    var ai = 0
-    while i < n {
-        if fmt.byte_at(i) != 37 || i + 1 >= n {
-            tb.push_byte(fmt.byte_at(i))
-            i += 1
-            continue
-        }
-        i += 1
-        if fmt.byte_at(i) == 37 {
-            tb.push_byte(37)
-            i += 1
-            continue
-        }
-        // Optional mapping key `(name)`
-        var has_key = false
-        var key_name = ""
-        if fmt.byte_at(i) == 40 {
-            let ks = i + 1
-            var ke = ks
-            while ke < n && fmt.byte_at(ke) != 41 { ke += 1 }
-            key_name = fmt[ks..ke]
-            has_key = true
-            i = if ke < n { ke + 1 } else { n }
-        }
-        // Flags: `#`, `0`, `-`, ` `, `+`
-        var flags_s = text.TextBuilder.new()
-        while i < n {
-            let c = fmt.byte_at(i)
-            if c.match(35 | 48 | 45 | 32 | 43) {
-                flags_s.push_byte(c)
-                i += 1
-            } else { break }
-        }
-        // Width (digits or `*`)
-        var width_s = text.TextBuilder.new()
-        if i < n && fmt.byte_at(i) == 42 {
-            if ai < len(vals) {
-                width_s.push(f"{runtime.py_as_int(vals[ai])}")
-                ai += 1
-            }
-            i += 1
-        } else {
-            while i < n && fmt.byte_at(i) >= 48 && fmt.byte_at(i) <= 57 {
-                width_s.push_byte(fmt.byte_at(i))
-                i += 1
-            }
-        }
-        // Precision (`.digits` or `.*`)
-        var prec_s = text.TextBuilder.new()
-        if i < n && fmt.byte_at(i) == 46 {
-            prec_s.push_byte(46)
-            i += 1
-            if i < n && fmt.byte_at(i) == 42 {
-                if ai < len(vals) {
-                    prec_s.push(f"{runtime.py_as_int(vals[ai])}")
-                    ai += 1
-                }
-                i += 1
-            } else {
-                while i < n && fmt.byte_at(i) >= 48 && fmt.byte_at(i) <= 57 {
-                    prec_s.push_byte(fmt.byte_at(i))
-                    i += 1
-                }
-            }
-        }
-        // Length modifiers `h`, `l`, `L` (ignored by Python)
-        if i < n && (fmt.byte_at(i) == 104 || fmt.byte_at(i) == 108 || fmt.byte_at(i) == 76) {
-            i += 1
-        }
-        if i >= n { break }
-        let conv = fmt.byte_at(i)
-        i += 1
-
-        var cur_v = runtime.VAL_NONE
-        var owned = false
-        if has_key {
-            let kv = runtime.py_str_new(key_name)
-            match vm_load_subscr(arg, kv) {
-                Ok(v) => {
-                    cur_v = v
-                    owned = true
-                }
-                Err(_) => { runtime.exc_clear() }
-            }
-            runtime.py_decref(kv)
-        } else if ai < len(vals) {
-            cur_v = vals[ai]
-            ai += 1
-        }
-        let fl = flags_s.finish()
-        let wd = width_s.finish()
-        let pr = prec_s.finish()
-        if conv == 114 || conv == 97 { // %r / %a
-            let raw = runtime.py_val_to_repr(cur_v)
-            if fl.is_empty() && wd.is_empty() && pr.is_empty() {
-                tb.push(raw)
-            } else {
-                let sv = runtime.py_str_new(raw)
-                let al = if fl.contains("-") { "<" } else { ">" }
-                tb.push(runtime.py_format_val(sv, f"{al}{wd}{pr}s"))
-                runtime.py_decref(sv)
-            }
-        } else if conv == 115 { // %s
-            let raw = runtime.py_val_to_str(cur_v)
-            if fl.is_empty() && wd.is_empty() && pr.is_empty() {
-                tb.push(raw)
-            } else {
-                let sv = runtime.py_str_new(raw)
-                let al = if fl.contains("-") { "<" } else { ">" }
-                tb.push(runtime.py_format_val(sv, f"{al}{wd}{pr}s"))
-                runtime.py_decref(sv)
-            }
-        } else if conv == 99 { // %c
-            if runtime.py_is_int(cur_v) {
-                tb.push_byte(runtime.py_as_int(cur_v) & 255)
-            } else {
-                tb.push(runtime.py_val_to_str(cur_v))
-            }
-        } else {
-            if conv.match(100 | 105 | 117 | 120 | 88 | 111) {
-                if !runtime.py_is_int(cur_v) && !runtime.py_is_float(cur_v) && runtime.py_try_index(cur_v).is_none() {
-                    if owned { runtime.py_decref(cur_v) }
-                    if tup_src != 0 { runtime.py_decref(tup_src) }
-                    return Err(f"TypeError: %{fmt[i - 1..i]} format: a real number is required, not {runtime.py_type_name(cur_v)}")
-                }
-            }
-            let spec_c = if conv == 105 || conv == 117 { "d" } else { fmt[i - 1..i] }
-            let spec = f"{fl}{wd}{pr}{spec_c}"
-            tb.push(runtime.py_format_val(cur_v, spec))
-        }
-        if owned { runtime.py_decref(cur_v) }
-    }
-    if tup_src != 0 { runtime.py_decref(tup_src) }
-    Ok(tb.finish())
+    vm_percent_fmt_impl(fmt, arg, false)
 }
 
 fn sys_path_dirs() List[Text] {
@@ -1312,6 +1176,11 @@ pub fn vm_exec_make_function_stk(stk Int, sp_in Int, arg Int, active_cls Int, gd
     let co_val = runtime.read_i64(stk, sp * 8)
     let child_co = runtime.py_as_int(co_val)
     runtime.py_decref(co_val)
+    var qn_v = 0
+    if (arg & 4) != 0 {
+        sp -= 1
+        qn_v = runtime.read_i64(stk, sp * 8)
+    }
     var clos = 0
     var defs = 0
     if (arg & 2) != 0 {
@@ -1330,6 +1199,37 @@ pub fn vm_exec_make_function_stk(stk Int, sp_in Int, arg Int, active_cls Int, gd
         gdict
     }
     let fnv = runtime.py_func_new(child_co, fn_gdict, defs, clos, fname)
+    let fn_p = runtime.val_as_ptr(fnv)
+    if qn_v != 0 {
+        runtime.py_func_set_qualname(fn_p, qn_v)
+        runtime.py_decref(qn_v)
+    }
+    var b_src = 0
+    if fn_gdict != 0 && runtime.val_is_ptr(fn_gdict)
+        && runtime.obj_kind(runtime.val_as_ptr(fn_gdict)) == runtime.KIND_DICT {
+        match runtime.py_dict_get_str(fn_gdict, "__builtins__") {
+            Some(bv) => { b_src = bv }
+            None => {}
+        }
+    }
+    if b_src == 0 && gdict != 0 && runtime.val_is_ptr(gdict)
+        && runtime.obj_kind(runtime.val_as_ptr(gdict)) == runtime.KIND_DICT {
+        match runtime.py_dict_get_str(gdict, "__builtins__") {
+            Some(bv) => { b_src = bv }
+            None => {}
+        }
+    }
+    if b_src != 0 {
+        if runtime.val_is_ptr(b_src) && runtime.obj_kind(runtime.val_as_ptr(b_src)) == runtime.KIND_MODULE {
+            let md = runtime.py_module_dict(b_src)
+            runtime.py_func_set_builtins(fn_p, md)
+        } else {
+            runtime.py_func_set_builtins(fn_p, b_src)
+        }
+        runtime.py_decref(b_src)
+    } else {
+        runtime.py_func_set_builtins(fn_p, runtime.init_builtins_dict())
+    }
     if active_cls != 0 && runtime.val_is_ptr(active_cls)
         && runtime.obj_kind(runtime.val_as_ptr(active_cls)) == runtime.KIND_CLASS {
         runtime.write_i64(runtime.val_as_ptr(fnv), 96, active_cls)
@@ -1386,4 +1286,40 @@ pub fn vm_try_inst_sub_binop(op Int, a_in Int, b_in Int) Option[Result[Int, Text
         return Some(Err(f"TypeError: unsupported operand type(s) for '{runtime.py_type_name(a_in)}' and '{runtime.py_type_name(b_in)}'"))
     }
     None
+}
+
+pub fn vm_try_mappingproxy_or(a Int, b Int) Option[Result[Int, Text]] {
+    let a_mp = runtime.val_is_ptr(a) && runtime.obj_kind(runtime.val_as_ptr(a)) == runtime.KIND_DICT
+        && (runtime.read_i64(runtime.val_as_ptr(a), runtime.OFF_OB_META) & runtime.DICT_META_PROXY) != 0
+    let b_mp = runtime.val_is_ptr(b) && runtime.obj_kind(runtime.val_as_ptr(b)) == runtime.KIND_DICT
+        && (runtime.read_i64(runtime.val_as_ptr(b), runtime.OFF_OB_META) & runtime.DICT_META_PROXY) != 0
+    if !a_mp && !b_mp { return None }
+    let ua = if a_mp {
+        if (runtime.read_i64(runtime.val_as_ptr(a), runtime.OFF_OB_META) & runtime.DICT_META_PROXY_WRAP) != 0 {
+            let s = runtime.read_i64(runtime.val_as_ptr(a), 88)
+            runtime.py_incref(s)
+            s
+        } else {
+            runtime.py_dict_copy(a)
+        }
+    } else {
+        runtime.py_incref(a)
+        a
+    }
+    let ub = if b_mp {
+        if (runtime.read_i64(runtime.val_as_ptr(b), runtime.OFF_OB_META) & runtime.DICT_META_PROXY_WRAP) != 0 {
+            let s = runtime.read_i64(runtime.val_as_ptr(b), 88)
+            runtime.py_incref(s)
+            s
+        } else {
+            runtime.py_dict_copy(b)
+        }
+    } else {
+        runtime.py_incref(b)
+        b
+    }
+    let r_mp = vm_binop(compiler.OP_BIN_OR, ua, ub)
+    runtime.py_decref(ua)
+    runtime.py_decref(ub)
+    Some(r_mp)
 }

@@ -111,15 +111,27 @@ fn tid_slot_find_active(ctrl RtCtrlPtr, tid Int) ThreadSlotPtr {
 // Expands dynamically with a fresh 256-slot segment whenever all existing segments are full,
 // guaranteeing ZERO silent aliasing even beyond 256 simultaneous threads (P0-04).
 fn tid_slot_addr_c(ctrl RtCtrlPtr, tid Int) ThreadSlotPtr {
+    let is_self = tid == current_tid()
+    if is_self {
+        let cached = tls_slot_get()
+        if cached != 0 && read_i64(cached, TSLOT_OFF_TID) == tid {
+            return ThreadSlotPtr.from_raw(cached)
+        }
+    }
     let existing = tid_slot_find_active(ctrl, tid)
-    if !existing.is_null() { return existing }
+    if !existing.is_null() {
+        if is_self { tls_slot_set(existing.addr()) }
+        return existing
+    }
 
     // Try claiming an empty slot in any existing segment
     var seg = ThreadSegPtr.from_raw(ctrl.read_i64(CTRL_THREAD_SLOTS))
     while !seg.is_null() {
         let idx = tid_slot_idx_c(seg.addr(), tid)
         if idx >= 0 {
-            return seg.slot_at(idx)
+            let res = seg.slot_at(idx)
+            if is_self { tls_slot_set(res.addr()) }
+            return res
         }
         seg = seg.next_seg()
     }
@@ -129,6 +141,7 @@ fn tid_slot_addr_c(ctrl RtCtrlPtr, tid Int) ThreadSlotPtr {
     let again = tid_slot_find_active(ctrl, tid)
     if !again.is_null() {
         brc_unlock(ctrl)
+        if is_self { tls_slot_set(again.addr()) }
         return again
     }
     var cur = ThreadSegPtr.from_raw(ctrl.read_i64(CTRL_THREAD_SLOTS))
@@ -137,7 +150,9 @@ fn tid_slot_addr_c(ctrl RtCtrlPtr, tid Int) ThreadSlotPtr {
         let idx = tid_slot_idx_c(cur.addr(), tid)
         if idx >= 0 {
             brc_unlock(ctrl)
-            return cur.slot_at(idx)
+            let res = cur.slot_at(idx)
+            if is_self { tls_slot_set(res.addr()) }
+            return res
         }
         tail = cur
         cur = cur.next_seg()
@@ -154,7 +169,13 @@ fn tid_slot_addr_c(ctrl RtCtrlPtr, tid Int) ThreadSlotPtr {
         ctrl.atomic_store64(CTRL_THREAD_SLOTS, new_seg.addr())
     }
     brc_unlock(ctrl)
-    if idx >= 0 { new_seg.slot_at(idx) } else { ThreadSlotPtr.null() }
+    if idx >= 0 {
+        let res = new_seg.slot_at(idx)
+        if is_self { tls_slot_set(res.addr()) }
+        res
+    } else {
+        ThreadSlotPtr.null()
+    }
 }
 
 // Unit-test helpers for deterministic >256 simultaneous thread-slot stress tests (P0-04).
@@ -170,6 +191,7 @@ pub fn tid_slot_test_unregister(tid Int) {
     let s_addr = tid_slot_find_active(ctrl, tid)
     if !s_addr.is_null() && s_addr.atomic_load32(TSLOT_OFF_STATE) == st_active
         && s_addr.atomic_load64(TSLOT_OFF_TID) == tid {
+        if tid == current_tid() { tls_slot_set(0) }
         s_addr.atomic_store64(TSLOT_OFF_DEPTH_PAIR, 0)
         s_addr.atomic_store64(TSLOT_OFF_EPOCH, 0)
         s_addr.atomic_store64(TSLOT_OFF_TID, 0)
@@ -284,7 +306,7 @@ pub fn vm_frame_push(co Int, lbuf Int, nlocals Int, gdict Int, cells_buf Int, ce
         1
     }
     let saved_exc = s_addr.atomic_load64(TSLOT_OFF_HANDLED_EXC)
-    let node = FrameNodePtr.from_raw(mem_alloc(FRAME_SIZE))
+    let node = FrameNodePtr.from_raw(vm_pool_alloc_frame())
     node.write_i64(FRAME_OFF_PREV, prev.addr())
     node.write_i64(FRAME_OFF_CO, co)
     node.write_i64(FRAME_OFF_LBUF, lbuf)
@@ -366,12 +388,21 @@ pub fn py_repr_enter(obj_ptr Int) Bool {
     let tid = current_tid()
     repr_lock(ctrl)
     var cur = ctrl.atomic_load64(CTRL_REPR_HEAD)
+    var depth = 0
     while cur != 0 {
-        if read_i64(cur, 0) == tid && read_i64(cur, 8) == obj_ptr {
-            repr_unlock(ctrl)
-            return false
+        if read_i64(cur, 0) == tid {
+            if read_i64(cur, 8) == obj_ptr {
+                repr_unlock(ctrl)
+                return false
+            }
+            depth += 1
         }
         cur = read_i64(cur, 16)
+    }
+    if depth >= 128 {
+        repr_unlock(ctrl)
+        exc_set(py_exc_new(EXC_RECURSION_ERROR, "maximum recursion depth exceeded while getting the repr of an object"))
+        return false
     }
     let node = RawBufPtr.alloc(24)
     node.write_i64(0, tid)
@@ -448,7 +479,7 @@ pub fn vm_frame_pop_unwind(node Int, unwind_exc Bool) {
     if !s_addr.is_null() {
         s_addr.atomic_store64(TSLOT_OFF_FRAME_HEAD, prev)
     }
-    mem_free(node)
+    vm_pool_free_frame(node)
     if cached_fm != 0 { py_decref(cached_fm) }
     if unwind_exc {
         exc_unwind_handled_to(saved_exc)
@@ -460,6 +491,8 @@ pub fn vm_frame_pop(node Int) {
 }
 
 pub fn vm_frame_top() Int {
+    let cs = tls_slot_get()
+    if cs != 0 { return atomic_load64(cs, TSLOT_OFF_FRAME_HEAD) }
     let ctrl = RtCtrlPtr.current()
     let s_addr = tid_slot_find_active(ctrl, current_tid())
     if s_addr.is_null() { return 0 }

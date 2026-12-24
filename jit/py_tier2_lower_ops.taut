@@ -1,0 +1,1004 @@
+// jit/py_tier2_lower_ops.taut — Modular Opcode Lowering Helpers for `lower_code_to_kbc_fn`
+//
+// Decomposes Tier-2 Python bytecode lowering into focused per-category helpers with explicit
+// bounds guards so every slot/list index discharges in L0-fast and verifies in parallel.
+
+import pivot.abi
+import pivot.compiler
+import pivot.front
+import pivot.runtime
+import taut_kit.kova_kbc.{
+    K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_EQ, K_ICMP_NE, K_ICMP_SGT, K_ICMP_SLT, K_ICMP_ULT, K_INTRIN_FABS, K_INTRIN_FCEIL,
+    K_INTRIN_FFLOOR, K_INTRIN_FMAX, K_INTRIN_FMIN, K_INTRIN_FSQRT, K_OP_ADD, K_OP_AND, K_OP_ASHR, K_OP_BITCAST,
+    K_OP_FEXT, K_OP_FMUL, K_OP_FPTOSI, K_OP_FTRUNC, K_OP_ICMP, K_OP_INTRIN, K_OP_LSHR, K_OP_MUL, K_OP_OR,
+    K_OP_PTR_ADD, K_OP_SELECT, K_OP_SHL, K_OP_SITOFP, K_OP_SUB, K_OP_TRUNC, K_OP_ZEXT, K_TY_F32, K_TY_F64, K_TY_I1,
+    K_TY_I64, K_TY_I8, K_TY_PTR, MK_A0_A1_VID, MK_A0_VID, MK_POOL_A0_A1,
+}
+
+fn lower_op_load_const(
+    consts_ptr Int,
+    consts_len Int,
+    arg Int,
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if arg < 0 || arg >= consts_len { return Err("bad const") }
+    let cv = runtime.read_i64(consts_ptr, arg * 8)
+    if runtime.val_is_float(cv) {
+        let fv = runtime.val_as_float(cv)
+        stk.push(mk_jv_cf(fb.const_f64(fv), fv))
+    } else if runtime.val_is_bool(cv) {
+        let bv = if cv == runtime.VAL_TRUE { 1 } else { 0 }
+        stk.push(mk_jv(fb.const_i64(bv), JTY_BOOL))
+    } else if runtime.py_is_int(cv) && !runtime.py_is_bigint_mp(cv) {
+        let iv = runtime.py_as_int(cv)
+        stk.push(mk_jv_ci(fb.const_i64(iv), iv))
+    } else if cv == runtime.VAL_NONE {
+        stk.push(mk_jv(fb.const_i64(0), JTY_NONE))
+    } else if runtime.val_is_ptr(cv) && runtime.obj_kind(runtime.val_as_ptr(cv)) == runtime.KIND_STR {
+        // String literal token (accepted strictly as kwarg keys/values in `pivot.prange(...)`)
+        stk.push(mk_spec(24, cv, -1, -1))
+    } else {
+        return Err("unsupported or BigInt constant in Tier-2 JIT (P1-02)")
+    }
+    Ok(0)
+}
+
+fn lower_op_load_fast(
+    arg Int,
+    nlocals Int,
+    local_tys List[Int],
+    local_metas List[Int],
+    local_slots List[Int],
+    canon_slot_vid List[Int],
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if arg < 0 || arg >= nlocals || arg >= len(local_tys) || arg >= len(local_metas) || arg >= len(local_slots) {
+        return Err("bad local")
+    }
+    if arg < len(canon_slot_vid) && canon_slot_vid[arg] >= 0 {
+        stk.push(mk_jv(canon_slot_vid[arg], JTY_INT))
+    } else {
+        let lt = local_tys[arg]
+        if lt == JTY_FLOAT {
+            stk.push(mk_jv(fb.load_ty(local_slots[arg], K_TY_F64, 8), JTY_FLOAT))
+        } else if lt.match(JTY_INT | JTY_BOOL | JTY_NONE) {
+            stk.push(mk_jv(fb.load_ty(local_slots[arg], K_TY_I64, 8), lt))
+        } else {
+            stk.push(mk_cont(lt, arg, local_metas[arg]))
+        }
+    }
+    Ok(0)
+}
+
+fn lower_op_store_fast(
+    arg Int,
+    nlocals Int,
+    local_tys List[Int],
+    local_slots List[Int],
+    local_len_slots List[Int],
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if arg < 0 || arg >= nlocals || len(stk) == 0
+        || len(local_tys) < nlocals || len(local_slots) < nlocals || len(local_len_slots) < nlocals {
+        return Err("bad store_fast")
+    }
+    let jv = pop_jv(stk)
+    let lt = local_tys[arg]
+    if lt == JTY_FLOAT {
+        if !jv.is_scalar() || jv.vid < 0 || jv.jty == JTY_NONE {
+            return Err("non-scalar store to float local")
+        }
+        let fv = fb.to_f64_vid(jv)
+        fb.store_ty(local_slots[arg], fv, 8)
+    } else if lt.match(JTY_INT | JTY_BOOL | JTY_NONE) {
+        if !jv.is_scalar() || jv.vid < 0 { return Err("non-scalar store to int/bool/none local") }
+        if lt == JTY_NONE && jv.jty != JTY_NONE { return Err("type mismatch storing to None local") }
+        if lt == JTY_BOOL && jv.jty != JTY_BOOL { return Err("type mismatch storing to bool local") }
+        if lt == JTY_INT && (jv.jty == JTY_NONE || jv.jty == JTY_BOOL) {
+            return Err("type mismatch storing None/bool to int local")
+        }
+        let iv = if jv.jty == JTY_FLOAT {
+            fb.emit(K_OP_FPTOSI, K_FLAG_NONE, K_TY_I64, 0, jv.vid, 0, MK_A0_VID)
+        } else { jv.vid }
+        fb.store_ty(local_slots[arg], iv, 8)
+    } else if jv.special == 10 && jv.aux_a >= 0 && jv.aux_a < nlocals {
+        // Container/struct aliasing (`alias = buf`)!
+        let dp = fb.load_ty(local_slots[jv.aux_a], K_TY_PTR, 8)
+        fb.store_ty(local_slots[arg], dp, 8)
+        if local_len_slots[arg] >= 0 && local_len_slots[jv.aux_a] >= 0 {
+            let lv = fb.load_ty(local_len_slots[jv.aux_a], K_TY_I64, 8)
+            fb.store_ty(local_len_slots[arg], lv, 8)
+        }
+    } else if jv.special == 11 && lt == JTY_STRUCT {
+        fb.store_ty(local_slots[arg], jv.vid, 8)
+    } else if jv.special == 18 && lt == JTY_INST {
+        fb.store_ty(local_slots[arg], jv.vid, 8)
+    } else {
+        return Err("cannot store value to container local in Tier-2 JIT")
+    }
+    Ok(0)
+}
+
+fn lower_op_bin_pow(
+    env_vid Int,
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if len(stk) < 2 { return Err("stack underflow in pow") }
+    let b = pop_jv(stk); let a = pop_jv(stk)
+    if !b.has_const() || a.jty == JTY_NONE { return Err("non-constant power falls back to VM") }
+    let bf = b.const_f()
+    if b.special == 20 && b.aux_a == 2 {
+        if a.jty == JTY_FLOAT {
+            stk.push(mk_jv(fb.emit(K_OP_FMUL, K_FLAG_NONE, K_TY_F64, 0, a.vid, a.vid, MK_A0_A1_VID), JTY_FLOAT))
+        } else {
+            stk.push(mk_jv(fb.emit_checked_mul_i64(a.vid, a.vid, env_vid), JTY_INT))
+        }
+    } else if b.special == 20 && b.aux_a == 3 {
+        if a.jty == JTY_FLOAT {
+            let sq = fb.emit(K_OP_FMUL, K_FLAG_NONE, K_TY_F64, 0, a.vid, a.vid, MK_A0_A1_VID)
+            stk.push(mk_jv(fb.emit(K_OP_FMUL, K_FLAG_NONE, K_TY_F64, 0, sq, a.vid, MK_A0_A1_VID), JTY_FLOAT))
+        } else {
+            let sq = fb.emit_checked_mul_i64(a.vid, a.vid, env_vid)
+            stk.push(mk_jv(fb.emit_checked_mul_i64(sq, a.vid, env_vid), JTY_INT))
+        }
+    } else if bf == 2.0 {
+        let fa = fb.to_f64_vid(a)
+        stk.push(mk_jv(fb.emit(K_OP_FMUL, K_FLAG_NONE, K_TY_F64, 0, fa, fa, MK_A0_A1_VID), JTY_FLOAT))
+    } else if bf == 0.5 {
+        let fa = fb.to_f64_vid(a)
+        let ps = fb.push_pool([fa])
+        stk.push(mk_jv(fb.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_F64, K_INTRIN_FSQRT, ps, 1, MK_POOL_A0_A1), JTY_FLOAT))
+    } else if bf == -0.5 {
+        let fa = fb.to_f64_vid(a)
+        let ps = fb.push_pool([fa])
+        let sq = fb.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_F64, K_INTRIN_FSQRT, ps, 1, MK_POOL_A0_A1)
+        let one = fb.const_f64(1.0)
+        stk.push(mk_jv(fb.emit_checked_fdiv_exc(one, sq, env_vid), JTY_FLOAT))
+    } else if bf == -1.0 {
+        let fa = fb.to_f64_vid(a)
+        let one = fb.const_f64(1.0)
+        stk.push(mk_jv(fb.emit_checked_fdiv_exc(one, fa, env_vid), JTY_FLOAT))
+    } else if bf == 1.0 {
+        stk.push(a)
+    } else if bf == 0.0 {
+        if a.jty == JTY_FLOAT || b.jty == JTY_FLOAT { stk.push(mk_jv(fb.const_f64(1.0), JTY_FLOAT)) }
+        else { stk.push(mk_jv(fb.const_i64(1), JTY_INT)) }
+    } else {
+        return Err("unsupported power exponent in Tier-2 JIT")
+    }
+    Ok(0)
+}
+
+fn lower_op_load_subscr(
+    pc Int,
+    env_vid Int,
+    local_slots List[Int],
+    local_len_slots List[Int],
+    precheck Tier2PrecheckPlan,
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if len(stk) < 2 { return Err("stack underflow in load_subscr") }
+    let idx = pop_jv(stk); let cont = pop_jv(stk)
+    let lslot = cont.aux_a
+    if cont.special != 10 || idx.jty != JTY_INT || env_vid < 0
+        || lslot < 0 || lslot >= len(local_slots) || lslot >= len(local_len_slots) {
+        return Err("unsupported subscript in Tier-2 JIT")
+    }
+    let dp = fb.load_ty(local_slots[lslot], K_TY_PTR, 8)
+    let bce_proven = pc >= 0 && pc < len(precheck.safe_subscr_pc) && precheck.safe_subscr_pc[pc]
+        && is_entry_proven_cont_jty(cont.jty)
+    if !bce_proven {
+        let lv = fb.load_ty(local_len_slots[lslot], K_TY_I64, 8)
+        let inb = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, idx.vid, lv, MK_A0_A1_VID)
+        fb.emit_deopt_bail(env_vid, inb)
+    }
+    match cont.jty {
+        JTY_LIST_F64 | JTY_ARR_F64 => {
+            let sh3 = fb.const_i64(3)
+            let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
+            let elem_p = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+            stk.push(mk_jv(fb.load_ty(elem_p, K_TY_F64, 8), JTY_FLOAT))
+        }
+        JTY_ARR_F32 => {
+            let sh2 = fb.const_i64(2)
+            let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh2, MK_A0_A1_VID)
+            let elem_p = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+            let f32v = fb.load_ty(elem_p, K_TY_F32, 4)
+            stk.push(mk_jv(fb.emit(K_OP_FEXT, K_FLAG_NONE, K_TY_F64, 0, f32v, 0, MK_A0_VID), JTY_FLOAT))
+        }
+        JTY_LIST_I64 => {
+            let sh3 = fb.const_i64(3)
+            let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
+            let elem_p = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+            let raw_bits = fb.load_ty(elem_p, K_TY_I64, 8)
+            let sh48 = fb.const_i64(48)
+            let hi16 = fb.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, raw_bits, sh48, MK_A0_A1_VID)
+            let tag_i = fb.const_i64(runtime.TAG_INT_HI)
+            let is_i = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, hi16, tag_i, MK_A0_A1_VID)
+            fb.emit_deopt_bail(env_vid, is_i)
+            let sh16 = fb.const_i64(16)
+            let sl = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, raw_bits, sh16, MK_A0_A1_VID)
+            stk.push(mk_jv(fb.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sl, sh16, MK_A0_A1_VID), JTY_INT))
+        }
+        JTY_ARR_I64 => {
+            let sh3 = fb.const_i64(3)
+            let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
+            let elem_p = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+            stk.push(mk_jv(fb.load_ty(elem_p, K_TY_I64, 8), JTY_INT))
+        }
+        JTY_BYTES | JTY_BYTEARRAY => {
+            let elem_p = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, idx.vid, MK_A0_A1_VID)
+            let b8 = fb.load_ty(elem_p, K_TY_I8, 1)
+            stk.push(mk_jv(fb.emit(K_OP_ZEXT, K_FLAG_NONE, K_TY_I64, 0, b8, 0, MK_A0_VID), JTY_INT))
+        }
+        JTY_STRUCT_ARR => {
+            if cont.aux_b == 0 { return Err("unsupported container kind in load_subscr") }
+            let nf = runtime.read_i64(runtime.val_as_ptr(cont.aux_b), 64)
+            let stride = fb.const_i64(nf * 8)
+            let off = fb.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, idx.vid, stride, MK_A0_A1_VID)
+            let elem_p = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+            stk.push(mk_struct_ptr(elem_p, cont.aux_b))
+        }
+        JTY_LIST_INST => {
+            if cont.aux_b == 0 { return Err("unsupported container kind in load_subscr") }
+            let sh3 = fb.const_i64(3)
+            let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
+            let elem_p = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+            let raw_bits = fb.load_ty(elem_p, K_TY_I64, 8)
+            let ents_p = fb.emit_inst_load_ents_proven(raw_bits)
+            stk.push(mk_inst_ents(ents_p, cont.aux_b))
+        }
+        _ => { return Err("unsupported container kind in load_subscr") }
+    }
+    Ok(0)
+}
+
+fn lower_op_store_subscr(
+    pc Int,
+    env_vid Int,
+    local_slots List[Int],
+    local_len_slots List[Int],
+    precheck Tier2PrecheckPlan,
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if len(stk) < 3 { return Err("stack underflow in store_subscr") }
+    let idx = pop_jv(stk); let cont = pop_jv(stk); let val = pop_jv(stk)
+    let lslot = cont.aux_a
+    if cont.special != 10 || idx.jty != JTY_INT || env_vid < 0
+        || lslot < 0 || lslot >= len(local_slots) || lslot >= len(local_len_slots) {
+        return Err("unsupported store_subscr in Tier-2 JIT")
+    }
+    let dp = fb.load_ty(local_slots[lslot], K_TY_PTR, 8)
+    let bce_proven = pc >= 0 && pc < len(precheck.safe_subscr_pc) && precheck.safe_subscr_pc[pc]
+        && is_entry_proven_cont_jty(cont.jty)
+    if !bce_proven {
+        let lv = fb.load_ty(local_len_slots[lslot], K_TY_I64, 8)
+        let inb = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, idx.vid, lv, MK_A0_A1_VID)
+        fb.emit_deopt_bail(env_vid, inb)
+    }
+    match cont.jty {
+        JTY_LIST_F64 | JTY_ARR_F64 => {
+            let fv = fb.to_f64_vid(val)
+            let sh3 = fb.const_i64(3)
+            let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
+            let elem_p = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+            fb.store_ty(elem_p, fv, 8)
+        }
+        JTY_ARR_F32 => {
+            let fv = fb.to_f64_vid(val)
+            let f32v = fb.emit(K_OP_FTRUNC, K_FLAG_NONE, K_TY_F32, 0, fv, 0, MK_A0_VID)
+            let sh2 = fb.const_i64(2)
+            let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh2, MK_A0_A1_VID)
+            let elem_p = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+            fb.store_ty(elem_p, f32v, 4)
+        }
+        JTY_LIST_I64 => {
+            if val.jty != JTY_INT { return Err("unsupported store_subscr container kind") }
+            let sh3 = fb.const_i64(3)
+            let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
+            let elem_p = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+            let old_bits = fb.load_ty(elem_p, K_TY_I64, 8)
+            let sh48 = fb.const_i64(48)
+            let hi16 = fb.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, old_bits, sh48, MK_A0_A1_VID)
+            let tag_ptr = fb.const_i64(runtime.TAG_PTR_HI)
+            let not_ptr = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, hi16, tag_ptr, MK_A0_A1_VID)
+            fb.emit_deopt_bail(env_vid, not_ptr)
+            fb.emit_guard_small_int48(val.vid, env_vid)
+            let mask = fb.const_i64(281474976710655)
+            let tag = fb.const_i64(runtime.TAG_INT_U64.wrapping_as(Int))
+            let lo = fb.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, val.vid, mask, MK_A0_A1_VID)
+            let boxed = fb.emit(K_OP_OR, K_FLAG_NONE, K_TY_I64, 0, tag, lo, MK_A0_A1_VID)
+            fb.store_ty(elem_p, boxed, 8)
+        }
+        JTY_ARR_I64 => {
+            if val.jty != JTY_INT { return Err("unsupported store_subscr container kind") }
+            let sh3 = fb.const_i64(3)
+            let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
+            let elem_p = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+            fb.store_ty(elem_p, val.vid, 8)
+        }
+        JTY_BYTEARRAY => {
+            if val.jty != JTY_INT { return Err("unsupported store_subscr container kind") }
+            let elem_p = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, idx.vid, MK_A0_A1_VID)
+            let b8 = fb.emit(K_OP_TRUNC, K_FLAG_NONE, K_TY_I8, 0, val.vid, 0, MK_A0_VID)
+            fb.store_ty(elem_p, b8, 1)
+        }
+        _ => { return Err("unsupported store_subscr container kind") }
+    }
+    Ok(0)
+}
+
+fn lower_op_load_global(
+    co Int,
+    gdict Int,
+    fn_name Text,
+    use_direct Bool,
+    names_ptr Int,
+    names_len Int,
+    arg Int,
+    inout deps List[JitSpecDep],
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if arg < 0 || arg >= names_len { return Err("bad global") }
+    let gn = runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8))
+    // P1-04: verify exact binding authenticity AND record exact specialization dependency!
+    match gn {
+        "range" | "float" | "int" | "abs" | "len" | "min" | "max" => {
+            if gdict_builtin_is_authentic(gdict, gn) {
+                let sp = match gn {
+                    "range" => 1
+                    "float" => 2
+                    "int" => 3
+                    "abs" => 4
+                    "len" => 5
+                    "min" => 13
+                    _ => 14
+                }
+                record_jit_dep(deps, JitDepKind.Builtin.tag().as(Int), gn, expected_builtin_id(gn), 0)
+                stk.push(mk_spec(sp, -1, -1, -1))
+                return Ok(0)
+            }
+        }
+        "math" => {
+            if gdict_is_math_module(gdict) {
+                record_jit_dep(deps, JitDepKind.MathMod.tag().as(Int), "math", 0, gdict_math_dict(gdict))
+                stk.push(mk_spec(6, -1, -1, -1))
+                return Ok(0)
+            }
+        }
+        "pivot" => {
+            if gdict_is_pivot_module(gdict) {
+                record_jit_dep(deps, JitDepKind.PivotMod.tag().as(Int), "pivot", 0, gdict_pivot_dict(gdict))
+                stk.push(mk_spec(22, -1, -1, -1))
+                return Ok(0)
+            }
+        }
+        "prange" => {
+            if gdict_is_pivot_prange_fn(gdict) {
+                record_jit_dep(deps, JitDepKind.PivotPrange.tag().as(Int), "prange", 1, 0)
+                stk.push(mk_spec(23, -1, -1, -1))
+                return Ok(0)
+            }
+        }
+        "sqrt" | "fabs" | "floor" | "ceil" => {
+            if gdict_is_math_fn(gdict, gn) {
+                let sp = match gn {
+                    "sqrt" => 7
+                    "fabs" => 15
+                    "floor" => 16
+                    _ => 17
+                }
+                record_jit_dep(deps, JitDepKind.MathFn.tag().as(Int), gn, expected_math_fn_id(gn), 0)
+                stk.push(mk_spec(sp, -1, -1, -1))
+                return Ok(0)
+            }
+        }
+        _ => {}
+    }
+    if gn == fn_name && use_direct && gdict_matches_self_co(gdict, fn_name, co) {
+        record_jit_dep(deps, JitDepKind.SelfCo.tag().as(Int), fn_name, co, 0)
+        stk.push(mk_spec(8, -1, -1, -1))
+        return Ok(0)
+    }
+    let hco = lookup_gdict_helper_co(gdict, gn)
+    if hco != 0 && hco != co {
+        record_jit_dep(deps, JitDepKind.HelperCo.tag().as(Int), gn, hco, 0)
+        stk.push(mk_spec(12, hco, -1, -1))
+        return Ok(0)
+    }
+    Err(f"unsupported or shadowed global `{gn}` in Tier-2 JIT")
+}
+
+fn lower_op_load_attr(
+    gdict Int,
+    names_ptr Int,
+    names_len Int,
+    arg Int,
+    env_vid Int,
+    local_slots List[Int],
+    inout fb KbcBuilder,
+    inout deps List[JitSpecDep],
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if len(stk) == 0 || arg < 0 || arg >= names_len { return Err("bad load_attr") }
+    let obj = pop_jv(stk)
+    let an = runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8))
+    if obj.special == 6 {
+        let md = gdict_math_dict(gdict)
+        if an.match("sqrt" | "fabs" | "floor" | "ceil") && gdict_math_attr_is_authentic(gdict, an) {
+            let sp = match an {
+                "sqrt" => 7
+                "fabs" => 15
+                "floor" => 16
+                _ => 17
+            }
+            record_jit_dep(deps, JitDepKind.MathAttr.tag().as(Int), an, expected_math_fn_id(an), md)
+            stk.push(mk_spec(sp, -1, -1, -1))
+            return Ok(0)
+        }
+        return Err(f"unsupported or modified math attr `{an}` in Tier-2 JIT")
+    }
+    if obj.special == 22 {
+        if an == "prange" && gdict_pivot_prange_is_authentic(gdict) {
+            record_jit_dep(deps, JitDepKind.PivotPrange.tag().as(Int), "prange", 0, gdict_pivot_dict(gdict))
+            stk.push(mk_spec(23, -1, -1, -1))
+            return Ok(0)
+        }
+        return Err(f"unsupported or modified pivot attr `{an}` in Tier-2 JIT")
+    }
+    if (obj.special == 10 || obj.special == 11) && obj.jty == JTY_STRUCT && obj.aux_b != 0 {
+        let st_val = obj.aux_b
+        let nf = runtime.read_i64(runtime.val_as_ptr(st_val), 64)
+        let (fidx, fkind) = runtime.py_struct_type_find_field(st_val, an)
+        if fidx < 0 || fidx >= nf || nf <= 0 || nf > 4096 {
+            return Err(f"unknown struct field `{an}`")
+        }
+        let base_p = if obj.special == 10 {
+            if obj.aux_a < 0 || obj.aux_a >= len(local_slots) { return Err("bad struct local slot") }
+            fb.load_ty(local_slots[obj.aux_a], K_TY_PTR, 8)
+        } else { obj.vid }
+        let off = abi.abi_struct_field_offset(fidx, nf)
+        let fp = fb.ptr_add_off(base_p, off)
+        if fkind == runtime.SFIELD_FLOAT {
+            stk.push(mk_jv(fb.load_ty(fp, K_TY_F64, 8), JTY_FLOAT))
+        } else {
+            stk.push(mk_jv(fb.load_ty(fp, K_TY_I64, 8), JTY_INT))
+        }
+        return Ok(0)
+    }
+    if (obj.special == 10 || obj.special == 18) && obj.jty == JTY_INST && obj.aux_b != 0 && env_vid >= 0 {
+        let ents_p = if obj.special == 10 {
+            if obj.aux_a < 0 || obj.aux_a >= len(local_slots) { return Err("bad inst local slot") }
+            fb.load_ty(local_slots[obj.aux_a], K_TY_PTR, 8)
+        } else { obj.vid }
+        stk.push(fb.emit_inst_load_attr_proven(ents_p, obj.aux_b, an)?)
+        return Ok(0)
+    }
+    Err(f"unsupported attr `{an}` in Tier-2 JIT")
+}
+
+fn lower_op_store_attr(
+    names_ptr Int,
+    names_len Int,
+    arg Int,
+    env_vid Int,
+    local_slots List[Int],
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if len(stk) < 2 || arg < 0 || arg >= names_len { return Err("bad store_attr") }
+    let obj = pop_jv(stk)
+    let val = pop_jv(stk)
+    let an = runtime.py_str_to_text(runtime.read_i64(names_ptr, arg * 8))
+    if (obj.special == 10 || obj.special == 11) && obj.jty == JTY_STRUCT && obj.aux_b != 0 {
+        let st_val = obj.aux_b
+        let nf = runtime.read_i64(runtime.val_as_ptr(st_val), 64)
+        let (fidx, fkind) = runtime.py_struct_type_find_field(st_val, an)
+        if fidx < 0 || fidx >= nf || nf <= 0 || nf > 4096 {
+            return Err(f"unknown struct field `{an}`")
+        }
+        let base_p = if obj.special == 10 {
+            if obj.aux_a < 0 || obj.aux_a >= len(local_slots) { return Err("bad struct local slot") }
+            fb.load_ty(local_slots[obj.aux_a], K_TY_PTR, 8)
+        } else { obj.vid }
+        let off = abi.abi_struct_field_offset(fidx, nf)
+        let fp = fb.ptr_add_off(base_p, off)
+        if fkind == runtime.SFIELD_FLOAT {
+            let fv = fb.to_f64_vid(val)
+            fb.store_ty(fp, fv, 8)
+        } else {
+            let iv = if val.jty == JTY_FLOAT {
+                fb.emit(K_OP_FPTOSI, K_FLAG_NONE, K_TY_I64, 0, val.vid, 0, MK_A0_VID)
+            } else { val.vid }
+            fb.store_ty(fp, iv, 8)
+        }
+        return Ok(0)
+    }
+    if (obj.special == 10 || obj.special == 18) && obj.jty == JTY_INST && obj.aux_b != 0 && env_vid >= 0 {
+        let ents_p = if obj.special == 10 {
+            if obj.aux_a < 0 || obj.aux_a >= len(local_slots) { return Err("bad inst local slot") }
+            fb.load_ty(local_slots[obj.aux_a], K_TY_PTR, 8)
+        } else { obj.vid }
+        discard fb.emit_inst_store_attr_proven(ents_p, obj.aux_b, an, val, env_vid)?
+        return Ok(0)
+    }
+    Err(f"unsupported store_attr `{an}` in Tier-2 JIT")
+}
+
+fn lower_op_call(
+    gdict Int,
+    my_fn_idx Int,
+    use_direct Bool,
+    argc Int,
+    p_jtys List[Int],
+    ret_jty Int,
+    pc Int,
+    arg Int,
+    env_vid Int,
+    local_len_slots List[Int],
+    precheck Tier2PrecheckPlan,
+    inout fb KbcBuilder,
+    inout helpers List[JitHelperSpec],
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if arg < 0 || len(stk) < arg + 1 { return Err("stack underflow in call") }
+    var cargs List[JitVal] = []
+    var ci = 0
+    while ci < arg {
+        cargs.push(pop_jv(stk))
+        ci += 1
+    }
+    var pos_args List[JitVal] = []
+    ci = len(cargs) - 1
+    while ci >= 0 {
+        pos_args.push(cargs[ci])
+        ci -= 1
+    }
+    let callee = pop_jv(stk)
+    if len(pos_args) != arg { return Err("call arg count mismatch") }
+    match callee.special {
+        1 => {
+            if arg == 1 {
+                let c0 = fb.const_i64(0)
+                let c1 = fb.const_i64(1)
+                stk.push(mk_spec(19, c0, pos_args[0].vid, c1))
+            } else if arg == 2 {
+                let c1 = fb.const_i64(1)
+                stk.push(mk_spec(19, pos_args[0].vid, pos_args[1].vid, c1))
+            } else if arg == 3 {
+                let sp = if pos_args[2].special == 20 && pos_args[2].aux_a == 1 { 19 } else { 9 }
+                stk.push(mk_spec(sp, pos_args[0].vid, pos_args[1].vid, pos_args[2].vid))
+            } else {
+                return Err("range arg count")
+            }
+        }
+        23 => {
+            if arg == 1 {
+                stk.push(JitVal {
+                        vid = -1, jty = JTY_UNKNOWN, special = 25,
+                        aux_a = fb.const_i64(0), aux_b = pos_args[0].vid, aux_c = PAR_DEV_AUTO,
+                })
+            } else if arg == 2 {
+                stk.push(JitVal {
+                        vid = -1, jty = JTY_UNKNOWN, special = 25,
+                        aux_a = pos_args[0].vid, aux_b = pos_args[1].vid, aux_c = PAR_DEV_AUTO,
+                })
+            } else if arg == 3 {
+                if pos_args[2].special == 20 && pos_args[2].aux_a == 1 {
+                    stk.push(JitVal {
+                            vid = -1, jty = JTY_UNKNOWN, special = 25,
+                            aux_a = pos_args[0].vid, aux_b = pos_args[1].vid, aux_c = PAR_DEV_AUTO,
+                    })
+                } else {
+                    stk.push(mk_spec(9, pos_args[0].vid, pos_args[1].vid, pos_args[2].vid))
+                }
+            } else {
+                return Err("prange arg count")
+            }
+        }
+        2 => {
+            if arg != 1 || pos_args[0].special == 24 || pos_args[0].vid < 0 {
+                return Err("unsupported float() arg in Tier-2")
+            }
+            stk.push(mk_jv(fb.to_f64_vid(pos_args[0]), JTY_FLOAT))
+        }
+        3 => {
+            if arg != 1 { return Err("unsupported int() arg in Tier-2") }
+            let a = pos_args[0]
+            if a.jty == JTY_INT || a.jty == JTY_BOOL {
+                stk.push(mk_jv(a.vid, JTY_INT))
+            } else if a.jty == JTY_FLOAT {
+                stk.push(mk_jv(fb.emit(K_OP_FPTOSI, K_FLAG_NONE, K_TY_I64, 0, a.vid, 0, MK_A0_VID), JTY_INT))
+            } else {
+                return Err("unsupported int() arg in Tier-2")
+            }
+        }
+        4 | 15 => {
+            if arg != 1 { return Err("unsupported call in Tier-2 JIT") }
+            let a = pos_args[0]
+            if a.jty == JTY_FLOAT || callee.special == 15 {
+                let fa = fb.to_f64_vid(a)
+                let ps = fb.push_pool([fa])
+                stk.push(mk_jv(fb.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_F64, K_INTRIN_FABS, ps, 1, MK_POOL_A0_A1), JTY_FLOAT))
+            } else {
+                let min_i64 = fb.const_i64(-9223372036854775807 - 1)
+                let ok_min = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, a.vid, min_i64, MK_A0_A1_VID)
+                fb.emit_deopt_bail(env_vid, ok_min)
+                let z = fb.const_i64(0)
+                let neg = fb.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, z, a.vid, MK_A0_A1_VID)
+                let is_neg = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, a.vid, z, MK_A0_A1_VID)
+                let ps = fb.push_pool([is_neg, neg, a.vid])
+                stk.push(mk_jv(fb.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps, 3, MK_POOL_A0_A1), JTY_INT))
+            }
+        }
+        5 => {
+            if arg != 1 || pos_args[0].special != 10
+                || pos_args[0].aux_a < 0 || pos_args[0].aux_a >= len(local_len_slots)
+                || local_len_slots[pos_args[0].aux_a] < 0 {
+                return Err("unsupported call in Tier-2 JIT")
+            }
+            stk.push(mk_jv(fb.load_ty(local_len_slots[pos_args[0].aux_a], K_TY_I64, 8), JTY_INT))
+        }
+        7 => {
+            if arg != 1 { return Err("unsupported call in Tier-2 JIT") }
+            let fa = fb.to_f64_vid(pos_args[0])
+            let ps = fb.push_pool([fa])
+            stk.push(mk_jv(fb.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_F64, K_INTRIN_FSQRT, ps, 1, MK_POOL_A0_A1), JTY_FLOAT))
+        }
+        16 | 17 => {
+            if arg != 1 { return Err("unsupported call in Tier-2 JIT") }
+            let fa = fb.to_f64_vid(pos_args[0])
+            let ps = fb.push_pool([fa])
+            let intr = if callee.special == 16 { K_INTRIN_FFLOOR } else { K_INTRIN_FCEIL }
+            let fv = fb.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_F64, intr, ps, 1, MK_POOL_A0_A1)
+            stk.push(mk_jv(fb.emit(K_OP_FPTOSI, K_FLAG_NONE, K_TY_I64, 0, fv, 0, MK_A0_VID), JTY_INT))
+        }
+        13 | 14 => {
+            if arg != 2 { return Err("unsupported call in Tier-2 JIT") }
+            let a = pos_args[0]; let b = pos_args[1]
+            let is_min = callee.special == 13
+            if a.jty == JTY_FLOAT || b.jty == JTY_FLOAT {
+                let fa = fb.to_f64_vid(a); let fbv = fb.to_f64_vid(b)
+                let ps = fb.push_pool([fa, fbv])
+                let intr = if is_min { K_INTRIN_FMIN } else { K_INTRIN_FMAX }
+                stk.push(mk_jv(fb.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_F64, intr, ps, 2, MK_POOL_A0_A1), JTY_FLOAT))
+            } else {
+                let pred = if is_min { K_ICMP_SLT } else { K_ICMP_SGT }
+                let c1 = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, pred, a.vid, b.vid, MK_A0_A1_VID)
+                let ps = fb.push_pool([c1, a.vid, b.vid])
+                stk.push(mk_jv(fb.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps, 3, MK_POOL_A0_A1), JTY_INT))
+            }
+        }
+        8 => {
+            if !use_direct || arg != argc || argc > len(p_jtys) { return Err("unsupported call in Tier-2 JIT") }
+            var raw_vids List[Int] = [env_vid]
+            ci = 0
+            while ci < argc {
+                if p_jtys[ci] == JTY_FLOAT {
+                    let fv = fb.to_f64_vid(pos_args[ci])
+                    raw_vids.push(fb.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_I64, 0, fv, 0, MK_A0_VID))
+                } else {
+                    raw_vids.push(pos_args[ci].vid)
+                }
+                ci += 1
+            }
+            let rv = fb.emit_call(my_fn_idx, K_TY_I64, raw_vids)
+            fb.emit_propagate_call_deopt(env_vid)
+            if ret_jty == JTY_FLOAT {
+                stk.push(mk_jv(fb.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_F64, 0, rv, 0, MK_A0_VID), JTY_FLOAT))
+            } else {
+                stk.push(mk_jv(rv, ret_jty))
+            }
+        }
+        12 => {
+            if callee.aux_a == 0 { return Err("unsupported call in Tier-2 JIT") }
+            let child_co = callee.aux_a
+            let child_argc = runtime.read_i64(child_co, compiler.CODE_OFF_ARGCOUNT)
+            let child_kwonly = (runtime.read_i64(child_co, compiler.CODE_OFF_FLAGS) >> 16) & 65535
+            if child_kwonly != 0 || arg != child_argc { return Err("sibling helper arity/kwonly mismatch") }
+            var h_jtys List[Int] = []
+            var raw_vids List[Int] = [env_vid]
+            ci = 0
+            while ci < arg {
+                let pa = pos_args[ci]
+                if pa.jty != JTY_INT && pa.jty != JTY_FLOAT {
+                    return Err("non-scalar arg to sibling helper")
+                }
+                h_jtys.push(pa.jty)
+                if pa.jty == JTY_FLOAT {
+                    raw_vids.push(fb.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_I64, 0, pa.vid, 0, MK_A0_VID))
+                } else {
+                    raw_vids.push(pa.vid)
+                }
+                ci += 1
+            }
+            let bounded_h = pc >= 0 && pc < len(precheck.bounded_helper_call) && precheck.bounded_helper_call[pc]
+            let (h_idx, h_ret) = find_or_add_helper(helpers, child_co, gdict, h_jtys, bounded_h)
+            let rv = fb.emit_call(h_idx, K_TY_I64, raw_vids)
+            fb.emit_propagate_call_deopt(env_vid)
+            if h_ret == JTY_FLOAT {
+                stk.push(mk_jv(fb.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_F64, 0, rv, 0, MK_A0_VID), JTY_FLOAT))
+            } else {
+                stk.push(mk_jv(rv, h_ret))
+            }
+        }
+        _ => { return Err("unsupported call in Tier-2 JIT") }
+    }
+    Ok(0)
+}
+
+fn lower_op_for_iter(
+    ins_ptr Int,
+    ins_len Int,
+    names_ptr Int,
+    names_len Int,
+    gdict Int,
+    nlocals Int,
+    pc Int,
+    arg Int,
+    env_vid Int,
+    simd_k_slot Int,
+    simd_tmp16 Int,
+    local_slots List[Int],
+    local_len_slots List[Int],
+    local_tys List[Int],
+    local_metas List[Int],
+    iter_cur_slots List[Int],
+    iter_stop_slots List[Int],
+    iter_step_slots List[Int],
+    loop_iter_map List[Int],
+    loop_iter_cont List[Int],
+    canon CanonLoopPlan,
+    canon_active List[Bool],
+    canon_init List[Int],
+    canon_stop List[Int],
+    canon_iv_vid List[Int],
+    inout fb KbcBuilder,
+    inout pc_to_bb List[Int],
+    inout canon_slot_vid List[Int],
+    inout canon_scope_end List[Int],
+    inout canon_scope_slot List[Int],
+) Result[Int, Text] {
+    if pc < 0 || pc >= ins_len || ins_len <= 0
+        || len(pc_to_bb) <= ins_len || len(canon_active) <= ins_len
+        || len(canon_init) <= ins_len || len(canon_stop) <= ins_len || len(canon_iv_vid) <= ins_len
+        || len(canon.end_pc) <= ins_len || len(canon.iv_slot) <= ins_len || len(canon.iv_live_out) <= ins_len
+        || len(loop_iter_map) <= ins_len || len(loop_iter_cont) <= ins_len
+        || len(iter_cur_slots) < 16 || len(iter_stop_slots) < 16 || len(iter_step_slots) < 16
+        || len(local_slots) < nlocals || len(local_len_slots) < nlocals
+        || len(local_tys) < nlocals || len(local_metas) < nlocals || len(canon_slot_vid) < nlocals {
+        return Err("invalid FOR_ITER table state in Tier-2 JIT")
+    }
+    if canon_active[pc] {
+        let end_pc = canon.end_pc[pc]
+        let iv_slot = canon.iv_slot[pc]
+        if end_pc < 0 || end_pc >= ins_len || pc_to_bb[end_pc] < 0 || pc_to_bb[pc + 1] < 0
+            || iv_slot < 0 || iv_slot >= nlocals {
+            return Err("invalid canonical FOR_ITER layout in Tier-2 JIT")
+        }
+        fb.emit_canon_counted_hdr(
+            canon_iv_vid[pc],
+            canon_init[pc],
+            canon_stop[pc],
+            pc_to_bb[pc + 1],
+            pc_to_bb[end_pc],
+            canon.iv_live_out[pc],
+            local_slots[iv_slot],
+        )
+        fb.switch_to(pc_to_bb[pc + 1])
+        canon_slot_vid[iv_slot] = canon_iv_vid[pc]
+        canon_scope_end.push(end_pc)
+        canon_scope_slot.push(iv_slot)
+        return Ok(2)
+    }
+    let slot = loop_iter_map[pc]
+    if slot < 0 || slot >= 16 || arg < 0 || arg >= ins_len || pc_to_bb[arg] < 0 {
+        return Err("unmapped FOR_ITER loop in Tier-2 JIT")
+    }
+    if loop_iter_cont[pc] < 0 && env_vid >= 0 {
+        if fb.try_emit_gemm_f64_loop(ins_ptr, ins_len, names_ptr, names_len, gdict, pc, arg, slot,
+            iter_cur_slots, iter_stop_slots, iter_step_slots,
+            local_slots, local_len_slots, local_tys, simd_tmp16, pc_to_bb[arg],
+        ) {
+            pc_to_bb[pc] = fb.cur_block().index()
+        } else if fb.try_emit_simd_f64_saxpy_loop(ins_ptr, ins_len, pc, arg, slot,
+            iter_cur_slots, iter_stop_slots, iter_step_slots,
+            local_slots, local_len_slots, local_tys, simd_k_slot, simd_tmp16, pc_to_bb[arg],
+        ) {
+            pc_to_bb[pc] = fb.cur_block().index()
+        }
+    }
+    let cur = fb.load_ty(iter_cur_slots[slot], K_TY_I64, 8)
+    let stop = fb.load_ty(iter_stop_slots[slot], K_TY_I64, 8)
+    let step = fb.load_ty(iter_step_slots[slot], K_TY_I64, 8)
+    let z0 = fb.const_i64(0)
+    let step_pos = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, step, z0, MK_A0_A1_VID)
+    let c_lt = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, cur, stop, MK_A0_A1_VID)
+    let c_gt = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, cur, stop, MK_A0_A1_VID)
+    let ps_c = fb.push_pool([step_pos, c_lt, c_gt])
+    let cond = fb.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I1, 0, ps_c, 3, MK_POOL_A0_A1)
+    let body_bb = pc_to_bb[pc + 1]
+    let end_bb = pc_to_bb[arg]
+    let step_bb = fb.new_block()
+    fb.emit_br(cond, step_bb, end_bb)
+    fb.switch_to(step_bb)
+    let nxt = fb.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, cur, step, MK_A0_A1_VID)
+    fb.store_ty(iter_cur_slots[slot], nxt, 8)
+    if pc + 1 < ins_len
+        && compiler.decode_op(runtime.read_i64(ins_ptr, (pc + 1) * 8)) == compiler.OP_STORE_FAST {
+        let lv_slot = compiler.decode_arg(runtime.read_i64(ins_ptr, (pc + 1) * 8))
+        if lv_slot >= 0 && lv_slot < nlocals {
+            let c_lslot = loop_iter_cont[pc]
+            if c_lslot >= 0 && c_lslot < nlocals {
+                let cty = local_tys[c_lslot]
+                let cmeta = local_metas[c_lslot]
+                let dp = fb.load_ty(local_slots[c_lslot], K_TY_PTR, 8)
+                let sh3 = fb.const_i64(3)
+                match cty {
+                    JTY_LIST_INST => {
+                        if cmeta == 0 || env_vid < 0 { return Err("unsupported container kind in FOR_ITER") }
+                        let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, cur, sh3, MK_A0_A1_VID)
+                        let ep = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                        let raw_b = fb.load_ty(ep, K_TY_I64, 8)
+                        let ents_p = fb.emit_inst_load_ents_proven(raw_b)
+                        fb.store_ty(local_slots[lv_slot], ents_p, 8)
+                    }
+                    JTY_STRUCT_ARR => {
+                        if cmeta == 0 { return Err("unsupported container kind in FOR_ITER") }
+                        let nf = runtime.read_i64(runtime.val_as_ptr(cmeta), 64)
+                        let st_v = fb.const_i64(nf * 8)
+                        let off = fb.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, cur, st_v, MK_A0_A1_VID)
+                        let ep = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                        fb.store_ty(local_slots[lv_slot], ep, 8)
+                    }
+                    JTY_ARR_F64 | JTY_LIST_F64 => {
+                        let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, cur, sh3, MK_A0_A1_VID)
+                        let ep = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                        let fv = fb.load_ty(ep, K_TY_F64, 8)
+                        fb.store_ty(local_slots[lv_slot], fv, 8)
+                    }
+                    JTY_ARR_F32 => {
+                        let sh2 = fb.const_i64(2)
+                        let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, cur, sh2, MK_A0_A1_VID)
+                        let ep = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                        let f32v = fb.load_ty(ep, K_TY_F32, 4)
+                        let fv = fb.emit(K_OP_FEXT, K_FLAG_NONE, K_TY_F64, 0, f32v, 0, MK_A0_VID)
+                        fb.store_ty(local_slots[lv_slot], fv, 8)
+                    }
+                    JTY_ARR_I64 => {
+                        let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, cur, sh3, MK_A0_A1_VID)
+                        let ep = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                        let iv = fb.load_ty(ep, K_TY_I64, 8)
+                        fb.store_ty(local_slots[lv_slot], iv, 8)
+                    }
+                    JTY_LIST_I64 => {
+                        if env_vid < 0 { return Err("unsupported container kind in FOR_ITER") }
+                        let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, cur, sh3, MK_A0_A1_VID)
+                        let ep = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                        let raw_b = fb.load_ty(ep, K_TY_I64, 8)
+                        let sh48 = fb.const_i64(48)
+                        let hi16 = fb.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, raw_b, sh48, MK_A0_A1_VID)
+                        let ti = fb.const_i64(runtime.TAG_INT_HI)
+                        let is_i = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, hi16, ti, MK_A0_A1_VID)
+                        fb.emit_deopt_bail(env_vid, is_i)
+                        let sh16 = fb.const_i64(16)
+                        let sl = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, raw_b, sh16, MK_A0_A1_VID)
+                        let iv = fb.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sl, sh16, MK_A0_A1_VID)
+                        fb.store_ty(local_slots[lv_slot], iv, 8)
+                    }
+                    _ => { return Err("unsupported container kind in FOR_ITER") }
+                }
+            } else if c_lslot >= 0 {
+                return Err("unsupported container kind in FOR_ITER")
+            } else if local_tys[lv_slot] == JTY_FLOAT {
+                let fv = fb.emit(K_OP_SITOFP, K_FLAG_NONE, K_TY_F64, 0, cur, 0, MK_A0_VID)
+                fb.store_ty(local_slots[lv_slot], fv, 8)
+            } else {
+                fb.store_ty(local_slots[lv_slot], cur, 8)
+            }
+            fb.emit_jmp(body_bb)
+            fb.switch_to(body_bb)
+            return Ok(2)
+        }
+    }
+    Err("FOR_ITER must store to local variable in Tier-2 JIT")
+}
+
+fn lower_op_get_iter(
+    co Int,
+    ins_ptr Int,
+    ins_len Int,
+    names_ptr Int,
+    names_len Int,
+    gdict Int,
+    argc Int,
+    nlocals Int,
+    pc Int,
+    env_vid Int,
+    local_slots List[Int],
+    local_len_slots List[Int],
+    local_tys List[Int],
+    reachable List[Bool],
+    precheck Tier2PrecheckPlan,
+    canon CanonLoopPlan,
+    iter_cur_slots List[Int],
+    iter_stop_slots List[Int],
+    iter_step_slots List[Int],
+    pc_to_bb List[Int],
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+    inout iter_depth Int,
+    inout loop_iter_map List[Int],
+    inout loop_iter_cont List[Int],
+    inout canon_active List[Bool],
+    inout canon_init List[Int],
+    inout canon_stop List[Int],
+    inout canon_iv_vid List[Int],
+    inout par_workers List[ParWorkerArtifact],
+) Result[Int, Text] {
+    if len(stk) == 0 || iter_depth < 0 || iter_depth >= 16 || pc < 0 || pc >= ins_len
+        || len(pc_to_bb) <= ins_len || len(canon.eligible) <= ins_len || len(canon.end_pc) <= ins_len
+        || len(canon_active) <= ins_len || len(canon_init) <= ins_len || len(canon_stop) <= ins_len
+        || len(canon_iv_vid) <= ins_len || len(loop_iter_map) <= ins_len || len(loop_iter_cont) <= ins_len
+        || len(iter_cur_slots) < 16 || len(iter_stop_slots) < 16 || len(iter_step_slots) < 16
+        || len(local_len_slots) < nlocals {
+        return Err("iter depth or stack error in Tier-2 JIT")
+    }
+    let r = pop_jv(stk)
+    var use_canon = false
+    if (r.special == 19 || r.special == 25) && pc + 1 < ins_len && canon.eligible[pc + 1]
+        && pc_to_bb[pc + 1] >= 0 {
+        let fpc = pc + 1
+        let epc = canon.end_pc[fpc]
+        if r.special == 25 && env_vid >= 0 && epc >= 0 && epc < len(pc_to_bb) && pc_to_bb[epc] >= 0 {
+            discard fb.try_emit_prange_dispatch(
+                co, gdict, argc, env_vid, local_slots, local_len_slots, local_tys,
+                reachable, precheck, canon, fpc, r.aux_a, r.aux_b, r.aux_c, r.vid,
+                pc_to_bb[epc], par_workers,
+            )
+        }
+        let is_gemm = r.special == 19 && env_vid >= 0
+            && match_gemm_f64_loop(ins_ptr, ins_len, names_ptr, names_len, gdict, fpc, epc, local_tys).is_valid()
+        let is_saxpy = r.special == 19 && env_vid >= 0
+            && match_saxpy_f64_loop(ins_ptr, ins_len, fpc, epc, local_tys).is_valid()
+        if !is_gemm && !is_saxpy {
+            use_canon = true
+            canon_active[fpc] = true
+            canon_init[fpc] = r.aux_a
+            canon_stop[fpc] = r.aux_b
+            canon_iv_vid[fpc] = fb.add_block_param(pc_to_bb[fpc], K_TY_I64)
+            fb.emit_jmp_args(pc_to_bb[fpc], [r.aux_a])
+        }
+    }
+    if !use_canon {
+        let slot = iter_depth
+        iter_depth += 1
+        if r.special.match(9 | 19 | 25) {
+            let step_v = if r.special == 25 { fb.const_i64(1) } else { r.aux_c }
+            fb.store_ty(iter_cur_slots[slot], r.aux_a, 8)
+            fb.store_ty(iter_stop_slots[slot], r.aux_b, 8)
+            fb.store_ty(iter_step_slots[slot], step_v, 8)
+            if pc + 1 < ins_len { loop_iter_map[pc + 1] = slot }
+        } else if r.special == 10 && r.aux_a >= 0 && r.aux_a < nlocals && local_len_slots[r.aux_a] >= 0 {
+            let c0 = fb.const_i64(0)
+            let c1 = fb.const_i64(1)
+            let clen = fb.load_ty(local_len_slots[r.aux_a], K_TY_I64, 8)
+            fb.store_ty(iter_cur_slots[slot], c0, 8)
+            fb.store_ty(iter_stop_slots[slot], clen, 8)
+            fb.store_ty(iter_step_slots[slot], c1, 8)
+            if pc + 1 < ins_len {
+                loop_iter_map[pc + 1] = slot
+                loop_iter_cont[pc + 1] = r.aux_a
+            }
+        } else {
+            return Err("only range() and typed container loops supported in Tier-2 JIT")
+        }
+    }
+    Ok(0)
+}

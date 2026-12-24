@@ -1,0 +1,726 @@
+// runtime/stdlib_buffer.taut — Full PEP 688 Buffer Protocol (`__buffer__`, `__release_buffer__`,
+// `memoryview._from_flags`, `bytearray` export counter & `bytearray` subclass backing)
+
+pub const M_MV_TOREADONLY Int = 233
+pub const M_BUF_BUFFER    Int = 234
+pub const M_BUF_RELEASE   Int = 235
+pub const M_MV_FROM_FLAGS Int = 236
+
+pub const MV_FLAG_RO        Int = 1
+pub const MV_FLAG_RELEASED  Int = 2
+pub const MV_FLAG_STRIDED   Int = 4
+pub const MV_FLAG_RELEASING Int = 8
+pub const MV_FLAG_OWN_REL   Int = 16 // outer view owns a C-backed inner view of its own bytearray subclass
+
+pub fn py_inst_ba_backing(obj Int) Option[Int] {
+    if !val_is_ptr(obj) { return None }
+    let p = val_as_ptr(obj)
+    if obj_kind(p) != KIND_INSTANCE { return None }
+    let cls = read_i64(p, 40)
+    if !py_class_inherits_builtin(cls, B_BYTEARRAY) { return None }
+    let idict = read_i64(p, 48)
+    match py_dict_get_str(idict, "__pivot_ba_base__") {
+        Some(ba) => Some(ba)
+        None => {
+            let nba = py_bytearray_new(0)
+            py_dict_set_str(idict, "__pivot_ba_base__", nba)
+            Some(nba)
+        }
+    }
+}
+
+pub fn py_ba_has_exports(ba_val Int) Bool {
+    if !val_is_ptr(ba_val) { return false }
+    let p = val_as_ptr(ba_val)
+    if obj_kind(p) == KIND_BYTEARRAY {
+        return read_i64(p, 64) > 0
+    }
+    false
+}
+
+pub fn py_ba_inc_exports(p Int) {
+    if p != 0 && obj_kind(p) == KIND_BYTEARRAY {
+        write_i64(p, 64, read_i64(p, 64) + 1)
+    }
+}
+
+pub fn py_ba_dec_exports(p Int) {
+    if p != 0 && obj_kind(p) == KIND_BYTEARRAY {
+        let cur = read_i64(p, 64)
+        if cur > 0 { write_i64(p, 64, cur - 1) }
+    }
+}
+
+pub fn py_check_ba_mutable(ba_val Int) Result[Int, Text] {
+    if py_ba_has_exports(ba_val) {
+        return Err("BufferError: Existing exports of data: object cannot be re-sized")
+    }
+    Ok(0)
+}
+
+fn check_buf_flags_cint(fv Int) Result[Int, Text] {
+    if !py_is_int(fv) {
+        match py_try_index(fv) {
+            Some(x) => {
+                if x < -2147483648 || x > 2147483647 {
+                    return Err("OverflowError: Python int too large to convert to C int")
+                }
+                return Ok(x)
+            }
+            None => { return Err(f"TypeError: '{py_type_name(fv)}' object cannot be interpreted as an integer") }
+        }
+    }
+    if val_is_ptr(fv) && obj_kind(val_as_ptr(fv)) == KIND_INT_MP {
+        return Err("OverflowError: Python int too large to convert to C int")
+    }
+    let x = py_as_int(fv)
+    if x < -2147483648 || x > 2147483647 {
+        return Err("OverflowError: Python int too large to convert to C int")
+    }
+    Ok(x)
+}
+
+// Find whether a Python class defines `method_name` BEFORE any C-buffer builtin (`bytearray`/`bytes`) in MRO.
+fn py_cls_mro_py_method_before_cbuf(cls Int, method_name Text) Option[Int] {
+    if !val_is_ptr(cls) || obj_kind(val_as_ptr(cls)) != KIND_CLASS { return None }
+    let mro = read_i64(val_as_ptr(cls), 72)
+    if mro == 0 || !val_is_ptr(mro) { return None }
+    let n = py_tuple_len(mro)
+    var i = 0
+    while i < n {
+        let c = py_tuple_get_borrowed(mro, i)
+        if val_is_ptr(c) {
+            let ck = obj_kind(val_as_ptr(c))
+            if ck == KIND_CLASS {
+                match py_dict_get_str(read_i64(val_as_ptr(c), 56), method_name) {
+                    Some(m) => { return Some(m) }
+                    None => {}
+                }
+            } else if ck == KIND_BUILTIN {
+                let bid = read_i64(val_as_ptr(c), 40)
+                if bid == B_BYTEARRAY || bid == B_BYTES { return None }
+            }
+        }
+        i += 1
+    }
+    None
+}
+
+fn py_mv_alloc_raw(dp Int, blen Int, owner_p Int, flags Int, shape_tup Int, py_owner Int, inner_mv Int) Int {
+    if owner_p != 0 {
+        py_incref_ptr(owner_p)
+        py_ba_inc_exports(owner_p)
+    }
+    if shape_tup != 0 { py_incref(shape_tup) }
+    if py_owner != 0 { py_incref(py_owner) }
+    if inner_mv != 0 { py_incref(inner_mv) }
+    let obj = obj_alloc(KIND_MEMVIEW, 96)
+    write_i64(obj, OFF_OB_SIZE, blen)
+    write_i64(obj, 48, dp)
+    write_i64(obj, 56, owner_p)
+    write_i64(obj, 64, flags)
+    write_i64(obj, 72, shape_tup)
+    write_i64(obj, 80, py_owner)
+    write_i64(obj, 88, inner_mv)
+    val_ptr(obj)
+}
+
+pub fn py_memview_new_with_flags(owner_val Int, flags_in Int) Result[Int, Text] {
+    if val_is_ptr(owner_val) {
+        let op = val_as_ptr(owner_val)
+        let ok0 = obj_kind(op)
+        if ok0 == KIND_MEMVIEW {
+            let fl0 = read_i64(op, 64)
+            if (fl0 & (MV_FLAG_RELEASED | MV_FLAG_RELEASING)) != 0 {
+                return Err("ValueError: operation forbidden on released memoryview object")
+            }
+            if (flags_in & 1) != 0 && (fl0 & MV_FLAG_RO) != 0 {
+                return Err("BufferError: underlying buffer is not writable")
+            }
+            let dp = read_i64(op, 48)
+            let blen = read_len(op, OFF_OB_SIZE)
+            let orig_own = read_i64(op, 56)
+            let st = read_i64(op, 72)
+            return Ok(py_mv_alloc_raw(dp, blen, orig_own, fl0 & (~MV_FLAG_OWN_REL), st, 0, 0))
+        }
+        if ok0 == KIND_INSTANCE {
+            let cls = read_i64(op, 40)
+            match py_cls_mro_py_method_before_cbuf(cls, "__buffer__") {
+                Some(bfn) => {
+                    let r = py_call_reentrant_exc(bfn, [owner_val, py_int_val(flags_in)], 0)
+                    py_decref(bfn)
+                    match r {
+                        Ok(inner) => {
+                            if !val_is_ptr(inner) || obj_kind(val_as_ptr(inner)) != KIND_MEMVIEW {
+                                py_decref(inner)
+                                return Err("TypeError: __buffer__ did not return a memoryview")
+                            }
+                            let ip = val_as_ptr(inner)
+                            let ifl = read_i64(ip, 64)
+                            if (ifl & (MV_FLAG_RELEASED | MV_FLAG_RELEASING)) != 0 {
+                                py_decref(inner)
+                                return Err("ValueError: operation forbidden on released memoryview object")
+                            }
+                            if (flags_in & 1) != 0 && (ifl & MV_FLAG_RO) != 0 {
+                                py_decref(inner)
+                                return Err("BufferError: underlying buffer is not writable")
+                            }
+                            let dp = read_i64(ip, 48)
+                            let blen = read_len(ip, OFF_OB_SIZE)
+                            let st = read_i64(ip, 72)
+                            var is_own_ba = false
+                            match py_inst_ba_backing(owner_val) {
+                                Some(ba) => {
+                                    if read_i64(ip, 56) == val_as_ptr(ba) { is_own_ba = true }
+                                    py_decref(ba)
+                                }
+                                None => {}
+                            }
+                            let out_fl = (ifl & (~MV_FLAG_OWN_REL)) | (if is_own_ba { MV_FLAG_OWN_REL } else { 0 })
+                            let wrap = py_mv_alloc_raw(dp, blen, 0, out_fl, st, owner_val, inner)
+                            py_decref(inner)
+                            return Ok(wrap)
+                        }
+                        Err(ev) => {
+                            let msg = py_exc_format(ev)
+                            exc_set(ev)
+                            return Err(msg)
+                        }
+                    }
+                }
+                None => {}
+            }
+            // No user __buffer__ before bytearray/bytes; check if subclass of bytearray!
+            match py_inst_ba_backing(owner_val) {
+                Some(ba) => {
+                    let inner = py_memview_new_with_flags(ba, flags_in)
+                    py_decref(ba)
+                    let inner_v = inner?
+                    match py_cls_mro_py_method_before_cbuf(cls, "__release_buffer__") {
+                        Some(rf) => {
+                            py_decref(rf)
+                            let ip = val_as_ptr(inner_v)
+                            let dp = read_i64(ip, 48)
+                            let blen = read_len(ip, OFF_OB_SIZE)
+                            let ifl = read_i64(ip, 64) | MV_FLAG_OWN_REL
+                            let wrap = py_mv_alloc_raw(dp, blen, 0, ifl, 0, owner_val, inner_v)
+                            py_decref(inner_v)
+                            return Ok(wrap)
+                        }
+                        None => { return Ok(inner_v) }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    let (ok, dp, blen, isz, ro) = py_get_buffer_info(owner_val)
+    if !ok {
+        return Err("TypeError: memoryview: a bytes-like object is required")
+    }
+    if (flags_in & 1) != 0 && ro {
+        return Err("BufferError: underlying buffer is not writable")
+    }
+    let owner_p = val_as_ptr(owner_val)
+    let fc = if obj_kind(owner_p) == KIND_MEMVIEW { (read_i64(owner_p, 64) >> 16) & 255 } else { 66 }
+    let fl = (isz << 8) | (fc << 16) | (if ro { MV_FLAG_RO } else { 0 })
+    Ok(py_mv_alloc_raw(dp, blen, owner_p, fl, 0, 0, 0))
+}
+
+pub fn py_memview_release_impl(mv_val Int) Result[Int, Text] {
+    let p = val_as_ptr(mv_val)
+    let fl = read_i64(p, 64)
+    if (fl & MV_FLAG_RELEASED) != 0 { return Ok(VAL_NONE) }
+    write_i64(p, 64, fl | MV_FLAG_RELEASED)
+    write_i64(p, OFF_OB_SIZE, 0)
+    let py_own = read_i64(p, 80)
+    let inner = read_i64(p, 88)
+    write_i64(p, 80, 0)
+    write_i64(p, 88, 0)
+    let owner_p = read_i64(p, 56)
+    write_i64(p, 56, 0)
+    if owner_p != 0 {
+        py_ba_dec_exports(owner_p)
+        py_decref_ptr(owner_p)
+    }
+    var cb_err = ""
+    if py_own != 0 && inner != 0 {
+        let own_ba_rel = (fl & MV_FLAG_OWN_REL) != 0
+        let cls = if val_is_ptr(py_own) && obj_kind(val_as_ptr(py_own)) == KIND_INSTANCE {
+            read_i64(val_as_ptr(py_own), 40)
+        } else { 0 }
+        match py_cls_mro_py_method_before_cbuf(cls, "__release_buffer__") {
+            Some(rfn) => {
+                if own_ba_rel && val_is_ptr(inner) && obj_kind(val_as_ptr(inner)) == KIND_MEMVIEW {
+                    let ip = val_as_ptr(inner)
+                    write_i64(ip, 64, read_i64(ip, 64) | MV_FLAG_RELEASING)
+                }
+                let r = py_call_reentrant_exc(rfn, [py_own, inner], 0)
+                py_decref(rfn)
+                match r {
+                    Ok(rv) => { py_decref(rv) }
+                    Err(ev) => {
+                        cb_err = py_exc_format(ev)
+                        exc_set(ev)
+                    }
+                }
+            }
+            None => {}
+        }
+        if own_ba_rel && val_is_ptr(inner) && obj_kind(val_as_ptr(inner)) == KIND_MEMVIEW {
+            discard py_memview_release_impl(inner)
+        }
+    }
+    if inner != 0 { py_decref(inner) }
+    if py_own != 0 { py_decref(py_own) }
+    if !cb_err.is_empty() { return Err(cb_err) }
+    Ok(VAL_NONE)
+}
+
+pub fn call_buffer_protocol_method(mid Int, self_val Int, args List[Int]) Result[Int, Text] {
+    if mid == M_MV_FROM_FLAGS {
+        if len(args) != 2 { return Err("TypeError: _from_flags() takes exactly 2 arguments") }
+        let fl = check_buf_flags_cint(args[1])?
+        return py_memview_new_with_flags(args[0], fl)
+    }
+    if mid == M_MV_TOREADONLY {
+        let p = val_as_ptr(self_val)
+        let fl = read_i64(p, 64)
+        if (fl & (MV_FLAG_RELEASED | MV_FLAG_RELEASING)) != 0 {
+            return Err("ValueError: operation forbidden on released memoryview object")
+        }
+        let dp = read_i64(p, 48)
+        let blen = read_len(p, OFF_OB_SIZE)
+        let own = read_i64(p, 56)
+        let st = read_i64(p, 72)
+        return Ok(py_mv_alloc_raw(dp, blen, own, (fl | MV_FLAG_RO) & (~MV_FLAG_OWN_REL), st, 0, 0))
+    }
+    if mid == M_BUF_BUFFER {
+        var target = self_val
+        var farg = 0
+        if self_val == 0 && len(args) == 2 {
+            target = args[0]
+            farg = args[1]
+        } else if len(args) == 1 && self_val != 0 {
+            farg = args[0]
+        } else {
+            return Err("TypeError: __buffer__() takes exactly one argument")
+        }
+        let fl = check_buf_flags_cint(farg)?
+        if val_is_ptr(target) && obj_kind(val_as_ptr(target)) == KIND_MEMVIEW {
+            if (read_i64(val_as_ptr(target), 64) & (MV_FLAG_RELEASED | MV_FLAG_RELEASING)) != 0 {
+                return Err("ValueError: operation forbidden on released memoryview object")
+            }
+            return py_memview_new_with_flags(target, fl)
+        }
+        match py_inst_ba_backing(target) {
+            Some(ba) => {
+                let r = py_memview_new_with_flags(ba, fl)
+                py_decref(ba)
+                return r
+            }
+            None => {}
+        }
+        return py_memview_new_with_flags(target, fl)
+    }
+    if mid == M_BUF_RELEASE {
+        var target = self_val
+        var mv = 0
+        if self_val == 0 && len(args) == 2 {
+            target = args[0]
+            mv = args[1]
+        } else if len(args) == 1 && self_val != 0 {
+            mv = args[0]
+        } else {
+            return Err("TypeError: __release_buffer__() takes exactly one argument")
+        }
+        if !val_is_ptr(mv) || obj_kind(val_as_ptr(mv)) != KIND_MEMVIEW {
+            return Err("TypeError: __release_buffer__() argument must be memoryview")
+        }
+        var target_ba = target
+        var own_ba = false
+        match py_inst_ba_backing(target) {
+            Some(ba) => {
+                target_ba = ba
+                own_ba = true
+            }
+            None => {}
+        }
+        let mp = val_as_ptr(mv)
+        let mv_own = read_i64(mp, 56)
+        let expected_p = if val_is_ptr(target_ba) { val_as_ptr(target_ba) } else { 0 }
+        if own_ba { py_decref(target_ba) }
+        if mv_own == 0 || mv_own != expected_p {
+            return Err("ValueError: memoryview is not backed by this bytearray")
+        }
+        return py_memview_release_impl(mv)
+    }
+    Err(f"RuntimeError: unknown buffer protocol method {mid}")
+}
+
+pub fn py_memview_setitem(obj Int, idx Int, val Int) Result[Int, Text] {
+    let p = val_as_ptr(obj)
+    let fl = read_i64(p, 64)
+    if (fl & (MV_FLAG_RELEASED | MV_FLAG_RELEASING)) != 0 {
+        return Err("ValueError: operation forbidden on released memoryview object")
+    }
+    if (fl & MV_FLAG_RO) != 0 { return Err("TypeError: cannot modify read-only memory") }
+    let blen = read_len(p, OFF_OB_SIZE)
+    let isz0 = (fl >> 8) & 255
+    let isz = if isz0 > 0 { isz0 } else { 1 }
+    let n = if isz > 0 { blen / isz } else { blen }
+    let dp = read_i64(p, 48)
+    let st = if (fl & MV_FLAG_STRIDED) != 0 { fl >> 32 } else { isz }
+    if val_is_ptr(idx) && obj_kind(val_as_ptr(idx)) == KIND_SLICE {
+        let (lo, hi, step) = py_slice_adjust(val_as_ptr(idx), n)?
+        var cnt = 0
+        var ci = lo
+        while (step > 0 && ci < hi) || (step < 0 && ci > hi) {
+            cnt += 1
+            ci += step
+        }
+        let (ok, sdp, slen, _, _) = py_get_buffer_info(val)
+        if !ok { return Err(f"TypeError: memoryview: a bytes-like object is required, not '{py_type_name(val)}'") }
+        if slen != cnt * isz {
+            return Err("ValueError: memoryview assignment: lvalue and rvalue have different structures")
+        }
+        if cnt > 0 {
+            let tmp = mem_alloc(slen)
+            mem_copy(tmp, sdp, slen)
+            if step == 1 && st == isz {
+                mem_copy(addr_add(dp, lo * isz), tmp, slen)
+            } else {
+                var di = lo
+                var si = 0
+                while si < cnt {
+                    mem_copy(addr_add(dp, di * st), addr_add(tmp, si * isz), isz)
+                    di += step
+                    si += 1
+                }
+            }
+            mem_free(tmp)
+        }
+        return Ok(VAL_NONE)
+    }
+    let (iv, _) = py_number_index_pair(idx)?
+    let raw_i = py_as_int(iv)
+    py_decref(iv)
+    let is_raw_bytes = isz == 1 || ((fl >> 16) & 255) < 32
+    let eff_n = if is_raw_bytes { blen } else { n }
+    let eff_st = if is_raw_bytes && (fl & MV_FLAG_STRIDED) == 0 { 1 } else { st }
+    let ii = if raw_i < 0 { eff_n + raw_i } else { raw_i }
+    if ii < 0 || ii >= eff_n { return Err("IndexError: memoryview index out of range") }
+    write_u8(addr_add(dp, ii * eff_st), 0, py_as_int(val) & 255)
+    Ok(VAL_NONE)
+}
+
+pub fn py_index_for_slice(v Int) Result[Int, Text] {
+    let (iv, _) = match py_number_index_pair(v) {
+        Ok(pr) => pr
+        Err(e) => {
+            if e.starts_with("TypeError: '") && e.ends_with("object cannot be interpreted as an integer") {
+                return Err("TypeError: slice indices must be integers or None or have an __index__ method")
+            }
+            return Err(e)
+        }
+    }
+    let n = if py_is_bigint_mp(iv) {
+        let c = py_bigint_cmp(iv, py_int_val(0))
+        if c > 0 { 9007199254740992 } else if c < 0 { -9007199254740992 } else { 0 }
+    } else {
+        let raw = py_as_int(iv)
+        if raw > 9007199254740992 { 9007199254740992 }
+        else if raw < -9007199254740992 { -9007199254740992 }
+        else { raw }
+    }
+    py_decref(iv)
+    Ok(n)
+}
+
+pub fn py_index_for_repeat(v Int, elem_len Int) Result[Int, Text] {
+    let (iv, _) = py_number_index_pair(v)?
+    if py_is_bigint_mp(iv) {
+        py_decref(iv)
+        return Err("OverflowError: cannot fit 'int' into an index-sized integer")
+    }
+    let raw = py_as_int(iv)
+    py_decref(iv)
+    if raw <= 0 { return Ok(0) }
+    if raw > 9007199254740992 || (elem_len > 0 && raw > 134217728 / (if elem_len > 1 { elem_len } else { 1 })) {
+        return Err("OverflowError: cannot fit 'int' into an index-sized integer")
+    }
+    Ok(raw)
+}
+
+pub fn py_seq_mul_val(seq Int, cnt_v Int, is_inplace Bool) Result[Int, Text] {
+    if !val_is_ptr(seq) { return Ok(py_notimpl_val()) }
+    let sp = val_as_ptr(seq)
+    let sk = obj_kind(sp)
+    let elem_len = if sk == KIND_LIST {
+        py_list_len(seq)
+    } else if sk == KIND_TUPLE {
+        py_tuple_len(seq)
+    } else if sk.match(KIND_STR | KIND_BYTES | KIND_BYTEARRAY) {
+        read_len(sp, OFF_OB_SIZE)
+    } else {
+        return Ok(py_notimpl_val())
+    }
+    let cnt = py_index_for_repeat(cnt_v, elem_len)?
+    if sk == KIND_STR { return Ok(py_str_repeat(seq, cnt)) }
+    if sk == KIND_LIST {
+        if is_inplace {
+            if cnt == 1 {
+                py_incref(seq)
+                return Ok(seq)
+            }
+            if cnt <= 0 {
+                py_list_clear(seq)
+                py_incref(seq)
+                return Ok(seq)
+            }
+            var orig List[Int] = []
+            var oi = 0
+            while oi < elem_len {
+                let it = py_list_get_fast(seq, oi)
+                py_incref(it)
+                orig.push(it)
+                oi += 1
+            }
+            var r = 1
+            while r < cnt {
+                var j = 0
+                while j < elem_len {
+                    py_list_append(seq, orig[j])
+                    j += 1
+                }
+                r += 1
+            }
+            var fi = 0
+            while fi < elem_len {
+                py_decref(orig[fi])
+                fi += 1
+            }
+            py_incref(seq)
+            return Ok(seq)
+        }
+        return Ok(py_list_repeat(seq, cnt))
+    }
+    if sk == KIND_TUPLE {
+        if cnt == 1 {
+            py_incref(seq)
+            return Ok(seq)
+        }
+        let tot = elem_len * cnt
+        let out = py_tuple_new(tot)
+        var r = 0
+        while r < cnt {
+            var k = 0
+            while k < elem_len {
+                py_tuple_set_init(out, r * elem_len + k, py_tuple_get_borrowed(seq, k))
+                k += 1
+            }
+            r += 1
+        }
+        return Ok(out)
+    }
+    if sk == KIND_BYTES {
+        if cnt <= 0 || elem_len <= 0 { return Ok(py_bytes_new_raw(0, 0)) }
+        let tot = elem_len * cnt
+        let tmp = mem_alloc(tot + 1)
+        let src = read_i64(sp, 48)
+        var ri = 0
+        while ri < cnt {
+            mem_copy(addr_add(tmp, ri * elem_len), src, elem_len)
+            ri += 1
+        }
+        let res = py_bytes_new_raw(tmp, tot)
+        mem_free(tmp)
+        return Ok(res)
+    }
+    if sk == KIND_BYTEARRAY {
+        if is_inplace {
+            if cnt == 1 {
+                py_incref(seq)
+                return Ok(seq)
+            }
+            py_check_ba_mutable(seq)?
+            if cnt <= 0 || elem_len <= 0 {
+                write_i64(sp, OFF_OB_SIZE, 0)
+                py_incref(seq)
+                return Ok(seq)
+            }
+            let tmp = mem_alloc(elem_len)
+            mem_copy(tmp, read_i64(sp, 48), elem_len)
+            var r = 1
+            while r < cnt {
+                var j = 0
+                while j < elem_len {
+                    py_bytearray_append(seq, read_u8(tmp, j))
+                    j += 1
+                }
+                r += 1
+            }
+            mem_free(tmp)
+            py_incref(seq)
+            return Ok(seq)
+        }
+        if cnt <= 0 || elem_len <= 0 { return Ok(py_bytearray_new(0)) }
+        let tot = elem_len * cnt
+        let tmp = mem_alloc(tot + 1)
+        let src = read_i64(sp, 48)
+        var ri = 0
+        while ri < cnt {
+            mem_copy(addr_add(tmp, ri * elem_len), src, elem_len)
+            ri += 1
+        }
+        let res = py_bytearray_from_raw(tmp, tot)
+        mem_free(tmp)
+        return Ok(res)
+    }
+    Ok(py_notimpl_val())
+}
+
+pub fn py_seq_setitem_val(obj Int, idx Int, val Int) Result[Int, Text] {
+    if !val_is_ptr(obj) { return Err(f"TypeError: '{py_type_name(obj)}' object does not support item assignment") }
+    let p = val_as_ptr(obj)
+    let k = obj_kind(p)
+    if k == KIND_LIST {
+        if val_is_ptr(idx) && obj_kind(val_as_ptr(idx)) == KIND_SLICE {
+            let n = py_list_len(obj)
+            let (lo, hi, step) = py_slice_adjust(val_as_ptr(idx), n)?
+            let it = py_iter_new(val)?
+            var rep List[Int] = []
+            while true {
+                match py_iter_next_fallible(it) {
+                    Ok(Some(ev)) => { rep.push(ev) }
+                    Ok(None) => { break }
+                    Err(e) => {
+                        var fi = 0
+                        while fi < len(rep) {
+                            py_decref(rep[fi])
+                            fi += 1
+                        }
+                        py_decref(it)
+                        return Err(e)
+                    }
+                }
+            }
+            py_decref(it)
+            if step == 1 {
+                var old_tail List[Int] = []
+                var ti = hi
+                while ti < n {
+                    let ev = py_list_get_fast(obj, ti)
+                    py_incref(ev)
+                    old_tail.push(ev)
+                    ti += 1
+                }
+                var di = n - 1
+                while di >= lo {
+                    match py_list_pop(obj, 0, false) {
+                        Ok(pv) => { py_decref(pv) }
+                        Err(_) => { break }
+                    }
+                    di -= 1
+                }
+                var ri = 0
+                while ri < len(rep) {
+                    py_list_append(obj, rep[ri])
+                    py_decref(rep[ri])
+                    ri += 1
+                }
+                var oti = 0
+                while oti < len(old_tail) {
+                    py_list_append(obj, old_tail[oti])
+                    py_decref(old_tail[oti])
+                    oti += 1
+                }
+                return Ok(VAL_NONE)
+            }
+            var sl_cnt = 0
+            var ci = lo
+            while (step > 0 && ci < hi) || (step < 0 && ci > hi) {
+                sl_cnt += 1
+                ci += step
+            }
+            if len(rep) != sl_cnt {
+                var fi = 0
+                while fi < len(rep) {
+                    py_decref(rep[fi])
+                    fi += 1
+                }
+                return Err(f"ValueError: attempt to assign sequence of size {len(rep)} to extended slice of size {sl_cnt}")
+            }
+            var wi = lo
+            var ri = 0
+            while ri < sl_cnt {
+                py_list_set(obj, wi, rep[ri])?
+                py_decref(rep[ri])
+                wi += step
+                ri += 1
+            }
+            return Ok(VAL_NONE)
+        }
+        let (iv, _) = py_number_index_pair(idx)?
+        let raw_i = if py_is_bigint_mp(iv) { -2147483648 } else { py_as_int(iv) }
+        py_decref(iv)
+        py_list_set(obj, raw_i, val)?
+        return Ok(VAL_NONE)
+    }
+    Err(f"TypeError: '{py_type_name(obj)}' object does not support item assignment")
+}
+
+pub fn py_seq_delitem_val(obj Int, idx Int) Result[Int, Text] {
+    if !val_is_ptr(obj) { return Err(f"TypeError: '{py_type_name(obj)}' object does not support item deletion") }
+    let p = val_as_ptr(obj)
+    if obj_kind(p) == KIND_LIST {
+        if val_is_ptr(idx) && obj_kind(val_as_ptr(idx)) == KIND_SLICE {
+            let empty = py_list_new(0)
+            let r = py_seq_setitem_val(obj, idx, empty)
+            py_decref(empty)
+            return r
+        }
+        let (iv, _) = py_number_index_pair(idx)?
+        let n = py_list_len(obj)
+        let raw_i = if py_is_bigint_mp(iv) { -2147483648 } else { py_as_int(iv) }
+        py_decref(iv)
+        let ii = if raw_i < 0 { n + raw_i } else { raw_i }
+        if ii < 0 || ii >= n { return Err("IndexError: list assignment index out of range") }
+        let sl = py_slice_new(ii, ii + 1, 1, 7)
+        let empty = py_list_new(0)
+        let r = py_seq_setitem_val(obj, sl, empty)
+        py_decref(empty)
+        py_decref(sl)
+        return r
+    }
+    Err(f"TypeError: '{py_type_name(obj)}' object does not support item deletion")
+}
+
+pub fn py_io_iter_self(self_val Int) Result[Int, Text] {
+    let p = val_as_ptr(self_val)
+    if (read_i64(p, 80) & 4) != 0 { return Err("ValueError: I/O operation on closed file.") }
+    py_incref(self_val)
+    Ok(self_val)
+}
+
+pub fn py_io_next_self(self_val Int) Result[Int, Text] {
+    let p = val_as_ptr(self_val)
+    if (read_i64(p, 80) & 4) != 0 { return Err("ValueError: I/O operation on closed file.") }
+    let is_b = obj_kind(p) == KIND_BYTESIO
+    let ln = call_m2_method(if is_b { M_BIO_READLINE } else { M_SIO_READLINE }, self_val, [], [], [])?
+    if val_is_ptr(ln) && read_len(val_as_ptr(ln), OFF_OB_SIZE) == 0 {
+        py_decref(ln)
+        let se = py_exc_new(EXC_STOP_ITER, "")
+        exc_set(se)
+        return Err("StopIteration")
+    }
+    Ok(ln)
+}
+
+pub fn py_bio_read1_impl(self_val Int, args List[Int]) Result[Int, Text] {
+    let p = val_as_ptr(self_val)
+    if (read_i64(p, 80) & 4) != 0 { return Err("ValueError: I/O operation on closed file.") }
+    let req = if len(args) >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
+    let eff = if req < 0 { 131072 } else { req }
+    call_m2_method(M_BIO_READ, self_val, [py_int_val(eff)], [], [])
+}

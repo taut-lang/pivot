@@ -1,0 +1,428 @@
+// runtime/stdlib_bz2.taut — Real CPython `_bz2` Accelerator via dynamic `dlopen("libbz2")`
+// SID range: 2420..2424 (within free 2400..2499 band).
+
+import std.ffi
+import std.sync
+
+@ffi.repr(Int32)
+pub enum Bz2StdId {
+    CompInit  = 2420
+    CompData  = 2421
+    CompFlush = 2422
+    DecInit   = 2423
+    DecData   = 2424
+    NoPickle  = 2425
+}
+
+@ffi.repr(Int32)
+enum Bz2Action {
+    Run    = 0
+    Finish = 2
+}
+
+@ffi.repr(Int32)
+enum Bz2Status {
+    Ok        = 0
+    RunOk     = 1
+    FinishOk  = 3
+    StreamEnd = 4
+}
+
+@static_global
+var G_BZ2_LOADED Int = 0
+@static_global
+var G_BZ2_CINIT  Int = 0
+@static_global
+var G_BZ2_COMP   Int = 0
+@static_global
+var G_BZ2_CEND   Int = 0
+@static_global
+var G_BZ2_DINIT  Int = 0
+@static_global
+var G_BZ2_DECOMP Int = 0
+@static_global
+var G_BZ2_DEND   Int = 0
+
+fn bz2_ensure_lib() Bool {
+    if unsafe { G_BZ2_LOADED } != 0 { return unsafe { G_BZ2_CINIT } != 0 }
+    var h = DlLibHandle.null()
+    let plat = host_platform_name()
+    if plat == "darwin" {
+        h = DlLibHandle.open_cstr(c"/usr/lib/libbz2.dylib", 1i32)
+    } else if plat == "win32" {
+        h = DlLibHandle.open_cstr(c"libbz2.dll", 1i32)
+        if h.is_null() { h = DlLibHandle.open_cstr(c"bz2.dll", 1i32) }
+    } else {
+        h = DlLibHandle.open_cstr(c"libbz2.so.1", 1i32)
+        if h.is_null() { h = DlLibHandle.open_cstr(c"libbz2.so.1.0", 1i32) }
+        if h.is_null() { h = DlLibHandle.open_cstr(c"libbz2.so", 1i32) }
+    }
+    if !h.is_null() {
+        unsafe {
+            G_BZ2_CINIT = h.sym_cstr(c"BZ2_bzCompressInit").as(Int)
+            G_BZ2_COMP = h.sym_cstr(c"BZ2_bzCompress").as(Int)
+            G_BZ2_CEND = h.sym_cstr(c"BZ2_bzCompressEnd").as(Int)
+            G_BZ2_DINIT = h.sym_cstr(c"BZ2_bzDecompressInit").as(Int)
+            G_BZ2_DECOMP = h.sym_cstr(c"BZ2_bzDecompress").as(Int)
+            G_BZ2_DEND = h.sym_cstr(c"BZ2_bzDecompressEnd").as(Int)
+        }
+    }
+    unsafe { G_BZ2_LOADED = 1 }
+    unsafe { G_BZ2_CINIT } != 0
+}
+
+pure fn bz2_rc_i32(raw Int) Int {
+    raw.wrapping_as(Int32).as(Int)
+}
+
+fn bz2_alloc_stream() Int {
+    let p = mem_alloc(80)
+    var i = 0
+    while i < 10 {
+        write_i64(p, i * 8, 0)
+        i += 1
+    }
+    p
+}
+
+fn bz2_bytes_from_list(buf List[Int]) Int {
+    let n = len(buf)
+    if n == 0 { return py_bytes_new_raw(0, 0) }
+    let tmp = mem_alloc(n)
+    var i = 0
+    while i < n {
+        write_u8(tmp, i, buf[i] & 255)
+        i += 1
+    }
+    let res = py_bytes_new_raw(tmp, n)
+    mem_free(tmp)
+    res
+}
+
+fn bz2_append_chunk(inout dst List[Int], src Int, n Int) {
+    var i = 0
+    while i < n {
+        dst.push(read_u8(src, i))
+        i += 1
+    }
+}
+
+pub fn init_bz2_module_full() Int {
+    let m = py_module_new("_bz2")
+    let d = py_module_dict(m)
+
+    let cd = py_dict_new()
+    reg_s(cd, "__init__", Bz2StdId.CompInit.tag().as(Int))
+    reg_s(cd, "compress", Bz2StdId.CompData.tag().as(Int))
+    reg_s(cd, "flush", Bz2StdId.CompFlush.tag().as(Int))
+    reg_s(cd, "__reduce__", Bz2StdId.NoPickle.tag().as(Int))
+    reg_s(cd, "__reduce_ex__", Bz2StdId.NoPickle.tag().as(Int))
+    let c1 = py_class_new("BZ2Compressor", py_tuple_new(0), cd)
+    py_decref(cd)
+    py_dict_set_str(d, "BZ2Compressor", c1); py_decref(c1)
+
+    let dd = py_dict_new()
+    reg_s(dd, "__init__", Bz2StdId.DecInit.tag().as(Int))
+    reg_s(dd, "decompress", Bz2StdId.DecData.tag().as(Int))
+    reg_s(dd, "__reduce__", Bz2StdId.NoPickle.tag().as(Int))
+    reg_s(dd, "__reduce_ex__", Bz2StdId.NoPickle.tag().as(Int))
+    let c2 = py_class_new("BZ2Decompressor", py_tuple_new(0), dd)
+    py_decref(dd)
+    py_dict_set_str(d, "BZ2Decompressor", c2); py_decref(c2)
+    m
+}
+
+pub fn call_bz2_fn(sid Int, args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    if !bz2_ensure_lib() { return Err("RuntimeError: libbz2 unavailable on this host") }
+    if len(args) < 1 || !val_is_ptr(args[0]) || obj_kind(val_as_ptr(args[0])) != KIND_INSTANCE {
+        return Err("TypeError: expected BZ2 object")
+    }
+    let Some(op) = Bz2StdId.from_tag(sid.wrapping_as(Int32)) else {
+        return Err(f"RuntimeError: unknown _bz2 fn {sid}")
+    }
+    if op == Bz2StdId.NoPickle {
+        return Err(f"TypeError: cannot pickle '_bz2.{py_type_name(args[0])}' object")
+    }
+    let inst_p = val_as_ptr(args[0])
+    let id = read_i64(inst_p, 48)
+    if op == Bz2StdId.CompInit {
+        var lvl = if len(args) >= 2 { py_as_int(args[1]) } else { 9 }
+        var ki = 0
+        while ki < len(kw_names) && ki < len(kw_vals) {
+            if kw_names[ki] == "compresslevel" { lvl = py_as_int(kw_vals[ki]) }
+            ki += 1
+        }
+        if lvl < 1 || lvl > 9 { return Err("ValueError: compresslevel must be between 1 and 9") }
+        let strm = bz2_alloc_stream()
+        let rc = bz2_rc_i32(unsafe { c_call_ptr(G_BZ2_CINIT, strm, lvl, 0, 0) })
+        if rc != Bz2Status.Ok.tag().as(Int) {
+            mem_free(strm)
+            return Err(f"OSError: BZ2_bzCompressInit failed ({rc})")
+        }
+        py_lock(inst_p)
+        py_dict_set_str(id, "_strm", py_int_val(strm))
+        py_dict_set_str(id, "_flushed", VAL_FALSE)
+        py_unlock(inst_p)
+        return Ok(VAL_NONE)
+    }
+    if op == Bz2StdId.CompData {
+        if len(args) < 2 { return Err("TypeError: compress() takes 1 argument") }
+        let (ok, dp, blen, _, _) = py_get_buffer_info(args[1])
+        if !ok { return Err("TypeError: a bytes-like object is required") }
+        py_lock(inst_p)
+        match py_dict_get_str(id, "_flushed") {
+            Some(fv) => {
+                let fl = fv == VAL_TRUE
+                py_decref(fv)
+                if fl {
+                    py_unlock(inst_p)
+                    return Err("ValueError: Compressor has been flushed")
+                }
+            }
+            None => {}
+        }
+        let strm = match py_dict_get_str(id, "_strm") {
+            Some(sv) => {
+                let p = py_as_int(sv)
+                py_decref(sv)
+                p
+            }
+            None => {
+                py_unlock(inst_p)
+                return Err("ValueError: Compressor not initialized")
+            }
+        }
+        if strm == 0 {
+            py_unlock(inst_p)
+            return Err("ValueError: Compressor has been flushed")
+        }
+        if blen == 0 {
+            py_unlock(inst_p)
+            return Ok(py_bytes_new_raw(0, 0))
+        }
+        write_i64(strm, 0, dp)
+        write_u32(strm, 8, blen)
+        let chunk = mem_alloc(16384)
+        var out List[Int] = []
+        while read_u32(strm, 8) > 0 {
+            write_i64(strm, 24, chunk)
+            write_u32(strm, 32, 16384)
+            let rc = bz2_rc_i32(unsafe { c_call_ptr(G_BZ2_COMP, strm, Bz2Action.Run.tag().as(Int)) })
+            let produced = 16384 - read_u32(strm, 32)
+            if produced > 0 { bz2_append_chunk(out, chunk, produced) }
+            if rc != Bz2Status.RunOk.tag().as(Int) {
+                mem_free(chunk)
+                py_unlock(inst_p)
+                return Err(f"OSError: BZ2_bzCompress failed ({rc})")
+            }
+        }
+        mem_free(chunk)
+        py_unlock(inst_p)
+        return Ok(bz2_bytes_from_list(out))
+    }
+    if op == Bz2StdId.CompFlush {
+        py_lock(inst_p)
+        match py_dict_get_str(id, "_flushed") {
+            Some(fv) => {
+                let fl = fv == VAL_TRUE
+                py_decref(fv)
+                if fl {
+                    py_unlock(inst_p)
+                    return Err("ValueError: Repeated call to flush()")
+                }
+            }
+            None => {}
+        }
+        let strm = match py_dict_get_str(id, "_strm") {
+            Some(sv) => {
+                let p = py_as_int(sv)
+                py_decref(sv)
+                p
+            }
+            None => {
+                py_unlock(inst_p)
+                return Err("ValueError: Compressor not initialized")
+            }
+        }
+        if strm == 0 {
+            py_unlock(inst_p)
+            return Err("ValueError: Repeated call to flush()")
+        }
+        write_i64(strm, 0, 0)
+        write_u32(strm, 8, 0)
+        let chunk = mem_alloc(16384)
+        var out List[Int] = []
+        while true {
+            write_i64(strm, 24, chunk)
+            write_u32(strm, 32, 16384)
+            let rc = bz2_rc_i32(unsafe { c_call_ptr(G_BZ2_COMP, strm, Bz2Action.Finish.tag().as(Int)) })
+            let produced = 16384 - read_u32(strm, 32)
+            if produced > 0 { bz2_append_chunk(out, chunk, produced) }
+            if rc == Bz2Status.StreamEnd.tag().as(Int) { break }
+            if rc != Bz2Status.FinishOk.tag().as(Int) {
+                mem_free(chunk)
+                unsafe { discard c_call_ptr(G_BZ2_CEND, strm) }
+                mem_free(strm)
+                py_dict_set_str(id, "_strm", py_int_val(0))
+                py_dict_set_str(id, "_flushed", VAL_TRUE)
+                py_unlock(inst_p)
+                return Err(f"OSError: BZ2_bzCompress flush failed ({rc})")
+            }
+        }
+        mem_free(chunk)
+        unsafe { discard c_call_ptr(G_BZ2_CEND, strm) }
+        mem_free(strm)
+        py_dict_set_str(id, "_strm", py_int_val(0))
+        py_dict_set_str(id, "_flushed", VAL_TRUE)
+        py_unlock(inst_p)
+        return Ok(bz2_bytes_from_list(out))
+    }
+    if op == Bz2StdId.DecInit {
+        if len(args) > 1 || len(kw_names) > 0 {
+            return Err("TypeError: BZ2Decompressor() takes no arguments")
+        }
+        let strm = bz2_alloc_stream()
+        let rc = bz2_rc_i32(unsafe { c_call_ptr(G_BZ2_DINIT, strm, 0, 0) })
+        if rc != Bz2Status.Ok.tag().as(Int) {
+            mem_free(strm)
+            return Err(f"OSError: BZ2_bzDecompressInit failed ({rc})")
+        }
+        py_lock(inst_p)
+        py_dict_set_str(id, "_strm", py_int_val(strm))
+        py_dict_set_str(id, "eof", VAL_FALSE)
+        py_dict_set_str(id, "needs_input", VAL_TRUE)
+        py_dict_set_str(id, "_err", VAL_FALSE)
+        let eb = py_bytes_new_raw(0, 0)
+        py_dict_set_str(id, "unused_data", eb); py_decref(eb)
+        let eb2 = py_bytes_new_raw(0, 0)
+        py_dict_set_str(id, "_rem", eb2); py_decref(eb2)
+        py_unlock(inst_p)
+        return Ok(VAL_NONE)
+    }
+    if op == Bz2StdId.DecData {
+        if len(args) < 2 { return Err("TypeError: decompress() missing required argument 'data'") }
+        var max_len = if len(args) >= 3 { py_as_int(args[2]) } else { -1 }
+        var ki = 0
+        while ki < len(kw_names) && ki < len(kw_vals) {
+            if kw_names[ki] == "max_length" { max_len = py_as_int(kw_vals[ki]) }
+            ki += 1
+        }
+        let (ok, dp_in, blen_in, _, _) = py_get_buffer_info(args[1])
+        if !ok { return Err("TypeError: a bytes-like object is required") }
+        py_lock(inst_p)
+        match py_dict_get_str(id, "_err") {
+            Some(ev) => {
+                let has_e = ev == VAL_TRUE
+                py_decref(ev)
+                if has_e {
+                    py_unlock(inst_p)
+                    return Err("ValueError: Cannot decompress after a previous error")
+                }
+            }
+            None => {}
+        }
+        match py_dict_get_str(id, "eof") {
+            Some(ev) => {
+                let is_e = ev == VAL_TRUE
+                py_decref(ev)
+                if is_e {
+                    py_unlock(inst_p)
+                    return Err("EOFError: End of stream already reached")
+                }
+            }
+            None => {}
+        }
+        var strm = match py_dict_get_str(id, "_strm") {
+            Some(sv) => {
+                let p = py_as_int(sv)
+                py_decref(sv)
+                p
+            }
+            None => 0
+        }
+        if strm == 0 {
+            strm = bz2_alloc_stream()
+            let rc_i = bz2_rc_i32(unsafe { c_call_ptr(G_BZ2_DINIT, strm, 0, 0) })
+            if rc_i != Bz2Status.Ok.tag().as(Int) {
+                mem_free(strm)
+                py_unlock(inst_p)
+                return Err(f"OSError: BZ2_bzDecompressInit failed ({rc_i})")
+            }
+            py_dict_set_str(id, "_strm", py_int_val(strm))
+            py_dict_set_str(id, "eof", VAL_FALSE)
+            py_dict_set_str(id, "needs_input", VAL_TRUE)
+            let eb0 = py_bytes_new_raw(0, 0)
+            py_dict_set_str(id, "unused_data", eb0); py_decref(eb0)
+            let eb1 = py_bytes_new_raw(0, 0)
+            py_dict_set_str(id, "_rem", eb1); py_decref(eb1)
+        }
+        var rem_len = 0
+        let rem_v = py_dict_get_str(id, "_rem") ?? py_bytes_new_raw(0, 0)
+        let (_, rdp, rlen, _, _) = py_get_buffer_info(rem_v)
+        rem_len = rlen
+        let tot_in = rem_len + blen_in
+        let in_buf = mem_alloc(if tot_in > 0 { tot_in } else { 1 })
+        if rem_len > 0 { mem_copy(in_buf, rdp, rem_len) }
+        if blen_in > 0 { mem_copy(in_buf + rem_len, dp_in, blen_in) }
+        py_decref(rem_v)
+        if tot_in == 0 {
+            mem_free(in_buf)
+            py_dict_set_str(id, "needs_input", VAL_TRUE)
+            py_unlock(inst_p)
+            return Ok(py_bytes_new_raw(0, 0))
+        }
+        write_i64(strm, 0, in_buf)
+        write_u32(strm, 8, tot_in)
+        let chunk = mem_alloc(16384)
+        var out List[Int] = []
+        var reached_eof = false
+        while true {
+            var want = 16384
+            if max_len >= 0 {
+                let left = max_len - len(out)
+                if left <= 0 { break }
+                if left < want { want = left }
+            }
+            write_i64(strm, 24, chunk)
+            write_u32(strm, 32, want)
+            let rc = bz2_rc_i32(unsafe { c_call_ptr(G_BZ2_DECOMP, strm) })
+            let produced = want - read_u32(strm, 32)
+            if produced > 0 { bz2_append_chunk(out, chunk, produced) }
+            if rc == Bz2Status.StreamEnd.tag().as(Int) {
+                reached_eof = true
+                break
+            }
+            if rc != Bz2Status.Ok.tag().as(Int) {
+                mem_free(chunk); mem_free(in_buf)
+                py_dict_set_str(id, "_err", VAL_TRUE)
+                py_dict_set_str(id, "needs_input", VAL_FALSE)
+                py_dict_set_str(id, "eof", VAL_FALSE)
+                py_unlock(inst_p)
+                return Err("OSError: Invalid data stream")
+            }
+            if read_u32(strm, 8) == 0 && produced == 0 { break }
+            if max_len >= 0 && len(out) >= max_len { break }
+        }
+        let avail_left = read_u32(strm, 8)
+        let next_in_p = read_i64(strm, 0)
+        if reached_eof {
+            let ud = if avail_left > 0 { py_bytes_new_raw(next_in_p, avail_left) } else { py_bytes_new_raw(0, 0) }
+            py_dict_set_str(id, "unused_data", ud); py_decref(ud)
+            let eb = py_bytes_new_raw(0, 0)
+            py_dict_set_str(id, "_rem", eb); py_decref(eb)
+            py_dict_set_str(id, "eof", VAL_TRUE)
+            py_dict_set_str(id, "needs_input", VAL_FALSE)
+            unsafe { discard c_call_ptr(G_BZ2_DEND, strm) }
+            mem_free(strm)
+            py_dict_set_str(id, "_strm", py_int_val(0))
+        } else {
+            let rem_b = if avail_left > 0 { py_bytes_new_raw(next_in_p, avail_left) } else { py_bytes_new_raw(0, 0) }
+            py_dict_set_str(id, "_rem", rem_b); py_decref(rem_b)
+            py_dict_set_str(id, "needs_input", val_bool(avail_left == 0))
+        }
+        mem_free(chunk); mem_free(in_buf)
+        py_unlock(inst_p)
+        return Ok(bz2_bytes_from_list(out))
+    }
+    Err(f"RuntimeError: unknown _bz2 fn {sid}")
+}
