@@ -2517,3 +2517,65 @@ fn test_typed_pointer_handles_and_contracts() {
     assert obj_p.to_val() == runtime.val_ptr(obj_p.raw())
     runtime.py_decref(zero_b)
 }
+
+@test
+fn test_a09_rt_coloring_and_reentrant_lock_safety() {
+    // 1. A-09 5-color effect lattice & zero-alloc lock ordering ABI kernels (positive & negative controls)
+    assert abi.abi_order_lock_lo(100, 200) == 100
+    assert abi.abi_order_lock_hi(100, 200) == 200
+    assert abi.abi_order_lock_lo(200, 100) == 100
+    assert abi.abi_order_lock_hi(200, 100) == 200
+    assert abi.abi_order_lock_lo(42, 42) == 42
+    assert abi.abi_order_lock_hi(42, 42) == 42
+
+    assert abi.abi_rt_color_upper_mask(0) == 0
+    assert abi.abi_rt_color_upper_mask(1) == 135
+    assert abi.abi_rt_color_upper_mask(2) == 255
+    assert abi.abi_rt_color_upper_mask(3) == 255
+    assert abi.abi_rt_color_upper_mask(4) == 255
+    assert abi.abi_rt_color_leaf_noalloc_mask() == 134
+
+    // Upper-bound checks: PureLeaf rejects any bit; no-alloc LeafLock rejects heap alloc & raise/reent/GC
+    assert abi.abi_rt_color_effect_ok(0, 0) == 1
+    assert abi.abi_rt_color_effect_ok(abi.RT_EFF_HEAP_ALLOC, 0) == 0
+    assert abi.abi_rt_color_effect_ok(abi.RT_EFF_ATOMIC | abi.RT_EFF_LOCK, abi.abi_rt_color_leaf_noalloc_mask()) == 1
+    assert abi.abi_rt_color_effect_ok(abi.RT_EFF_HEAP_ALLOC | abi.RT_EFF_ATOMIC, abi.abi_rt_color_leaf_noalloc_mask()) == 0
+    assert abi.abi_rt_color_effect_ok(abi.RT_EFF_REENTRANT, abi.abi_rt_color_upper_mask(1)) == 0
+    assert abi.abi_rt_color_effect_ok(abi.RT_EFF_GC_SAFEPOINT, abi.abi_rt_color_upper_mask(1)) == 0
+    assert abi.abi_rt_color_effect_ok(abi.RT_EFF_RAISE, abi.abi_rt_color_upper_mask(1)) == 0
+
+    // Two-sided lower-bound negative control: stripping required atomic/safepoint/raise bit MUST fail closed!
+    let req_c3 = abi.RT_EFF_RAISE | abi.RT_EFF_ATOMIC
+    assert abi.abi_rt_color_two_sided_ok(req_c3, 255, req_c3) == 1
+    assert abi.abi_rt_color_two_sided_ok(abi.RT_EFF_ATOMIC, 255, req_c3) == 0
+    let req_c4 = abi.RT_EFF_ATOMIC | abi.RT_EFF_GC_SAFEPOINT | abi.RT_EFF_WEAKREF
+    assert abi.abi_rt_color_two_sided_ok(req_c4, 255, req_c4) == 1
+    assert abi.abi_rt_color_two_sided_ok(abi.RT_EFF_ATOMIC | abi.RT_EFF_GC_SAFEPOINT, 255, req_c4) == 0
+
+    // Call-graph edge admissibility lattice
+    assert abi.abi_rt_color_edge_allowed(0, 0) == 1
+    assert abi.abi_rt_color_edge_allowed(0, 1) == 0
+    assert abi.abi_rt_color_edge_allowed(1, 0) == 1
+    assert abi.abi_rt_color_edge_allowed(1, 1) == 1
+    assert abi.abi_rt_color_edge_allowed(1, 2) == 0
+    assert abi.abi_rt_color_edge_allowed(1, 3) == 0
+    assert abi.abi_rt_color_edge_allowed(2, 4) == 1
+
+    // 2. Executable A-09 re-entrant deadlock & semantics regression suite (Interpreter == Tier-2 JIT, live=0):
+    //    - Bug #2: dict.clear() running __del__ that reads & mutates the dict being cleared
+    //    - Bug #3: dict.copy() must NOT call __hash__ (cached hash) and must not hold lock across copy build
+    //    - Bug #4: collections.deque(maxlen=1) append & appendleft running __del__ that inspects the deque
+    //    - Bug #5: list.sort() running custom __lt__ that inspects the list being sorted
+    //    - Bug #6: weakref.getweakrefs() collecting live weakrefs without nested wr_lock -> list lock hazard
+    let src = "import collections, heapq, weakref\n\n# Bug #2: dict.clear() re-entrant __del__ reads & mutates cleared dict\nclear_log = []\nd = {}\nclass ClearTrap:\n    def __del__(self):\n        clear_log.append(len(d))\n        d['readded'] = 99\nd['a'] = ClearTrap()\nd.clear()\nclear_ok = (clear_log == [0] and d.get('readded') == 99)\nd.clear()\n\n# Bug #3: dict.copy() must NOT re-invoke __hash__ and must preserve entries\nhash_calls = [0]\nclass TrackedKey:\n    def __init__(self, k): self.k = k\n    def __hash__(self):\n        hash_calls[0] += 1\n        return hash(self.k)\n    def __eq__(self, o):\n        return isinstance(o, TrackedKey) and self.k == o.k\nk1 = TrackedKey('x'); k2 = TrackedKey('y')\nd2 = {k1: 10, k2: 20}\nbefore_copy_hashes = hash_calls[0]\nd2_cp = d2.copy()\nafter_copy_hashes = hash_calls[0]\ncopy_ok = (before_copy_hashes == after_copy_hashes and len(d2_cp) == 2 and d2_cp[k1] == 10 and d2_cp[k2] == 20)\n\n# Bug #4: deque(maxlen=1) append & appendleft re-entrant __del__ reads deque without deadlocking\ndq_log = []\ndq = collections.deque(maxlen=1)\nclass DeqTrap:\n    def __init__(self, tag): self.tag = tag\n    def __del__(self):\n        dq_log.append((self.tag, len(dq)))\ndq.append(DeqTrap('a'))\ndq.append(DeqTrap('b'))\ndq.appendleft(DeqTrap('c'))\ndq.clear()\ndq_ok = (dq_log == [('a', 1), ('b', 1), ('c', 0)])\n\n# Bug #5: list.sort() & heapq.nsmallest (py_list_sort_inplace) custom __lt__ inspecting list without deadlocking\nsort_reads = [0]\nclass Box:\n    def __init__(self, v): self.v = v\n    def __lt__(self, o):\n        sort_reads[0] += 1 + len(xs)\n        return self.v < o.v\nxs = [Box(3), Box(1), Box(2)]\nxs.sort()\nsmall = heapq.nsmallest(2, xs)\nsort_ok = ([b.v for b in xs] == [1, 2, 3] and [b.v for b in small] == [1, 2] and sort_reads[0] > 0)\n\n# Bug #6: weakref.getweakrefs() outside wr_lock\nclass Target: pass\nt = Target()\nr1 = weakref.ref(t); r2 = weakref.ref(t)\nwrs = weakref.getweakrefs(t)\nwr_ok = (len(wrs) == 2 and wrs[0]() is t and wrs[1]() is t)\n\nRESULT = f'{clear_ok}|{copy_ok}|{dq_ok}|{sort_ok}|{wr_ok}'\n"
+    let Ok((_, r_int)) = run_py_capture(src, false) else {
+        assert false
+        return
+    }
+    let Ok((_, r_jit)) = run_py_capture(src, true) else {
+        assert false
+        return
+    }
+    assert r_int == "True|True|True|True|True"
+    assert r_jit == r_int
+}

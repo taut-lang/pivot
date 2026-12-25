@@ -3336,7 +3336,172 @@ theorem gpuGridGroups_covers (n tgSize maxGroups : Nat)
   exact ⟨hdiv_ge1, hdiv_le, hcov⟩
 
 -- =========================================================================
--- 22. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
+-- 22. A-09 Two-Sided 5-Color Runtime Effect Lattice & Zero-Alloc Lock Order
+-- =========================================================================
+
+def orderLockLo (a b : Int) : Int := if a ≤ b then a else b
+def orderLockHi (a b : Int) : Int := if a ≤ b then b else a
+
+theorem orderLockLoHi_sound (a b : Int) :
+    orderLockLo a b ≤ orderLockHi a b ∧
+    orderLockLo a b ≤ a ∧ orderLockLo a b ≤ b ∧
+    a ≤ orderLockHi a b ∧ b ≤ orderLockHi a b ∧
+    ((orderLockLo a b = a ∧ orderLockHi a b = b) ∨
+     (orderLockLo a b = b ∧ orderLockHi a b = a)) := by
+  unfold orderLockLo orderLockHi
+  split <;> omega
+
+def RT_EFF_HEAP_ALLOC   : Nat := 1
+def RT_EFF_ATOMIC       : Nat := 2
+def RT_EFF_LOCK         : Nat := 4
+def RT_EFF_RAISE        : Nat := 8
+def RT_EFF_REENTRANT    : Nat := 16
+def RT_EFF_GC_SAFEPOINT : Nat := 32
+def RT_EFF_WEAKREF      : Nat := 64
+def RT_EFF_BLOCKING     : Nat := 128
+
+def rtColorUpperMask (c : Nat) : Nat :=
+  if c == 0 then 0
+  else if c == 1 then 135
+  else 255
+
+def rtColorLeafNoAllocMask : Nat := 134
+
+def rtColorEffectOk (eff mask : Nat) : Bool :=
+  (eff &&& mask) == eff
+
+def rtColorTwoSidedOk (eff mask req : Nat) : Bool :=
+  ((eff &&& mask) == eff) && ((eff &&& req) == req)
+
+def rtColorEdgeAllowed (caller callee : Nat) : Bool :=
+  if caller == 0 then callee == 0
+  else if caller == 1 then decide (callee ≤ 1)
+  else true
+
+theorem rtColorUpperMask_monotone (c1 c2 : Nat) (hle : c1 ≤ c2) :
+    rtColorUpperMask c1 ≤ rtColorUpperMask c2 ∧
+    ((rtColorUpperMask c1) &&& (rtColorUpperMask c2)) = rtColorUpperMask c1 := by
+  unfold rtColorUpperMask
+  by_cases h10 : c1 = 0
+  · subst h10; simp
+  · by_cases h11 : c1 = 1
+    · subst h11
+      by_cases h20 : c2 = 0
+      · omega
+      · by_cases h21 : c2 = 1
+        · subst h21; decide
+        · simp [h20, h21]
+    · have h20 : c2 ≠ 0 := by omega
+      have h21 : c2 ≠ 1 := by omega
+      simp [h10, h11, h20, h21]
+
+theorem rtColorLeafNoAllocMask_subset :
+    (rtColorLeafNoAllocMask &&& rtColorUpperMask 1) = rtColorLeafNoAllocMask ∧
+    (rtColorLeafNoAllocMask &&& RT_EFF_HEAP_ALLOC) = 0 ∧
+    (rtColorLeafNoAllocMask &&& RT_EFF_RAISE) = 0 ∧
+    (rtColorLeafNoAllocMask &&& RT_EFF_REENTRANT) = 0 ∧
+    (rtColorLeafNoAllocMask &&& RT_EFF_GC_SAFEPOINT) = 0 ∧
+    (rtColorLeafNoAllocMask &&& RT_EFF_WEAKREF) = 0 := by
+  decide
+
+theorem rtColorEffectOk_iff (eff mask : Nat) :
+    rtColorEffectOk eff mask = true ↔ (eff &&& mask) = eff := by
+  unfold rtColorEffectOk
+  exact beq_iff_eq
+
+theorem rtColor_pureLeaf_forbids_all_effects (eff : Nat)
+    (hok : rtColorEffectOk eff (rtColorUpperMask 0) = true) :
+    eff = 0 := by
+  rw [rtColorEffectOk_iff] at hok
+  unfold rtColorUpperMask at hok
+  simp at hok
+  exact hok.symm
+
+theorem rtColor_leafLock_forbids_reentrant_gc_raise (eff : Nat)
+    (hok : rtColorEffectOk eff (rtColorUpperMask 1) = true) :
+    (eff &&& RT_EFF_RAISE) = 0 ∧
+    (eff &&& RT_EFF_REENTRANT) = 0 ∧
+    (eff &&& RT_EFF_GC_SAFEPOINT) = 0 ∧
+    (eff &&& RT_EFF_WEAKREF) = 0 := by
+  rw [rtColorEffectOk_iff] at hok
+  have hm : rtColorUpperMask 1 = 135 := rfl
+  rw [hm] at hok
+  rw [← hok]
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · rw [Nat.and_assoc]; change (eff &&& (135 &&& 8)) = 0; simp
+  · rw [Nat.and_assoc]; change (eff &&& (135 &&& 16)) = 0; simp
+  · rw [Nat.and_assoc]; change (eff &&& (135 &&& 32)) = 0; simp
+  · rw [Nat.and_assoc]; change (eff &&& (135 &&& 64)) = 0; simp
+
+theorem rtColorTwoSidedOk_sound (eff mask req : Nat)
+    (hok : rtColorTwoSidedOk eff mask req = true) :
+    (eff &&& mask) = eff ∧ (eff &&& req) = req := by
+  unfold rtColorTwoSidedOk at hok
+  simp only [Bool.and_eq_true, beq_iff_eq] at hok
+  exact hok
+
+theorem rtColorTwoSidedOk_rejects_stripped_effect (eff mask req : Nat)
+    (hmiss : (eff &&& req) ≠ req) :
+    rtColorTwoSidedOk eff mask req = false := by
+  unfold rtColorTwoSidedOk
+  have hf : ((eff &&& req) == req) = false := beq_false_of_ne hmiss
+  simp [hf]
+
+theorem rtColorEdgeAllowed_sound (caller callee : Nat)
+    (hedge : rtColorEdgeAllowed caller callee = true) :
+    (rtColorUpperMask callee &&& rtColorUpperMask caller) = rtColorUpperMask callee := by
+  unfold rtColorEdgeAllowed at hedge
+  by_cases h0 : caller = 0
+  · subst h0
+    simp at hedge
+    subst hedge
+    decide
+  · by_cases h1 : caller = 1
+    · subst h1
+      simp at hedge
+      exact (rtColorUpperMask_monotone callee 1 hedge).2
+    · have hmc : rtColorUpperMask caller = 255 := by
+        unfold rtColorUpperMask
+        simp [h0, h1]
+      rw [hmc]
+      unfold rtColorUpperMask
+      by_cases hc0 : callee = 0
+      · subst hc0; decide
+      · by_cases hc1 : callee = 1
+        · subst hc1; decide
+        · simp [hc0, hc1]
+
+theorem rtColorEffect_union_preserved (e1 e2 mask : Nat)
+    (h1 : rtColorEffectOk e1 mask = true)
+    (h2 : rtColorEffectOk e2 mask = true) :
+    rtColorEffectOk (e1 ||| e2) mask = true := by
+  rw [rtColorEffectOk_iff] at h1 h2 ⊢
+  apply Nat.eq_of_testBit_eq
+  intro i
+  have hb1 := congrArg (fun n => n.testBit i) h1
+  have hb2 := congrArg (fun n => n.testBit i) h2
+  simp only [Nat.testBit_and, Nat.testBit_or] at hb1 hb2 ⊢
+  cases hbe1 : e1.testBit i <;> cases hbe2 : e2.testBit i <;> cases hbm : mask.testBit i <;> simp_all
+
+theorem rtColorEdgeAllowed_transitive_noninterference
+    (caller callee eCaller eCallee : Nat)
+    (hedge : rtColorEdgeAllowed caller callee = true)
+    (hc : rtColorEffectOk eCaller (rtColorUpperMask caller) = true)
+    (hd : rtColorEffectOk eCallee (rtColorUpperMask callee) = true) :
+    rtColorEffectOk (eCaller ||| eCallee) (rtColorUpperMask caller) = true := by
+  have hsub := rtColorEdgeAllowed_sound caller callee hedge
+  have hd' : rtColorEffectOk eCallee (rtColorUpperMask caller) = true := by
+    rw [rtColorEffectOk_iff] at hd ⊢
+    calc
+      eCallee &&& rtColorUpperMask caller
+          = (eCallee &&& rtColorUpperMask callee) &&& rtColorUpperMask caller := by rw [hd]
+      _   = eCallee &&& (rtColorUpperMask callee &&& rtColorUpperMask caller) := by rw [Nat.and_assoc]
+      _   = eCallee &&& rtColorUpperMask callee := by rw [hsub]
+      _   = eCallee := hd
+  exact rtColorEffect_union_preserved eCaller eCallee (rtColorUpperMask caller) hc hd'
+
+-- =========================================================================
+-- 23. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
 
 #print axioms tag_class_bounded
@@ -3570,5 +3735,16 @@ theorem gpuGridGroups_covers (n tgSize maxGroups : Nat)
 #print axioms sumChunksPrefix_eq_sumRange
 #print axioms parChunkReduction_exact
 #print axioms gpuGridGroups_covers
+#print axioms orderLockLoHi_sound
+#print axioms rtColorUpperMask_monotone
+#print axioms rtColorLeafNoAllocMask_subset
+#print axioms rtColorEffectOk_iff
+#print axioms rtColor_pureLeaf_forbids_all_effects
+#print axioms rtColor_leafLock_forbids_reentrant_gc_raise
+#print axioms rtColorTwoSidedOk_sound
+#print axioms rtColorTwoSidedOk_rejects_stripped_effect
+#print axioms rtColorEdgeAllowed_sound
+#print axioms rtColorEffect_union_preserved
+#print axioms rtColorEdgeAllowed_transitive_noninterference
 
 end PivotMetatheory

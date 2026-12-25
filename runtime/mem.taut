@@ -601,7 +601,9 @@ pub fn py_is_traceback_obj(v Int) Bool {
 }
 
 fn exc_tb_lock_acq(ctrl RtCtrlPtr) {
-    while !ctrl.atomic_cas32(CTRL_EXC_TB_LOCK, 0, 1) {}
+    if !ctrl.atomic_cas32(CTRL_EXC_TB_LOCK, 0, 1) {
+        spinlock_wait_slow(ctrl.addr(), CTRL_EXC_TB_LOCK)
+    }
 }
 
 fn exc_tb_lock_rel(ctrl RtCtrlPtr) {
@@ -810,25 +812,7 @@ pub fn rt_bind_thread_ctrl(_ctrl Int) {}
 pub fn rt_ctrl() Int {
     let cached = rt_ctrl_cached_get()
     if cached != 0 { return cached }
-    let cur_pid = os_getpid_raw()
-    let ep = unsafe { getenv(c"PIVOT_RT_CTRL") }
-    let existing = parse_pid_hex_ptr_cstr(ep, cur_pid)
-    if existing != 0 {
-        rt_ctrl_cached_set(existing)
-        return existing
-    }
-    let ctrl = mem_alloc(CTRL_BLOCK_SIZE)
-    write_i64(ctrl, CTRL_NEXT_TID, 1)
-    write_i64(ctrl, CTRL_QSBR_EPOCH, 1)
-    write_i64(ctrl, CTRL_ACTIVE_THREADS, 1)
-    write_i64(ctrl, CTRL_JIT_ENABLED, 1)
-    write_i64(ctrl, CTRL_CLASS_VER, 100)
-    let seg0 = mem_alloc(TSEG_BYTES)
-    write_i64(ctrl, CTRL_THREAD_EPOCHS, 0)
-    write_i64(ctrl, CTRL_THREAD_SLOTS, seg0)
-    set_env_ro_cstr(c"PIVOT_RT_CTRL", f"{fmt_hex_ptr(cur_pid.wrapping_as(USize))}:{fmt_hex_ptr(ctrl.wrapping_as(USize))}")
-    rt_ctrl_cached_set(ctrl)
-    ctrl
+    rt_ctrl_init_slow()
 }
 
 pub fn rt_rebind_ctrl_after_fork(ctrl Int) {
@@ -956,14 +940,8 @@ pub fn qsbr_quiescent_state() {
 // Per-object critical-section spin/yield lock (PEP 703 per-object mutex)
 pub fn py_lock(obj Int) {
     if obj == 0 { return }
-    var spins = 0
-    while !atomic_cas32(obj, OFF_OB_MUTEX, 0, 1) {
-        if spins >= 64 {
-            sync.sleep_ms(0)
-            spins = 0
-        } else {
-            spins += 1
-        }
+    if !atomic_cas32(obj, OFF_OB_MUTEX, 0, 1) {
+        spinlock_wait_slow(obj, OFF_OB_MUTEX)
     }
 }
 
@@ -972,13 +950,15 @@ pub fn py_unlock(obj Int) {
     atomic_store32(obj, OFF_OB_MUTEX, 0)
 }
 
-// Deadlock-free ordered dual-object lock (verified by `taut modelcheck`)
+// Deadlock-free ordered dual-object lock (verified by `taut modelcheck` & Lean 4 `orderLockLoHi_sound`,
+// ZERO heap allocation via scalar `abi_order_lock_lo`/`abi_order_lock_hi`!)
 pub fn py_lock2(a Int, b Int) {
     if a == b {
         py_lock(a)
         return
     }
-    let (lo, hi) = order_lock_addrs(a, b)
+    let lo = abi.abi_order_lock_lo(a, b)
+    let hi = abi.abi_order_lock_hi(a, b)
     py_lock(lo)
     py_lock(hi)
 }
@@ -988,7 +968,8 @@ pub fn py_unlock2(a Int, b Int) {
         py_unlock(a)
         return
     }
-    let (lo, hi) = order_lock_addrs(a, b)
+    let lo = abi.abi_order_lock_lo(a, b)
+    let hi = abi.abi_order_lock_hi(a, b)
     py_unlock(hi)
     py_unlock(lo)
 }
@@ -1367,61 +1348,8 @@ pub fn py_decref_ptr_tid(obj Int, tid Int) {
             write_u32(obj, OFF_OB_REF_LOCAL, lc - 1)
             return
         }
-        // Local count reached 0 -> clear owner and merge into ob_ref_shared!
-        write_u32(obj, OFF_OB_REF_LOCAL, 0)
-        atomic_store64(obj, OFF_OB_TID, 0)
-        if atomic_load64(obj, OFF_OB_REF_SHARED) == 0 {
-            destroy_py_obj_safe(obj)
-            return
-        }
-        var done_m = false
-        while !done_m {
-            let cur = atomic_load64(obj, OFF_OB_REF_SHARED)
-            if (cur & REF_SHARED_MERGED) != 0 {
-                // Already merged concurrently after `ob_tid = 0` became visible
-                return
-            }
-            let desired = cur | REF_SHARED_MERGED
-            if atomic_cas64(obj, OFF_OB_REF_SHARED, cur, desired) {
-                done_m = true
-                if (cur & REF_SHARED_QUEUED) == 0 && (cur >> REF_SHARED_SHIFT) <= 0 {
-                    qsbr_retire_or_free(obj)
-                }
-            }
-        }
-    } else {
-        // Non-owner decrement: CAS loop atomically sets `REF_SHARED_QUEUED` whenever an unmerged
-        // object crosses below 0, guaranteeing zero leaks AND zero UAF across cross-thread transfers!
-        var done_s = false
-        while !done_s {
-            let cur = atomic_load64(obj, OFF_OB_REF_SHARED)
-            let cur_cnt = cur >> REF_SHARED_SHIFT
-            let next_cnt = wrapping { cur_cnt - 1 }
-            let is_merged = (cur & REF_SHARED_MERGED) != 0
-            let is_queued = (cur & REF_SHARED_QUEUED) != 0
-            if is_merged {
-                let desired = (wrapping { next_cnt << REF_SHARED_SHIFT }) | (cur & 3)
-                if atomic_cas64(obj, OFF_OB_REF_SHARED, cur, desired) {
-                    done_s = true
-                    if !is_queued && next_cnt <= 0 {
-                        qsbr_retire_or_free(obj)
-                    }
-                }
-            } else if next_cnt >= 0 || is_queued {
-                let desired = (wrapping { next_cnt << REF_SHARED_SHIFT }) | (cur & 3)
-                if atomic_cas64(obj, OFF_OB_REF_SHARED, cur, desired) {
-                    done_s = true
-                }
-            } else {
-                // First transition below 0 while unmerged -> atomically claim QUEUED bit!
-                let desired = (wrapping { next_cnt << REF_SHARED_SHIFT }) | REF_SHARED_QUEUED
-                if atomic_cas64(obj, OFF_OB_REF_SHARED, cur, desired) {
-                    done_s = true
-                    brc_enqueue_or_merge(ObjPtr.from_raw(obj))
-                }
-            }
-        }
     }
+    py_decref_slow_tid(obj, tid, owner)
 }
 
 pub fn py_decref_ptr(obj Int) {

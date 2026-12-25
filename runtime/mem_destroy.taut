@@ -1,5 +1,67 @@
 // runtime/mem_destroy.taut — Object Payload Teardown (Non-Reentrant, Invoked Outside QSBR Lock)
 
+/// Cold out-of-line PEP 703 biased refcount teardown & cross-thread reconciliation slow path (`A-09`).
+/// Split out of `py_decref_ptr_tid` so hot owner-thread `lc > 1` decrements stay compact (`<= 45` insts)
+/// and never duplicate CAS loops, QSBR retire, or `destroy_py_obj_safe` into hot callers.
+fn py_decref_slow_tid(obj Int, tid Int, owner Int) {
+    if owner == tid {
+        // Local count reached 0 -> clear owner and merge into ob_ref_shared!
+        write_u32(obj, OFF_OB_REF_LOCAL, 0)
+        atomic_store64(obj, OFF_OB_TID, 0)
+        if atomic_load64(obj, OFF_OB_REF_SHARED) == 0 {
+            destroy_py_obj_safe(obj)
+            return
+        }
+        var done_m = false
+        while !done_m {
+            let cur = atomic_load64(obj, OFF_OB_REF_SHARED)
+            if (cur & REF_SHARED_MERGED) != 0 {
+                // Already merged concurrently after `ob_tid = 0` became visible
+                return
+            }
+            let desired = cur | REF_SHARED_MERGED
+            if atomic_cas64(obj, OFF_OB_REF_SHARED, cur, desired) {
+                done_m = true
+                if (cur & REF_SHARED_QUEUED) == 0 && (cur >> REF_SHARED_SHIFT) <= 0 {
+                    qsbr_retire_or_free(obj)
+                }
+            }
+        }
+        return
+    }
+    // Non-owner decrement: CAS loop atomically sets `REF_SHARED_QUEUED` whenever an unmerged
+    // object crosses below 0, guaranteeing zero leaks AND zero UAF across cross-thread transfers!
+    var done_s = false
+    while !done_s {
+        let cur = atomic_load64(obj, OFF_OB_REF_SHARED)
+        let cur_cnt = cur >> REF_SHARED_SHIFT
+        let next_cnt = wrapping { cur_cnt - 1 }
+        let is_merged = (cur & REF_SHARED_MERGED) != 0
+        let is_queued = (cur & REF_SHARED_QUEUED) != 0
+        if is_merged {
+            let desired = (wrapping { next_cnt << REF_SHARED_SHIFT }) | (cur & 3)
+            if atomic_cas64(obj, OFF_OB_REF_SHARED, cur, desired) {
+                done_s = true
+                if !is_queued && next_cnt <= 0 {
+                    qsbr_retire_or_free(obj)
+                }
+            }
+        } else if next_cnt >= 0 || is_queued {
+            let desired = (wrapping { next_cnt << REF_SHARED_SHIFT }) | (cur & 3)
+            if atomic_cas64(obj, OFF_OB_REF_SHARED, cur, desired) {
+                done_s = true
+            }
+        } else {
+            // First transition below 0 while unmerged -> atomically claim QUEUED bit!
+            let desired = (wrapping { next_cnt << REF_SHARED_SHIFT }) | REF_SHARED_QUEUED
+            if atomic_cas64(obj, OFF_OB_REF_SHARED, cur, desired) {
+                done_s = true
+                brc_enqueue_or_merge(ObjPtr.from_raw(obj))
+            }
+        }
+    }
+}
+
 /// PEP 442 refcount-0 finalizer: runs `__del__` BEFORE weakref invalidation and `gc_untrack`.
 /// Returns `true` if the object was resurrected (refcount > 1 after `__del__`), aborting teardown!
 fn py_try_finalize_instance_resurrect(obj Int) Bool {
