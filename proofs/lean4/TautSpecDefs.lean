@@ -558,7 +558,7 @@ def ABI_JIT_EXIT_DEOPT : Int := 1
 def ABI_JIT_EXIT_ZDE : Int := 2
 def ABI_PAR_MAX_THREADS : Int := 8
 def QsbrSlotIdx := { value : Int // ((0 ≤ value) ∧ (value < QSBR_SLOTS)) }
-def PyObjPtr := { value : Int // (value ≥ 0) }
+abbrev PyObjPtr := Int
 def TypeId := { value : Int // (value ≥ 0) }
 def BytecodePc := { value : Int // (value ≥ 0) }
 def SlotIdx := { value : Int // (value ≥ 0) }
@@ -682,11 +682,14 @@ def ConfVerdict_from_tag (v : Int) : (Option ConfVerdict) :=
 def QsbrSlotIdx_index (self : Int) : Int :=
   self
 
+def PyObjPtr_null  : Int :=
+  0
+
 def PyObjPtr_is_null (self : Int) : Bool :=
   (self == 0)
 
 def PyObjPtr_addr (self : Int) : Int :=
-  self
+  (((self + 9223372036854775808) % 18446744073709551616) - 9223372036854775808)
 
 def TypeId_id (self : Int) : Int :=
   self
@@ -2247,6 +2250,9 @@ def QsbrEpoch_can_reclaim (self : Int) (retire_ep : Int) : Bool :=
 def NativeCodePtr_null  : Int :=
   0
 
+def NativeCodePtr_from_raw (raw : Int) : Int :=
+  raw
+
 def NativeCodePtr_is_null (self : Int) : Bool :=
   (self == 0)
 
@@ -2255,6 +2261,9 @@ def NativeCodePtr_addr (self : Int) : Int :=
 
 def CodeObjPtr_null  : Int :=
   0
+
+def CodeObjPtr_from_raw (raw : Int) : Int :=
+  raw
 
 def CodeObjPtr_is_null (self : Int) : Bool :=
   (self == 0)
@@ -2509,9 +2518,6 @@ theorem taut_obl_abi_jit_gpu_grid_groups_ensures_3 (n : Int) (max_groups : Int) 
 
 def QsbrSlotIdx_try_from (v : Int) : (Option Int) :=
   (if ((0 ≤ v) ∧ (v < QSBR_SLOTS)) then (Option.some v) else Option.none)
-
-def PyObjPtr_try_from (v : Int) : (Option Int) :=
-  (if (v ≥ 0) then (Option.some v) else Option.none)
 
 def TypeId_try_from (v : Int) : (Option Int) :=
   (if (v ≥ 0) then (Option.some v) else Option.none)
