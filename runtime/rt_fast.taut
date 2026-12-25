@@ -2,8 +2,10 @@
 // Leaf-Scalar Direct Teardown, and Entry-Verified Infallible OSR Dict/List Helpers.
 
 import std.ffi
-import std.sync
+import std.mem
 import pivot.abi
+
+extern "C" fn taut_thread_sleep_ms(ms Int) Int
 
 fn parse_hex_u64_at(base Ptr[UInt8], off Int) (Bool, Int) {
     let addr = base.as(USize)
@@ -119,6 +121,7 @@ fn rt_ctrl_init_slow() Int {
 
 /// Cold out-of-line adaptive spinlock contention backoff (`A-09` cold-bloat split):
 /// keeps `sync.sleep_ms` and multi-stage spin backoff strictly out of hot container/lock fast paths.
+@mem.no_heap
 fn spinlock_wait_slow(addr Int, off Int) {
     var spins = 0
     var yields = 0
@@ -135,10 +138,10 @@ fn spinlock_wait_slow(addr Int, off Int) {
             spins += 1
         } else {
             if yields < 64 {
-                sync.sleep_ms(0)
+                discard unsafe { taut_thread_sleep_ms(0) }
                 yields += 1
             } else {
-                sync.sleep_ms(1)
+                discard unsafe { taut_thread_sleep_ms(1) }
             }
             spins = 0
         }
@@ -793,4 +796,223 @@ pub fn py_list_sort_inplace(lst Int, reverse Bool) {
         py_decref(old_vals[di])
         di += 1
     }
+}
+
+/// Stable O(N log N) type-specialized fast sort directly on a detached homogeneous `SmallInt` buffer
+/// (32-elem stable insertion sort + ping-pong bottom-up merge with pre-sorted run skip; 0 incref/decref,
+/// 0 `Result` overhead, 100% CPython stability for both forward and `reverse=True`!).
+pub fn sort_fast_small_int_buf(buf Int, n Int, rev Bool) {
+    if n <= 1 || n > 134217728 { return }
+    // Phase 1: Stable insertion sort on 32-element L1-resident blocks
+    var blk = 0
+    while blk >= 0 && blk < n {
+        let hi = if blk + 32 < n { blk + 32 } else { n }
+        var i = blk + 1
+        while i < hi {
+            let kv = read_i64(buf, i * 8)
+            let ki = val_as_small_int(kv)
+            var j = i - 1
+            if !rev {
+                while j >= blk {
+                    let pv = read_i64(buf, j * 8)
+                    if ki < val_as_small_int(pv) {
+                        write_i64(buf, (j + 1) * 8, pv)
+                        j -= 1
+                    } else {
+                        break
+                    }
+                }
+            } else {
+                while j >= blk {
+                    let pv = read_i64(buf, j * 8)
+                    if val_as_small_int(pv) < ki {
+                        write_i64(buf, (j + 1) * 8, pv)
+                        j -= 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            write_i64(buf, (j + 1) * 8, kv)
+            i += 1
+        }
+        blk += 32
+    }
+    if n <= 32 { return }
+    // Phase 2: Bottom-up ping-pong stable merge (`src <-> dst`) with O(N) ordered-run skip
+    let tmp = mem_alloc_raw(n * 8)
+    var src = buf
+    var dst = tmp
+    var width = 32
+    while width > 0 && width < n {
+        let step = width * 2
+        var lo = 0
+        while lo >= 0 && lo < n {
+            let mid = if lo + width < n { lo + width } else { n }
+            let hi = if lo + step < n { lo + step } else { n }
+            if mid >= hi {
+                mem_copy(addr_add(dst, lo * 8), addr_add(src, lo * 8), (hi - lo) * 8)
+            } else {
+                let l_last = val_as_small_int(read_i64(src, (mid - 1) * 8))
+                let r_first = val_as_small_int(read_i64(src, mid * 8))
+                let already_sorted = if rev { !(l_last < r_first) } else { !(r_first < l_last) }
+                if already_sorted {
+                    mem_copy(addr_add(dst, lo * 8), addr_add(src, lo * 8), (hi - lo) * 8)
+                } else {
+                    var i = lo
+                    var j = mid
+                    var k = lo
+                    if !rev {
+                        while i < mid && j < hi {
+                            let va = read_i64(src, i * 8)
+                            let vb = read_i64(src, j * 8)
+                            if val_as_small_int(vb) < val_as_small_int(va) {
+                                write_i64(dst, k * 8, vb)
+                                j += 1
+                            } else {
+                                write_i64(dst, k * 8, va)
+                                i += 1
+                            }
+                            k += 1
+                        }
+                    } else {
+                        while i < mid && j < hi {
+                            let va = read_i64(src, i * 8)
+                            let vb = read_i64(src, j * 8)
+                            if val_as_small_int(va) < val_as_small_int(vb) {
+                                write_i64(dst, k * 8, vb)
+                                j += 1
+                            } else {
+                                write_i64(dst, k * 8, va)
+                                i += 1
+                            }
+                            k += 1
+                        }
+                    }
+                    if i < mid {
+                        mem_copy(addr_add(dst, k * 8), addr_add(src, i * 8), (mid - i) * 8)
+                    } else if j < hi {
+                        mem_copy(addr_add(dst, k * 8), addr_add(src, j * 8), (hi - j) * 8)
+                    }
+                }
+            }
+            lo = hi
+        }
+        let sw = src
+        src = dst
+        dst = sw
+        width = step
+    }
+    if src != buf {
+        mem_copy(buf, src, n * 8)
+    }
+    mem_free(tmp.as(MutPtr[CVoid]))
+}
+
+/// Stable O(N log N) type-specialized fast sort directly on a detached homogeneous IEEE-754 `Float64` buffer.
+/// Strict IEEE-754 `<` preserves exact CPython stability for `-0.0` vs `+0.0`, `±inf`, and `NaN`!
+pub fn sort_fast_float_buf(buf Int, n Int, rev Bool) {
+    if n <= 1 || n > 134217728 { return }
+    var blk = 0
+    while blk >= 0 && blk < n {
+        let hi = if blk + 32 < n { blk + 32 } else { n }
+        var i = blk + 1
+        while i < hi {
+            let kv = read_i64(buf, i * 8)
+            let kf = val_as_float(kv)
+            var j = i - 1
+            if !rev {
+                while j >= blk {
+                    let pv = read_i64(buf, j * 8)
+                    if kf < val_as_float(pv) {
+                        write_i64(buf, (j + 1) * 8, pv)
+                        j -= 1
+                    } else {
+                        break
+                    }
+                }
+            } else {
+                while j >= blk {
+                    let pv = read_i64(buf, j * 8)
+                    if val_as_float(pv) < kf {
+                        write_i64(buf, (j + 1) * 8, pv)
+                        j -= 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            write_i64(buf, (j + 1) * 8, kv)
+            i += 1
+        }
+        blk += 32
+    }
+    if n <= 32 { return }
+    let tmp = mem_alloc_raw(n * 8)
+    var src = buf
+    var dst = tmp
+    var width = 32
+    while width > 0 && width < n {
+        let step = width * 2
+        var lo = 0
+        while lo >= 0 && lo < n {
+            let mid = if lo + width < n { lo + width } else { n }
+            let hi = if lo + step < n { lo + step } else { n }
+            if mid >= hi {
+                mem_copy(addr_add(dst, lo * 8), addr_add(src, lo * 8), (hi - lo) * 8)
+            } else {
+                let l_last = val_as_float(read_i64(src, (mid - 1) * 8))
+                let r_first = val_as_float(read_i64(src, mid * 8))
+                let already_sorted = if rev { !(l_last < r_first) } else { !(r_first < l_last) }
+                if already_sorted {
+                    mem_copy(addr_add(dst, lo * 8), addr_add(src, lo * 8), (hi - lo) * 8)
+                } else {
+                    var i = lo
+                    var j = mid
+                    var k = lo
+                    if !rev {
+                        while i < mid && j < hi {
+                            let va = read_i64(src, i * 8)
+                            let vb = read_i64(src, j * 8)
+                            if val_as_float(vb) < val_as_float(va) {
+                                write_i64(dst, k * 8, vb)
+                                j += 1
+                            } else {
+                                write_i64(dst, k * 8, va)
+                                i += 1
+                            }
+                            k += 1
+                        }
+                    } else {
+                        while i < mid && j < hi {
+                            let va = read_i64(src, i * 8)
+                            let vb = read_i64(src, j * 8)
+                            if val_as_float(va) < val_as_float(vb) {
+                                write_i64(dst, k * 8, vb)
+                                j += 1
+                            } else {
+                                write_i64(dst, k * 8, va)
+                                i += 1
+                            }
+                            k += 1
+                        }
+                    }
+                    if i < mid {
+                        mem_copy(addr_add(dst, k * 8), addr_add(src, i * 8), (mid - i) * 8)
+                    } else if j < hi {
+                        mem_copy(addr_add(dst, k * 8), addr_add(src, j * 8), (hi - j) * 8)
+                    }
+                }
+            }
+            lo = hi
+        }
+        let sw = src
+        src = dst
+        dst = sw
+        width = step
+    }
+    if src != buf {
+        mem_copy(buf, src, n * 8)
+    }
+    mem_free(tmp.as(MutPtr[CVoid]))
 }

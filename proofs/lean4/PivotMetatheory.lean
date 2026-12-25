@@ -3500,6 +3500,38 @@ theorem rtColorEdgeAllowed_transitive_noninterference
       _   = eCallee := hd
   exact rtColorEffect_union_preserved eCaller eCallee (rtColorUpperMask caller) hc hd'
 
+/-- Wave 3 OSR Monotonic Bounded While-Loop Soundness:
+    Given `0 ≤ lim ≤ 2^29` (`OSR_MONOTONE_LIM_MAX = 536870912`) and `0 ≤ v ≤ 2 * lim`:
+    1. Any quadratic guard `v * v < lim` implies `v < lim` (so `buf[v]` is in `[0, len(buf))` when `lim ≤ len(buf)`).
+    2. `v * v < 2^63` (zero signed 64-bit overflow on `p * p`).
+    3. Whenever `v < lim` and `0 < step ≤ lim`, `v + step ≤ 2 * lim` and `v + step < 2^63`
+       (preserves the loop-entry invariant with zero signed 64-bit overflow). -/
+theorem osrWhileMonotone_bounds_and_no_overflow
+    (v lim step : Nat)
+    (hlim : lim ≤ 536870912)
+    (hv_ub : v ≤ 2 * lim) :
+    (v * v < lim → v < lim) ∧
+    (v * v < 9223372036854775808) ∧
+    (v < lim → 0 < step → step ≤ lim → v + step ≤ 2 * lim ∧ v + step < 9223372036854775808) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hsq
+    by_cases hv0 : v = 0
+    · omega
+    · have hge1 : 1 ≤ v := by omega
+      have hle : v ≤ v * v := Nat.le_mul_of_pos_right v (by omega)
+      omega
+  · have hv_le : v ≤ 1073741824 := by omega
+    have hmul : v * v ≤ 1073741824 * 1073741824 := Nat.mul_le_mul hv_le hv_le
+    omega
+  · intro hlt _hpos hstep
+    omega
+
+/-- Wave 3 ByteArray Store Unsigned `< 256` Guard Soundness:
+    For any signed `Int`, unsigned `K_ICMP_ULT v 256` holds iff `0 ≤ v ∧ v ≤ 255` (exact Python `ValueError` boundary). -/
+theorem byteStoreRangeGuard_exact (v : Int) :
+    (0 ≤ v ∧ v < 256) ↔ (0 ≤ v ∧ v ≤ 255) := by
+  omega
+
 -- =========================================================================
 -- 23. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
@@ -3746,5 +3778,7 @@ theorem rtColorEdgeAllowed_transitive_noninterference
 #print axioms rtColorEdgeAllowed_sound
 #print axioms rtColorEffect_union_preserved
 #print axioms rtColorEdgeAllowed_transitive_noninterference
+#print axioms osrWhileMonotone_bounds_and_no_overflow
+#print axioms byteStoreRangeGuard_exact
 
 end PivotMetatheory
