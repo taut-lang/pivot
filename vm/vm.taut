@@ -606,7 +606,31 @@ pub fn vm_exec_code_raw(
                                         continue
                                     }
                                 }
-                            } else if osr_tier < 2 { osr_backedges += 1 }
+                            } else if osr_tier < 2 {
+                                osr_backedges += 1
+                            } else if osr_tier == 2 {
+                                osr_backedges += 1
+                                let has_cls_dict_overlay = !active_cls.is_absent()
+                                    && runtime.val_is_ptr(active_cls.val())
+                                    && runtime.obj_kind(runtime.val_as_ptr(active_cls.val())) == runtime.KIND_DICT
+                                if osr_backedges == 1024 && sp == 0 && try_sp == 0 && with_sp == 0
+                                    && ncells == 0 && !has_cls_dict_overlay {
+                                    osr_tier = 3
+                                    let (oop_ok, oop_rv) = jit.try_poly_oop_osr(
+                                        co.addr(), arg, gdict.val(), lbuf.addr(), nlocals, ctrl.addr(),
+                                    )
+                                    if oop_ok {
+                                        osr_done = true
+                                        if oop_rv == runtime.VAL_UNBOUND {
+                                            has_err = true
+                                        } else {
+                                            result_val = oop_rv
+                                            done = true
+                                            continue
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     if !osr_done { pc = arg }
@@ -677,15 +701,80 @@ pub fn vm_exec_code_raw(
                             }
                         }
                     } else {
-                        if runtime.obj_kind(runtime.val_as_ptr(it)) == runtime.KIND_ITER
-                            && runtime.read_i64(runtime.val_as_ptr(it), 64) == 0 {
-                            let tgt = runtime.read_i64(runtime.val_as_ptr(it), 40)
-                            if runtime.val_is_ptr(tgt) {
-                                let tk = runtime.obj_kind(runtime.val_as_ptr(tgt))
-                                if tk == runtime.KIND_RANGE && runtime.read_i64(runtime.val_as_ptr(tgt), 64) == 0 {
-                                    quicken_opcode(ins_ptr, pc - 1, compiler.OP_FOR_ITER_RANGE)
-                                } else if tk == runtime.KIND_LIST && runtime.read_i64(runtime.val_as_ptr(it), 56) == 0 {
-                                    quicken_opcode(ins_ptr, pc - 1, compiler.OP_FOR_ITER_LIST)
+                        if runtime.val_is_ptr(it) && runtime.obj_kind(runtime.val_as_ptr(it)) == runtime.KIND_ITER {
+                            let ip = runtime.val_as_ptr(it)
+                            let imode = runtime.read_i64(ip, 56)
+                            let iorig = runtime.read_i64(ip, 64)
+                            if imode == 2 && iorig == 0 && pc < ins_len
+                                && ctrl.atomic_load64(runtime.CTRL_ACTIVE_THREADS) <= 1 {
+                                let inner = runtime.read_i64(ip, 40)
+                                if runtime.val_is_ptr(inner)
+                                    && runtime.obj_kind(runtime.val_as_ptr(inner)) == runtime.KIND_ITER {
+                                    let iip = runtime.val_as_ptr(inner)
+                                    let lst = runtime.read_i64(iip, 40)
+                                    if runtime.read_i64(iip, 56) == 0 && runtime.read_i64(iip, 64) == 0
+                                        && runtime.val_is_ptr(lst)
+                                        && runtime.obj_kind(runtime.val_as_ptr(lst)) == runtime.KIND_LIST {
+                                        let next_raw = ins_ptr.read_instr(pc)
+                                        if compiler.decode_op(next_raw) == compiler.OP_UNPACK_SEQ
+                                            && compiler.decode_arg(next_raw) == 2 {
+                                            let tp = runtime.val_as_ptr(lst)
+                                            let lidx = runtime.read_i64(iip, 48)
+                                            let ln = runtime.read_i64(tp, runtime.OFF_OB_SIZE)
+                                            if lidx < ln {
+                                                var osr_done = false
+                                                if jit_on {
+                                                    let hdr = pc - 1
+                                                    if hdr != osr_last_hdr {
+                                                        osr_last_hdr = hdr; osr_backedges = 0; osr_tier = 0
+                                                    }
+                                                    let osr_ready = osr_tier < 2
+                                                        && (vm_osr_should_promote(osr_tier, osr_backedges + 1)
+                                                        || (osr_tier == 0
+                                                            && jit.osr_is_compiled(co.addr(), hdr, ctrl.addr())))
+                                                    if osr_ready {
+                                                        osr_backedges += 1; osr_tier = 2
+                                                        let (ok, new_pc) = jit.try_osr_loop(
+                                                            co.addr(), hdr, arg, jit.OSR_LOOP_ENUM_LIST, gdict.val(),
+                                                            lbuf.addr(), nlocals, it, ctrl.addr(),
+                                                        )
+                                                        if ok {
+                                                            osr_done = true
+                                                            sp -= 1; runtime.py_decref_tid(it, cur_tid)
+                                                            if runtime.exc_occurred() {
+                                                                has_err = true
+                                                            } else {
+                                                                pc = new_pc
+                                                                continue
+                                                            }
+                                                        }
+                                                    } else if osr_tier < 2 { osr_backedges += 1 }
+                                                }
+                                                if !osr_done {
+                                                    runtime.write_i64(iip, 48, lidx + 1)
+                                                    let eidx = runtime.read_i64(ip, 48)
+                                                    runtime.write_i64(ip, 48, wrapping { eidx + 1 })
+                                                    let ev = runtime.read_i64(runtime.read_i64(tp, 48), lidx * 8)
+                                                    runtime.py_incref_tid(ev, cur_tid)
+                                                    stk.write_slot(sp, ev)
+                                                    stk.write_slot(sp + 1, runtime.py_int_val(eidx))
+                                                    sp += 2
+                                                    pc += 1
+                                                    continue
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if iorig == 0 {
+                                let tgt = runtime.read_i64(ip, 40)
+                                if runtime.val_is_ptr(tgt) {
+                                    let tk = runtime.obj_kind(runtime.val_as_ptr(tgt))
+                                    if tk == runtime.KIND_RANGE && runtime.read_i64(runtime.val_as_ptr(tgt), 64) == 0 {
+                                        quicken_opcode(ins_ptr, pc - 1, compiler.OP_FOR_ITER_RANGE)
+                                    } else if tk == runtime.KIND_LIST && imode == 0 {
+                                        quicken_opcode(ins_ptr, pc - 1, compiler.OP_FOR_ITER_LIST)
+                                    }
                                 }
                             }
                         }

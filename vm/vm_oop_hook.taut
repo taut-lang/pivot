@@ -1,0 +1,215 @@
+// vm/vm_oop_hook.taut — Re-Entrant VM Slow-Path Dispatcher for Polymorphic OOP Tier-2 JIT
+//
+// Registered once into `CTRL_VM_OP_HOOK` during `vm_init()`. Every Polymorphic OOP Tier-2 slow path
+// (dynamic binops/dunders, comparisons, subscripts, attributes/descriptors, monkey-patched methods,
+// `raise`, `UnboundLocalError`, `RecursionError`) executes through the exact VM implementation,
+// guaranteeing 100% CPython parity without violating `arch_dag.txt` (`runtime` -> no `vm` import).
+
+import pivot.runtime
+
+pub fn vm_init_oop_hook(ctrl Int) {
+    if runtime.read_i64(ctrl, runtime.CTRL_VM_OP_HOOK) == 0 {
+        let fp = c_fn_ptr(vm_op_from_rt)
+        runtime.write_i64(ctrl, runtime.CTRL_VM_OP_HOOK, fp.as(Int))
+    }
+}
+
+fn vm_oop_read_argv(argv_ptr Int, nargs Int) List[Int] {
+    var pos List[Int] = []
+    if argv_ptr == 0 || nargs <= 0 { return pos }
+    var i = 0
+    while i < nargs {
+        pos.push(runtime.read_i64(argv_ptr, i * 8))
+        i += 1
+    }
+    pos
+}
+
+/// Re-entrant slow-path dispatcher invoked by `runtime.jit_oop_op_slow`.
+/// BORROWS `a`, `b`, `c`; returns OWNED `PyVal` or `VAL_UNBOUND` (with `exc_occurred() == true`).
+pub fn vm_op_from_rt(kind Int, op Int, a Int, b Int, c Int) Int {
+    match runtime.OopSlowOp.from_tag(kind.wrapping_as(UInt8)) {
+        Some(sk) => match sk {
+            runtime.OopSlowOp.BinOp => match vm_binop(op, a, b) {
+                Ok(v) => v
+                Err(e) => {
+                    if !runtime.exc_occurred() { vm_set_err(e) }
+                    runtime.VAL_UNBOUND
+                }
+            }
+            runtime.OopSlowOp.Inplace => match vm_inplace_binop(op, a, b) {
+                Ok(v) => v
+                Err(e) => {
+                    if !runtime.exc_occurred() { vm_set_err(e) }
+                    runtime.VAL_UNBOUND
+                }
+            }
+            runtime.OopSlowOp.Cmp => match vm_compare(op, a, b) {
+                Ok(v) => v
+                Err(e) => {
+                    if !runtime.exc_occurred() { vm_set_err(e) }
+                    runtime.VAL_UNBOUND
+                }
+            }
+            runtime.OopSlowOp.Unary => match vm_unary(op, a) {
+                Ok(v) => v
+                Err(e) => {
+                    if !runtime.exc_occurred() { vm_set_err(e) }
+                    runtime.VAL_UNBOUND
+                }
+            }
+            runtime.OopSlowOp.SubscrGet => {
+                let ctrl = runtime.RtCtrlPtr.from_raw(runtime.rt_ctrl())
+                let stk = runtime.StackBufPtr.from_raw(runtime.vm_pool_alloc_stk256())
+                runtime.py_incref(a)
+                runtime.py_incref(b)
+                stk.write_slot(0, a)
+                stk.write_slot(1, b)
+                let (nsp, ef) = vm_exec_load_subscr(stk, 2, ctrl)
+                let res = if !ef && nsp == 1 { stk.read_slot(0) } else {
+                    var si = 0
+                    while si < nsp {
+                        runtime.py_decref(stk.read_slot(si))
+                        si += 1
+                    }
+                    if !runtime.exc_occurred() { vm_set_err("RuntimeError") }
+                    runtime.VAL_UNBOUND
+                }
+                runtime.vm_pool_free_stk256(stk.addr())
+                res
+            }
+            runtime.OopSlowOp.SubscrSet => {
+                let ctrl = runtime.RtCtrlPtr.from_raw(runtime.rt_ctrl())
+                let stk = runtime.StackBufPtr.from_raw(runtime.vm_pool_alloc_stk256())
+                runtime.py_incref(c) // val
+                runtime.py_incref(a) // cont
+                runtime.py_incref(b) // idx
+                stk.write_slot(0, c)
+                stk.write_slot(1, a)
+                stk.write_slot(2, b)
+                let (nsp, ef) = vm_exec_store_subscr(stk, 3, ctrl)
+                var si = 0
+                while si < nsp {
+                    runtime.py_decref(stk.read_slot(si))
+                    si += 1
+                }
+                runtime.vm_pool_free_stk256(stk.addr())
+                if ef {
+                    if !runtime.exc_occurred() { vm_set_err("RuntimeError") }
+                    runtime.VAL_UNBOUND
+                } else {
+                    runtime.VAL_NONE
+                }
+            }
+            runtime.OopSlowOp.Truthy => {
+                let (tr, er) = vm_eval_truthy(a)
+                if er {
+                    if !runtime.exc_occurred() { vm_set_err("RuntimeError") }
+                    runtime.VAL_UNBOUND
+                } else {
+                    runtime.val_bool(tr)
+                }
+            }
+            runtime.OopSlowOp.Raise => {
+                let stk = runtime.StackBufPtr.from_raw(runtime.vm_pool_alloc_stk256())
+                var sp = 0
+                if op >= 1 {
+                    runtime.py_incref(a)
+                    stk.write_slot(0, a)
+                    sp = 1
+                }
+                if op >= 2 {
+                    runtime.py_incref(b)
+                    stk.write_slot(1, b)
+                    sp = 2
+                }
+                let nsp = vm_exec_raise_varargs(stk, sp, op)
+                var si = 0
+                while si < nsp {
+                    runtime.py_decref(stk.read_slot(si))
+                    si += 1
+                }
+                runtime.vm_pool_free_stk256(stk.addr())
+                if !runtime.exc_occurred() { vm_set_err("RuntimeError: No active exception to reraise") }
+                runtime.VAL_UNBOUND
+            }
+            runtime.OopSlowOp.CallRaw => {
+                let pos = vm_oop_read_argv(b, op)
+                match vm_call_value(a, pos, [], []) {
+                    Ok(v) => v
+                    Err(msg) => {
+                        if !runtime.exc_occurred() { vm_set_err(msg) }
+                        runtime.VAL_UNBOUND
+                    }
+                }
+            }
+            runtime.OopSlowOp.CallMethodRaw => {
+                let aname = runtime.py_str_to_text(b)
+                match runtime.py_getattr_opt(a, aname) {
+                    Some(callee) => {
+                        let pos = vm_oop_read_argv(c, op)
+                        let rv = match vm_call_value(callee, pos, [], []) {
+                            Ok(v) => v
+                            Err(msg) => {
+                                if !runtime.exc_occurred() { vm_set_err(msg) }
+                                runtime.VAL_UNBOUND
+                            }
+                        }
+                        runtime.py_decref(callee)
+                        rv
+                    }
+                    None => {
+                        if !runtime.exc_occurred() {
+                            if runtime.val_is_ptr(a) && runtime.obj_kind(runtime.val_as_ptr(a)) == runtime.KIND_MODULE {
+                                vm_set_err(runtime.py_module_missing_attr_err(runtime.val_as_ptr(a), aname))
+                            } else {
+                                vm_set_err(f"AttributeError: '{runtime.py_type_name(a)}' object has no attribute '{aname}'")
+                            }
+                        }
+                        runtime.VAL_UNBOUND
+                    }
+                }
+            }
+            runtime.OopSlowOp.GetAttr => {
+                let aname = runtime.py_str_to_text(b)
+                match runtime.py_getattr_opt(a, aname) {
+                    Some(v) => v
+                    None => {
+                        if !runtime.exc_occurred() {
+                            if runtime.val_is_ptr(a) && runtime.obj_kind(runtime.val_as_ptr(a)) == runtime.KIND_MODULE {
+                                vm_set_err(runtime.py_module_missing_attr_err(runtime.val_as_ptr(a), aname))
+                            } else {
+                                vm_set_err(f"AttributeError: '{runtime.py_type_name(a)}' object has no attribute '{aname}'")
+                            }
+                        }
+                        runtime.VAL_UNBOUND
+                    }
+                }
+            }
+            runtime.OopSlowOp.SetAttr => {
+                let aname = runtime.py_str_to_text(b)
+                match runtime.py_setattr_val(a, aname, c) {
+                    Ok(_) => runtime.VAL_NONE
+                    Err(e) => {
+                        if !runtime.exc_occurred() { vm_set_err(e) }
+                        runtime.VAL_UNBOUND
+                    }
+                }
+            }
+            runtime.OopSlowOp.Err => {
+                match runtime.OopErrKind.from_tag(op.wrapping_as(UInt8)) {
+                    Some(ek) => match ek {
+                        runtime.OopErrKind.UnboundLocal => vm_set_err("UnboundLocalError: local variable referenced before assignment")
+                        runtime.OopErrKind.Recursion => vm_set_err("RecursionError: maximum recursion depth exceeded")
+                    }
+                    None => vm_set_err("RuntimeError")
+                }
+                runtime.VAL_UNBOUND
+            }
+        }
+        None => {
+            vm_set_err("RuntimeError: invalid OOP JIT slow-op kind")
+            runtime.VAL_UNBOUND
+        }
+    }
+}

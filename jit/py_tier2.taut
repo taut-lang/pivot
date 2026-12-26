@@ -275,10 +275,20 @@ pub fn try_call_jit_raw(co Int, gdict Int, args_ptr runtime.ArgsBufPtr, nargs In
     let argc = runtime.read_i64(co, compiler.CODE_OFF_ARGCOUNT)
     if nargs != argc || argc > 14 { return Ok((false, 0)) }
     let existing = runtime.atomic_load64(co, compiler.CODE_OFF_JIT_ENTRY)
-    if existing == 0 {
+    if existing != 0 {
+        if runtime.read_i64(existing, 8) == 3 {
+            return invoke_poly_oop_jit_raw(existing, gdict, args_ptr, nargs)
+        }
+    } else {
         let calls = runtime.atomic_add64(co, compiler.CODE_OFF_HOT_COUNT, 1) + 1
-        let thresh = if code_has_loop_or_self_rec(co) { 1 } else { 4 }
-        if calls < thresh { return Ok((false, 0)) }
+        let sig = runtime.atomic_load32(co, compiler.CODE_OFF_JIT_SIG)
+        if sig == 2 {
+            let need_c = if code_has_loop_or_self_rec(co) { 64 } else { 512 }
+            if calls < need_c { return Ok((false, 0)) }
+        } else {
+            let thresh = if code_has_loop_or_self_rec(co) { 1 } else { 4 }
+            if calls < thresh { return Ok((false, 0)) }
+        }
         if !kova_jit_available() { return Ok((false, 0)) }
     }
     var args List[Int] = []
@@ -314,11 +324,42 @@ pub fn try_call_jit(co Int, gdict Int, args List[Int], has_kwargs Bool) Result[(
     // Fast path: already compiled!
     let existing = runtime.atomic_load64(co, compiler.CODE_OFF_JIT_ENTRY)
     if existing != 0 {
+        if runtime.read_i64(existing, 8) == 3 {
+            return invoke_poly_oop_jit(existing, gdict, args)
+        }
         return invoke_compiled_jit(existing, gdict, args)
     }
 
     // Hotness trigger: compile on call 1 for `@pivot.kernel`/loops/recursion, call 4 otherwise
     let calls = runtime.atomic_add64(co, compiler.CODE_OFF_HOT_COUNT, 1) + 1
+    let sig_now = runtime.atomic_load32(co, compiler.CODE_OFF_JIT_SIG)
+    if sig_now == 2 {
+        let need_oop = if code_has_loop_or_self_rec(co) { 64 } else { 512 }
+        if calls < need_oop || !kova_jit_available() { return Ok((false, 0)) }
+        if runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) > 1 { return Ok((false, 0)) }
+        if !runtime.atomic_cas32(co, compiler.CODE_OFF_JIT_SIG, 2, 3) { return Ok((false, 0)) }
+        match compile_poly_oop_jit(co, gdict, -1) {
+            Ok(jmeta) => {
+                runtime.atomic_store64(co, compiler.CODE_OFF_JIT_ENTRY, jmeta)
+                discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_COMPILED, 1)
+                if jit_trace_enabled() {
+                    let fn_name = runtime.py_str_to_text(runtime.read_i64(co, compiler.CODE_OFF_NAME))
+                    let nfns = runtime.read_i64(jmeta, 56)
+                    jit_trace_log(f"poly-oop tier2 OK {fn_name}: argc={argc} cluster_fns={nfns}")
+                }
+                return invoke_poly_oop_jit(jmeta, gdict, args)
+            }
+            Err(reason) => {
+                if jit_trace_enabled() {
+                    let fn_name = runtime.py_str_to_text(runtime.read_i64(co, compiler.CODE_OFF_NAME))
+                    jit_trace_log(f"poly-oop tier2 FAIL {fn_name}: {reason}")
+                }
+                runtime.write_i64(co, compiler.CODE_OFF_FLAGS, flags | compiler.CODE_FLAG_NO_JIT)
+                runtime.atomic_store32(co, compiler.CODE_OFF_JIT_SIG, 4)
+                return Ok((false, 0))
+            }
+        }
+    }
     let thresh = if code_has_loop_or_self_rec(co) { 1 } else { 4 }
     if calls < thresh { return Ok((false, 0)) }
     if !kova_jit_available() { return Ok((false, 0)) }
@@ -329,9 +370,11 @@ pub fn try_call_jit(co Int, gdict Int, args List[Int], has_kwargs Bool) Result[(
     }
     let again = runtime.atomic_load64(co, compiler.CODE_OFF_JIT_ENTRY)
     if again != 0 {
+        if runtime.read_i64(again, 8) == 3 { return invoke_poly_oop_jit(again, gdict, args) }
         return invoke_compiled_jit(again, gdict, args)
     }
 
+    let can_poly_oop = runtime.read_i64(co, compiler.CODE_OFF_IC_LEN) > 0 && argc <= 4 && oop_code_eligible(co)
     var p_jtys List[Int] = []
     var p_metas List[Int] = []
     var i = 0
@@ -342,7 +385,11 @@ pub fn try_call_jit(co Int, gdict Int, args List[Int], has_kwargs Bool) Result[(
                 let fn_name = runtime.py_str_to_text(runtime.read_i64(co, compiler.CODE_OFF_NAME))
                 jit_trace_log(f"tier2 SKIP {fn_name}: arg[{i}] unsupported runtime type")
             }
-            runtime.write_i64(co, compiler.CODE_OFF_FLAGS, flags | compiler.CODE_FLAG_NO_JIT)
+            if can_poly_oop {
+                runtime.atomic_store32(co, compiler.CODE_OFF_JIT_SIG, 2)
+            } else {
+                runtime.write_i64(co, compiler.CODE_OFF_FLAGS, flags | compiler.CODE_FLAG_NO_JIT)
+            }
             return Ok((false, 0))
         }
         p_jtys.push(jt)
@@ -367,7 +414,11 @@ pub fn try_call_jit(co Int, gdict Int, args List[Int], has_kwargs Bool) Result[(
                 let fn_name = runtime.py_str_to_text(runtime.read_i64(co, compiler.CODE_OFF_NAME))
                 jit_trace_log(f"tier2 FAIL {fn_name}: {reason}")
             }
-            runtime.write_i64(co, compiler.CODE_OFF_FLAGS, flags | compiler.CODE_FLAG_NO_JIT)
+            if can_poly_oop {
+                runtime.atomic_store32(co, compiler.CODE_OFF_JIT_SIG, 2)
+            } else {
+                runtime.write_i64(co, compiler.CODE_OFF_FLAGS, flags | compiler.CODE_FLAG_NO_JIT)
+            }
             return Ok((false, 0))
         }
     }

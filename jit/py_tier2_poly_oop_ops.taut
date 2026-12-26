@@ -1,0 +1,1284 @@
+// jit/py_tier2_poly_oop_ops.taut — Kova IR Builders for Polymorphic OOP Tier-2 JIT
+//
+// Emits zero-deopt-after-mutation Kova -O3 native IR over uniform NaN-boxed `PyVal` (`K_TY_I64`)
+// with:
+//   - Inline PEP 703 biased refcounting (non-atomic owner-thread fast path + cold slow fallback)
+//   - Inline 4-way `(cver, active_threads <= 1, cls, shape_id)` PIC guards for:
+//       * Instance field loads (`ents[slot * 24 + 16]`)
+//       * Instance field stores (with dict/inst version bump & cold GC-tracking notify)
+//       * Direct native `K_OP_CALL` polymorphic method dispatch (0 BoundMethod allocs!)
+//   - Inline SmallInt arithmetic/comparisons with dominating P0-07 `sext48` guards
+//   - Inline `is` / `is not`, `isinstance(x, ExactClass)`, `KIND_LIST` indexing, and `range` loops
+//   - 100% exact VM slow-path fallbacks (`runtime.jit_oop_*_slow`) on every guard miss or exception!
+
+import std.ffi
+import pivot.abi
+import pivot.compiler
+import pivot.front
+import pivot.runtime
+import taut_kit.kova_kbc.{
+    K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_EQ, K_ICMP_NE, K_ICMP_SGE, K_ICMP_SGT, K_ICMP_SLE, K_ICMP_SLT, K_ICMP_UGT,
+    K_ICMP_ULT, K_OP_ADD, K_OP_AND, K_OP_ASHR, K_OP_ICMP, K_OP_LSHR, K_OP_MUL, K_OP_OR, K_OP_PTR_ADD, K_OP_SDIV,
+    K_OP_SELECT, K_OP_SHL, K_OP_SUB, K_OP_TRUNC, K_OP_XOR, K_OP_ZEXT, K_TY_I1, K_TY_I32, K_TY_I64, K_TY_PTR,
+    MK_A0_A1_VID, MK_A0_VID, MK_POOL_A0_A1,
+}
+
+@ffi.repr(C)
+pub record OopJitCtxLayout {
+    cur_tid   Int64
+    ctrl_ptr  Int64
+    gdict     Int64
+    bdict     Int64
+    rec_depth Int64
+    rec_limit Int64
+}
+
+pub const OOP_CTX_SIZE      Int = OopJitCtxLayout.type.size
+pub const OOP_CTX_TID       Int = OopJitCtxLayout.type.offset_of(cur_tid)
+pub const OOP_CTX_CTRL      Int = OopJitCtxLayout.type.offset_of(ctrl_ptr)
+pub const OOP_CTX_GDICT     Int = OopJitCtxLayout.type.offset_of(gdict)
+pub const OOP_CTX_BDICT     Int = OopJitCtxLayout.type.offset_of(bdict)
+pub const OOP_CTX_REC_DEPTH Int = OopJitCtxLayout.type.offset_of(rec_depth)
+pub const OOP_CTX_REC_LIMIT Int = OopJitCtxLayout.type.offset_of(rec_limit)
+
+pub const OOP_PIC_SLOT_STRIDE Int = 160
+pub const OOP_PIC_WAY_STRIDE  Int = 40
+pub const OOP_PIC_WAYS        Int = 4
+
+@ffi.repr(UInt8)
+pub enum OopPicKind {
+    Field  = 1
+    Method = 2
+    Store  = 3
+}
+
+pub record OopVal {
+    pub vid           Int
+    pub owned         Bool
+    pub is_const      Bool
+    pub const_val     Int
+    pub is_bool       Bool
+    pub is_def_meth   Bool
+    pub meth_aux      Int
+    pub meth_name     Int
+    pub is_isinstance Bool
+    pub gfn_idx       Int
+    pub gfn_gver      Int
+}
+
+pub pure fn oop_val_owned(vid Int) OopVal {
+    OopVal {
+        vid,
+        owned = true,
+        is_const = false,
+        const_val = 0,
+        is_bool = false,
+        is_def_meth = false,
+        meth_aux = -1,
+        meth_name = 0,
+        is_isinstance = false,
+        gfn_idx = -1,
+        gfn_gver = 0,
+    }
+}
+
+pub pure fn oop_val_bool(vid Int) OopVal {
+    OopVal {
+        vid,
+        owned = false,
+        is_const = false,
+        const_val = 0,
+        is_bool = true,
+        is_def_meth = false,
+        meth_aux = -1,
+        meth_name = 0,
+        is_isinstance = false,
+        gfn_idx = -1,
+        gfn_gver = 0,
+    }
+}
+
+pub pure fn oop_val_borrowed(vid Int) OopVal {
+    OopVal {
+        vid,
+        owned = false,
+        is_const = false,
+        const_val = 0,
+        is_bool = false,
+        is_def_meth = false,
+        meth_aux = -1,
+        meth_name = 0,
+        is_isinstance = false,
+        gfn_idx = -1,
+        gfn_gver = 0,
+    }
+}
+
+pub pure fn oop_val_const(vid Int, cv Int) OopVal {
+    OopVal {
+        vid,
+        owned = false,
+        is_const = true,
+        const_val = cv,
+        is_bool = cv == runtime.VAL_TRUE || cv == runtime.VAL_FALSE,
+        is_def_meth = false,
+        meth_aux = -1,
+        meth_name = 0,
+        is_isinstance = false,
+        gfn_idx = -1,
+        gfn_gver = 0,
+    }
+}
+
+pub pure fn pop_ov(inout stk List[OopVal]) OopVal {
+    stk.pop() ?? oop_val_borrowed(-1)
+}
+
+impl OopVal {
+    pub pure fn is_nonptr_const(self) Bool {
+        self.is_bool || (self.is_const && !runtime.val_is_ptr(self.const_val))
+    }
+}
+
+pub record OopScratch {
+    pub res_slot      Int
+    pub argv_slot     Int
+    pub status_slot   Int
+    pub incref_fn_idx Int
+    pub decref_fn_idx Int
+}
+
+/// Build shared module-local biased incref helper `pivot_oop_incref(ctx_ptr, v) -> 0`.
+pub fn build_oop_incref_fn() KbcBuilder {
+    var fb = KbcBuilder.new("pivot_oop_incref", [K_TY_PTR, K_TY_I64], [K_TY_I64])
+    let ctx_vid = fb.param_vid(0)
+    let v_vid = fb.param_vid(1)
+    let sh48 = fb.const_i64(48)
+    let hi16 = fb.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, v_vid, sh48, MK_A0_A1_VID)
+    let is_p = fb.oop_icmp_imm(K_ICMP_EQ, hi16, runtime.TAG_PTR_HI)
+    let ptr_bb = fb.new_block()
+    let own_bb = fb.new_block()
+    let inc_bb = fb.new_block()
+    let slow_bb = fb.new_block()
+    let done_bb = fb.new_block()
+    fb.emit_br(is_p, ptr_bb, done_bb)
+
+    fb.switch_to(ptr_bb)
+    let obj_p = fb.oop_val_to_ptr(v_vid)
+    let owner = fb.oop_load_off(obj_p, runtime.OFF_OB_TID)
+    let tid = fb.load_ty(ctx_vid, K_TY_I64, 8)
+    let is_own = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, owner, tid, MK_A0_A1_VID)
+    fb.emit_br(is_own, own_bb, slow_bb)
+
+    fb.switch_to(own_bb)
+    let p_lc = fb.ptr_add_off(obj_p, runtime.OFF_OB_REF_LOCAL)
+    let lc32 = fb.load_ty(p_lc, K_TY_I32, 4)
+    let lc64 = fb.emit(K_OP_ZEXT, K_FLAG_NONE, K_TY_I64, 0, lc32, 0, MK_A0_VID)
+    let ok_lim = fb.oop_icmp_imm(K_ICMP_ULT, lc64, 4000000000)
+    fb.emit_br(ok_lim, inc_bb, done_bb)
+
+    fb.switch_to(inc_bb)
+    let one = fb.const_i64(1)
+    let nlc64 = fb.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, lc64, one, MK_A0_A1_VID)
+    let nlc32 = fb.emit(K_OP_TRUNC, K_FLAG_NONE, K_TY_I32, 0, nlc64, 0, MK_A0_VID)
+    fb.store_ty(p_lc, nlc32, 4)
+    fb.emit_jmp(done_bb)
+
+    fb.switch_to(slow_bb)
+    let fp = fb.oop_fn_ptr(c_fn_ptr(runtime.jit_oop_incref_slow).as(Int))
+    discard fb.emit_call_ind(fp, K_TY_I64, [v_vid])
+    fb.emit_jmp(done_bb)
+
+    fb.switch_to(done_bb)
+    let z0 = fb.const_i64(0)
+    fb.emit_ret1(z0)
+    fb
+}
+
+/// Build shared module-local biased decref helper `pivot_oop_decref(ctx_ptr, v) -> 0`.
+pub fn build_oop_decref_fn() KbcBuilder {
+    var fb = KbcBuilder.new("pivot_oop_decref", [K_TY_PTR, K_TY_I64], [K_TY_I64])
+    let ctx_vid = fb.param_vid(0)
+    let v_vid = fb.param_vid(1)
+    let sh48 = fb.const_i64(48)
+    let hi16 = fb.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, v_vid, sh48, MK_A0_A1_VID)
+    let is_p = fb.oop_icmp_imm(K_ICMP_EQ, hi16, runtime.TAG_PTR_HI)
+    let ptr_bb = fb.new_block()
+    let own_bb = fb.new_block()
+    let dec_bb = fb.new_block()
+    let slow_bb = fb.new_block()
+    let done_bb = fb.new_block()
+    fb.emit_br(is_p, ptr_bb, done_bb)
+
+    fb.switch_to(ptr_bb)
+    let obj_p = fb.oop_val_to_ptr(v_vid)
+    let owner = fb.oop_load_off(obj_p, runtime.OFF_OB_TID)
+    let tid = fb.load_ty(ctx_vid, K_TY_I64, 8)
+    let is_own = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, owner, tid, MK_A0_A1_VID)
+    fb.emit_br(is_own, own_bb, slow_bb)
+
+    fb.switch_to(own_bb)
+    let p_lc = fb.ptr_add_off(obj_p, runtime.OFF_OB_REF_LOCAL)
+    let lc32 = fb.load_ty(p_lc, K_TY_I32, 4)
+    let lc64 = fb.emit(K_OP_ZEXT, K_FLAG_NONE, K_TY_I64, 0, lc32, 0, MK_A0_VID)
+    let one = fb.const_i64(1)
+    let gt1 = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_UGT, lc64, one, MK_A0_A1_VID)
+    fb.emit_br(gt1, dec_bb, slow_bb)
+
+    fb.switch_to(dec_bb)
+    let nlc64 = fb.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, lc64, one, MK_A0_A1_VID)
+    let nlc32 = fb.emit(K_OP_TRUNC, K_FLAG_NONE, K_TY_I32, 0, nlc64, 0, MK_A0_VID)
+    fb.store_ty(p_lc, nlc32, 4)
+    fb.emit_jmp(done_bb)
+
+    fb.switch_to(slow_bb)
+    let fp = fb.oop_fn_ptr(c_fn_ptr(runtime.jit_oop_decref_slow).as(Int))
+    discard fb.emit_call_ind(fp, K_TY_I64, [v_vid])
+    fb.emit_jmp(done_bb)
+
+    fb.switch_to(done_bb)
+    let z0 = fb.const_i64(0)
+    fb.emit_ret1(z0)
+    fb
+}
+
+impl KbcBuilder {
+    pub fn oop_load_off(inout self, base_ptr Int, off_bytes Int) Int {
+        let p = self.ptr_add_off(base_ptr, off_bytes)
+        self.load_ty(p, K_TY_I64, 8)
+    }
+
+    pub fn oop_store_off(inout self, base_ptr Int, off_bytes Int, val_vid Int) {
+        let p = self.ptr_add_off(base_ptr, off_bytes)
+        self.store_ty(p, val_vid, 8)
+    }
+
+    pub fn oop_val_to_ptr(inout self, val_vid Int) Int {
+        let mask48 = self.const_i64(281474976710655)
+        let addr_i = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, val_vid, mask48, MK_A0_A1_VID)
+        self.emit_int_to_ptr(addr_i)
+    }
+
+    pub fn oop_fn_ptr(inout self, addr Int) Int {
+        let c = self.const_i64(addr)
+        self.emit_int_to_ptr(c)
+    }
+
+    pub fn oop_icmp_imm(inout self, pred Int, lhs Int, imm Int) Int {
+        let c = self.const_i64(imm)
+        self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, pred, lhs, c, MK_A0_A1_VID)
+    }
+
+    pub fn oop_dict_ver(inout self, dict_pyval Int) Int {
+        let dp = self.oop_val_to_ptr(dict_pyval)
+        let meta = self.oop_load_off(dp, runtime.OFF_OB_META)
+        let sh32 = self.const_i64(32)
+        self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, meta, sh32, MK_A0_A1_VID)
+    }
+
+    pub fn oop_obj_kind(inout self, obj_ptr Int) Int {
+        let meta = self.oop_load_off(obj_ptr, runtime.OFF_OB_META)
+        let m16 = self.const_i64(65535)
+        self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, meta, m16, MK_A0_A1_VID)
+    }
+
+    pub fn emit_oop_const_i1(inout self, b Bool) Int {
+        let z0 = self.const_i64(0)
+        let v = self.const_i64(if b { 1 } else { 0 })
+        self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, v, z0, MK_A0_A1_VID)
+    }
+
+    /// Emit compact module-local `K_OP_CALL` to shared biased incref helper (0 extra basic blocks!).
+    pub fn emit_oop_incref(inout self, ctx_vid Int, scr OopScratch, v_vid Int) {
+        discard self.emit_call(scr.incref_fn_idx, K_TY_I64, [ctx_vid, v_vid])
+    }
+
+    /// Emit compact module-local `K_OP_CALL` to shared biased decref helper (0 extra basic blocks!).
+    pub fn emit_oop_decref(inout self, ctx_vid Int, scr OopScratch, v_vid Int) {
+        discard self.emit_call(scr.decref_fn_idx, K_TY_I64, [ctx_vid, v_vid])
+    }
+
+    pub fn emit_oop_decref_ov(inout self, ctx_vid Int, scr OopScratch, ov OopVal) {
+        if ov.owned && !ov.is_nonptr_const() {
+            self.emit_oop_decref(ctx_vid, scr, ov.vid)
+        }
+    }
+
+    pub fn emit_oop_ensure_owned(inout self, ctx_vid Int, scr OopScratch, ov OopVal) Int {
+        if !ov.owned && !ov.is_nonptr_const() {
+            self.emit_oop_incref(ctx_vid, scr, ov.vid)
+        }
+        ov.vid
+    }
+
+    /// Build an error-cleanup target BB that decrefs any currently-owned items remaining on `stk`
+    /// before jumping to `unwind_bb`. Returns `unwind_bb` directly when `stk` has zero owned items!
+    pub fn make_oop_err_bb(inout self, ctx_vid Int, scr OopScratch, stk List[OopVal], unwind_bb Int) Int {
+        var has_owned = false
+        for _, item in stk {
+            if item.owned && !item.is_nonptr_const() {
+                has_owned = true
+                break
+            }
+        }
+        if !has_owned { return unwind_bb }
+        let saved_bb = self.cur_block().index()
+        let clean_bb = self.new_block()
+        self.switch_to(clean_bb)
+        var i = len(stk) - 1
+        while i >= 0 {
+            self.emit_oop_decref_ov(ctx_vid, scr, stk[i])
+            i -= 1
+        }
+        self.emit_jmp(unwind_bb)
+        self.switch_to(saved_bb)
+        clean_bb
+    }
+
+    /// Call `runtime.jit_oop_op_slow(kind, op, a, b, c)` returning owned `PyVal` or `VAL_UNBOUND`.
+    pub fn emit_oop_call_slow_op(inout self, kind runtime.OopSlowOp, op Int, a Int, b Int, c Int) Int {
+        let fp_c = self.const_i64(c_fn_ptr(runtime.jit_oop_op_slow).as(Int))
+        let fp = self.emit_int_to_ptr(fp_c)
+        let kv = self.const_i64(kind.tag().as(Int))
+        let ov = self.const_i64(op)
+        self.emit_call_ind(fp, K_TY_I64, [kv, ov, a, b, c])
+    }
+
+    /// Evaluate Python truthiness of `v` -> `K_TY_I1` (`1` = truthy, `0` = falsy).
+    /// Fast path handles `VAL_TRUE`, `VAL_FALSE`, `VAL_NONE`, and `SmallInt` inline;
+    /// falls back to `OOP_OP_TRUTHY` for pointers/floats/custom `__bool__`/`__len__`.
+    pub fn emit_oop_truthy_i1(inout self, ctx_vid Int, scr OopScratch, v OopVal, err_bb Int) Int {
+        if v.is_const {
+            if v.const_val == runtime.VAL_TRUE { return self.emit_oop_const_i1(true) }
+            if v.const_val == runtime.VAL_FALSE || v.const_val == runtime.VAL_NONE {
+                return self.emit_oop_const_i1(false)
+            }
+            if runtime.val_is_small_int(v.const_val) {
+                return self.emit_oop_const_i1(runtime.val_as_small_int(v.const_val) != 0)
+            }
+        }
+        if v.is_bool {
+            return self.oop_icmp_imm(K_ICMP_EQ, v.vid, runtime.VAL_TRUE)
+        }
+        let res_slot = scr.res_slot
+        let z0 = self.const_i64(0)
+        let v_true = self.const_i64(runtime.VAL_TRUE)
+        let v_false = self.const_i64(runtime.VAL_FALSE)
+        let v_none = self.const_i64(runtime.VAL_NONE)
+        let is_t = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, v.vid, v_true, MK_A0_A1_VID)
+        let true_bb = self.new_block()
+        let chk_fn_bb = self.new_block()
+        let false_bb = self.new_block()
+        let chk_int_bb = self.new_block()
+        let int_bb = self.new_block()
+        let slow_bb = self.new_block()
+        let done_bb = self.new_block()
+        self.emit_br(is_t, true_bb, chk_fn_bb)
+
+        self.switch_to(true_bb)
+        let c1 = self.const_i64(1)
+        self.store_ty(res_slot, c1, 8)
+        self.emit_jmp(done_bb)
+
+        self.switch_to(chk_fn_bb)
+        let is_f = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, v.vid, v_false, MK_A0_A1_VID)
+        let is_n = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, v.vid, v_none, MK_A0_A1_VID)
+        let is_fn = self.emit(K_OP_OR, K_FLAG_NONE, K_TY_I1, 0, is_f, is_n, MK_A0_A1_VID)
+        self.emit_br(is_fn, false_bb, chk_int_bb)
+
+        self.switch_to(false_bb)
+        self.store_ty(res_slot, z0, 8)
+        self.emit_jmp(done_bb)
+
+        self.switch_to(chk_int_bb)
+        let sh48 = self.const_i64(48)
+        let hi16 = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, v.vid, sh48, MK_A0_A1_VID)
+        let tag_i = self.const_i64(runtime.TAG_INT_HI)
+        let is_i = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, hi16, tag_i, MK_A0_A1_VID)
+        self.emit_br(is_i, int_bb, slow_bb)
+
+        self.switch_to(int_bb)
+        let z_tag = self.const_i64(runtime.TAG_INT_U64.wrapping_as(Int))
+        let nz_i = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, v.vid, z_tag, MK_A0_A1_VID)
+        let nz64 = self.emit(K_OP_ZEXT, K_FLAG_NONE, K_TY_I64, 0, nz_i, 0, MK_A0_VID)
+        self.store_ty(res_slot, nz64, 8)
+        self.emit_jmp(done_bb)
+
+        self.switch_to(slow_bb)
+        let sv = self.emit_oop_call_slow_op(runtime.OopSlowOp.Truthy, 0, v.vid, z0, z0)
+        let unb = self.const_i64(runtime.VAL_UNBOUND)
+        let is_err = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, sv, unb, MK_A0_A1_VID)
+        let s_err_bb = self.new_block()
+        let s_ok_bb = self.new_block()
+        self.emit_br(is_err, s_err_bb, s_ok_bb)
+
+        self.switch_to(s_err_bb)
+        self.emit_oop_decref_ov(ctx_vid, scr, v)
+        self.emit_jmp(err_bb)
+
+        self.switch_to(s_ok_bb)
+        let is_st = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, sv, v_true, MK_A0_A1_VID)
+        let st64 = self.emit(K_OP_ZEXT, K_FLAG_NONE, K_TY_I64, 0, is_st, 0, MK_A0_VID)
+        self.store_ty(res_slot, st64, 8)
+        self.emit_jmp(done_bb)
+
+        self.switch_to(done_bb)
+        let out64 = self.load_ty(res_slot, K_TY_I64, 8)
+        self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, out64, z0, MK_A0_A1_VID)
+    }
+
+    /// Emit inline instance guard (`cver == snap_cver && active_threads <= 1 && is_ptr(obj) &&
+    /// kind == INSTANCE && sdict == 0 && is_ptr(idict)`). Returns `(cls_vid, dp_ptr, sh_vid, obj_p, obj_meta)`
+    /// on success in the current BB; branches to `miss_bb` on any check failure.
+    fn emit_oop_inst_guard(
+        inout self,
+        ctx_vid Int,
+        obj_vid Int,
+        snap_cver Int,
+        miss_bb Int,
+    ) (Int, Int, Int, Int, Int) {
+        let p_ctrl = self.ptr_add_off(ctx_vid, OOP_CTX_CTRL)
+        let ctrl_i64 = self.load_ty(p_ctrl, K_TY_I64, 8)
+        let ctrl_p = self.emit_int_to_ptr(ctrl_i64)
+        let p_cver = self.ptr_add_off(ctrl_p, runtime.CTRL_CLASS_VER)
+        let cur_cver = self.load_ty(p_cver, K_TY_I64, 8)
+        let exp_cver = self.const_i64(snap_cver)
+        let ok_cv = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, cur_cver, exp_cver, MK_A0_A1_VID)
+        let p_th = self.ptr_add_off(ctrl_p, runtime.CTRL_ACTIVE_THREADS)
+        let cur_th = self.load_ty(p_th, K_TY_I64, 8)
+        let one = self.const_i64(1)
+        let ok_th = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, cur_th, one, MK_A0_A1_VID)
+        let sh48 = self.const_i64(48)
+        let hi16 = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, obj_vid, sh48, MK_A0_A1_VID)
+        let tag_p = self.const_i64(runtime.TAG_PTR_HI)
+        let is_p = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, hi16, tag_p, MK_A0_A1_VID)
+        let ok0 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_cv, ok_th, MK_A0_A1_VID)
+        let ok1 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok0, is_p, MK_A0_A1_VID)
+        let bb1 = self.new_block()
+        self.emit_br(ok1, bb1, miss_bb)
+
+        self.switch_to(bb1)
+        let mask48 = self.const_i64(281474976710655)
+        let obj_i64 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, obj_vid, mask48, MK_A0_A1_VID)
+        let obj_p = self.emit_int_to_ptr(obj_i64)
+        let p_meta = self.ptr_add_off(obj_p, runtime.OFF_OB_META)
+        let obj_meta = self.load_ty(p_meta, K_TY_I64, 8)
+        let m16 = self.const_i64(65535)
+        let okind = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, obj_meta, m16, MK_A0_A1_VID)
+        let k_inst = self.const_i64(runtime.KIND_INSTANCE)
+        let is_inst = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, okind, k_inst, MK_A0_A1_VID)
+        let p_sd = self.ptr_add_off(obj_p, 72)
+        let sdict = self.load_ty(p_sd, K_TY_I64, 8)
+        let z0 = self.const_i64(0)
+        let no_sd = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, sdict, z0, MK_A0_A1_VID)
+        let p_id = self.ptr_add_off(obj_p, 48)
+        let idict = self.load_ty(p_id, K_TY_I64, 8)
+        let id_hi = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, idict, sh48, MK_A0_A1_VID)
+        let id_is_p = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, id_hi, tag_p, MK_A0_A1_VID)
+        let ok2a = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, is_inst, no_sd, MK_A0_A1_VID)
+        let ok2 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok2a, id_is_p, MK_A0_A1_VID)
+        let bb2 = self.new_block()
+        self.emit_br(ok2, bb2, miss_bb)
+
+        self.switch_to(bb2)
+        let p_cls = self.ptr_add_off(obj_p, 40)
+        let cls_v = self.load_ty(p_cls, K_TY_I64, 8)
+        let dp_i64 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, idict, mask48, MK_A0_A1_VID)
+        let dp_p = self.emit_int_to_ptr(dp_i64)
+        let p_sh = self.ptr_add_off(dp_p, 88)
+        let sh_v = self.load_ty(p_sh, K_TY_I64, 8)
+        (cls_v, dp_p, sh_v, obj_p, obj_meta)
+    }
+
+    /// Emit 4-way PIC `OP_LOAD_ATTR` / `OP_LOAD_ATTR_CACHED` with cold `OOP_OP_GETATTR` fallback.
+    pub fn emit_oop_load_attr(
+        inout self,
+        ctx_vid Int,
+        scr OopScratch,
+        obj OopVal,
+        name_val Int,
+        ic_ptr runtime.IcTablePtr,
+        ic_len Int,
+        aux Int,
+        snap_cver Int,
+        err_bb Int,
+    ) OopVal {
+        var w_cls List[Int] = []
+        var w_sh List[Int] = []
+        var w_slot List[Int] = []
+        if !ic_ptr.is_null() && aux >= 0 && aux < ic_len && aux != 255 {
+            let sbase = aux * OOP_PIC_SLOT_STRIDE
+            var w = 0
+            while w < OOP_PIC_WAYS {
+                let off = sbase + w * OOP_PIC_WAY_STRIDE
+                let wk = ic_ptr.read_i64(off)
+                if wk == 0 { break }
+                let ks = ic_ptr.read_i64(off + 24)
+                if (ks & 255) == OopPicKind.Field.tag().as(Int) && ic_ptr.read_i64(off + 16) == snap_cver {
+                    w_cls.push(wk)
+                    w_sh.push(ic_ptr.read_i64(off + 8))
+                    w_slot.push((ks >> 8) & 16777215)
+                }
+                w += 1
+            }
+        }
+        let res_slot = scr.res_slot
+        let slow_bb = self.new_block()
+        let done_bb = self.new_block()
+
+        if len(w_cls) > 0 {
+            let (cls_v, dp_p, sh_v, _, _) = self.emit_oop_inst_guard(ctx_vid, obj.vid, snap_cver, slow_bb)
+            let nw = len(w_cls)
+            var wi = 0
+            while wi < nw {
+                let ec = self.const_i64(w_cls[wi])
+                let es = self.const_i64(w_sh[wi])
+                let mc = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, cls_v, ec, MK_A0_A1_VID)
+                let ms = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, sh_v, es, MK_A0_A1_VID)
+                let m = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, mc, ms, MK_A0_A1_VID)
+                let hit_bb = self.new_block()
+                let next_bb = if wi + 1 < nw { self.new_block() } else { slow_bb }
+                self.emit_br(m, hit_bb, next_bb)
+                self.switch_to(hit_bb)
+                let p_ents = self.ptr_add_off(dp_p, 48)
+                let ents_i64 = self.load_ty(p_ents, K_TY_I64, 8)
+                let ents_p = self.emit_int_to_ptr(ents_i64)
+                let p_val = self.ptr_add_off(ents_p, w_slot[wi] * 24 + 16)
+                let fv = self.load_ty(p_val, K_TY_I64, 8)
+                self.emit_oop_incref(ctx_vid, scr, fv)
+                self.store_ty(res_slot, fv, 8)
+                self.emit_jmp(done_bb)
+                if wi + 1 < nw { self.switch_to(next_bb) }
+                wi += 1
+            }
+        } else {
+            self.emit_jmp(slow_bb)
+        }
+
+        self.switch_to(slow_bb)
+        let nm_v = self.const_i64(name_val)
+        let z0 = self.const_i64(0)
+        let sv = self.emit_oop_call_slow_op(runtime.OopSlowOp.GetAttr, 0, obj.vid, nm_v, z0)
+        let unb = self.const_i64(runtime.VAL_UNBOUND)
+        let is_err = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, sv, unb, MK_A0_A1_VID)
+        let s_err_bb = self.new_block()
+        let s_ok_bb = self.new_block()
+        self.emit_br(is_err, s_err_bb, s_ok_bb)
+
+        self.switch_to(s_err_bb)
+        self.emit_oop_decref_ov(ctx_vid, scr, obj)
+        self.emit_jmp(err_bb)
+
+        self.switch_to(s_ok_bb)
+        self.store_ty(res_slot, sv, 8)
+        self.emit_jmp(done_bb)
+
+        self.switch_to(done_bb)
+        self.emit_oop_decref_ov(ctx_vid, scr, obj)
+        oop_val_owned(self.load_ty(res_slot, K_TY_I64, 8))
+    }
+
+    /// Emit 4-way PIC `OP_STORE_ATTR` with version bump, cold GC notify, and `OOP_OP_SETATTR` fallback.
+    pub fn emit_oop_store_attr(
+        inout self,
+        ctx_vid Int,
+        scr OopScratch,
+        obj OopVal,
+        val OopVal,
+        name_val Int,
+        ic_ptr runtime.IcTablePtr,
+        ic_len Int,
+        aux Int,
+        snap_cver Int,
+        err_bb Int,
+    ) {
+        var w_cls List[Int] = []
+        var w_sh List[Int] = []
+        var w_slot List[Int] = []
+        if !ic_ptr.is_null() && aux >= 0 && aux < ic_len && aux != 255 {
+            let sbase = aux * OOP_PIC_SLOT_STRIDE
+            var w = 0
+            while w < OOP_PIC_WAYS {
+                let off = sbase + w * OOP_PIC_WAY_STRIDE
+                let wk = ic_ptr.read_i64(off)
+                if wk == 0 { break }
+                let ks = ic_ptr.read_i64(off + 24)
+                if (ks & 255) == OopPicKind.Store.tag().as(Int) && ic_ptr.read_i64(off + 16) == snap_cver {
+                    w_cls.push(wk)
+                    w_sh.push(ic_ptr.read_i64(off + 8))
+                    w_slot.push((ks >> 8) & 16777215)
+                }
+                w += 1
+            }
+        }
+        let slow_bb = self.new_block()
+        let done_bb = self.new_block()
+
+        if len(w_cls) > 0 {
+            let (cls_v, dp_p, sh_v, obj_p, obj_meta) = self.emit_oop_inst_guard(ctx_vid, obj.vid, snap_cver, slow_bb)
+            let nw = len(w_cls)
+            var wi = 0
+            while wi < nw {
+                let ec = self.const_i64(w_cls[wi])
+                let es = self.const_i64(w_sh[wi])
+                let mc = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, cls_v, ec, MK_A0_A1_VID)
+                let ms = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, sh_v, es, MK_A0_A1_VID)
+                let m = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, mc, ms, MK_A0_A1_VID)
+                let hit_bb = self.new_block()
+                let next_bb = if wi + 1 < nw { self.new_block() } else { slow_bb }
+                self.emit_br(m, hit_bb, next_bb)
+                self.switch_to(hit_bb)
+                let p_ents = self.ptr_add_off(dp_p, 48)
+                let ents_i64 = self.load_ty(p_ents, K_TY_I64, 8)
+                let ents_p = self.emit_int_to_ptr(ents_i64)
+                let p_val = self.ptr_add_off(ents_p, w_slot[wi] * 24 + 16)
+                let old_v = self.load_ty(p_val, K_TY_I64, 8)
+                let owned_val = self.emit_oop_ensure_owned(ctx_vid, scr, val)
+                self.store_ty(p_val, owned_val, 8)
+                // Bump dict version (`+ 1 << 32`) & inst version (`+ 1`)
+                let p_dm = self.ptr_add_off(dp_p, runtime.OFF_OB_META)
+                let dm = self.load_ty(p_dm, K_TY_I64, 8)
+                let inc_ver = self.const_i64(4294967296)
+                let ndm = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, dm, inc_ver, MK_A0_A1_VID)
+                self.store_ty(p_dm, ndm, 8)
+                let p_iv = self.ptr_add_off(obj_p, 56)
+                let iv = self.load_ty(p_iv, K_TY_I64, 8)
+                let one = self.const_i64(1)
+                let niv = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, iv, one, MK_A0_A1_VID)
+                self.store_ty(p_iv, niv, 8)
+                if !val.is_nonptr_const() {
+                    let sh48 = self.const_i64(48)
+                    let vhi = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, owned_val, sh48, MK_A0_A1_VID)
+                    let tag_p = self.const_i64(runtime.TAG_PTR_HI)
+                    let v_isp = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, vhi, tag_p, MK_A0_A1_VID)
+                    let gc_bit = self.const_i64(0x40000)
+                    let tracked = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, obj_meta, gc_bit, MK_A0_A1_VID)
+                    let z0 = self.const_i64(0)
+                    let untr = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, tracked, z0, MK_A0_A1_VID)
+                    let need_gc = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, v_isp, untr, MK_A0_A1_VID)
+                    let gc_bb = self.new_block()
+                    let post_gc_bb = self.new_block()
+                    self.emit_br(need_gc, gc_bb, post_gc_bb)
+                    self.switch_to(gc_bb)
+                    let gfp_c = self.const_i64(c_fn_ptr(runtime.jit_oop_note_ptr_store_slow).as(Int))
+                    let gfp = self.emit_int_to_ptr(gfp_c)
+                    discard self.emit_call_ind(gfp, K_TY_I64, [obj_p, owned_val])
+                    self.emit_jmp(post_gc_bb)
+                    self.switch_to(post_gc_bb)
+                }
+                self.emit_oop_decref(ctx_vid, scr, old_v)
+                self.emit_jmp(done_bb)
+                if wi + 1 < nw { self.switch_to(next_bb) }
+                wi += 1
+            }
+        } else {
+            self.emit_jmp(slow_bb)
+        }
+
+        self.switch_to(slow_bb)
+        let nm_v = self.const_i64(name_val)
+        let sv = self.emit_oop_call_slow_op(runtime.OopSlowOp.SetAttr, 0, obj.vid, nm_v, val.vid)
+        self.emit_oop_decref_ov(ctx_vid, scr, val)
+        let unb = self.const_i64(runtime.VAL_UNBOUND)
+        let is_err = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, sv, unb, MK_A0_A1_VID)
+        let s_err_bb = self.new_block()
+        self.emit_br(is_err, s_err_bb, done_bb)
+
+        self.switch_to(s_err_bb)
+        self.emit_oop_decref_ov(ctx_vid, scr, obj)
+        self.emit_jmp(err_bb)
+
+        self.switch_to(done_bb)
+        self.emit_oop_decref_ov(ctx_vid, scr, obj)
+    }
+
+    /// Emit 4-way polymorphic direct native `K_OP_CALL` method dispatch + cold fallback!
+    pub fn emit_oop_call_deferred_method(
+        inout self,
+        ctx_vid Int,
+        scr OopScratch,
+        recv OopVal,
+        args List[OopVal],
+        ic_ptr runtime.IcTablePtr,
+        ic_len Int,
+        snap_cver Int,
+        cluster_cos List[Int],
+        cluster_fn_idxs List[Int],
+        err_bb Int,
+    ) OopVal {
+        let nargs = len(args)
+        var w_cls List[Int] = []
+        var w_sh List[Int] = []
+        var w_fidx List[Int] = []
+        if !ic_ptr.is_null() && recv.meth_aux >= 0 && recv.meth_aux < ic_len {
+            let sbase = recv.meth_aux * OOP_PIC_SLOT_STRIDE
+            var w = 0
+            while w < OOP_PIC_WAYS {
+                let off = sbase + w * OOP_PIC_WAY_STRIDE
+                let wk = ic_ptr.read_i64(off)
+                if wk == 0 { break }
+                let ks = ic_ptr.read_i64(off + 24)
+                if (ks & 255) == OopPicKind.Method.tag().as(Int) && ic_ptr.read_i64(off + 16) == snap_cver {
+                    let fn_v = ic_ptr.read_i64(off + 8)
+                    if runtime.val_is_ptr(fn_v) && runtime.obj_kind(runtime.val_as_ptr(fn_v)) == runtime.KIND_FUNC {
+                        let fco = runtime.read_i64(runtime.val_as_ptr(fn_v), runtime.FUNC_OFF_CODE)
+                        let f_argc = runtime.read_i64(fco, compiler.CODE_OFF_ARGCOUNT)
+                        if f_argc == nargs + 1 {
+                            var ci = 0
+                            while ci < len(cluster_cos) && ci < len(cluster_fn_idxs) {
+                                if cluster_cos[ci] == fco {
+                                    w_cls.push(wk)
+                                    w_sh.push(ic_ptr.read_i64(off + 32))
+                                    w_fidx.push(cluster_fn_idxs[ci])
+                                    break
+                                }
+                                ci += 1
+                            }
+                        }
+                    }
+                }
+                w += 1
+            }
+        }
+        let res_slot = scr.res_slot
+        let slow_bb = self.new_block()
+        let check_bb = self.new_block()
+
+        if len(w_cls) > 0 {
+            let (cls_v, _, sh_v, _, _) = self.emit_oop_inst_guard(ctx_vid, recv.vid, snap_cver, slow_bb)
+            let nw = len(w_cls)
+            var wi = 0
+            while wi < nw {
+                let ec = self.const_i64(w_cls[wi])
+                let es = self.const_i64(w_sh[wi])
+                let mc = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, cls_v, ec, MK_A0_A1_VID)
+                let ms = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, sh_v, es, MK_A0_A1_VID)
+                let m = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, mc, ms, MK_A0_A1_VID)
+                let hit_bb = self.new_block()
+                let next_bb = if wi + 1 < nw { self.new_block() } else { slow_bb }
+                self.emit_br(m, hit_bb, next_bb)
+                self.switch_to(hit_bb)
+                var cvids List[Int] = [ctx_vid, recv.vid]
+                for _, av in args { cvids.push(av.vid) }
+                let rv = self.emit_call(w_fidx[wi], K_TY_I64, cvids)
+                self.store_ty(res_slot, rv, 8)
+                self.emit_jmp(check_bb)
+                if wi + 1 < nw { self.switch_to(next_bb) }
+                wi += 1
+            }
+        } else {
+            self.emit_jmp(slow_bb)
+        }
+
+        self.switch_to(slow_bb)
+        let argv_p = if nargs > 0 {
+            var ai = 0
+            while ai < nargs {
+                let p_ai = self.ptr_add_off(scr.argv_slot, ai * 8)
+                self.store_ty(p_ai, args[ai].vid, 8)
+                ai += 1
+            }
+            scr.argv_slot
+        } else {
+            self.oop_fn_ptr(0)
+        }
+        let fp_c = self.const_i64(c_fn_ptr(runtime.jit_oop_call_method_slow).as(Int))
+        let fp = self.emit_int_to_ptr(fp_c)
+        let nm_v = self.const_i64(recv.meth_name)
+        let na_v = self.const_i64(nargs)
+        let srv = self.emit_call_ind(fp, K_TY_I64, [recv.vid, nm_v, argv_p, na_v])
+        self.store_ty(res_slot, srv, 8)
+        self.emit_jmp(check_bb)
+
+        self.switch_to(check_bb)
+        var di = nargs - 1
+        while di >= 0 {
+            self.emit_oop_decref_ov(ctx_vid, scr, args[di])
+            di -= 1
+        }
+        self.emit_oop_decref_ov(ctx_vid, scr, recv)
+        let rv = self.load_ty(res_slot, K_TY_I64, 8)
+        let unb = self.const_i64(runtime.VAL_UNBOUND)
+        let is_err = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, rv, unb, MK_A0_A1_VID)
+        let ok_bb = self.new_block()
+        self.emit_br(is_err, err_bb, ok_bb)
+        self.switch_to(ok_bb)
+        oop_val_owned(rv)
+    }
+
+    /// Emit fast-path SmallInt binary/inplace arithmetic with dominating P0-07 `sext48` guard + VM fallback.
+    pub fn emit_oop_binop(
+        inout self,
+        ctx_vid Int,
+        scr OopScratch,
+        op Int,
+        is_inplace Bool,
+        slow_op Int,
+        a OopVal,
+        b OopVal,
+        err_bb Int,
+    ) OopVal {
+        let can_fast = op.match(compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_BIN_SUB | compiler.OP_SUB_INT
+            | compiler.OP_BIN_MUL | compiler.OP_MUL_INT | compiler.OP_BIN_AND | compiler.OP_BIN_OR | compiler.OP_BIN_XOR
+            | compiler.OP_BIN_FLOORDIV)
+        let res_slot = scr.res_slot
+        let slow_bb = self.new_block()
+        let done_bb = self.new_block()
+
+        if can_fast {
+            let sh48 = self.const_i64(48)
+            let tag_i = self.const_i64(runtime.TAG_INT_HI)
+            let ha = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, a.vid, sh48, MK_A0_A1_VID)
+            let hb = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, b.vid, sh48, MK_A0_A1_VID)
+            let ia = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, ha, tag_i, MK_A0_A1_VID)
+            let ib = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, hb, tag_i, MK_A0_A1_VID)
+            let both_i = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ia, ib, MK_A0_A1_VID)
+            let fast_bb = self.new_block()
+            self.emit_br(both_i, fast_bb, slow_bb)
+
+            self.switch_to(fast_bb)
+            let sh16 = self.const_i64(16)
+            let sa = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, a.vid, sh16, MK_A0_A1_VID)
+            let ai = self.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sa, sh16, MK_A0_A1_VID)
+            let sb = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, b.vid, sh16, MK_A0_A1_VID)
+            let bi = self.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sb, sh16, MK_A0_A1_VID)
+            var rv = -1
+            if op == compiler.OP_BIN_FLOORDIV {
+                let z0 = self.const_i64(0)
+                let a_nn = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, ai, z0, MK_A0_A1_VID)
+                let b_pos = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, bi, z0, MK_A0_A1_VID)
+                let ok_fd = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, a_nn, b_pos, MK_A0_A1_VID)
+                let div_bb = self.new_block()
+                self.emit_br(ok_fd, div_bb, slow_bb)
+                self.switch_to(div_bb)
+                rv = self.emit(K_OP_SDIV, K_FLAG_NONE, K_TY_I64, 0, ai, bi, MK_A0_A1_VID)
+            } else if op == compiler.OP_BIN_ADD || op == compiler.OP_ADD_INT {
+                rv = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, ai, bi, MK_A0_A1_VID)
+            } else if op == compiler.OP_BIN_SUB || op == compiler.OP_SUB_INT {
+                rv = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, ai, bi, MK_A0_A1_VID)
+            } else if op == compiler.OP_BIN_MUL || op == compiler.OP_MUL_INT {
+                // Guard mul against i64 overflow: only fast-path when |ai| < 2^30 && |bi| < 2^30
+                let lo30 = self.const_i64(-1073741824)
+                let hi30 = self.const_i64(1073741824)
+                let a1 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, ai, lo30, MK_A0_A1_VID)
+                let a2 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, ai, hi30, MK_A0_A1_VID)
+                let b1 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, bi, lo30, MK_A0_A1_VID)
+                let b2 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, bi, hi30, MK_A0_A1_VID)
+                let m0 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, a1, a2, MK_A0_A1_VID)
+                let m1 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, b1, b2, MK_A0_A1_VID)
+                let m_ok = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, m0, m1, MK_A0_A1_VID)
+                let mul_bb = self.new_block()
+                self.emit_br(m_ok, mul_bb, slow_bb)
+                self.switch_to(mul_bb)
+                rv = self.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, ai, bi, MK_A0_A1_VID)
+            } else if op == compiler.OP_BIN_AND {
+                rv = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, ai, bi, MK_A0_A1_VID)
+            } else if op == compiler.OP_BIN_OR {
+                rv = self.emit(K_OP_OR, K_FLAG_NONE, K_TY_I64, 0, ai, bi, MK_A0_A1_VID)
+            } else {
+                rv = self.emit(K_OP_XOR, K_FLAG_NONE, K_TY_I64, 0, ai, bi, MK_A0_A1_VID)
+            }
+            // Dominating P0-07 SmallInt48 check before boxing & storing to `res_slot`
+            let sl = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, rv, sh16, MK_A0_A1_VID)
+            let se = self.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sl, sh16, MK_A0_A1_VID)
+            let fits = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, se, rv, MK_A0_A1_VID)
+            let box_bb = self.new_block()
+            self.emit_br(fits, box_bb, slow_bb)
+            self.switch_to(box_bb)
+            let mask48 = self.const_i64(281474976710655)
+            let tag_u = self.const_i64(runtime.TAG_INT_U64.wrapping_as(Int))
+            let lo = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, rv, mask48, MK_A0_A1_VID)
+            let boxed = self.emit(K_OP_OR, K_FLAG_NONE, K_TY_I64, 0, tag_u, lo, MK_A0_A1_VID)
+            self.store_ty(res_slot, boxed, 8)
+            self.emit_jmp(done_bb)
+        } else {
+            self.emit_jmp(slow_bb)
+        }
+
+        self.switch_to(slow_bb)
+        let kind = if is_inplace { runtime.OopSlowOp.Inplace } else { runtime.OopSlowOp.BinOp }
+        let z0 = self.const_i64(0)
+        let sv = self.emit_oop_call_slow_op(kind, slow_op, a.vid, b.vid, z0)
+        self.store_ty(res_slot, sv, 8)
+        self.emit_jmp(done_bb)
+
+        self.switch_to(done_bb)
+        self.emit_oop_decref_ov(ctx_vid, scr, b)
+        self.emit_oop_decref_ov(ctx_vid, scr, a)
+        let out = self.load_ty(res_slot, K_TY_I64, 8)
+        let unb = self.const_i64(runtime.VAL_UNBOUND)
+        let is_err = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, out, unb, MK_A0_A1_VID)
+        let ok_bb = self.new_block()
+        self.emit_br(is_err, err_bb, ok_bb)
+        self.switch_to(ok_bb)
+        oop_val_owned(out)
+    }
+
+    /// Emit fast-path `is`/`is not` and SmallInt comparisons + cold `OOP_OP_CMP` fallback.
+    pub fn emit_oop_cmp(
+        inout self,
+        ctx_vid Int,
+        scr OopScratch,
+        cop Int,
+        a OopVal,
+        b OopVal,
+        err_bb Int,
+    ) OopVal {
+        let v_true = self.const_i64(runtime.VAL_TRUE)
+        let v_false = self.const_i64(runtime.VAL_FALSE)
+        if cop == front.CMP_IS || cop == front.CMP_IS_NOT {
+            let pred = if cop == front.CMP_IS { K_ICMP_EQ } else { K_ICMP_NE }
+            let cond = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, pred, a.vid, b.vid, MK_A0_A1_VID)
+            let ps = self.push_pool([cond, v_true, v_false])
+            let rv = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps, 3, MK_POOL_A0_A1)
+            self.emit_oop_decref_ov(ctx_vid, scr, b)
+            self.emit_oop_decref_ov(ctx_vid, scr, a)
+            return oop_val_bool(rv)
+        }
+        let res_slot = scr.res_slot
+        let slow_bb = self.new_block()
+        let done_bb = self.new_block()
+        let is_ord_or_eq = cop.match(
+            front.CMP_EQ | front.CMP_NE | front.CMP_LT | front.CMP_LE | front.CMP_GT | front.CMP_GE
+        )
+        if is_ord_or_eq {
+            let sh48 = self.const_i64(48)
+            let tag_i = self.const_i64(runtime.TAG_INT_HI)
+            let ha = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, a.vid, sh48, MK_A0_A1_VID)
+            let hb = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, b.vid, sh48, MK_A0_A1_VID)
+            let ia = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, ha, tag_i, MK_A0_A1_VID)
+            let ib = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, hb, tag_i, MK_A0_A1_VID)
+            let both_i = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ia, ib, MK_A0_A1_VID)
+            let fast_bb = self.new_block()
+            self.emit_br(both_i, fast_bb, slow_bb)
+
+            self.switch_to(fast_bb)
+            let sh16 = self.const_i64(16)
+            let sa = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, a.vid, sh16, MK_A0_A1_VID)
+            let ai = self.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sa, sh16, MK_A0_A1_VID)
+            let sb = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, b.vid, sh16, MK_A0_A1_VID)
+            let bi = self.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sb, sh16, MK_A0_A1_VID)
+            let pred = if cop == front.CMP_EQ { K_ICMP_EQ }
+            else if cop == front.CMP_NE { K_ICMP_NE }
+            else if cop == front.CMP_LT { K_ICMP_SLT }
+            else if cop == front.CMP_LE { K_ICMP_SLE }
+            else if cop == front.CMP_GT { K_ICMP_SGT }
+            else { K_ICMP_SGE }
+            let cond = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, pred, ai, bi, MK_A0_A1_VID)
+            let ps = self.push_pool([cond, v_true, v_false])
+            let rv = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps, 3, MK_POOL_A0_A1)
+            self.store_ty(res_slot, rv, 8)
+            self.emit_jmp(done_bb)
+        } else {
+            self.emit_jmp(slow_bb)
+        }
+
+        self.switch_to(slow_bb)
+        let z0 = self.const_i64(0)
+        let sv = self.emit_oop_call_slow_op(runtime.OopSlowOp.Cmp, cop, a.vid, b.vid, z0)
+        self.store_ty(res_slot, sv, 8)
+        self.emit_jmp(done_bb)
+
+        self.switch_to(done_bb)
+        self.emit_oop_decref_ov(ctx_vid, scr, b)
+        self.emit_oop_decref_ov(ctx_vid, scr, a)
+        let out = self.load_ty(res_slot, K_TY_I64, 8)
+        let unb = self.const_i64(runtime.VAL_UNBOUND)
+        let is_err = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, out, unb, MK_A0_A1_VID)
+        let ok_bb = self.new_block()
+        self.emit_br(is_err, err_bb, ok_bb)
+        self.switch_to(ok_bb)
+        oop_val_owned(out)
+    }
+
+    /// Emit fast-path `KIND_LIST[SmallInt]` load + cold `OOP_OP_SUBSCR_GET` fallback.
+    pub fn emit_oop_subscr_get(inout self, ctx_vid Int, scr OopScratch, cont OopVal, idx OopVal, err_bb Int) OopVal {
+        let res_slot = scr.res_slot
+        let slow_bb = self.new_block()
+        let done_bb = self.new_block()
+
+        let ctrl_i64 = self.oop_load_off(ctx_vid, OOP_CTX_CTRL)
+        let ctrl_p = self.emit_int_to_ptr(ctrl_i64)
+        let cur_th = self.oop_load_off(ctrl_p, runtime.CTRL_ACTIVE_THREADS)
+        let ok_th = self.oop_icmp_imm(K_ICMP_SLE, cur_th, 1)
+        let sh48 = self.const_i64(48)
+        let c_hi = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, cont.vid, sh48, MK_A0_A1_VID)
+        let i_hi = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh48, MK_A0_A1_VID)
+        let is_cp = self.oop_icmp_imm(K_ICMP_EQ, c_hi, runtime.TAG_PTR_HI)
+        let is_ii = self.oop_icmp_imm(K_ICMP_EQ, i_hi, runtime.TAG_INT_HI)
+        let ok0 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_th, is_cp, MK_A0_A1_VID)
+        let ok1 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok0, is_ii, MK_A0_A1_VID)
+        let bb1 = self.new_block()
+        self.emit_br(ok1, bb1, slow_bb)
+
+        self.switch_to(bb1)
+        let lp = self.oop_val_to_ptr(cont.vid)
+        let lkind = self.oop_obj_kind(lp)
+        let is_lst = self.oop_icmp_imm(K_ICMP_EQ, lkind, runtime.KIND_LIST)
+        let sh16 = self.const_i64(16)
+        let sl = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh16, MK_A0_A1_VID)
+        let iv = self.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sl, sh16, MK_A0_A1_VID)
+        let ln = self.oop_load_off(lp, runtime.OFF_OB_SIZE)
+        let inb = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, iv, ln, MK_A0_A1_VID)
+        let ok2 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, is_lst, inb, MK_A0_A1_VID)
+        let hit_bb = self.new_block()
+        self.emit_br(ok2, hit_bb, slow_bb)
+
+        self.switch_to(hit_bb)
+        let dp_i = self.oop_load_off(lp, 48)
+        let dp = self.emit_int_to_ptr(dp_i)
+        let sh3 = self.const_i64(3)
+        let off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, iv, sh3, MK_A0_A1_VID)
+        let ep = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+        let ev = self.load_ty(ep, K_TY_I64, 8)
+        self.emit_oop_incref(ctx_vid, scr, ev)
+        self.store_ty(res_slot, ev, 8)
+        self.emit_jmp(done_bb)
+
+        self.switch_to(slow_bb)
+        let z0 = self.const_i64(0)
+        let sv = self.emit_oop_call_slow_op(runtime.OopSlowOp.SubscrGet, 0, cont.vid, idx.vid, z0)
+        self.store_ty(res_slot, sv, 8)
+        self.emit_jmp(done_bb)
+
+        self.switch_to(done_bb)
+        self.emit_oop_decref_ov(ctx_vid, scr, idx)
+        self.emit_oop_decref_ov(ctx_vid, scr, cont)
+        let out = self.load_ty(res_slot, K_TY_I64, 8)
+        let is_err = self.oop_icmp_imm(K_ICMP_EQ, out, runtime.VAL_UNBOUND)
+        let ok_bb = self.new_block()
+        self.emit_br(is_err, err_bb, ok_bb)
+        self.switch_to(ok_bb)
+        oop_val_owned(out)
+    }
+
+    /// Emit fast-path `KIND_LIST[SmallInt] = val` store + cold `OOP_OP_SUBSCR_SET` fallback.
+    pub fn emit_oop_subscr_set(
+        inout self,
+        ctx_vid Int,
+        scr OopScratch,
+        cont OopVal,
+        idx OopVal,
+        val OopVal,
+        err_bb Int
+    ) {
+        let slow_bb = self.new_block()
+        let done_bb = self.new_block()
+
+        let ctrl_i64 = self.oop_load_off(ctx_vid, OOP_CTX_CTRL)
+        let ctrl_p = self.emit_int_to_ptr(ctrl_i64)
+        let cur_th = self.oop_load_off(ctrl_p, runtime.CTRL_ACTIVE_THREADS)
+        let ok_th = self.oop_icmp_imm(K_ICMP_SLE, cur_th, 1)
+        let sh48 = self.const_i64(48)
+        let c_hi = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, cont.vid, sh48, MK_A0_A1_VID)
+        let i_hi = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh48, MK_A0_A1_VID)
+        let is_cp = self.oop_icmp_imm(K_ICMP_EQ, c_hi, runtime.TAG_PTR_HI)
+        let is_ii = self.oop_icmp_imm(K_ICMP_EQ, i_hi, runtime.TAG_INT_HI)
+        let ok0 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_th, is_cp, MK_A0_A1_VID)
+        let ok1 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok0, is_ii, MK_A0_A1_VID)
+        let bb1 = self.new_block()
+        self.emit_br(ok1, bb1, slow_bb)
+
+        self.switch_to(bb1)
+        let lp = self.oop_val_to_ptr(cont.vid)
+        let lmeta = self.oop_load_off(lp, runtime.OFF_OB_META)
+        let m16 = self.const_i64(65535)
+        let lkind = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, lmeta, m16, MK_A0_A1_VID)
+        let is_lst = self.oop_icmp_imm(K_ICMP_EQ, lkind, runtime.KIND_LIST)
+        let sh16 = self.const_i64(16)
+        let sl = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh16, MK_A0_A1_VID)
+        let iv = self.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sl, sh16, MK_A0_A1_VID)
+        let ln = self.oop_load_off(lp, runtime.OFF_OB_SIZE)
+        let inb = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, iv, ln, MK_A0_A1_VID)
+        let ok2 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, is_lst, inb, MK_A0_A1_VID)
+        let hit_bb = self.new_block()
+        self.emit_br(ok2, hit_bb, slow_bb)
+
+        self.switch_to(hit_bb)
+        let dp_i = self.oop_load_off(lp, 48)
+        let dp = self.emit_int_to_ptr(dp_i)
+        let sh3 = self.const_i64(3)
+        let off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, iv, sh3, MK_A0_A1_VID)
+        let ep = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+        let old_v = self.load_ty(ep, K_TY_I64, 8)
+        let owned_v = self.emit_oop_ensure_owned(ctx_vid, scr, val)
+        self.store_ty(ep, owned_v, 8)
+        let clr = ~(runtime.LIST_META_ALL_FLOAT | runtime.LIST_META_ALL_STR
+            | runtime.LIST_META_ALL_INT | runtime.LIST_META_ALL_INT32)
+        let clr_c = self.const_i64(clr)
+        let m_clr = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, lmeta, clr_c, MK_A0_A1_VID)
+        let inc_v = self.const_i64(4294967296)
+        let m_new = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, m_clr, inc_v, MK_A0_A1_VID)
+        self.oop_store_off(lp, runtime.OFF_OB_META, m_new)
+        self.emit_oop_decref(ctx_vid, scr, old_v)
+        self.emit_jmp(done_bb)
+
+        self.switch_to(slow_bb)
+        let sv = self.emit_oop_call_slow_op(runtime.OopSlowOp.SubscrSet, 0, cont.vid, idx.vid, val.vid)
+        self.emit_oop_decref_ov(ctx_vid, scr, val)
+        let is_err = self.oop_icmp_imm(K_ICMP_EQ, sv, runtime.VAL_UNBOUND)
+        let s_err_bb = self.new_block()
+        self.emit_br(is_err, s_err_bb, done_bb)
+
+        self.switch_to(s_err_bb)
+        self.emit_oop_decref_ov(ctx_vid, scr, idx)
+        self.emit_oop_decref_ov(ctx_vid, scr, cont)
+        self.emit_jmp(err_bb)
+
+        self.switch_to(done_bb)
+        self.emit_oop_decref_ov(ctx_vid, scr, idx)
+        self.emit_oop_decref_ov(ctx_vid, scr, cont)
+    }
+
+    /// Emit fast-path `isinstance(obj, cls)` for exact plain `KIND_INSTANCE` + `meta == 0`,
+    /// falling back to live `builtins.isinstance` for subclasses/tuples/metaclasses/errors.
+    pub fn emit_oop_isinstance(inout self, ctx_vid Int, scr OopScratch, obj OopVal, cls OopVal, err_bb Int) OopVal {
+        let res_slot = scr.res_slot
+        let slow_bb = self.new_block()
+        let done_bb = self.new_block()
+        let sh48 = self.const_i64(48)
+        let tag_p = self.const_i64(runtime.TAG_PTR_HI)
+        let o_hi = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, obj.vid, sh48, MK_A0_A1_VID)
+        let c_hi = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, cls.vid, sh48, MK_A0_A1_VID)
+        let o_ip = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, o_hi, tag_p, MK_A0_A1_VID)
+        let c_ip = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, c_hi, tag_p, MK_A0_A1_VID)
+        let both_p = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, o_ip, c_ip, MK_A0_A1_VID)
+        let bb1 = self.new_block()
+        self.emit_br(both_p, bb1, slow_bb)
+
+        self.switch_to(bb1)
+        let op = self.oop_val_to_ptr(obj.vid)
+        let cp = self.oop_val_to_ptr(cls.vid)
+        let ok = self.oop_obj_kind(op)
+        let ck = self.oop_obj_kind(cp)
+        let is_i = self.oop_icmp_imm(K_ICMP_EQ, ok, runtime.KIND_INSTANCE)
+        let is_c = self.oop_icmp_imm(K_ICMP_EQ, ck, runtime.KIND_CLASS)
+        let ocls = self.oop_load_off(op, 40)
+        let eq_c = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, ocls, cls.vid, MK_A0_A1_VID)
+        let cmeta = self.oop_load_off(cp, 80)
+        let no_m = self.oop_icmp_imm(K_ICMP_EQ, cmeta, 0)
+        let f0 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, is_i, is_c, MK_A0_A1_VID)
+        let f1 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, eq_c, no_m, MK_A0_A1_VID)
+        let hit = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, f0, f1, MK_A0_A1_VID)
+        let hit_bb = self.new_block()
+        self.emit_br(hit, hit_bb, slow_bb)
+
+        self.switch_to(hit_bb)
+        let vt = self.const_i64(runtime.VAL_TRUE)
+        self.store_ty(res_slot, vt, 8)
+        self.emit_jmp(done_bb)
+
+        self.switch_to(slow_bb)
+        let bdict = self.oop_load_off(ctx_vid, OOP_CTX_BDICT)
+        let fp = self.oop_fn_ptr(c_fn_ptr(runtime.jit_oop_isinstance_slow).as(Int))
+        let sv = self.emit_call_ind(fp, K_TY_I64, [obj.vid, cls.vid, bdict])
+        self.store_ty(res_slot, sv, 8)
+        self.emit_jmp(done_bb)
+
+        self.switch_to(done_bb)
+        self.emit_oop_decref_ov(ctx_vid, scr, cls)
+        self.emit_oop_decref_ov(ctx_vid, scr, obj)
+        let out = self.load_ty(res_slot, K_TY_I64, 8)
+        let is_err = self.oop_icmp_imm(K_ICMP_EQ, out, runtime.VAL_UNBOUND)
+        let ok_bb = self.new_block()
+        self.emit_br(is_err, err_bb, ok_bb)
+        self.switch_to(ok_bb)
+        oop_val_bool(out)
+    }
+
+    /// Emit `OP_FOR_ITER` / `OP_FOR_ITER_RANGE` / `OP_FOR_ITER_LIST` with inline positive-step
+    /// `KIND_RANGE` fast path (P0-07 guarded) + cold `jit_oop_iter_next_slow` fallback.
+    /// On exhaustion, decrefs `it` and jumps to `end_bb`; otherwise returns the owned next item.
+    pub fn emit_oop_for_iter(inout self, ctx_vid Int, scr OopScratch, it OopVal, end_bb Int, err_bb Int) OopVal {
+        let res_slot = scr.res_slot
+        let status_slot = scr.status_slot
+        let z0 = self.const_i64(0)
+        let slow_bb = self.new_block()
+        let exh_bb = self.new_block()
+        let next_bb = self.new_block()
+
+        let sh48 = self.const_i64(48)
+        let tag_p = self.const_i64(runtime.TAG_PTR_HI)
+        let i_hi = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, it.vid, sh48, MK_A0_A1_VID)
+        let is_ip = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, i_hi, tag_p, MK_A0_A1_VID)
+        let bb1 = self.new_block()
+        self.emit_br(is_ip, bb1, slow_bb)
+
+        self.switch_to(bb1)
+        let ip = self.oop_val_to_ptr(it.vid)
+        let ik = self.oop_obj_kind(ip)
+        let is_it = self.oop_icmp_imm(K_ICMP_EQ, ik, runtime.KIND_ITER)
+        let orig = self.oop_load_off(ip, 64)
+        let no_o = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, orig, z0, MK_A0_A1_VID)
+        let tgt = self.oop_load_off(ip, 40)
+        let t_hi = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, tgt, sh48, MK_A0_A1_VID)
+        let t_ip = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, t_hi, tag_p, MK_A0_A1_VID)
+        let c0 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, is_it, no_o, MK_A0_A1_VID)
+        let c1 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, c0, t_ip, MK_A0_A1_VID)
+        let bb2 = self.new_block()
+        self.emit_br(c1, bb2, slow_bb)
+
+        self.switch_to(bb2)
+        let tp = self.oop_val_to_ptr(tgt)
+        let tk = self.oop_obj_kind(tp)
+        let is_rng = self.oop_icmp_imm(K_ICMP_EQ, tk, runtime.KIND_RANGE)
+        let rbig = self.oop_load_off(tp, 64)
+        let no_big = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, rbig, z0, MK_A0_A1_VID)
+        let step = self.oop_load_off(ip, 56)
+        let pos_s = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, step, z0, MK_A0_A1_VID)
+        let r0 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, is_rng, no_big, MK_A0_A1_VID)
+        let r1 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, r0, pos_s, MK_A0_A1_VID)
+        let rng_bb = self.new_block()
+        self.emit_br(r1, rng_bb, slow_bb)
+
+        self.switch_to(rng_bb)
+        let cur = self.oop_load_off(ip, 48)
+        let stop = self.oop_load_off(tp, 48)
+        let more = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, cur, stop, MK_A0_A1_VID)
+        let step_bb = self.new_block()
+        self.emit_br(more, step_bb, exh_bb)
+
+        self.switch_to(step_bb)
+        // Dominating P0-07 SmallInt48 check before boxing `cur`
+        let sh16 = self.const_i64(16)
+        let sl = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, cur, sh16, MK_A0_A1_VID)
+        let se = self.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sl, sh16, MK_A0_A1_VID)
+        let fits = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, se, cur, MK_A0_A1_VID)
+        let box_bb = self.new_block()
+        self.emit_br(fits, box_bb, slow_bb)
+
+        self.switch_to(box_bb)
+        let nxt = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, cur, step, MK_A0_A1_VID)
+        self.oop_store_off(ip, 48, nxt)
+        let mask48 = self.const_i64(281474976710655)
+        let tag_u = self.const_i64(runtime.TAG_INT_U64.wrapping_as(Int))
+        let lo = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, cur, mask48, MK_A0_A1_VID)
+        let boxed = self.emit(K_OP_OR, K_FLAG_NONE, K_TY_I64, 0, tag_u, lo, MK_A0_A1_VID)
+        self.store_ty(res_slot, boxed, 8)
+        self.emit_jmp(next_bb)
+
+        self.switch_to(slow_bb)
+        let fp = self.oop_fn_ptr(c_fn_ptr(runtime.jit_oop_iter_next_slow).as(Int))
+        let sv = self.emit_call_ind(fp, K_TY_I64, [it.vid, status_slot])
+        let st = self.load_ty(status_slot, K_TY_I64, 8)
+        let is_ok = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, st, z0, MK_A0_A1_VID)
+        let s_ok_bb = self.new_block()
+        let s_ne_bb = self.new_block()
+        self.emit_br(is_ok, s_ok_bb, s_ne_bb)
+
+        self.switch_to(s_ok_bb)
+        self.store_ty(res_slot, sv, 8)
+        self.emit_jmp(next_bb)
+
+        self.switch_to(s_ne_bb)
+        let is_exh = self.oop_icmp_imm(K_ICMP_EQ, st, 1)
+        self.emit_br(is_exh, exh_bb, err_bb)
+
+        self.switch_to(exh_bb)
+        self.emit_oop_decref_ov(ctx_vid, scr, it)
+        self.emit_jmp(end_bb)
+
+        self.switch_to(next_bb)
+        oop_val_owned(self.load_ty(res_slot, K_TY_I64, 8))
+    }
+}

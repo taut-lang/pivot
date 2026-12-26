@@ -334,7 +334,8 @@ fn test_wave12_distinct_comptime_repr_rodata_wrapping() {
     assert runtime.OFF_OB_TYPE == 24
     assert runtime.OFF_OB_META == 32
     assert runtime.OFF_OB_SIZE == 40
-    assert runtime.CTRL_BLOCK_SIZE == 496
+    assert runtime.CTRL_BLOCK_SIZE == 504
+    assert runtime.CTRL_VM_OP_HOOK == 496
     assert runtime.CTRL_OSR_TABLE == 288
     assert runtime.CTRL_THREAD_EPOCH == 368
     assert runtime.CTRL_EXC_TB_HEAD == 376
@@ -2645,4 +2646,42 @@ fn test_tier2_pyperf_general_jit_and_deopt_negatives() {
     }
     assert r3_int == "True|True|True|True|True|True|True|True"
     assert r3_jit == r3_int
+}
+
+@test
+fn test_poly_oop_tier2_and_int_list_osr() {
+    // 1. Polymorphic OOP Tier-2 + Whole-Function Continuation OSR (`while` backedge >= 1024):
+    //    - 4-subclass dispatch + 5th subclass fallback + mid-loop monkey-patching (`cver` guard!)
+    //    - Instance method shadowing (`shape_id` guard!) + dynamic `@property` getter/setter mid-loop
+    //    - `None` / non-instance / missing attribute `AttributeError` clean unwind (live=0!)
+    //    - Global rebinding (`gver` guard!), `isinstance` subclass/shadowing, BigInt overflow (P0-07!)
+    //    - `UnboundLocalError`, list `IndexError`, and `RecursionError` clean unwinding
+    let src_oop = "GLOBAL_STEP = 3\n\nclass Node:\n    def __init__(self, v, nxt):\n        self.v = v\n        self.nxt = nxt\n        self.buf = [1, 2, 3, 4]\n    def step(self, acc):\n        return acc + self.v\n\nclass SubA(Node):\n    def step(self, acc):\n        assert isinstance(self, SubA)\n        self.v = self.v + GLOBAL_STEP\n        return acc + self.v\n\nclass SubB(Node):\n    def step(self, acc):\n        self.buf[0] = self.buf[0] + 1\n        return acc + self.buf[0]\n\nclass SubC(Node):\n    def step(self, acc):\n        return acc + (self.v // 2 ^ 1)\n\nclass SubD(Node):\n    def step(self, acc):\n        s = 0\n        for k in range(3):\n            s += k\n        return acc + s + self.v\n\nclass SubE(Node):\n    def step(self, acc):\n        return acc + 1000\n\ndef run_ring(head, limit):\n    cur = head\n    acc = 0\n    n = 0\n    while cur is not None and n < limit:\n        acc = cur.step(acc)\n        cur = cur.nxt\n        n += 1\n    return acc\n\n# Build 4-subclass ring & trigger poly-oop OSR at backedge 1024\na = SubA(1, None); b = SubB(2, a); c = SubC(3, b); d = SubD(4, c); a.nxt = d\nr1 = run_ring(a, 1200)\nr2 = run_ring(a, 40)\n\n# Negative control 1: Monkey-patch subclass method mid-run (CTRL_CLASS_VER invalidation!)\norig_b_step = SubB.step\nSubB.step = lambda self, acc: acc + 50000\nr_mp = run_ring(a, 8)\nSubB.step = orig_b_step\n\n# Negative control 2: 5th subclass misses 4-way PIC & executes exact cold path\ne = SubE(5, a)\nr_e = run_ring(e, 2)\n\n# Negative control 3: Instance method shadowing changes shape_id & overrides class method\na.step = lambda acc: acc + 77777\nr_sh = run_ring(a, 1)\ndel a.step\n\n# Negative control 4: Dynamic @property getter/setter mid-run invalidates Field/Store PIC\nprop_writes = [0]\ndef _get_v(self): return 99\ndef _set_v(self, val): prop_writes[0] += val\nSubA.v = property(_get_v, _set_v)\nr_prop = run_ring(a, 1)\ndel SubA.v\n\n# Negative control 5: None / missing attribute raises exact AttributeError & unwinds cleanly\nclass Empty: pass\nerr_none = False\ntry:\n    run_ring(Empty(), 1)\nexcept AttributeError:\n    err_none = True\n\ndef read_attr_loop(xs):\n    s = 0\n    i = 0\n    while i < len(xs):\n        s += xs[i].v\n        i += 1\n    return s\n\n# Trigger OSR then pass None element -> exact AttributeError\nxs_ok = [SubA(1, None)] * 1100\n_ = read_attr_loop(xs_ok)\nerr_none_attr = False\ntry:\n    read_attr_loop([SubA(1, None), None])\nexcept AttributeError:\n    err_none_attr = True\n\n# Negative control 6: Global rebinding mid-run + BigInt overflow (P0-07)\nGLOBAL_STEP = 100\nr_greb = run_ring(a, 1)\nGLOBAL_STEP = 3\nbig_node = SubA(2 ** 46, None)\nbig_node.nxt = big_node\nGLOBAL_STEP = 2 ** 46\nr_big = run_ring(big_node, 2)\nGLOBAL_STEP = 3\n\n# Negative control 7: UnboundLocalError & list IndexError inside OOP JIT\ndef maybe_unbound(flag, n):\n    i = 0\n    while i < n:\n        if flag:\n            tmp = i\n        i += 1\n    return tmp\n\n_ = maybe_unbound(True, 1100)\nerr_unb = False\ntry:\n    maybe_unbound(False, 2)\nexcept UnboundLocalError:\n    err_unb = True\n\n# Negative control 8: In-place ops on BigInt/str/custom __iadd__ + zero-arg super() + locals()\nclass IAddBox:\n    def __init__(self, x):\n        self.x = x\n    def __iadd__(self, other):\n        self.x = self.x + other * 2\n        return self\n\ndef inplace_hot(n):\n    bx = IAddBox(1)\n    big = 1 << 50\n    s = ''\n    i = 0\n    while i < n:\n        bx += 1\n        big *= 1\n        big |= 3\n        big &= (1 << 52) - 1\n        s += 'a'\n        i += 1\n    return (bx.x, big, len(s))\n\nri1 = inplace_hot(1100)\nri2 = inplace_hot(10)\n\nclass SuperBase:\n    def val(self):\n        return 10\n\nclass SuperChild(SuperBase):\n    def val(self):\n        return super().val() + 5\n\nsc = SuperChild()\nsup_sum = 0\nfor _ in range(600):\n    sup_sum += sc.val()\n\ndef hot_locals(x):\n    y = x + 1\n    return locals()['y']\n\nloc_sum = 0\nfor k in range(600):\n    loc_sum += hot_locals(k)\n\n# Break cycles explicitly for deterministic refcount teardown before gc\na.nxt = None; b.nxt = None; c.nxt = None; d.nxt = None; e.nxt = None; big_node.nxt = None\nRESULT = f'{r1}|{r2}|{r_mp}|{r_e}|{r_sh}|{r_prop}|{prop_writes[0]}|{err_none}|{err_none_attr}|{r_greb}|{r_big}|{err_unb}|{ri1}|{ri2}|{sup_sum}|{loc_sum}'\n"
+    let Ok((_, ro_int)) = run_py_capture(src_oop, false) else {
+        assert false
+        return
+    }
+    let Ok((_, ro_jit)) = run_py_capture(src_oop, true) else {
+        assert false
+        return
+    }
+    assert ro_jit == ro_int
+
+    // 2. General Integer-List (`JTY_LIST_I64`) & `enumerate(list, start)` OSR + `defaultdict` fast path:
+    //    - Counting loop (`counts[idx] += 1`) + `enumerate(counts, start)` top-k scan
+    //    - Aliasing negative control (`for x in a: a[x] += 1`) -> exact non-aliasing deopt
+    //    - Negative index, OOB `IndexError`, non-int (`str`/`float`/`bool`) element deopt
+    //    - BigInt overflow (`counts[i] += 2**50`) invalidating `LIST_META_ALL_INT`
+    //    - Unbound loop-local temporary (`upper_bound`) staying unbound / preserving prior value
+    //    - `defaultdict(list)` missing-key factory creation & mutation mid-loop
+    let src_rpg = "from collections import defaultdict\n\ndef count_and_topk(groups, n, top_n, start_idx):\n    counts = [0] * n\n    for g in groups:\n        for idx in g:\n            counts[idx] += 1\n    top = [0] * (top_n * 2)\n    min_v = 0\n    for j, cnt in enumerate(counts, start_idx):\n        if cnt > min_v:\n            ub = (top_n - 2) * 2\n            while ub >= 0 and cnt > top[ub]:\n                top[ub + 2] = top[ub]\n                top[ub + 3] = top[ub + 1]\n                ub -= 2\n            top[ub + 2] = cnt\n            top[ub + 3] = j\n            min_v = top[top_n * 2 - 2]\n    return top\n\ngroups = [[(i * 7 + k) % 120 for i in range(100)] for k in range(4)]\ntop_a = count_and_topk(groups, 120, 3, 0)\ntop_b = count_and_topk(groups, 120, 3, 10)\n\n# Aliasing negative control: iter list == mutated list\nalias_a = [i % 80 for i in range(80)]\nfor x in alias_a:\n    alias_a[x] += 1\n\n# Negative index & OOB IndexError mid-OSR\nneg_a = [0] * 80\nneg_idxs = [i % 80 for i in range(70)] + [-1, -2]\nfor idx in neg_idxs:\n    neg_a[idx] += 1\n\noob_a = [0] * 80\noob_idxs = [i % 80 for i in range(75)] + [999]\noob_err = False\ntry:\n    for idx in oob_idxs:\n        oob_a[idx] += 1\nexcept IndexError:\n    oob_err = True\n\n# Non-int elements (bool, float, str) MUST reject JTY_LIST_I64 cleanly!\nbool_lst = [True] * 80\nbsum = 0\nfor i, bval in enumerate(bool_lst):\n    bsum += (1 if bval is True else 0)\nmix_lst = [0] * 75 + [1.5, 'x']\nmix_cnt = 0\nfor i, mv in enumerate(mix_lst):\n    if isinstance(mv, int):\n        mix_cnt += 1\n\n# BigInt overflow inside integer list clears LIST_META_ALL_INT cleanly\nbig_a = [0] * 80\nfor i, v in enumerate(big_a):\n    big_a[i] = v + (2 ** 50)\nbig_ok = (big_a[0] == 2 ** 50 and big_a[79] == 2 ** 50)\n\n# Unbound loop-local var inside `if` that never fires on OSR re-entry\ndef cond_enum(xs, thresh):\n    top = [0] * 4\n    for j, cnt in enumerate(xs):\n        if cnt > thresh:\n            marker = j\n            top[0] = cnt\n    return marker\n\n_ = cond_enum([1] * 80, 0)\n_ = cond_enum([1] * 80, 0)\nunb_enum_err = False\ntry:\n    cond_enum([0] * 80, 10)\nexcept UnboundLocalError:\n    unb_enum_err = True\n\n# defaultdict(list) missing-key factory creation & mutation mid-loop\ndd = defaultdict(list)\nfor i in range(90):\n    dd[i % 15].append(i)\ndd_ok = (len(dd) == 15 and dd[0] == [0, 15, 30, 45, 60, 75] and dd[999] == [])\n\nRESULT = f'{top_a}|{top_b}|{sum(alias_a)}|{neg_a[79]}|{neg_a[78]}|{oob_err}|{oob_a[0]}|{bsum}|{mix_cnt}|{big_ok}|{unb_enum_err}|{dd_ok}'\n"
+    let Ok((_, rr_int)) = run_py_capture(src_rpg, false) else {
+        assert false
+        return
+    }
+    let Ok((_, rr_jit)) = run_py_capture(src_rpg, true) else {
+        assert false
+        return
+    }
+    assert rr_jit == rr_int
 }

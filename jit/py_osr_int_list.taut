@@ -1,0 +1,747 @@
+// jit/py_osr_int_list.taut — General Integer-List (`JTY_LIST_I64`) & `enumerate(list)` OSR Support
+//
+// Enables zero-deopt-after-mutation Kova -O3 OSR for general Python integer-array loops:
+//   - `for idx in int_list: counts[idx] += c` (entry-proven non-aliasing + pre-mutation BCE in `bb0`)
+//   - `for i, val in enumerate(list[, start]): ...` (`OSR_LOOP_ENUM_LIST` with fused unpack)
+//   - Dynamic `JTY_LIST_I64` loads/stores with inline fast paths, P0-07 SmallInt48 guards, and
+//     exact cold fallbacks (`py_list_{get,set}_i64_oob_st`) for negative indices / OOB `IndexError`.
+
+import pivot.abi
+import pivot.compiler
+import pivot.front
+import pivot.runtime
+import taut_kit.kova_kbc.{
+    K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_EQ, K_ICMP_SGE, K_ICMP_SGT, K_ICMP_SLE, K_ICMP_SLT, K_ICMP_ULT, K_OP_ADD,
+    K_OP_AND, K_OP_ASHR, K_OP_ICMP, K_OP_LSHR, K_OP_MUL, K_OP_OR, K_OP_PTR_ADD, K_OP_SHL, K_OP_SUB, K_OP_XOR,
+    K_TY_F64, K_TY_I1, K_TY_I64, K_TY_PTR, MK_A0_A1_VID, MK_A0_VID,
+}
+
+pub const OSR_LOOP_ENUM_LIST     Int = 4
+pub const OSR_PRE_LIST_ALL_INT   Int = 4
+pub const OSR_PRE_LIST_ALL_INT32 Int = 8
+
+pub record OsrIntCtx {
+    pub int_safe          Bool
+    pub bce_vi            Int
+    pub hi_or_slot        Int
+    pub err_slot          Int
+    pub py_exc_exit_bb    Int
+    pub written_mask_slot Int
+    pub v_list_pyval_slots List[Int]
+    pub merge_slots       List[Int]
+}
+
+const OSR_INT_INVAR_LIM Int = 268435456 // 2^28
+const OSR_INT_LEN_LIM   Int = 16777216  // 2^24
+
+/// Check whether local `local_arg` is definitely written before any read on every path from `hdr_pc`
+/// inside `[hdr_pc .. end_pc)`. Allows loop-local temporaries that are `VAL_UNBOUND` at OSR entry!
+pub fn osr_local_def_before_use(
+    ins_ptr runtime.InsBufPtr,
+    hdr_pc Int,
+    end_pc Int,
+    local_arg Int,
+) Bool {
+    let rel_len = end_pc - hdr_pc
+    if rel_len <= 0 || rel_len > 512 { return false }
+    var is_bb = List.filled(rel_len + 1, false)
+    is_bb[0] = true
+    var has_store = false
+    var pc = hdr_pc
+    while pc < end_pc {
+        let raw = ins_ptr.read_instr(pc)
+        let op = compiler.decode_op(raw)
+        let arg = compiler.decode_arg(raw)
+        if op == compiler.OP_STORE_FAST && arg == local_arg { has_store = true }
+        if op.match(compiler.OP_JUMP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE
+            | compiler.OP_JUMP_IF_FALSE_POP | compiler.OP_JUMP_IF_TRUE_POP
+            | compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST) {
+            if arg >= hdr_pc && arg <= end_pc { is_bb[arg - hdr_pc] = true }
+            if pc + 1 <= end_pc { is_bb[pc + 1 - hdr_pc] = true }
+        }
+        pc += 1
+    }
+    if !has_store { return false }
+    // Forward dataflow: `def_in[r] == 1` iff `local_arg` is definitely assigned on entry to `r` (-1 = unvisited).
+    var def_in = List.filled(rel_len + 1, -1)
+    def_in[0] = 0
+    var changed = true
+    var iters = 0
+    while changed && iters < rel_len + 8 {
+        changed = false
+        iters += 1
+        var r = 0
+        while r < rel_len {
+            if def_in[r] < 0 {
+                r += 1
+                continue
+            }
+            var cur_def = def_in[r]
+            let raw = ins_ptr.read_instr(hdr_pc + r)
+            let op = compiler.decode_op(raw)
+            let arg = compiler.decode_arg(raw)
+            if op == compiler.OP_LOAD_FAST && arg == local_arg && cur_def == 0 {
+                return false
+            }
+            if op == compiler.OP_STORE_FAST && arg == local_arg {
+                cur_def = 1
+            }
+            if op == compiler.OP_JUMP {
+                let tr = arg - hdr_pc
+                if tr >= 0 && tr <= rel_len {
+                    let nv = if def_in[tr] < 0 { cur_def } else if def_in[tr] == 1 && cur_def == 1 { 1 } else { 0 }
+                    if nv != def_in[tr] {
+                        def_in[tr] = nv
+                        changed = true
+                    }
+                }
+            } else if op.match(compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE
+                | compiler.OP_JUMP_IF_FALSE_POP | compiler.OP_JUMP_IF_TRUE_POP
+                | compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST) {
+                let tr = arg - hdr_pc
+                if tr >= 0 && tr <= rel_len {
+                    let nv = if def_in[tr] < 0 { cur_def } else if def_in[tr] == 1 && cur_def == 1 { 1 } else { 0 }
+                    if nv != def_in[tr] {
+                        def_in[tr] = nv
+                        changed = true
+                    }
+                }
+                if r + 1 <= rel_len {
+                    let nv = if def_in[r + 1] < 0 { cur_def } else if def_in[r + 1] == 1
+                        && cur_def == 1 { 1 } else { 0 }
+                    if nv != def_in[r + 1] {
+                        def_in[r + 1] = nv
+                        changed = true
+                    }
+                }
+            } else if r + 1 <= rel_len {
+                let nv = if def_in[r + 1] < 0 { cur_def } else if def_in[r + 1] == 1 && cur_def == 1 { 1 } else { 0 }
+                if nv != def_in[r + 1] {
+                    def_in[r + 1] = nv
+                    changed = true
+                }
+            }
+            r += 1
+        }
+    }
+    true
+}
+
+/// Upgrade `JTY_LIST_ANY` OSR variables whose sample list holds non-bool SmallInts to `JTY_LIST_I64`
+/// whenever `[hdr_pc .. end_pc)` never invokes methods (like `.append`) on that variable.
+pub fn osr_upgrade_int_lists(
+    ins_ptr runtime.InsBufPtr,
+    hdr_pc Int,
+    end_pc Int,
+    nv Int,
+    v_is_g List[Int],
+    v_idx List[Int],
+    v_sample_val List[Int],
+    inout v_jty List[Int],
+) {
+    if nv <= 0 || len(v_jty) < nv || len(v_sample_val) < nv { return }
+    var has_method_or_call = List.filled(nv, false)
+    var pc = hdr_pc
+    while pc < end_pc {
+        let raw = ins_ptr.read_instr(pc)
+        let op = compiler.decode_op(raw)
+        let arg = compiler.decode_arg(raw)
+        if (op == compiler.OP_LOAD_FAST || op == compiler.OP_LOAD_GLOBAL) && pc + 1 < end_pc {
+            let vi = find_osr_var(v_is_g, v_idx, if op == compiler.OP_LOAD_GLOBAL { 1 } else { 0 }, arg)
+            if vi >= 0 && vi < nv {
+                // Reject upgrade if any OP_CALL_METHOD appears within this loop referencing a list var
+                var q = pc + 1
+                while q < end_pc && q <= pc + 4 {
+                    let qop = compiler.decode_op(ins_ptr.read_instr(q))
+                    if qop == compiler.OP_CALL_METHOD {
+                        has_method_or_call[vi] = true
+                        break
+                    }
+                    if qop.match(compiler.OP_STORE_FAST | compiler.OP_STORE_GLOBAL | compiler.OP_STORE_SUBSCR
+                        | compiler.OP_JUMP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE) {
+                        break
+                    }
+                    q += 1
+                }
+            }
+        }
+        pc += 1
+    }
+    var vi = 0
+    while vi < nv {
+        if v_jty[vi] == JTY_LIST_ANY && !has_method_or_call[vi] {
+            let rv = v_sample_val[vi]
+            if runtime.val_is_ptr(rv) && runtime.obj_kind(runtime.val_as_ptr(rv)) == runtime.KIND_LIST {
+                let lp = runtime.val_as_ptr(rv)
+                let ln = runtime.read_i64(lp, runtime.OFF_OB_SIZE)
+                if ln > 0 {
+                    let first = runtime.read_i64(runtime.read_i64(lp, 48), 0)
+                    if runtime.val_is_small_int(first) && !runtime.val_is_bool(first) {
+                        v_jty[vi] = JTY_LIST_I64
+                    }
+                }
+            }
+        }
+        vi += 1
+    }
+}
+
+/// Scan `[hdr_pc .. end_pc)` for `OP_JUMP_IF_FALSE_POP` / `OP_JUMP_IF_TRUE_POP` short-circuit merge targets.
+pub fn osr_scan_merge_pcs(ins_ptr runtime.InsBufPtr, hdr_pc Int, end_pc Int) List[Bool] {
+    let rel_len = end_pc - hdr_pc
+    var is_merge = List.filled(if rel_len > 0 { rel_len + 1 } else { 1 }, false)
+    var pc = hdr_pc
+    while pc < end_pc {
+        let raw = ins_ptr.read_instr(pc)
+        let op = compiler.decode_op(raw)
+        let arg = compiler.decode_arg(raw)
+        if op == compiler.OP_JUMP_IF_FALSE_POP || op == compiler.OP_JUMP_IF_TRUE_POP {
+            let tr = arg - hdr_pc
+            if tr > 0 && tr < rel_len {
+                is_merge[tr] = true
+            }
+        }
+        pc += 1
+    }
+    is_merge
+}
+
+/// Pre-mutation bounded-integer & non-aliasing prover for OSR loops mutating `JTY_LIST_I64` arrays.
+/// Returns `(int_list_safe, bce_list_vi)`:
+///   - `int_list_safe == true`: every int add/sub/mul in `[hdr_pc .. end_pc)` is statically proven
+///     overflow-free (given `bb0` guards emitted here BEFORE any mutation) -> zero post-mutation deopts!
+///   - `bce_list_vi >= 0`: `OSR_LOOP_LIST` where every subscript into `v_jty[bce_list_vi]` uses the
+///     iterated element directly, and `bb0` pre-scanned `dp[cur..stop]` for `0 <= elem < len`!
+pub fn emit_osr_int_list_pre_guards(
+    ins_ptr runtime.InsBufPtr,
+    consts_ptr runtime.ConstsBufPtr,
+    consts_len Int,
+    hdr_pc Int,
+    end_pc Int,
+    loop_kind Int,
+    nv Int,
+    env_vid Int,
+    cur_slot Int,
+    stop_slot Int,
+    step_slot Int,
+    dp_slot Int,
+    list_iter_elem_jty Int,
+    list_target_vi Int,
+    enum_idx_vi Int,
+    v_is_g List[Int],
+    v_idx List[Int],
+    v_jty List[Int],
+    inout v_mod List[Int],
+    v_slots List[Int],
+    v_len_slots List[Int],
+    inout precheck_flags Int,
+    inout fb KbcBuilder,
+) (Bool, Int) {
+    if !loop_kind.match(OSR_LOOP_LIST | OSR_LOOP_ENUM_LIST | OSR_LOOP_RANGE) { return (false, -1) }
+    if nv <= 0 || len(v_jty) < nv || len(v_mod) < nv || len(v_slots) < nv || len(v_len_slots) < nv {
+        return (false, -1)
+    }
+
+    // Check whether this loop mutates at least one `JTY_LIST_I64` and find all mutated list vars.
+    var mut_i64_list = List.filled(nv, false)
+    var has_mut_i64_list = false
+    var only_iter_idx_on_single_list = loop_kind == OSR_LOOP_LIST && list_iter_elem_jty == JTY_INT
+        && list_target_vi >= 0
+    var single_bce_vi = -1
+
+    // Collect `while v >= 0` regions so monotone downward counters (`v -= pos_const`) stay bounded!
+    var ge0_var List[Int] = []
+    var ge0_start List[Int] = []
+    var ge0_end List[Int] = []
+    var pc = hdr_pc
+    while pc + 3 < end_pc {
+        let r0 = ins_ptr.read_instr(pc)
+        let r1 = ins_ptr.read_instr(pc + 1)
+        let r2 = ins_ptr.read_instr(pc + 2)
+        let r3 = ins_ptr.read_instr(pc + 3)
+        let op0 = compiler.decode_op(r0)
+        let op1 = compiler.decode_op(r1)
+        let op2 = compiler.decode_op(r2)
+        let op3 = compiler.decode_op(r3)
+        if (op0 == compiler.OP_LOAD_FAST || op0 == compiler.OP_LOAD_GLOBAL)
+            && op1 == compiler.OP_LOAD_CONST
+            && op2 == compiler.OP_CMP && compiler.decode_arg(r2) == front.CMP_GE
+            && (op3 == compiler.OP_POP_JUMP_IF_FALSE || op3 == compiler.OP_JUMP_IF_FALSE_POP) {
+            let ci = compiler.decode_arg(r1)
+            if ci >= 0 && ci < consts_len {
+                let cv = consts_ptr.read_const(ci)
+                if runtime.val_is_small_int(cv) && !runtime.val_is_bool(cv) && runtime.val_as_small_int(cv) >= 0 {
+                    let v0 = find_osr_var(
+                        v_is_g, v_idx, if op0 == compiler.OP_LOAD_GLOBAL { 1 } else { 0 }, compiler.decode_arg(r0),
+                    )
+                    if v0 >= 0 && v0 < nv && v_jty[v0] == JTY_INT {
+                        var region_end = compiler.decode_arg(r3)
+                        if op3 == compiler.OP_JUMP_IF_FALSE_POP && region_end >= hdr_pc && region_end < end_pc {
+                            let mr = ins_ptr.read_instr(region_end)
+                            if compiler.decode_op(mr) == compiler.OP_POP_JUMP_IF_FALSE {
+                                region_end = compiler.decode_arg(mr)
+                            }
+                        }
+                        if region_end > pc + 3 && region_end <= end_pc {
+                            ge0_var.push(v0)
+                            ge0_start.push(pc + 4)
+                            ge0_end.push(region_end)
+                        }
+                    }
+                }
+            }
+        }
+        pc += 1
+    }
+
+    // Abstract bound lattice: 0=unbounded, 1=small (|x| <= 2^28), 2=medium (|x| <= 2^35)
+    var v_bnd = List.filled(nv, 0)
+    var vi = 0
+    while vi < nv {
+        if v_jty[vi] == JTY_INT && v_mod[vi] == 0 { v_bnd[vi] = 1 }
+        if vi == list_target_vi && v_jty[vi] == JTY_INT { v_bnd[vi] = 1 }
+        if vi == enum_idx_vi && v_jty[vi] == JTY_INT { v_bnd[vi] = 1 }
+        vi += 1
+    }
+
+    var pass = 0
+    while pass < 4 {
+        var sk List[Int] = [] // bound level (0/1/2) or 10=list_i64
+        var sv List[Int] = [] // var idx (or const val for level 1 consts; -1 otherwise)
+        var sconst List[Bool] = []
+        pc = hdr_pc
+        while pc < end_pc {
+            let raw = ins_ptr.read_instr(pc)
+            let raw_op = compiler.decode_op(raw)
+            let arg = compiler.decode_arg(raw)
+            let op = if raw_op == compiler.OP_INPLACE_OP { inplace_bin_to_op(arg) } else { raw_op }
+            if op == compiler.OP_FOR_ITER_RANGE {
+                sk.push(1); sv.push(-1); sconst.push(false)
+            } else if op == compiler.OP_FOR_ITER_LIST {
+                sk.push(if list_iter_elem_jty == JTY_INT { 1 } else { 0 }); sv.push(-1); sconst.push(false)
+            } else if op == compiler.OP_FOR_ITER && loop_kind == OSR_LOOP_ENUM_LIST && pc == hdr_pc {
+                sk.push(if list_iter_elem_jty == JTY_INT { 1 } else { 0 }); sv.push(-1); sconst.push(false)
+                sk.push(1); sv.push(-1); sconst.push(false)
+                pc += 2
+                continue
+            } else if op == compiler.OP_LOAD_CONST && arg >= 0 && arg < consts_len {
+                let cv = consts_ptr.read_const(arg)
+                if runtime.val_is_small_int(cv) && !runtime.val_is_bool(cv) {
+                    let iv = runtime.val_as_small_int(cv)
+                    if iv >= -OSR_INT_LEN_LIM && iv <= OSR_INT_LEN_LIM {
+                        sk.push(1); sv.push(iv); sconst.push(true)
+                    } else {
+                        sk.push(0); sv.push(0); sconst.push(false)
+                    }
+                } else {
+                    sk.push(0); sv.push(0); sconst.push(false)
+                }
+            } else if op == compiler.OP_LOAD_FAST || op == compiler.OP_LOAD_GLOBAL {
+                let lvi = find_osr_var(v_is_g, v_idx, if op == compiler.OP_LOAD_GLOBAL { 1 } else { 0 }, arg)
+                if lvi >= 0 && lvi < nv {
+                    if v_jty[lvi] == JTY_LIST_I64 {
+                        sk.push(10); sv.push(lvi); sconst.push(false)
+                    } else if v_jty[lvi] == JTY_INT {
+                        sk.push(v_bnd[lvi]); sv.push(lvi); sconst.push(false)
+                    } else {
+                        sk.push(0); sv.push(-1); sconst.push(false)
+                    }
+                } else {
+                    sk.push(0); sv.push(-1); sconst.push(false)
+                }
+            } else if op == compiler.OP_STORE_FAST || op == compiler.OP_STORE_GLOBAL {
+                let bk = sk.pop().unwrap_or(0); discard sv.pop(); discard sconst.pop()
+                let dvi = find_osr_var(v_is_g, v_idx, if op == compiler.OP_STORE_GLOBAL { 1 } else { 0 }, arg)
+                if dvi >= 0 && dvi < nv && v_jty[dvi] == JTY_INT {
+                    if pass == 0 {
+                        if v_bnd[dvi] == 0 { v_bnd[dvi] = bk }
+                        else if bk == 0 { v_bnd[dvi] = 0 }
+                        else if bk == 2 { v_bnd[dvi] = 2 }
+                    } else {
+                        if bk == 0 { v_bnd[dvi] = 0 }
+                        else if bk == 2 && v_bnd[dvi] == 1 { v_bnd[dvi] = 2 }
+                    }
+                }
+            } else if op == compiler.OP_DUP_TOP {
+                let k0 = if len(sk) > 0 { sk[len(sk) - 1] } else { 0 }
+                let v0 = if len(sv) > 0 { sv[len(sv) - 1] } else { -1 }
+                let c0 = if len(sconst) > 0 { sconst[len(sconst) - 1] } else { false }
+                sk.push(k0); sv.push(v0); sconst.push(c0)
+            } else if op == compiler.OP_DUP_TOP_TWO {
+                if len(sk) >= 2 {
+                    let k0 = sk[len(sk) - 2]; let k1 = sk[len(sk) - 1]
+                    let v0 = sv[len(sv) - 2]; let v1 = sv[len(sv) - 1]
+                    let c0 = sconst[len(sconst) - 2]; let c1 = sconst[len(sconst) - 1]
+                    sk.push(k0); sk.push(k1); sv.push(v0); sv.push(v1); sconst.push(c0); sconst.push(c1)
+                }
+            } else if op == compiler.OP_ROT_TWO {
+                if len(sk) >= 2 {
+                    let k1 = sk.pop().unwrap_or(0); let k0 = sk.pop().unwrap_or(0)
+                    let v1 = sv.pop().unwrap_or(-1); let v0 = sv.pop().unwrap_or(-1)
+                    let c1 = sconst.pop().unwrap_or(false); let c0 = sconst.pop().unwrap_or(false)
+                    sk.push(k1); sk.push(k0); sv.push(v1); sv.push(v0); sconst.push(c1); sconst.push(c0)
+                }
+            } else if op == compiler.OP_ROT_THREE {
+                if len(sk) >= 3 {
+                    let k1 = sk.pop().unwrap_or(0); let k2 = sk.pop().unwrap_or(0); let k3 = sk.pop().unwrap_or(0)
+                    let v1 = sv.pop().unwrap_or(-1); let v2 = sv.pop().unwrap_or(-1); let v3 = sv.pop().unwrap_or(-1)
+                    let c1 = sconst.pop().unwrap_or(false); let c2 = sconst.pop().unwrap_or(false)
+                    let c3 = sconst.pop().unwrap_or(false)
+                    sk.push(k1); sk.push(k3); sk.push(k2)
+                    sv.push(v1); sv.push(v3); sv.push(v2)
+                    sconst.push(c1); sconst.push(c3); sconst.push(c2)
+                }
+            } else if op == compiler.OP_LOAD_SUBSCR {
+                let ik = sk.pop().unwrap_or(0); let iv = sv.pop().unwrap_or(-1); discard sconst.pop()
+                let ck = sk.pop().unwrap_or(0); let cv = sv.pop().unwrap_or(-1); discard sconst.pop()
+                if ck == 10 && cv >= 0 && cv < nv {
+                    if iv != list_target_vi { only_iter_idx_on_single_list = false }
+                    else if single_bce_vi < 0 { single_bce_vi = cv }
+                    else if single_bce_vi != cv { only_iter_idx_on_single_list = false }
+                    sk.push(2); sv.push(-1); sconst.push(false)
+                } else {
+                    only_iter_idx_on_single_list = false
+                    if pass == 3 { return (false, -1) }
+                    sk.push(0); sv.push(-1); sconst.push(false)
+                }
+                discard ik
+            } else if op == compiler.OP_STORE_SUBSCR {
+                let ik = sk.pop().unwrap_or(0); let iv = sv.pop().unwrap_or(-1); discard sconst.pop()
+                let ck = sk.pop().unwrap_or(0); let cv = sv.pop().unwrap_or(-1); discard sconst.pop()
+                let vk = sk.pop().unwrap_or(0); discard sv.pop(); discard sconst.pop()
+                if ck != 10 || cv < 0 || cv >= nv || vk == 0 {
+                    if pass == 3 { return (false, -1) }
+                } else {
+                    mut_i64_list[cv] = true
+                    has_mut_i64_list = true
+                    if iv != list_target_vi { only_iter_idx_on_single_list = false }
+                    else if single_bce_vi < 0 { single_bce_vi = cv }
+                    else if single_bce_vi != cv { only_iter_idx_on_single_list = false }
+                }
+                discard ik
+            } else if op.match(compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_BIN_SUB | compiler.OP_SUB_INT) {
+                let kb = sk.pop().unwrap_or(0); let vb = sv.pop().unwrap_or(-1); let cb = sconst.pop().unwrap_or(false)
+                let ka = sk.pop().unwrap_or(0); let va = sv.pop().unwrap_or(-1); let ca = sconst.pop().unwrap_or(false)
+                let is_sub = op == compiler.OP_BIN_SUB || op == compiler.OP_SUB_INT
+                // Check bounded downward decrement `v - pos_const` inside `while v >= 0`: stays level 1!
+                var res_k = 0
+                if is_sub && ka == 1 && va >= 0 && cb && vb > 0 && vb <= 1024 {
+                    var in_ge0 = false
+                    var gi = 0
+                    while gi < len(ge0_var) {
+                        if ge0_var[gi] == va && pc >= ge0_start[gi] && pc < ge0_end[gi] {
+                            in_ge0 = true
+                            break
+                        }
+                        gi += 1
+                    }
+                    if in_ge0 { res_k = 1 }
+                }
+                if res_k == 0 {
+                    if ka == 1 && kb == 1 && (cb || ca)
+                        && (if cb { vb >= -1024 && vb <= 1024 } else { va >= -1024 && va <= 1024 }) {
+                        res_k = 1
+                    } else if (ka == 1 || ka == 2) && (kb == 1 || kb == 2) {
+                        // Guard against loop-carried unbounded accumulation on scalar locals: only allow
+                        // `medium +/- small_const` (like `counts[i] += 1`) or `small +/- small`!
+                        if (ka == 2 && cb && vb >= -1024 && vb <= 1024)
+                            || (kb == 2 && !is_sub && ca && va >= -1024 && va <= 1024)
+                            || (ka == 1 && kb == 1) {
+                            res_k = 2
+                        }
+                    }
+                }
+                if pass == 3 && res_k == 0 { return (false, -1) }
+                sk.push(res_k); sv.push(-1); sconst.push(false)
+            } else if op == compiler.OP_BIN_MUL || op == compiler.OP_MUL_INT {
+                let kb = sk.pop().unwrap_or(0); let vb = sv.pop().unwrap_or(-1); let cb = sconst.pop().unwrap_or(false)
+                let ka = sk.pop().unwrap_or(0); let va = sv.pop().unwrap_or(-1); let ca = sconst.pop().unwrap_or(false)
+                var res_k = 0
+                if ka == 1 && cb && vb >= -1024 && vb <= 1024 { res_k = 1 }
+                else if kb == 1 && ca && va >= -1024 && va <= 1024 { res_k = 1 }
+                if pass == 3 && res_k == 0 { return (false, -1) }
+                sk.push(res_k); sv.push(-1); sconst.push(false)
+            } else if op.match(compiler.OP_CMP | compiler.OP_LT_INT) {
+                discard sk.pop(); discard sv.pop(); discard sconst.pop()
+                discard sk.pop(); discard sv.pop(); discard sconst.pop()
+                sk.push(0); sv.push(-1); sconst.push(false)
+            } else if op.match(compiler.OP_POP_TOP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE
+                | compiler.OP_JUMP_IF_FALSE_POP | compiler.OP_JUMP_IF_TRUE_POP) {
+                discard sk.pop(); discard sv.pop(); discard sconst.pop()
+            } else if op == compiler.OP_JUMP || op == compiler.OP_NOP {
+            } else {
+                if pass == 3 { return (false, -1) }
+            }
+            pc += 1
+        }
+        pass += 1
+    }
+
+    if !has_mut_i64_list { return (false, -1) }
+
+    // Emit pre-mutation entry guards in `bb0` BEFORE any store!
+    precheck_flags = precheck_flags | OSR_PRE_LIST_ALL_INT | OSR_PRE_LIST_ALL_INT32
+    let z0 = fb.const_i64(0)
+    let len_lim = fb.const_i64(OSR_INT_LEN_LIM)
+    let inv_lo = fb.const_i64(-OSR_INT_INVAR_LIM)
+    let inv_hi = fb.const_i64(OSR_INT_INVAR_LIM)
+    let cur = fb.load_ty(cur_slot, K_TY_I64, 8)
+    let stop = fb.load_ty(stop_slot, K_TY_I64, 8)
+    let rem = fb.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, stop, cur, MK_A0_A1_VID)
+    let ok_c0 = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, cur, z0, MK_A0_A1_VID)
+    let ok_r0 = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, rem, z0, MK_A0_A1_VID)
+    let ok_rm = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, rem, len_lim, MK_A0_A1_VID)
+    let ok_a = fb.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_c0, ok_r0, MK_A0_A1_VID)
+    let ok_b = fb.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_a, ok_rm, MK_A0_A1_VID)
+    fb.emit_deopt_bail(env_vid, ok_b)
+
+    if loop_kind == OSR_LOOP_ENUM_LIST {
+        let ecur = fb.load_ty(step_slot, K_TY_I64, 8)
+        let ok_el = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, ecur, inv_lo, MK_A0_A1_VID)
+        let ok_eh = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, ecur, inv_hi, MK_A0_A1_VID)
+        let ok_e = fb.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_el, ok_eh, MK_A0_A1_VID)
+        fb.emit_deopt_bail(env_vid, ok_e)
+    }
+
+    // Guard every loop-invariant `JTY_INT` variable in `[-2^28, 2^28]`
+    vi = 0
+    while vi < nv {
+        if v_jty[vi] == JTY_INT && v_mod[vi] == 0 {
+            let vv = fb.load_ty(v_slots[vi], K_TY_I64, 8)
+            let ok_vl = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, vv, inv_lo, MK_A0_A1_VID)
+            let ok_vh = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, vv, inv_hi, MK_A0_A1_VID)
+            let ok_v = fb.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_vl, ok_vh, MK_A0_A1_VID)
+            fb.emit_deopt_bail(env_vid, ok_v)
+        }
+        vi += 1
+    }
+
+    // Guard non-aliasing between `iter_dp` and every mutated `JTY_LIST_I64`!
+    if loop_kind == OSR_LOOP_LIST || loop_kind == OSR_LOOP_ENUM_LIST {
+        let iter_dp = fb.load_ty(dp_slot, K_TY_PTR, 8)
+        vi = 0
+        while vi < nv {
+            if mut_i64_list[vi] {
+                v_mod[vi] = v_mod[vi] | 1
+                let dst_dp = fb.load_ty(v_slots[vi], K_TY_PTR, 8)
+                let no_alias = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, iter_dp, dst_dp, MK_A0_A1_VID)
+                fb.emit_deopt_bail_if_true(env_vid, no_alias)
+            }
+            vi += 1
+        }
+    } else {
+        vi = 0
+        while vi < nv {
+            if mut_i64_list[vi] { v_mod[vi] = v_mod[vi] | 1 }
+            vi += 1
+        }
+    }
+
+    // Pre-scan `dp[cur..stop]` in `bb0` for `counts[other_idx] += c` so inner loop has ZERO bounds checks!
+    if only_iter_idx_on_single_list && single_bce_vi >= 0 && single_bce_vi < nv && v_len_slots[single_bce_vi] >= 0 {
+        let iter_dp = fb.load_ty(dp_slot, K_TY_PTR, 8)
+        let dst_len = fb.load_ty(v_len_slots[single_bce_vi], K_TY_I64, 8)
+        let scan_k = fb.stack_slot8()
+        fb.store_ty(scan_k, cur, 8)
+        let scan_hdr = fb.new_block()
+        let scan_body = fb.new_block()
+        let scan_done = fb.new_block()
+        fb.emit_jmp(scan_hdr)
+        fb.switch_to(scan_hdr)
+        let kv = fb.load_ty(scan_k, K_TY_I64, 8)
+        let more = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, kv, stop, MK_A0_A1_VID)
+        fb.emit_br(more, scan_body, scan_done)
+        fb.switch_to(scan_body)
+        let sh3 = fb.const_i64(3)
+        let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, kv, sh3, MK_A0_A1_VID)
+        let ep = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, iter_dp, off, MK_A0_A1_VID)
+        let raw_el = fb.load_ty(ep, K_TY_I64, 8)
+        let sh16 = fb.const_i64(16)
+        let sl = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, raw_el, sh16, MK_A0_A1_VID)
+        let idx_v = fb.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sl, sh16, MK_A0_A1_VID)
+        let inb = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, idx_v, dst_len, MK_A0_A1_VID)
+        fb.emit_deopt_bail(env_vid, inb)
+        let one = fb.const_i64(1)
+        let nxt_k = fb.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, kv, one, MK_A0_A1_VID)
+        fb.store_ty(scan_k, nxt_k, 8)
+        fb.emit_jmp(scan_hdr)
+        fb.switch_to(scan_done)
+        return (true, single_bce_vi)
+    }
+
+    (true, -1)
+}
+
+impl KbcBuilder {
+    /// Emit fast-path + exact cold OOB fallback load from an entry-verified `JTY_LIST_I64`.
+    /// Zero `env[0]` deopt writes (P0-05 safe); jumps to `exc_exit_bb` on genuine `IndexError`.
+    pub fn emit_osr_list_i64_load_safe(
+        inout self,
+        dp Int,
+        len_v Int,
+        lst_pyval Int,
+        idx_v Int,
+        skip_bce Bool,
+        err_slot Int,
+        exc_exit_bb Int,
+    ) Int {
+        if skip_bce {
+            let sh3 = self.const_i64(3)
+            let off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx_v, sh3, MK_A0_A1_VID)
+            let ep = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+            let raw = self.load_ty(ep, K_TY_I64, 8)
+            let sh16 = self.const_i64(16)
+            let sl = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, raw, sh16, MK_A0_A1_VID)
+            return self.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sl, sh16, MK_A0_A1_VID)
+        }
+        let res_slot = self.stack_slot8()
+        let inb = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, idx_v, len_v, MK_A0_A1_VID)
+        let fast_bb = self.new_block()
+        let slow_bb = self.new_block()
+        let done_bb = self.new_block()
+        self.emit_br(inb, fast_bb, slow_bb)
+
+        self.switch_to(fast_bb)
+        let sh3 = self.const_i64(3)
+        let off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx_v, sh3, MK_A0_A1_VID)
+        let ep = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+        let raw = self.load_ty(ep, K_TY_I64, 8)
+        let sh16 = self.const_i64(16)
+        let sl = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, raw, sh16, MK_A0_A1_VID)
+        let iv = self.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sl, sh16, MK_A0_A1_VID)
+        self.store_ty(res_slot, iv, 8)
+        self.emit_jmp(done_bb)
+
+        self.switch_to(slow_bb)
+        let z0 = self.const_i64(0)
+        self.store_ty(err_slot, z0, 8)
+        let fp_c = self.const_i64(c_fn_ptr(runtime.py_list_get_i64_oob_st).as(Int))
+        let fp = self.emit_int_to_ptr(fp_c)
+        let sv = self.emit_call_ind(fp, K_TY_I64, [lst_pyval, idx_v, err_slot])
+        let ef = self.load_ty(err_slot, K_TY_I64, 8)
+        let ok_e = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, ef, z0, MK_A0_A1_VID)
+        let ok_slow_bb = self.new_block()
+        self.emit_br(ok_e, ok_slow_bb, exc_exit_bb)
+        self.switch_to(ok_slow_bb)
+        self.store_ty(res_slot, sv, 8)
+        self.emit_jmp(done_bb)
+
+        self.switch_to(done_bb)
+        self.load_ty(res_slot, K_TY_I64, 8)
+    }
+
+    /// Emit fast-path + P0-07 SmallInt48 check + exact cold OOB/BigInt fallback store into `JTY_LIST_I64`.
+    /// Updates `hi_or_slot` so exit preserves `LIST_META_ALL_INT32` in O(1). Zero `env[0]` deopt writes!
+    pub fn emit_osr_list_i64_store_safe(
+        inout self,
+        dp Int,
+        len_v Int,
+        lst_pyval Int,
+        idx_v Int,
+        val_v Int,
+        skip_bce Bool,
+        hi_or_slot Int,
+        err_slot Int,
+        exc_exit_bb Int,
+    ) {
+        // Track max magnitude bits (`val ^ (val >> 63)`) so exit knows if all writes fit in [-2^30, 2^30)
+        let c63 = self.const_i64(63)
+        let sgn = self.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, val_v, c63, MK_A0_A1_VID)
+        let mag = self.emit(K_OP_XOR, K_FLAG_NONE, K_TY_I64, 0, val_v, sgn, MK_A0_A1_VID)
+        let old_or = self.load_ty(hi_or_slot, K_TY_I64, 8)
+        let new_or = self.emit(K_OP_OR, K_FLAG_NONE, K_TY_I64, 0, old_or, mag, MK_A0_A1_VID)
+        self.store_ty(hi_or_slot, new_or, 8)
+
+        let slow_bb = self.new_block()
+        let done_bb = self.new_block()
+
+        if !skip_bce {
+            let inb = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, idx_v, len_v, MK_A0_A1_VID)
+            let inb_bb = self.new_block()
+            self.emit_br(inb, inb_bb, slow_bb)
+            self.switch_to(inb_bb)
+        }
+
+        // Exact P0-07 SmallInt48 guard dominating the tagged store (`verify_ir.taut` checked48_in!)
+        let sh16 = self.const_i64(16)
+        let sl = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, val_v, sh16, MK_A0_A1_VID)
+        let se = self.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sl, sh16, MK_A0_A1_VID)
+        let fits = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, se, val_v, MK_A0_A1_VID)
+        let fast_st_bb = self.new_block()
+        self.emit_br(fits, fast_st_bb, slow_bb)
+
+        self.switch_to(fast_st_bb)
+        let mask = self.const_i64(281474976710655)
+        let tag = self.const_i64(runtime.TAG_INT_U64.wrapping_as(Int))
+        let lo = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, val_v, mask, MK_A0_A1_VID)
+        let boxed = self.emit(K_OP_OR, K_FLAG_NONE, K_TY_I64, 0, tag, lo, MK_A0_A1_VID)
+        let sh3 = self.const_i64(3)
+        let off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx_v, sh3, MK_A0_A1_VID)
+        let ep = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+        self.store_ty(ep, boxed, 8)
+        self.emit_jmp(done_bb)
+
+        self.switch_to(slow_bb)
+        let z0 = self.const_i64(0)
+        self.store_ty(err_slot, z0, 8)
+        let fp_c = self.const_i64(c_fn_ptr(runtime.py_list_set_i64_oob_st).as(Int))
+        let fp = self.emit_int_to_ptr(fp_c)
+        discard self.emit_call_ind(fp, K_TY_I64, [lst_pyval, idx_v, val_v, err_slot])
+        let ef = self.load_ty(err_slot, K_TY_I64, 8)
+        let ok_e = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, ef, z0, MK_A0_A1_VID)
+        self.emit_br(ok_e, done_bb, exc_exit_bb)
+
+        self.switch_to(done_bb)
+    }
+
+    /// Emit an OSR exit block writing back iterator cursor(s), `written_mask`, `hi_or`, and modified vars.
+    pub fn emit_osr_exit_block(
+        inout self,
+        bb Int,
+        ret_code Int,
+        loop_kind Int,
+        env_vid Int,
+        cur_slot Int,
+        step_slot Int,
+        written_mask_slot Int,
+        hi_or_slot Int,
+        nv Int,
+        v_jty List[Int],
+        v_mod List[Int],
+        v_slots List[Int],
+    ) {
+        self.switch_to(bb)
+        let fin_cur = self.load_ty(cur_slot, K_TY_I64, 8)
+        let p_cur_out = self.ptr_add_off(env_vid, 8)
+        self.store_ty(p_cur_out, fin_cur, 8)
+        if loop_kind == OSR_LOOP_ENUM_LIST {
+            let fin_enum = self.load_ty(step_slot, K_TY_I64, 8)
+            let p_enum_out = self.ptr_add_off(env_vid, 16)
+            self.store_ty(p_enum_out, fin_enum, 8)
+        }
+        let tail_base = 40 + nv * 16
+        let wm = self.load_ty(written_mask_slot, K_TY_I64, 8)
+        let p_wm = self.ptr_add_off(env_vid, tail_base)
+        self.store_ty(p_wm, wm, 8)
+        let ho = self.load_ty(hi_or_slot, K_TY_I64, 8)
+        let p_ho = self.ptr_add_off(env_vid, tail_base + 8)
+        self.store_ty(p_ho, ho, 8)
+        var vi = 0
+        while vi < nv && vi < len(v_jty) && vi < len(v_mod) && vi < len(v_slots) {
+            if (v_mod[vi] & 1) != 0
+                && (v_jty[vi] == JTY_INT || v_jty[vi] == JTY_FLOAT || v_jty[vi] == JTY_BOOL || v_jty[vi] == JTY_PYVAL) {
+                let pv = self.ptr_add_off(env_vid, 40 + vi * 16)
+                if v_jty[vi] == JTY_FLOAT {
+                    let fv = self.load_ty(v_slots[vi], K_TY_F64, 8)
+                    self.store_ty(pv, fv, 8)
+                } else {
+                    let iv = self.load_ty(v_slots[vi], K_TY_I64, 8)
+                    self.store_ty(pv, iv, 8)
+                }
+            }
+            vi += 1
+        }
+        let rc_v = self.const_i64(ret_code)
+        self.emit_ret1(rc_v)
+    }
+}
