@@ -1,0 +1,1323 @@
+// tools/check_pins/rt_coloring.taut — A-09 Two-Sided 5-Color Runtime Effect-Coloring & Cold-`noinline` Bloat Gate
+//
+// Machine-verifies Pivot's 5-color runtime/VM/JIT/C-API effect lattice directly on compiled Kova KIR
+// (both pre-`-O2` and post-`-O2` optimized KIR) with two-sided upper + lower bounds AND cold-path bloat gates:
+//   - Color 0 (`PureLeaf`):     NaN-box/tag/scalar/hash/type-check/pure-getter — ZERO heap alloc, ZERO raise,
+//                               ZERO lock/atomic, ZERO GC/safepoint, ZERO re-entrant eval, ZERO blocking!
+//   - Color 1 (`LeafLock`):     Biased-RC fast inc, per-object/dual-object lock, freelist/pool fast path —
+//                               ZERO re-entrant Python eval, ZERO raise, ZERO GC/safepoint, ZERO weakref,
+//                               ZERO heap alloc on lock/RC roots, ZERO inlined sleep/yield bloat;
+//                               LOWER-BOUND: MUST retain atomic sync after `-O2`!
+//   - Color 2 (`EngineSwitch`): VM bytecode loop / Tier-2 JIT entry / frame switch / C-API trampolines / QSBR SP —
+//                               LOWER-BOUND: MUST retain QSBR safepoint, frame-stack atomics, JIT indirect jump,
+//                               and C-API exception raises after `-O2`;
+//                               UPPER-BOUND: ZERO inlined `rt_ctrl_init_slow`/`spinlock_wait_slow`/`py_exc_new` bloat!
+//   - Color 3 (`MayRaise`):     Python `__call__`, getattr, iter, richcmp, dict/list mutation & sort —
+//                               LOWER-BOUND: `-O2` MUST NOT optimize away required exception/guard/re-entrancy checks;
+//                               UPPER-BOUND: ZERO inlined `py_exc_new` / `taut_thread_sleep_ms` bloat!
+//   - Color 4 (`AllocGc`):      Object/container alloc & growth, GC cycle collect, QSBR/weakref/decref lifecycle —
+//                               TWO-SIDED: MUST preserve safepoint/GC/refcount/weakref/DEF-127 invariants under `-O2`,
+//                               AND non-reentrant roots (`obj_alloc`/`gc_track`/`py_list_append`/`py_weakref_deref`/
+//                               `py_dict_copy`) MUST NEVER reach re-entrant Python eval or inline cold bloat!
+//   - Cold-`noinline` Bloat Gate: bounds `taut_thread_sleep_ms` spread, `getenv`/`setenv` spread, `rt_ctrl_init_slow`,
+//                               `py_lock2`/`py_unlock2`, `py_decref_ptr_tid`, `PyLong_AsLong`/`PyFloat_AsDouble`,
+//                               and `py_dict_set`/`py_dict_set_st` sizes across both `-O0` and `-O2`!
+
+import std.collections
+import std.ffi
+
+@ffi.repr(UInt8)
+@derive(Eq, EnumName)
+pub enum RtColorTier {
+    PureLeaf     = 0
+    LeafLock     = 1
+    EngineSwitch = 2
+    MayRaise     = 3
+    AllocGc      = 4
+}
+
+pub record RtColorSummary {
+    pub total_roots      Int
+    pub color0           Int
+    pub color1           Int
+    pub color2           Int
+    pub color3           Int
+    pub color4           Int
+    pub sleep_fns        Int
+    pub getenv_fns       Int
+    pub lock2_insts      Int
+    pub dec_insts        Int
+    pub lock_fns_audited Int
+}
+
+record KirCallGraph {
+    fn_names     List[Text]
+    fn_id        collections.Map[Text, Int]
+    adj          List[List[Int]]
+    ext_callees  List[List[Text]]
+    all_callees  List[List[Text]]
+    has_indirect List[Bool]
+    has_atomic   List[Bool]
+    inst_counts  List[Int]
+}
+
+record ReachEffects {
+    reaches_heap_alloc  Bool
+    reaches_atomic      Bool
+    reaches_lock        Bool
+    reaches_raise       Bool
+    reaches_reentrant   Bool
+    reaches_gc_sp       Bool
+    reaches_weakref     Bool
+    reaches_blocking    Bool
+    reaches_indirect    Bool
+    reaches_qsbr_sp     Bool
+    reaches_frame_push  Bool
+    reaches_destroy     Bool
+    reaches_gc_track    Bool
+    heap_chain          Text
+    lock_chain          Text
+    raise_chain         Text
+    reentrant_chain     Text
+    gc_chain            Text
+    weakref_chain       Text
+    blocking_chain      Text
+    indirect_chain      Text
+}
+
+pure fn is_spinlock_acquire_sym(nm Text) Bool {
+    nm.match("taut_fn_py_lock" | "taut_fn_py_lock2" | "taut_fn_wr_lock")
+}
+
+pure fn is_spinlock_release_sym(nm Text) Bool {
+    nm.match("taut_fn_py_unlock" | "taut_fn_py_unlock2" | "taut_fn_wr_unlock")
+}
+
+/// Calls forbidden while holding an object/weakref spinlock (re-entrant Python eval, `__del__` via
+/// `py_decref`, rich comparisons/hashing/equality, exception raising, or nested container mutation).
+pure fn is_forbidden_under_spinlock_sym(nm Text) Bool {
+    nm.match(
+        "taut_fn_py_decref" | "taut_fn_py_decref_ptr_tid" | "taut_fn_destroy_py_obj_safe"
+        | "taut_fn_py_obj_destroy" | "taut_fn_py_decref_slow" | "Py_DecRef"
+    )
+        || nm.match(
+        "taut_fn_py_val_cmp" | "taut_fn_py_richcmp" | "taut_fn_py_richcmp_depth"
+        | "taut_fn_py_richcmp_lt_bool" | "taut_fn_py_val_eq" | "taut_fn_py_eq"
+        | "taut_fn_py_hash" | "taut_fn_py_val_hash" | "taut_fn_py_str" | "taut_fn_py_repr"
+        | "taut_fn_py_getattr" | "taut_fn_py_getattr_opt" | "taut_fn_py_setattr"
+    )
+        || is_raise_sym(nm)
+        || is_reentrant_sym(nm)
+        || nm.match(
+        "taut_fn_py_iter_next_fallible" | "taut_fn_py_dict_set" | "taut_fn_py_dict_set_str"
+        | "taut_fn_py_dict_get_raw" | "taut_fn_py_dict_get_str" | "taut_fn_py_dict_del"
+        | "taut_fn_py_list_set" | "taut_fn_py_list_sort_full" | "PyObject_CallObject"
+        | "PyErr_SetString"
+    )
+}
+
+/// Formally justified exception to path-insensitive CFG lock tracking:
+/// `dict_find_slot_impl(p, key, h, is_locked)` conditionally unlocks `p` around `py_val_eq`/`py_decref`/
+/// `py_exc_raise_if_none` whenever `is_locked == true` and validates dict version/pointers on re-acquire
+/// (model-checked by `proofs/nogil_protocols.taut::m11_dict_reentrant_probe_safe`).
+pure fn is_allowlisted_unlock_around_eq(fn_name Text) Bool {
+    fn_name == "taut_fn_dict_find_slot_impl"
+}
+
+pure fn extract_kir_call_targets(ln Text) List[Text] {
+    var out List[Text] = []
+    if !ln.contains("call") || !ln.contains("@") { return out }
+    var i = 0
+    while i < ln.len() {
+        if ln.byte_at(i).as(Int) == 64 {
+            var e = i + 1
+            while e < ln.len() && is_kir_ident_byte(ln.byte_at(e).as(Int)) { e += 1 }
+            if e > i + 1 && e < ln.len() && ln.byte_at(e).as(Int) == 40 {
+                out.push(ln[i + 1..e])
+            }
+            i = e
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+pure fn extract_kir_succ_blocks(ln Text) List[Text] {
+    var out List[Text] = []
+    if !ln.starts_with("jmp ") && !ln.starts_with("br ") && !ln.starts_with("switch ") {
+        return out
+    }
+    var i = 0
+    let n = ln.len()
+    while i < n {
+        if i + 2 < n && ln.byte_at(i).as(Int) == 98 && ln.byte_at(i + 1).as(Int) == 98 {
+            let prev_ok = i == 0 || !is_kir_ident_byte(ln.byte_at(i - 1).as(Int))
+            if prev_ok {
+                var e = i + 2
+                while e < n && ln.byte_at(e).as(Int) >= 48 && ln.byte_at(e).as(Int) <= 57 { e += 1 }
+                if e > i + 2 && e < n && ln.byte_at(e).as(Int) == 40 {
+                    out.push(ln[i..e])
+                    i = e
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pure fn audit_single_fn_lock_cfg(
+    fn_name Text,
+    b_labels List[Text],
+    b_calls List[List[Text]],
+    b_succs List[List[Text]]
+) Result[Bool, Text] {
+    let nb = len(b_labels)
+    if nb == 0 { return Ok(true) }
+    var bmap = collections.Map[Text, Int].new()
+    var bi = 0
+    while bi < nb {
+        bmap.set(b_labels[bi], bi)
+        bi += 1
+    }
+    var held_in = List.filled(nb, false)
+    var held_out = List.filled(nb, false)
+    var changed = true
+    var iters = 0
+    while changed && iters < nb + 16 {
+        changed = false
+        iters += 1
+        var b = 0
+        while b < nb {
+            var h = held_in[b]
+            for _, c in b_calls[b] {
+                if is_spinlock_acquire_sym(c) { h = true } else if is_spinlock_release_sym(c) { h = false }
+            }
+            if h != held_out[b] {
+                held_out[b] = h
+                changed = true
+            }
+            if h {
+                for _, sn in b_succs[b] {
+                    match bmap.get(sn) {
+                        Some(si) => {
+                            if !held_in[si] {
+                                held_in[si] = true
+                                changed = true
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            b += 1
+        }
+    }
+    var b = 0
+    while b < nb {
+        var h = held_in[b]
+        for _, c in b_calls[b] {
+            if is_spinlock_acquire_sym(c) {
+                h = true
+            } else if is_spinlock_release_sym(c) {
+                h = false
+            } else if h && is_forbidden_under_spinlock_sym(c) {
+                return Err(
+                    f"E_RT_LOCK_REENTRANT: `{fn_name}` calls `{c}` in block `{b_labels[b]}` while holding a spinlock (unlock first!)"
+                )
+            }
+        }
+        b += 1
+    }
+    Ok(true)
+}
+
+/// Universal A-08 CFG Lock-Held Non-Reentrancy Audit: scans EVERY function in compiled KIR that
+/// acquires `py_lock` / `py_lock2` / `wr_lock` and verifies via block-level CFG fixed-point
+/// analysis that NO function calls `py_decref`, `py_val_cmp`, `py_hash`, `py_eq`, `exc_set`,
+/// re-entrant Python eval, or nested dict/list mutation while holding a spinlock.
+pub pure fn audit_universal_lock_held_nonreentrancy(kir_text Text) Result[Int, Text] {
+    var audited = 0
+    var cur_fn = ""
+    var has_lock_acq = false
+    var b_labels List[Text] = []
+    var b_calls List[List[Text]] = []
+    var b_succs List[List[Text]] = []
+    var cur_blk = -1
+
+    for _, raw_ln in kir_text.split("\n") {
+        if raw_ln.starts_with("fn @") {
+            var e = 4
+            while e < raw_ln.len() && is_kir_ident_byte(raw_ln.byte_at(e).as(Int)) { e += 1 }
+            cur_fn = if e > 4 { raw_ln[4..e] } else { "" }
+            has_lock_acq = false
+            b_labels = []
+            b_calls = []
+            b_succs = []
+            cur_blk = -1
+            continue
+        }
+        if raw_ln == "}" {
+            if !cur_fn.is_empty() && has_lock_acq {
+                audited += 1
+                if !is_allowlisted_unlock_around_eq(cur_fn) {
+                    discard audit_single_fn_lock_cfg(cur_fn, b_labels, b_calls, b_succs)?
+                }
+            }
+            cur_fn = ""
+            has_lock_acq = false
+            cur_blk = -1
+            continue
+        }
+        if cur_fn.is_empty() { continue }
+        let ln = raw_ln.trim()
+        if ln.is_empty() || ln.starts_with(";") { continue }
+        if ln.ends_with(":") && !ln.contains("=") {
+            var le = 0
+            while le < ln.len() && ln.byte_at(le).as(Int) != 40 && ln.byte_at(le).as(Int) != 58 {
+                le += 1
+            }
+            cur_blk = len(b_labels)
+            b_labels.push(ln[0..le])
+            b_calls.push([])
+            b_succs.push([])
+            continue
+        }
+        if cur_blk < 0 { continue }
+        let calls = extract_kir_call_targets(ln)
+        if len(calls) > 0 {
+            var cs = b_calls[cur_blk]
+            for _, c in calls {
+                if is_spinlock_acquire_sym(c) { has_lock_acq = true }
+                cs.push(c)
+            }
+            b_calls[cur_blk] = cs
+        }
+        let succs = extract_kir_succ_blocks(ln)
+        if len(succs) > 0 {
+            var ss = b_succs[cur_blk]
+            for _, s in succs { ss.push(s) }
+            b_succs[cur_blk] = ss
+        }
+    }
+    Ok(audited)
+}
+
+pure fn is_kir_ident_byte(b Int) Bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b.match(95 | 46 | 36)
+}
+
+pure fn is_heap_alloc_sym(nm Text) Bool {
+    nm.match("malloc" | "calloc" | "realloc" | "kova_taut_alloc_words" | "taut_rc_alloc")
+        || nm.match("taut_fn_mem_alloc" | "taut_fn_mem_alloc_raw")
+}
+
+pure fn is_atomic_sym(nm Text) Bool {
+    nm.starts_with("taut_atomic_mem_") || nm.starts_with("taut_fn_atomic_")
+}
+
+pure fn is_lock_sym(nm Text) Bool {
+    nm.match(
+        "taut_fn_py_lock" | "taut_fn_py_lock2" | "taut_fn_wr_lock" | "taut_fn_brc_lock"
+        | "taut_fn_gc_lock" | "taut_fn_repr_lock" | "taut_fn_exc_tb_lock_acq"
+        | "taut_fn_qsbr_lock_acquire" | "taut_fn_spinlock_wait_slow"
+    )
+}
+
+pure fn is_raise_sym(nm Text) Bool {
+    nm.match(
+        "taut_fn_py_exc_raise" | "taut_fn_py_exc_raise_if_none" | "taut_fn_py_exc_new"
+        | "taut_fn_py_exc_new_with_val" | "taut_fn_py_exc_new_with_cls"
+        | "taut_fn_exc_set" | "taut_fn_exc_set_c" | "taut_fn_vm_set_err"
+    )
+}
+
+pure fn is_reentrant_sym(nm Text) Bool {
+    nm.match(
+        "taut_fn_vm_exec_code_raw" | "taut_fn_vm_call_value" | "taut_fn_vm_call_from_rt"
+        | "taut_fn_vm_coro_step_from_rt" | "taut_fn_py_call_reentrant"
+        | "taut_fn_py_call_reentrant_exc"
+    )
+}
+
+pure fn is_gc_sp_sym(nm Text) Bool {
+    nm.match(
+        "taut_fn_gc_track" | "taut_fn_gc_untrack" | "taut_fn_gc_collect"
+        | "taut_fn_qsbr_quiescent_state" | "taut_fn_qsbr_retire_or_free"
+        | "taut_fn_qsbr_reclaim_all" | "taut_fn_qsbr_enter_spawn_gate"
+    )
+}
+
+pure fn is_weakref_sym(nm Text) Bool {
+    nm.contains("weakref_invalidate_target") || nm == "taut_fn_py_weakref_deref"
+}
+
+pure fn is_blocking_sym(nm Text) Bool {
+    nm.match("taut_thread_sleep_ms" | "pthread_create" | "pthread_join" | "CreateThread" | "WaitForSingleObject")
+}
+
+pure fn format_chain(names List[Text], parent List[Int], leaf Int, tail_tag Text) Text {
+    var rev List[Text] = []
+    var cur = leaf
+    var guard = 0
+    while cur >= 0 && cur < len(names) && guard < 64 {
+        rev.push(names[cur])
+        cur = parent[cur]
+        guard += 1
+    }
+    var out = ""
+    var i = len(rev) - 1
+    while i >= 0 {
+        out = if out.is_empty() { rev[i] } else { f"{out} -> {rev[i]}" }
+        i -= 1
+    }
+    if !tail_tag.is_empty() {
+        out = if out.is_empty() { tail_tag } else { f"{out} -> {tail_tag}" }
+    }
+    out
+}
+
+impl KirCallGraph {
+    pub pure fn parse(kir_text Text) Result[KirCallGraph, Text] {
+        var fn_names List[Text] = []
+        var fn_id = collections.Map[Text, Int].new()
+        var raw_callees List[List[Text]] = []
+        var has_indirect List[Bool] = []
+        var has_atomic List[Bool] = []
+        var inst_counts List[Int] = []
+
+        var cur_idx = -1
+        for _, raw_ln in kir_text.split("\n") {
+            if raw_ln.starts_with("fn @") {
+                var e = 4
+                while e < raw_ln.len() && is_kir_ident_byte(raw_ln.byte_at(e).as(Int)) {
+                    e += 1
+                }
+                if e > 4 {
+                    let nm = raw_ln[4..e]
+                    cur_idx = len(fn_names)
+                    fn_names.push(nm)
+                    fn_id.set(nm, cur_idx)
+                    raw_callees.push([])
+                    has_indirect.push(false)
+                    has_atomic.push(false)
+                    inst_counts.push(0)
+                }
+                continue
+            }
+            if raw_ln == "}" {
+                cur_idx = -1
+                continue
+            }
+            if cur_idx < 0 { continue }
+            let ln = raw_ln.trim()
+            if ln.is_empty() || ln.starts_with(";") || ln.ends_with(":") {
+                continue
+            }
+            inst_counts[cur_idx] = inst_counts[cur_idx] + 1
+            if ln.contains("call_indirect") {
+                has_indirect[cur_idx] = true
+            }
+            if ln.contains("atomic_load") || ln.contains("atomic_store")
+                || ln.contains("atomic_cas") || ln.contains("atomic_add")
+                || ln.contains("atomic_xchg") || ln.contains("taut_atomic_mem_")
+            {
+                has_atomic[cur_idx] = true
+            }
+            if ln.contains("call") && ln.contains("@") {
+                var i = 0
+                while i < ln.len() {
+                    if ln.byte_at(i).as(Int) == 64 {
+                        var e = i + 1
+                        while e < ln.len() && is_kir_ident_byte(ln.byte_at(e).as(Int)) {
+                            e += 1
+                        }
+                        if e > i + 1 && e < ln.len() && ln.byte_at(e).as(Int) == 40 {
+                            let callee = ln[i + 1..e]
+                            var cs = raw_callees[cur_idx]
+                            cs.push(callee)
+                            raw_callees[cur_idx] = cs
+                        }
+                        i = e
+                    } else {
+                        i += 1
+                    }
+                }
+            }
+        }
+
+        let nf = len(fn_names)
+        if nf == 0 {
+            return Err("E_RT_COLORING: parsed 0 functions from KIR input")
+        }
+        var adj List[List[Int]] = []
+        var ext_callees List[List[Text]] = []
+        var u = 0
+        while u < nf {
+            var edges List[Int] = []
+            var exts List[Text] = []
+            for _, cname in raw_callees[u] {
+                match fn_id.get(cname) {
+                    Some(v) => { edges.push(v) }
+                    None => { exts.push(cname) }
+                }
+            }
+            adj.push(edges)
+            ext_callees.push(exts)
+            u += 1
+        }
+        Ok(KirCallGraph {
+                fn_names,
+                fn_id,
+                adj,
+                ext_callees,
+                all_callees = raw_callees,
+                has_indirect,
+                has_atomic,
+                inst_counts,
+        })
+    }
+
+    pure fn fn_insts(self, sym Text) Option[Int] {
+        match self.fn_id.get(sym) {
+            Some(id) => Some(self.inst_counts[id])
+            None => None
+        }
+    }
+
+    pure fn direct_calls_callee(self, sym Text, target Text) Bool {
+        match self.fn_id.get(sym) {
+            Some(id) => {
+                for _, c in self.all_callees[id] {
+                    if c == target { return true }
+                }
+                false
+            }
+            None => false
+        }
+    }
+
+    pure fn count_fns_directly_calling(self, target Text) Int {
+        var cnt = 0
+        var u = 0
+        while u < len(self.fn_names) {
+            var found = false
+            for _, c in self.all_callees[u] {
+                if c == target {
+                    found = true
+                    break
+                }
+            }
+            if found { cnt += 1 }
+            u += 1
+        }
+        cnt
+    }
+
+    pure fn reach_effects(self, root Int) ReachEffects {
+        let nf = len(self.fn_names)
+        var visited = List.filled(nf, false)
+        var parent = List.filled(nf, -1)
+        visited[root] = true
+        var q List[Int] = [root]
+        var head = 0
+
+        var eff = ReachEffects {
+            reaches_heap_alloc = false,
+            reaches_atomic = false,
+            reaches_lock = false,
+            reaches_raise = false,
+            reaches_reentrant = false,
+            reaches_gc_sp = false,
+            reaches_weakref = false,
+            reaches_blocking = false,
+            reaches_indirect = false,
+            reaches_qsbr_sp = false,
+            reaches_frame_push = false,
+            reaches_destroy = false,
+            reaches_gc_track = false,
+            heap_chain = "",
+            lock_chain = "",
+            raise_chain = "",
+            reentrant_chain = "",
+            gc_chain = "",
+            weakref_chain = "",
+            blocking_chain = "",
+            indirect_chain = "",
+        }
+
+        while head < len(q) {
+            let u = q[head]
+            head += 1
+            let nm = self.fn_names[u]
+            if self.has_atomic[u] || is_atomic_sym(nm) { eff.reaches_atomic = true }
+            if self.has_indirect[u] && !eff.reaches_indirect {
+                eff.reaches_indirect = true
+                eff.indirect_chain = format_chain(self.fn_names, parent, u, "call_indirect")
+            }
+            if is_heap_alloc_sym(nm) && !eff.reaches_heap_alloc {
+                eff.reaches_heap_alloc = true
+                eff.heap_chain = format_chain(self.fn_names, parent, u, "")
+            }
+            if is_lock_sym(nm) && !eff.reaches_lock {
+                eff.reaches_lock = true
+                eff.lock_chain = format_chain(self.fn_names, parent, u, "")
+            }
+            if is_raise_sym(nm) && !eff.reaches_raise {
+                eff.reaches_raise = true
+                eff.raise_chain = format_chain(self.fn_names, parent, u, "")
+            }
+            if u != root && is_reentrant_sym(nm) && !eff.reaches_reentrant {
+                eff.reaches_reentrant = true
+                eff.reentrant_chain = format_chain(self.fn_names, parent, u, "")
+            }
+            if is_gc_sp_sym(nm) && !eff.reaches_gc_sp {
+                eff.reaches_gc_sp = true
+                eff.gc_chain = format_chain(self.fn_names, parent, u, "")
+            }
+            if is_weakref_sym(nm) && !eff.reaches_weakref {
+                eff.reaches_weakref = true
+                eff.weakref_chain = format_chain(self.fn_names, parent, u, "")
+            }
+            if is_blocking_sym(nm) && !eff.reaches_blocking {
+                eff.reaches_blocking = true
+                eff.blocking_chain = format_chain(self.fn_names, parent, u, "")
+            }
+            if nm.match("taut_fn_qsbr_quiescent_state" | "taut_fn_qsbr_enter_spawn_gate") {
+                eff.reaches_qsbr_sp = true
+            }
+            if nm == "taut_fn_vm_frame_push" { eff.reaches_frame_push = true }
+            if nm.match("taut_fn_destroy_py_obj_safe" | "taut_fn_obj_destroy_payload") {
+                eff.reaches_destroy = true
+            }
+            if nm == "taut_fn_gc_track" { eff.reaches_gc_track = true }
+
+            for _, ext in self.ext_callees[u] {
+                if is_heap_alloc_sym(ext) && !eff.reaches_heap_alloc {
+                    eff.reaches_heap_alloc = true
+                    eff.heap_chain = format_chain(self.fn_names, parent, u, ext)
+                }
+                if is_atomic_sym(ext) { eff.reaches_atomic = true }
+                if is_blocking_sym(ext) && !eff.reaches_blocking {
+                    eff.reaches_blocking = true
+                    eff.blocking_chain = format_chain(self.fn_names, parent, u, ext)
+                }
+            }
+            for _, v in self.adj[u] {
+                if !visited[v] {
+                    visited[v] = true
+                    parent[v] = u
+                    q.push(v)
+                }
+            }
+        }
+        eff
+    }
+}
+
+pure fn check_single_color(
+    g KirCallGraph,
+    sym Text,
+    tier RtColorTier,
+    forbid_heap_alloc Bool,
+    req_atomic Bool,
+    req_raise_or_reent Bool,
+    req_gc_or_qsbr Bool,
+    req_weakref Bool,
+    forbid_reentrant Bool,
+) Result[Bool, Text] {
+    let root = match g.fn_id.get(sym) {
+        Some(id) => id
+        None => { return Err(f"E_RT_COLORING: required Pivot symbol @{sym} missing from KIR") }
+    }
+    let eff = g.reach_effects(root)
+    match tier {
+        RtColorTier.PureLeaf => {
+            if eff.reaches_heap_alloc {
+                return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches heap alloc: {eff.heap_chain}")
+            }
+            if eff.reaches_raise {
+                return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches Python exception raise: {eff.raise_chain}")
+            }
+            if eff.reaches_lock || eff.reaches_atomic {
+                return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches lock/atomic sync: {eff.lock_chain}")
+            }
+            if eff.reaches_gc_sp {
+                return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches GC/safepoint: {eff.gc_chain}")
+            }
+            if eff.reaches_reentrant || eff.reaches_indirect {
+                return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches re-entrant/indirect call: {eff.reentrant_chain}{eff.indirect_chain}")
+            }
+            if eff.reaches_weakref {
+                return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches weakref table/callback: {eff.weakref_chain}")
+            }
+            if eff.reaches_blocking {
+                return Err(f"E_RT_COLOR0_PURELEAF: @{sym} reaches blocking syscall: {eff.blocking_chain}")
+            }
+        }
+        RtColorTier.LeafLock => {
+            if eff.reaches_reentrant || eff.reaches_indirect {
+                return Err(f"E_RT_COLOR1_LEAFLOCK: @{sym} reaches re-entrant Python eval: {eff.reentrant_chain}{eff.indirect_chain}")
+            }
+            if eff.reaches_raise {
+                return Err(f"E_RT_COLOR1_LEAFLOCK: @{sym} reaches Python raise: {eff.raise_chain}")
+            }
+            if eff.reaches_gc_sp {
+                return Err(f"E_RT_COLOR1_LEAFLOCK: @{sym} reaches GC/safepoint: {eff.gc_chain}")
+            }
+            if eff.reaches_weakref {
+                return Err(f"E_RT_COLOR1_LEAFLOCK: @{sym} reaches weakref callback: {eff.weakref_chain}")
+            }
+            if forbid_heap_alloc && eff.reaches_heap_alloc {
+                return Err(f"E_RT_COLOR1_LEAFLOCK: no-alloc LeafLock @{sym} reaches heap alloc: {eff.heap_chain}")
+            }
+            if req_atomic && !eff.reaches_atomic {
+                return Err(f"E_RT_COLOR1_LOWER: @{sym} lost required atomic synchronization under optimization")
+            }
+        }
+        RtColorTier.EngineSwitch => {
+            if req_atomic && !eff.reaches_atomic {
+                return Err(f"E_RT_COLOR2_LOWER: @{sym} lost required atomic/thread-state sync under optimization")
+            }
+            if req_gc_or_qsbr && !eff.reaches_qsbr_sp && !eff.reaches_gc_sp {
+                return Err(f"E_RT_COLOR2_LOWER: @{sym} lost required QSBR/GC safepoint under optimization")
+            }
+            if req_raise_or_reent && !eff.reaches_raise && !eff.reaches_reentrant && !eff.reaches_indirect {
+                return Err(f"E_RT_COLOR2_LOWER: @{sym} lost required exception/dispatch effect under optimization")
+            }
+            if forbid_reentrant && (eff.reaches_reentrant || eff.reaches_raise) {
+                return Err(f"E_RT_COLOR2_UPPER: @{sym} unexpectedly reaches re-entrant eval/raise: {eff.reentrant_chain}{eff.raise_chain}")
+            }
+        }
+        RtColorTier.MayRaise => {
+            if req_raise_or_reent && !eff.reaches_raise && !eff.reaches_reentrant && !eff.reaches_indirect {
+                return Err(f"E_RT_COLOR3_LOWER: @{sym} lost required exception/re-entrant guard under optimization")
+            }
+            if req_atomic && !eff.reaches_atomic {
+                return Err(f"E_RT_COLOR3_LOWER: @{sym} lost required per-object lock/atomic guard under optimization")
+            }
+        }
+        RtColorTier.AllocGc => {
+            if forbid_reentrant && (eff.reaches_reentrant || eff.reaches_indirect) {
+                return Err(f"E_RT_COLOR4_UPPER: non-reentrant AllocGc @{sym} reaches re-entrant Python eval: {eff.reentrant_chain}{eff.indirect_chain}")
+            }
+            if req_atomic && !eff.reaches_atomic {
+                return Err(f"E_RT_COLOR4_LOWER: @{sym} lost required atomic/lock sync under optimization")
+            }
+            if req_gc_or_qsbr && !eff.reaches_gc_sp && !eff.reaches_qsbr_sp && !eff.reaches_gc_track {
+                return Err(f"E_RT_COLOR4_LOWER: @{sym} lost required GC/QSBR safepoint under optimization")
+            }
+            if req_weakref && !eff.reaches_weakref {
+                return Err(f"E_RT_COLOR4_LOWER: @{sym} lost required weakref invalidation under optimization")
+            }
+        }
+    }
+    Ok(true)
+}
+
+pure fn audit_cold_bloat_gates(g KirCallGraph, is_opt Bool) Result[(Int, Int, Int, Int), Text] {
+    // 1. Cold `sync.sleep_ms` spinlock backoff MUST stay out-of-line (never duplicated across 54 hot fns!)
+    let sleep_fns = g.count_fns_directly_calling("taut_thread_sleep_ms")
+    let max_sleep_fns = if is_opt { 8 } else { 2 }
+    if sleep_fns > max_sleep_fns {
+        return Err(
+            f"E_RT_COLD_BLOAT: `taut_thread_sleep_ms` inlined into {sleep_fns} functions (cap <= {max_sleep_fns}); keep spinlock backoff in `spinlock_wait_slow`"
+        )
+    }
+
+    // 2. Cold `rt_ctrl_init_slow` MUST keep `getenv` out of hot `rt_ctrl()` callers
+    let getenv_fns = g.count_fns_directly_calling("getenv")
+    if getenv_fns > 3 {
+        return Err(f"E_RT_COLD_BLOAT: `getenv` spread to {getenv_fns} functions (cap <= 3); keep init in `rt_ctrl_init_slow`")
+    }
+
+    // 3. Hot container/C-API lock paths MUST NOT inline `taut_thread_sleep_ms`
+    let no_sleep_hot = [
+        "taut_fn_py_lock",
+        "taut_fn_py_lock2",
+        "taut_fn_py_list_get",
+        "taut_fn_py_list_append",
+        "taut_fn_py_dict_get_raw",
+        "taut_fn_py_dict_set",
+        "taut_fn_py_weakref_deref",
+        "taut_fn_vm_exec_code_raw",
+    ]
+    for _, nm in no_sleep_hot {
+        if g.direct_calls_callee(nm, "taut_thread_sleep_ms") {
+            return Err(f"E_RT_COLD_BLOAT: hot function @{nm} directly inlined `taut_thread_sleep_ms`")
+        }
+    }
+
+    // 4. Zero-alloc `py_lock2` / `py_unlock2` compactness gate (was 81 / 68 insts with tuple alloc!)
+    let lock2_insts = g.fn_insts("taut_fn_py_lock2") ?? 0
+    if lock2_insts > 45 {
+        return Err(f"E_RT_COLD_BLOAT: `taut_fn_py_lock2` regressed to {lock2_insts} insts (cap <= 45)")
+    }
+    let unlock2_insts = g.fn_insts("taut_fn_py_unlock2") ?? 0
+    if unlock2_insts > 35 {
+        return Err(f"E_RT_COLD_BLOAT: `taut_fn_py_unlock2` regressed to {unlock2_insts} insts (cap <= 35)")
+    }
+
+    // 5. Hot `py_decref_ptr_tid` owner fast-path MUST NOT inline teardown/QSBR slow paths (was 115 insts!)
+    let dec_insts = g.fn_insts("taut_fn_py_decref_ptr_tid") ?? 0
+    if dec_insts > 45 {
+        return Err(f"E_RT_COLD_BLOAT: `taut_fn_py_decref_ptr_tid` regressed to {dec_insts} insts (cap <= 45)")
+    }
+    if g.direct_calls_callee("taut_fn_py_decref_ptr_tid", "taut_fn_destroy_py_obj_safe")
+        || g.direct_calls_callee("taut_fn_py_decref_ptr_tid", "taut_fn_qsbr_retire_or_free")
+        || g.direct_calls_callee("taut_fn_py_decref_ptr_tid", "taut_fn_brc_enqueue_or_merge")
+    {
+        return Err("E_RT_COLD_BLOAT: `taut_fn_py_decref_ptr_tid` directly inlined cold teardown/QSBR/BRC slow path")
+    }
+
+    // 6. Hot C-API scalar unboxers MUST NOT inline cold `py_exc_new` / `py_str_new` / `obj_alloc`
+    let unboxers = ["PyLong_AsLong", "PyFloat_AsDouble"]
+    for _, nm in unboxers {
+        if g.direct_calls_callee(nm, "taut_fn_py_exc_new")
+            || g.direct_calls_callee(nm, "taut_fn_py_str_new")
+            || g.direct_calls_callee(nm, "taut_fn_obj_alloc")
+        {
+            return Err(f"E_RT_COLD_BLOAT: C-API unboxer @{nm} inlined cold exception allocation")
+        }
+        let ni = g.fn_insts(nm) ?? 0
+        if ni > 38 {
+            return Err(f"E_RT_COLD_BLOAT: C-API unboxer @{nm} bloated to {ni} insts (cap <= 38)")
+        }
+    }
+
+    // 7. Hot `py_dict_set` / `py_dict_set_st` MUST NOT inline cold `py_exc_new` (`py_str_new`/`obj_alloc`)
+    let dict_muts = ["taut_fn_py_dict_set", "taut_fn_py_dict_set_st"]
+    for _, nm in dict_muts {
+        if g.direct_calls_callee(nm, "taut_fn_py_exc_new")
+            || g.direct_calls_callee(nm, "taut_fn_py_str_new")
+            || g.direct_calls_callee(nm, "taut_fn_obj_alloc")
+        {
+            return Err(f"E_RT_COLD_BLOAT: hot dict mutator @{nm} directly inlined cold `py_exc_new`")
+        }
+    }
+
+    // 8. `py_dict_copy` MUST NEVER call `py_dict_set` (deadlock + spurious `__hash__` regression guard!)
+    if g.direct_calls_callee("taut_fn_py_dict_copy", "taut_fn_py_dict_set") {
+        return Err("E_RT_COLD_BLOAT: `taut_fn_py_dict_copy` calls `py_dict_set` (re-entrant lock/hash regression)")
+    }
+
+    Ok((sleep_fns, getenv_fns, lock2_insts, dec_insts))
+}
+
+pub pure fn audit_pivot_5color_and_bloat(kir_text Text, is_opt Bool) Result[RtColorSummary, Text] {
+    let g = KirCallGraph.parse(kir_text)?
+
+    // Color 0: PureLeaf (0 alloc, 0 raise, 0 lock/atomic, 0 GC/SP, 0 reentrant, 0 weakref, 0 blocking)
+    let c0_syms = [
+        "taut_fn_val_hi16",
+        "taut_fn_val_lo48",
+        "taut_fn_val_small_int",
+        "taut_fn_val_as_small_int",
+        "taut_fn_val_float",
+        "taut_fn_py_hash_i64",
+        "taut_fn_py_hash_f64",
+        "taut_fn_gc_kind_is_tracked",
+        "taut_fn_obj_kind",
+        "taut_fn_obj_gc_bits",
+        "taut_fn_array_typecode_itemsize",
+        "taut_fn_py_is_weakrefable",
+        "taut_fn_exc_builtin_id_matches",
+        "taut_fn_clamp_nonneg_len",
+        "taut_fn_is_jty_numeric",
+        "taut_fn_jit_version_valid",
+        "taut_fn_encode_instr",
+        "taut_fn_decode_op",
+        "taut_fn_decode_arg",
+        "taut_fn_abi_order_lock_lo",
+        "taut_fn_abi_order_lock_hi",
+        "PyBytes_AsString",
+        "PyBytes_Size",
+        "PyDict_Size",
+        "PyList_Size",
+        "PyTuple_Size",
+        "PyUnicode_AsUTF8",
+        "PyUnicode_AsUTF8AndSize",
+        "PyType_Ready",
+    ]
+    for _, s in c0_syms {
+        discard check_single_color(g, s, RtColorTier.PureLeaf, true, false, false, false, false, true)?
+    }
+
+    // Color 1: LeafLock / RC / Pool fast paths
+    // 1a. Strict no-alloc atomic sync roots (RC inc, lock/unlock, dual-lock, refcount, list version)
+    let c1_noalloc_atomic = [
+        "taut_fn_py_incref",
+        "taut_fn_py_incref_ptr",
+        "taut_fn_py_incref_tid",
+        "taut_fn_py_lock",
+        "taut_fn_py_unlock",
+        "taut_fn_py_lock2",
+        "taut_fn_py_unlock2",
+        "taut_fn_py_refcount_ptr",
+        "taut_fn_list_bump_ver",
+        "taut_fn_py_list_ver",
+        "Py_IncRef",
+    ]
+    for _, s in c1_noalloc_atomic {
+        discard check_single_color(g, s, RtColorTier.LeafLock, true, true, false, false, false, true)?
+    }
+    // 1b. Per-thread freelist / leaf-teardown pools (fallback malloc allowed, 0 raise/reentrant/GC/weakref)
+    let c1_pool_leaf = [
+        "taut_fn_vm_pool_alloc_stk256",
+        "taut_fn_vm_pool_free_stk256",
+        "taut_fn_vm_pool_alloc_lbuf",
+        "taut_fn_vm_pool_free_lbuf",
+        "taut_fn_vm_pool_alloc_frame",
+        "taut_fn_vm_pool_free_frame",
+        "taut_fn_vm_pool_alloc_tup4",
+        "taut_fn_vm_pool_free_tup4",
+        "taut_fn_destroy_leaf_fast",
+    ]
+    for _, s in c1_pool_leaf {
+        discard check_single_color(g, s, RtColorTier.LeafLock, false, false, false, false, false, true)?
+    }
+
+    // Color 2: Engine / Switch / Dispatch / C-API trampolines
+    discard check_single_color(
+        g,
+        "taut_fn_vm_exec_code_raw",
+        RtColorTier.EngineSwitch,
+        false,
+        true,
+        true,
+        true,
+        false,
+        false
+    )?
+    discard check_single_color(
+        g,
+        "taut_fn_invoke_compiled_jit",
+        RtColorTier.EngineSwitch,
+        false,
+        true,
+        true,
+        false,
+        false,
+        false
+    )?
+    discard check_single_color(
+        g,
+        "taut_fn_vm_frame_push",
+        RtColorTier.EngineSwitch,
+        false,
+        true,
+        false,
+        false,
+        false,
+        true
+    )?
+    discard check_single_color(
+        g,
+        "taut_fn_vm_frame_pop_unwind",
+        RtColorTier.EngineSwitch,
+        false,
+        true,
+        false,
+        false,
+        false,
+        false
+    )?
+    discard check_single_color(
+        g,
+        "taut_fn_qsbr_quiescent_state",
+        RtColorTier.EngineSwitch,
+        false,
+        true,
+        false,
+        true,
+        false,
+        false
+    )?
+    discard check_single_color(g, "Py_DecRef", RtColorTier.EngineSwitch, false, true, false, false, false, false)?
+    discard check_single_color(g, "PyLong_AsLong", RtColorTier.EngineSwitch, false, false, true, false, false, false)?
+    discard check_single_color(
+        g,
+        "PyFloat_AsDouble",
+        RtColorTier.EngineSwitch,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false
+    )?
+    discard check_single_color(g, "PyList_SetItem", RtColorTier.EngineSwitch, false, true, false, false, false, false)?
+    discard check_single_color(
+        g,
+        "PyObject_CallObject",
+        RtColorTier.EngineSwitch,
+        false,
+        true,
+        true,
+        false,
+        false,
+        false
+    )?
+    discard check_single_color(g, "PyErr_Occurred", RtColorTier.EngineSwitch, false, true, false, false, false, true)?
+    discard check_single_color(g, "PyErr_SetString", RtColorTier.EngineSwitch, false, false, true, false, false, false)?
+    let c2_cnt = 12
+
+    // Color 3: MayRaise / Reentrant (lower-bound: `-O2` MUST NOT strip required exception/guard/lock checks!)
+    let c3_reent = [
+        "taut_fn_vm_call_value",
+        "taut_fn_vm_call_from_rt",
+        "taut_fn_vm_coro_step_from_rt",
+        "taut_fn_py_getattr_opt",
+        "taut_fn_py_iter_next_fallible",
+        "taut_fn_py_richcmp_depth",
+        "taut_fn_py_richcmp_lt_bool",
+        "taut_fn_py_dict_set",
+        "taut_fn_py_dict_get_raw",
+        "taut_fn_py_list_set",
+        "taut_fn_py_list_sort_full",
+        "taut_fn_py_weakref_raise_dead",
+    ]
+    for _, s in c3_reent {
+        discard check_single_color(g, s, RtColorTier.MayRaise, false, false, true, false, false, false)?
+    }
+    discard check_single_color(g, "taut_fn_py_list_get", RtColorTier.MayRaise, false, true, false, false, false, false)?
+    let c3_cnt = len(c3_reent) + 1
+
+    // Color 4: Alloc / GC / Safepoint / Weakref Lifecycle (two-sided upper + lower assertions!)
+    // 4a. Non-reentrant alloc/GC/weakref-deref roots (MUST keep GC/atomic sync AND NEVER reach Python eval!)
+    discard check_single_color(g, "taut_fn_obj_alloc", RtColorTier.AllocGc, false, true, false, true, false, true)?
+    discard check_single_color(
+        g,
+        "taut_fn_obj_alloc_raw_tid",
+        RtColorTier.AllocGc,
+        false,
+        true,
+        false,
+        true,
+        false,
+        true
+    )?
+    discard check_single_color(g, "taut_fn_gc_track", RtColorTier.AllocGc, false, true, false, true, false, true)?
+    discard check_single_color(g, "taut_fn_gc_untrack", RtColorTier.AllocGc, false, true, false, true, false, true)?
+    discard check_single_color(
+        g,
+        "taut_fn_py_list_append",
+        RtColorTier.AllocGc,
+        false,
+        true,
+        false,
+        false,
+        false,
+        true
+    )?
+    discard check_single_color(
+        g,
+        "taut_fn_py_weakref_deref",
+        RtColorTier.AllocGc,
+        false,
+        true,
+        false,
+        false,
+        false,
+        true
+    )?
+    discard check_single_color(g, "taut_fn_py_dict_copy", RtColorTier.AllocGc, false, true, false, true, false, true)?
+    discard check_single_color(g, "PyBool_FromLong", RtColorTier.AllocGc, false, true, false, true, false, true)?
+    discard check_single_color(g, "Py_GetNone", RtColorTier.AllocGc, false, true, false, true, false, true)?
+    discard check_single_color(g, "Py_GetTrue", RtColorTier.AllocGc, false, true, false, true, false, true)?
+    discard check_single_color(g, "Py_GetFalse", RtColorTier.AllocGc, false, true, false, true, false, true)?
+    // 4b. Full teardown / cycle-GC / QSBR / spawn-gate roots (MUST preserve safepoint/weakref/sync invariants!)
+    discard check_single_color(g, "taut_fn_gc_collect", RtColorTier.AllocGc, false, true, false, true, true, false)?
+    discard check_single_color(
+        g,
+        "taut_fn_destroy_py_obj_safe",
+        RtColorTier.AllocGc,
+        false,
+        true,
+        false,
+        true,
+        true,
+        false
+    )?
+    discard check_single_color(
+        g,
+        "taut_fn_qsbr_retire_or_free",
+        RtColorTier.AllocGc,
+        false,
+        true,
+        false,
+        true,
+        true,
+        false
+    )?
+    discard check_single_color(
+        g,
+        "taut_fn_qsbr_reclaim_all",
+        RtColorTier.AllocGc,
+        false,
+        true,
+        false,
+        true,
+        true,
+        false
+    )?
+    discard check_single_color(
+        g,
+        "taut_fn___m__ObjPtr__weakref_invalidate_target",
+        RtColorTier.AllocGc,
+        false,
+        true,
+        false,
+        false,
+        true,
+        false
+    )?
+    discard check_single_color(
+        g,
+        "taut_fn_py_decref_ptr_tid",
+        RtColorTier.AllocGc,
+        false,
+        true,
+        false,
+        true,
+        true,
+        false
+    )?
+    discard check_single_color(g, "taut_fn_py_dict_clear", RtColorTier.AllocGc, false, true, false, true, true, false)?
+    discard check_single_color(
+        g,
+        "taut_fn_py_deque_append",
+        RtColorTier.AllocGc,
+        false,
+        true,
+        false,
+        true,
+        true,
+        false
+    )?
+    discard check_single_color(
+        g,
+        "taut_fn_py_deque_appendleft",
+        RtColorTier.AllocGc,
+        false,
+        true,
+        false,
+        true,
+        true,
+        false
+    )?
+    discard check_single_color(
+        g,
+        "taut_fn_thread_exit_qsbr",
+        RtColorTier.AllocGc,
+        false,
+        true,
+        false,
+        true,
+        true,
+        false
+    )?
+    discard check_single_color(
+        g,
+        "taut_fn_os_thread_spawn",
+        RtColorTier.AllocGc,
+        false,
+        true,
+        false,
+        true,
+        false,
+        false
+    )?
+    let c4_cnt = 22
+
+    let (sleep_fns, getenv_fns, lock2_insts, dec_insts) = audit_cold_bloat_gates(g, is_opt)?
+    let lock_fns_audited = if !is_opt { audit_universal_lock_held_nonreentrancy(kir_text)? } else { 0 }
+
+    let c0_cnt = len(c0_syms)
+    let c1_cnt = len(c1_noalloc_atomic) + len(c1_pool_leaf)
+    Ok(RtColorSummary {
+            total_roots = c0_cnt + c1_cnt + c2_cnt + c3_cnt + c4_cnt,
+            color0 = c0_cnt,
+            color1 = c1_cnt,
+            color2 = c2_cnt,
+            color3 = c3_cnt,
+            color4 = c4_cnt,
+            sleep_fns,
+            getenv_fns,
+            lock2_insts,
+            dec_insts,
+            lock_fns_audited,
+    })
+}
+
+/// Fail-closed negative controls proving every tier & cold-bloat gate rejects real mutated violations!
+pub pure fn run_rt_5color_self_test() Result[Bool, Text] {
+    // 1. Color 0 upper: PureLeaf calling `malloc` or `py_lock` MUST fail closed!
+    let bad_c0 = "fn @taut_fn_val_hi16(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  %p = call.ptr<as0> @malloc(%v0)\n  ret %v0\n}\n"
+    let g0 = KirCallGraph.parse(bad_c0)?
+    match check_single_color(g0, "taut_fn_val_hi16", RtColorTier.PureLeaf, true, false, false, false, false, true) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Color 0 failed to reject heap alloc") }
+        Err(msg) => {
+            if !msg.contains("E_RT_COLOR0_PURELEAF") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong Color 0 error: {msg}")
+            }
+        }
+    }
+
+    // 2. Color 1 upper (exact Bug #1 reproduction!): `py_lock2` allocating tuple via `kova_taut_alloc_words` MUST fail!
+    let bad_c1_alloc = "fn @taut_fn_py_lock2(i64, i64) -> () cc(c) {\nbb0(i64 %v0, i64 %v1):\n  %p = call.ptr<as0> @kova_taut_alloc_words(%v0)\n  %r = call.i64 @taut_atomic_mem_cas(%v0, %v1, %v0, %v1)\n  ret\n}\n"
+    let g1a = KirCallGraph.parse(bad_c1_alloc)?
+    match check_single_color(g1a, "taut_fn_py_lock2", RtColorTier.LeafLock, true, true, false, false, false, true) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Color 1 failed to reject tuple heap alloc in py_lock2") }
+        Err(msg) => {
+            if !msg.contains("E_RT_COLOR1_LEAFLOCK") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong Color 1 alloc error: {msg}")
+            }
+        }
+    }
+
+    // 3. Color 1 lower: `py_incref_ptr` stripped of atomic RMW MUST fail closed!
+    let bad_c1_lo = "fn @taut_fn_py_incref_ptr(i64) -> () cc(c) {\nbb0(i64 %v0):\n  ret\n}\n"
+    let g1l = KirCallGraph.parse(bad_c1_lo)?
+    match check_single_color(
+        g1l,
+        "taut_fn_py_incref_ptr",
+        RtColorTier.LeafLock,
+        true,
+        true,
+        false,
+        false,
+        false,
+        true
+    ) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Color 1 lower failed to reject stripped atomic sync") }
+        Err(msg) => {
+            if !msg.contains("E_RT_COLOR1_LOWER") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong Color 1 lower error: {msg}")
+            }
+        }
+    }
+
+    // 4. Color 2 lower: `vm_exec_code_raw` stripped of `qsbr_quiescent_state` MUST fail closed!
+    let bad_c2_lo = "fn @taut_fn_vm_exec_code_raw(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  %a = call.i64 @taut_atomic_mem_load(%v0, %v0)\n  call.void @taut_fn_vm_set_err(%v0)\n  ret %a\n}\nfn @taut_fn_vm_set_err(i64) -> () cc(c) {\nbb0(i64 %v0):\n  ret\n}\n"
+    let g2l = KirCallGraph.parse(bad_c2_lo)?
+    match check_single_color(
+        g2l,
+        "taut_fn_vm_exec_code_raw",
+        RtColorTier.EngineSwitch,
+        false,
+        true,
+        true,
+        true,
+        false,
+        false
+    ) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Color 2 lower failed to reject stripped QSBR safepoint") }
+        Err(msg) => {
+            if !msg.contains("E_RT_COLOR2_LOWER") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong Color 2 lower error: {msg}")
+            }
+        }
+    }
+
+    // 5. Color 3 lower: `py_richcmp_depth` stripped of exception/reentrant guard MUST fail closed!
+    let bad_c3_lo = "fn @taut_fn_py_richcmp_depth(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  ret %v0\n}\n"
+    let g3l = KirCallGraph.parse(bad_c3_lo)?
+    match check_single_color(
+        g3l,
+        "taut_fn_py_richcmp_depth",
+        RtColorTier.MayRaise,
+        false,
+        false,
+        true,
+        false,
+        false,
+        false
+    ) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Color 3 lower failed to reject stripped exception guard") }
+        Err(msg) => {
+            if !msg.contains("E_RT_COLOR3_LOWER") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong Color 3 lower error: {msg}")
+            }
+        }
+    }
+
+    // 6. Color 4 upper (exact Bug #3 reproduction!): `py_dict_copy` calling re-entrant eval MUST fail closed!
+    let bad_c4_up = "fn @taut_fn_py_dict_copy(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  %a = call.i64 @taut_atomic_mem_load(%v0, %v0)\n  call.void @taut_fn_gc_track(%v0)\n  %r = call.i64 @taut_fn_py_call_reentrant(%v0)\n  ret %r\n}\nfn @taut_fn_gc_track(i64) -> () cc(c) {\nbb0(i64 %v0):\n  ret\n}\nfn @taut_fn_py_call_reentrant(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  ret %v0\n}\n"
+    let g4u = KirCallGraph.parse(bad_c4_up)?
+    match check_single_color(g4u, "taut_fn_py_dict_copy", RtColorTier.AllocGc, false, true, false, true, false, true) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Color 4 upper failed to reject re-entrant eval in py_dict_copy") }
+        Err(msg) => {
+            if !msg.contains("E_RT_COLOR4_UPPER") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong Color 4 upper error: {msg}")
+            }
+        }
+    }
+
+    // 7. Color 4 lower: `destroy_py_obj_safe` stripped of `weakref_invalidate_target` MUST fail closed!
+    let bad_c4_lo = "fn @taut_fn_destroy_py_obj_safe(i64) -> () cc(c) {\nbb0(i64 %v0):\n  %a = call.i64 @taut_atomic_mem_load(%v0, %v0)\n  call.void @taut_fn_gc_untrack(%v0)\n  ret\n}\nfn @taut_fn_gc_untrack(i64) -> () cc(c) {\nbb0(i64 %v0):\n  ret\n}\n"
+    let g4l = KirCallGraph.parse(bad_c4_lo)?
+    match check_single_color(
+        g4l,
+        "taut_fn_destroy_py_obj_safe",
+        RtColorTier.AllocGc,
+        false,
+        true,
+        false,
+        true,
+        true,
+        false
+    ) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Color 4 lower failed to reject stripped weakref invalidation") }
+        Err(msg) => {
+            if !msg.contains("E_RT_COLOR4_LOWER") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong Color 4 lower error: {msg}")
+            }
+        }
+    }
+
+    // 8. Cold-Bloat negative control A: `py_list_get` inlining `taut_thread_sleep_ms` MUST fail closed!
+    let bad_bloat_sleep = "fn @taut_fn_py_list_get(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  %s = call.i64 @taut_thread_sleep_ms(%v0)\n  ret %s\n}\n"
+    let gbs = KirCallGraph.parse(bad_bloat_sleep)?
+    match audit_cold_bloat_gates(gbs, true) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Cold-bloat gate failed to reject inlined sleep_ms in py_list_get") }
+        Err(msg) => {
+            if !msg.contains("E_RT_COLD_BLOAT") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong cold-bloat sleep error: {msg}")
+            }
+        }
+    }
+
+    // 9. Cold-Bloat negative control B: `PyLong_AsLong` inlining `py_exc_new` MUST fail closed!
+    let bad_bloat_exc = "fn @PyLong_AsLong(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  %e = call.i64 @taut_fn_py_exc_new(%v0, %v0)\n  ret %e\n}\n"
+    let gbe = KirCallGraph.parse(bad_bloat_exc)?
+    match audit_cold_bloat_gates(gbe, true) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Cold-bloat gate failed to reject inlined py_exc_new in PyLong_AsLong") }
+        Err(msg) => {
+            if !msg.contains("E_RT_COLD_BLOAT") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong cold-bloat exc error: {msg}")
+            }
+        }
+    }
+
+    // 10. Universal CFG lock-held non-reentrancy control: ANY new function calling `py_decref` across a
+    //     branch while holding `py_lock` MUST fail closed, while unlocking BEFORE `py_decref` passes!
+    let bad_lock_reent = "fn @taut_fn_brand_new_helper(i64, i64) -> () cc(c) {\nentry(i64 %p, i64 %v):\n  call.void @taut_fn_py_lock(%p)\n  jmp bb1()\nbb1():\n  call.void @taut_fn_py_decref(%v)\n  call.void @taut_fn_py_unlock(%p)\n  ret\n}\n"
+    match audit_universal_lock_held_nonreentrancy(bad_lock_reent) {
+        Ok(_) => { return Err("E_RT_5COLOR_SELFTEST: Universal lock CFG gate failed to reject py_decref under py_lock") }
+        Err(msg) => {
+            if !msg.contains("E_RT_LOCK_REENTRANT") {
+                return Err(f"E_RT_5COLOR_SELFTEST: wrong universal lock error: {msg}")
+            }
+        }
+    }
+    let ok_lock_release = "fn @taut_fn_brand_new_helper(i64, i64) -> () cc(c) {\nentry(i64 %p, i64 %v):\n  call.void @taut_fn_py_lock(%p)\n  call.void @taut_fn_py_unlock(%p)\n  jmp bb1()\nbb1():\n  call.void @taut_fn_py_decref(%v)\n  ret\n}\n"
+    let audited_ok = audit_universal_lock_held_nonreentrancy(ok_lock_release)?
+    if audited_ok != 1 {
+        return Err(f"E_RT_5COLOR_SELFTEST: expected 1 audited lock fn in positive control, got {audited_ok}")
+    }
+
+    Ok(true)
+}

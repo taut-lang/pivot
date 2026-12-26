@@ -3,7 +3,6 @@
 // and Thread-Local Execution Frame Stack for `locals()`/`vars()`/`globals()` (P1-28).
 
 import std.ffi
-import std.sync
 import pivot.abi
 
 /// Per-OS-thread 80-byte QSBR / BRC / exception / VM-frame slot layout.
@@ -63,14 +62,8 @@ pub const FRAME_OFF_CUR_PC    Int = VmFrameLayout.type.offset_of(cur_pc)
 pub const FRAME_OFF_CACHED_FM Int = VmFrameLayout.type.offset_of(cached_fm)
 
 fn brc_lock(ctrl RtCtrlPtr) {
-    var spins = 0
-    while !ctrl.atomic_cas32(CTRL_RC_QUEUE_LOCK, 0, 1) {
-        if spins >= 64 {
-            sync.sleep_ms(0)
-            spins = 0
-        } else {
-            spins += 1
-        }
+    if !ctrl.atomic_cas32(CTRL_RC_QUEUE_LOCK, 0, 1) {
+        spinlock_wait_slow(ctrl.addr(), CTRL_RC_QUEUE_LOCK)
     }
 }
 
@@ -371,9 +364,8 @@ pub fn ts_repr_depth_set(d Int) {
 }
 
 fn repr_lock(ctrl RtCtrlPtr) {
-    var spins = 0
-    while !ctrl.atomic_cas32(CTRL_REPR_LOCK, 0, 1) {
-        if spins >= 64 { sync.sleep_ms(0); spins = 0 } else { spins += 1 }
+    if !ctrl.atomic_cas32(CTRL_REPR_LOCK, 0, 1) {
+        spinlock_wait_slow(ctrl.addr(), CTRL_REPR_LOCK)
     }
 }
 
@@ -381,59 +373,63 @@ fn repr_unlock(ctrl RtCtrlPtr) {
     ctrl.atomic_store32(CTRL_REPR_LOCK, 0)
 }
 
-/// CPython-compatible per-thread `Py_ReprEnter`: returns `true` if `obj_ptr` was NOT already
-/// active on this thread's repr stack (and pushes it), or `false` on immediate cycle re-entry!
-pub fn py_repr_enter(obj_ptr Int) Bool {
-    let ctrl = RtCtrlPtr.current()
-    let tid = current_tid()
-    repr_lock(ctrl)
-    var cur = ctrl.atomic_load64(CTRL_REPR_HEAD)
-    var depth = 0
-    while cur != 0 {
-        if read_i64(cur, 0) == tid {
-            if read_i64(cur, 8) == obj_ptr {
-                repr_unlock(ctrl)
-                return false
+/// CPython-compatible per-thread `Py_ReprEnter`/`Py_ReprLeave`: returns `true` if `self` was NOT
+/// already active on this thread's repr stack (and pushes it), or `false` on immediate cycle re-entry!
+impl ObjPtr {
+    pub fn repr_enter(self) Bool {
+        let addr = self.addr()
+        let ctrl = RtCtrlPtr.current()
+        let tid = current_tid()
+        repr_lock(ctrl)
+        var cur = ctrl.atomic_load64(CTRL_REPR_HEAD)
+        var depth = 0
+        while cur != 0 {
+            if read_i64(cur, 0) == tid {
+                if read_i64(cur, 8) == addr {
+                    repr_unlock(ctrl)
+                    return false
+                }
+                depth += 1
             }
-            depth += 1
+            cur = read_i64(cur, 16)
         }
-        cur = read_i64(cur, 16)
-    }
-    if depth >= 128 {
+        if depth >= 128 {
+            repr_unlock(ctrl)
+            exc_set(py_exc_new(EXC_RECURSION_ERROR, "maximum recursion depth exceeded while getting the repr of an object"))
+            return false
+        }
+        let node = RawBufPtr.alloc(24)
+        node.write_i64(0, tid)
+        node.write_i64(8, addr)
+        node.write_i64(16, ctrl.atomic_load64(CTRL_REPR_HEAD))
+        ctrl.atomic_store64(CTRL_REPR_HEAD, node.addr())
         repr_unlock(ctrl)
-        exc_set(py_exc_new(EXC_RECURSION_ERROR, "maximum recursion depth exceeded while getting the repr of an object"))
-        return false
+        true
     }
-    let node = RawBufPtr.alloc(24)
-    node.write_i64(0, tid)
-    node.write_i64(8, obj_ptr)
-    node.write_i64(16, ctrl.atomic_load64(CTRL_REPR_HEAD))
-    ctrl.atomic_store64(CTRL_REPR_HEAD, node.addr())
-    repr_unlock(ctrl)
-    true
-}
 
-pub fn py_repr_leave(obj_ptr Int) {
-    let ctrl = RtCtrlPtr.current()
-    let tid = current_tid()
-    repr_lock(ctrl)
-    var prev = 0
-    var cur = ctrl.atomic_load64(CTRL_REPR_HEAD)
-    while cur != 0 {
-        let nxt = read_i64(cur, 16)
-        if read_i64(cur, 0) == tid && read_i64(cur, 8) == obj_ptr {
-            if prev == 0 {
-                ctrl.atomic_store64(CTRL_REPR_HEAD, nxt)
-            } else {
-                write_i64(prev, 16, nxt)
+    pub fn repr_leave(self) {
+        let addr = self.addr()
+        let ctrl = RtCtrlPtr.current()
+        let tid = current_tid()
+        repr_lock(ctrl)
+        var prev = 0
+        var cur = ctrl.atomic_load64(CTRL_REPR_HEAD)
+        while cur != 0 {
+            let nxt = read_i64(cur, 16)
+            if read_i64(cur, 0) == tid && read_i64(cur, 8) == addr {
+                if prev == 0 {
+                    ctrl.atomic_store64(CTRL_REPR_HEAD, nxt)
+                } else {
+                    write_i64(prev, 16, nxt)
+                }
+                mem_free(cur.as(MutPtr[CVoid]))
+                break
             }
-            mem_free(cur)
-            break
+            prev = cur
+            cur = nxt
         }
-        prev = cur
-        cur = nxt
+        repr_unlock(ctrl)
     }
-    repr_unlock(ctrl)
 }
 
 pub fn vm_frame_depth(node Int) Int {

@@ -129,11 +129,11 @@ pub fn lower_code_to_kbc_fn(
     inout deps List[JitSpecDep],
     inout par_workers List[ParWorkerArtifact],
 ) Result[(KbcBuilder, Int, Int), Text] {
-    let ins_ptr = runtime.read_i64(co, compiler.CODE_OFF_INS_PTR)
+    let ins_ptr = runtime.InsBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_INS_PTR))
     let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
-    let consts_ptr = runtime.read_i64(co, compiler.CODE_OFF_CONSTS_PTR)
+    let consts_ptr = runtime.ConstsBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_CONSTS_PTR))
     let consts_len = runtime.read_i64(co, compiler.CODE_OFF_CONSTS_LEN)
-    let names_ptr = runtime.read_i64(co, compiler.CODE_OFF_NAMES_PTR)
+    let names_ptr = runtime.NamesBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_NAMES_PTR))
     let names_len = runtime.read_i64(co, compiler.CODE_OFF_NAMES_LEN)
     let nlocals = runtime.read_i64(co, compiler.CODE_OFF_NLOCALS)
     let argc = len(p_jtys)
@@ -150,8 +150,12 @@ pub fn lower_code_to_kbc_fn(
     if len(local_tys) < nlocals || len(local_metas) < nlocals {
         return Err("inferred local table size mismatch")
     }
-    if ret_jty != JTY_INT && ret_jty != JTY_FLOAT && ret_jty != JTY_NONE && ret_jty != JTY_BOOL {
+    let ret_is_cont = is_jty_container(ret_jty)
+    if !ret_jty.match(JTY_INT | JTY_FLOAT | JTY_NONE | JTY_BOOL) && !ret_is_cont {
         return Err("heterogeneous or unsupported return type in Tier-2 JIT (P1-01)")
+    }
+    if ret_is_cont && use_direct {
+        return Err("cannot return container in direct scalar Tier-2 mode (P1-01)")
     }
     var chk_l = 0
     while chk_l < nlocals {
@@ -171,7 +175,7 @@ pub fn lower_code_to_kbc_fn(
             pc += 1
             continue
         }
-        let raw = runtime.read_i64(ins_ptr, pc * 8)
+        let raw = ins_ptr.read_instr(pc)
         let op = compiler.decode_op(raw)
         let arg = compiler.decode_arg(raw)
         if op.match(compiler.OP_JUMP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE |
@@ -198,10 +202,15 @@ pub fn lower_code_to_kbc_fn(
     // Allocate stack slots in bb0 for all Python locals (Kova mem2reg promotes all of them to registers!)
     var local_slots = List.filled(nlocals, -1)
     var local_len_slots = List.filled(nlocals, -1)
+    var local_pyval_slots = List.filled(nlocals, -1)
+    var local_has_pyval = List.filled(nlocals, false)
     var li = 0
     while li < nlocals {
         local_slots[li] = fb.stack_slot8()
-        if is_jty_container(local_tys[li]) { local_len_slots[li] = fb.stack_slot8() }
+        if is_jty_container(local_tys[li]) {
+            local_len_slots[li] = fb.stack_slot8()
+            local_pyval_slots[li] = fb.stack_slot8()
+        }
         li += 1
     }
     var iter_cur_slots = List.filled(16, -1)
@@ -242,6 +251,12 @@ pub fn lower_code_to_kbc_fn(
                 let p_len = fb.ptr_add_off(env_vid, (3 + pi * 2) * 8)
                 let lv = fb.load_ty(p_len, K_TY_I64, 8)
                 fb.store_ty(local_len_slots[pi], lv, 8)
+                if local_pyval_slots[pi] >= 0 {
+                    let p_pyv = fb.ptr_add_off(env_vid, (4 + argc * 2 + pi) * 8)
+                    let pyv = fb.load_ty(p_pyv, K_TY_I64, 8)
+                    fb.store_ty(local_pyval_slots[pi], pyv, 8)
+                    local_has_pyval[pi] = true
+                }
             }
         }
         pi += 1
@@ -267,6 +282,7 @@ pub fn lower_code_to_kbc_fn(
         Tier2PrecheckPlan {
             safe_arith_pc = [],
             safe_subscr_pc = [],
+            safe_byte_store_pc = [],
             bounded_helper_call = [],
             mut_list_f64_mask = 0,
             dim_reqs = [],
@@ -317,7 +333,7 @@ pub fn lower_code_to_kbc_fn(
         if pc_to_bb[pc] >= 0 {
             if pc > 0 && !fb.is_sealed() { fb.emit_jmp(pc_to_bb[pc]) }
             fb.switch_to(pc_to_bb[pc])
-            let nxt_op = compiler.decode_op(runtime.read_i64(ins_ptr, pc * 8))
+            let nxt_op = compiler.decode_op(ins_ptr.read_instr(pc))
             if !nxt_op.match(compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST) {
                 stk = []
             }
@@ -327,7 +343,7 @@ pub fn lower_code_to_kbc_fn(
             continue
         }
 
-        let raw = runtime.read_i64(ins_ptr, pc * 8)
+        let raw = ins_ptr.read_instr(pc)
         let raw_op = compiler.decode_op(raw)
         let arg = compiler.decode_arg(raw)
         let op = if raw_op == compiler.OP_INPLACE_OP { inplace_bin_to_op(arg) } else { raw_op }
@@ -341,7 +357,9 @@ pub fn lower_code_to_kbc_fn(
                 discard lower_op_load_fast(arg, nlocals, local_tys, local_metas, local_slots, canon_slot_vid, fb, stk)?
             }
             compiler.OP_STORE_FAST => {
-                discard lower_op_store_fast(arg, nlocals, local_tys, local_slots, local_len_slots, fb, stk)?
+                discard lower_op_store_fast(
+                    arg, nlocals, local_tys, local_slots, local_len_slots, local_pyval_slots, local_has_pyval, fb, stk,
+                )?
             }
             compiler.OP_POP_TOP => {
                 if len(stk) > 0 { discard stk.pop() }
@@ -508,19 +526,30 @@ pub fn lower_code_to_kbc_fn(
             compiler.OP_RETURN_VALUE => {
                 if len(stk) == 0 { return Err("stack underflow in return") }
                 let rv = pop_jv(stk)
-                if !rv.is_scalar() || rv.vid < 0 { return Err("cannot return non-scalar from Tier-2 JIT") }
-                if rv.jty != ret_jty {
-                    return Err("return type mismatch in Tier-2 JIT (P1-01)")
-                }
-                if ret_jty == JTY_FLOAT {
-                    let fv = fb.to_f64_vid(rv)
-                    let bits = fb.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_I64, 0, fv, 0, MK_A0_VID)
-                    fb.emit_ret1(bits)
-                } else if ret_jty == JTY_NONE {
-                    let z = fb.const_i64(0)
-                    fb.emit_ret1(z)
+                if ret_is_cont {
+                    if rv.special != 10 || rv.jty != ret_jty
+                        || rv.aux_a < 0 || rv.aux_a >= len(local_pyval_slots)
+                        || rv.aux_a >= len(local_has_pyval)
+                        || local_pyval_slots[rv.aux_a] < 0 || !local_has_pyval[rv.aux_a] {
+                        return Err("cannot return untracked container from Tier-2 JIT (P1-01)")
+                    }
+                    let pv = fb.load_ty(local_pyval_slots[rv.aux_a], K_TY_I64, 8)
+                    fb.emit_ret1(pv)
                 } else {
-                    fb.emit_ret1(rv.vid)
+                    if !rv.is_scalar() || rv.vid < 0 { return Err("cannot return non-scalar from Tier-2 JIT") }
+                    if rv.jty != ret_jty {
+                        return Err("return type mismatch in Tier-2 JIT (P1-01)")
+                    }
+                    if ret_jty == JTY_FLOAT {
+                        let fv = fb.to_f64_vid(rv)
+                        let bits = fb.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_I64, 0, fv, 0, MK_A0_VID)
+                        fb.emit_ret1(bits)
+                    } else if ret_jty == JTY_NONE {
+                        let z = fb.const_i64(0)
+                        fb.emit_ret1(z)
+                    } else {
+                        fb.emit_ret1(rv.vid)
+                    }
                 }
             }
             // @allow(wildcard_match: Int opcode dispatch; unsupported Python opcodes fail closed to VM)

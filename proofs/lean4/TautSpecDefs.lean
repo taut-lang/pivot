@@ -557,8 +557,16 @@ def ABI_JIT_EXIT_OK : Int := 0
 def ABI_JIT_EXIT_DEOPT : Int := 1
 def ABI_JIT_EXIT_ZDE : Int := 2
 def ABI_PAR_MAX_THREADS : Int := 8
+def RT_EFF_HEAP_ALLOC : Int := 1
+def RT_EFF_ATOMIC : Int := 2
+def RT_EFF_LOCK : Int := 4
+def RT_EFF_RAISE : Int := 8
+def RT_EFF_REENTRANT : Int := 16
+def RT_EFF_GC_SAFEPOINT : Int := 32
+def RT_EFF_WEAKREF : Int := 64
+def RT_EFF_BLOCKING : Int := 128
 def QsbrSlotIdx := { value : Int // ((0 ≤ value) ∧ (value < QSBR_SLOTS)) }
-def PyObjPtr := { value : Int // (value ≥ 0) }
+abbrev PyObjPtr := Int
 def TypeId := { value : Int // (value ≥ 0) }
 def BytecodePc := { value : Int // (value ≥ 0) }
 def SlotIdx := { value : Int // (value ≥ 0) }
@@ -613,6 +621,15 @@ inductive ConfVerdict where
   deriving Inhabited, DecidableEq
 open ConfVerdict
 
+inductive RtColorTier where
+  | PureLeaf
+  | LeafLock
+  | EngineSwitch
+  | MayRaise
+  | AllocGc
+  deriving Inhabited, DecidableEq
+open RtColorTier
+
 structure PyObjectHdr where
   ob_tid : Int
   ob_ref_local : Int
@@ -638,6 +655,9 @@ def StdlibMountMode_name (self : StdlibMountMode) : String :=
 
 def ConfVerdict_name (self : ConfVerdict) : String :=
   (match self with | ConfVerdict.Pass => "Pass" | ConfVerdict.Fail => "Fail" | ConfVerdict.XFail => "XFail" | ConfVerdict.NotApplicable => "NotApplicable" | ConfVerdict.XPass => "XPass")
+
+def RtColorTier_name (self : RtColorTier) : String :=
+  (match self with | RtColorTier.PureLeaf => "PureLeaf" | RtColorTier.LeafLock => "LeafLock" | RtColorTier.EngineSwitch => "EngineSwitch" | RtColorTier.MayRaise => "MayRaise" | RtColorTier.AllocGc => "AllocGc")
 
 def ThreadSlotState_tag (self : ThreadSlotState) : Int :=
   (match self with | ThreadSlotState.Empty => 0 | ThreadSlotState.Claiming => 1 | ThreadSlotState.Active => 2)
@@ -679,14 +699,27 @@ theorem taut_obl_ConfVerdict_tag_ensures_0 (self : ConfVerdict) : (let result :=
 def ConfVerdict_from_tag (v : Int) : (Option ConfVerdict) :=
   (match v with | 0 => (Option.some ConfVerdict.Pass) | 1 => (Option.some ConfVerdict.Fail) | 2 => (Option.some ConfVerdict.XFail) | 3 => (Option.some ConfVerdict.NotApplicable) | 4 => (Option.some ConfVerdict.XPass) | _ => Option.none)
 
+def RtColorTier_tag (self : RtColorTier) : Int :=
+  (match self with | RtColorTier.PureLeaf => 0 | RtColorTier.LeafLock => 1 | RtColorTier.EngineSwitch => 2 | RtColorTier.MayRaise => 3 | RtColorTier.AllocGc => 4)
+
+-- Taut Obligation: RtColorTier_tag::ensures_0 [ensures] sha256=fb3a9eae46059e1d
+theorem taut_obl_RtColorTier_tag_ensures_0 (self : RtColorTier) : (let result := (RtColorTier_tag self); ((result ≥ 0) ∧ (result ≤ 4))) := by
+  cases self <;> dsimp only [RtColorTier_tag] at * <;> repeat' (first | rfl | decide | omega | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def RtColorTier_from_tag (v : Int) : (Option RtColorTier) :=
+  (match v with | 0 => (Option.some RtColorTier.PureLeaf) | 1 => (Option.some RtColorTier.LeafLock) | 2 => (Option.some RtColorTier.EngineSwitch) | 3 => (Option.some RtColorTier.MayRaise) | 4 => (Option.some RtColorTier.AllocGc) | _ => Option.none)
+
 def QsbrSlotIdx_index (self : Int) : Int :=
   self
+
+def PyObjPtr_null  : Int :=
+  0
 
 def PyObjPtr_is_null (self : Int) : Bool :=
   (self == 0)
 
 def PyObjPtr_addr (self : Int) : Int :=
-  self
+  (((self + 9223372036854775808) % 18446744073709551616) - 9223372036854775808)
 
 def TypeId_id (self : Int) : Int :=
   self
@@ -2247,6 +2280,9 @@ def QsbrEpoch_can_reclaim (self : Int) (retire_ep : Int) : Bool :=
 def NativeCodePtr_null  : Int :=
   0
 
+def NativeCodePtr_from_raw (raw : Int) : Int :=
+  raw
+
 def NativeCodePtr_is_null (self : Int) : Bool :=
   (self == 0)
 
@@ -2255,6 +2291,9 @@ def NativeCodePtr_addr (self : Int) : Int :=
 
 def CodeObjPtr_null  : Int :=
   0
+
+def CodeObjPtr_from_raw (raw : Int) : Int :=
+  raw
 
 def CodeObjPtr_is_null (self : Int) : Bool :=
   (self == 0)
@@ -2507,11 +2546,134 @@ theorem taut_obl_abi_jit_gpu_grid_groups_ensures_3 (n : Int) (max_groups : Int) 
   dsimp only [abi_jit_gpu_grid_groups] at *
   repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
 
+def abi_order_lock_lo (a : Int) (b : Int) : Int :=
+  (if (a ≤ b) then a else b)
+
+-- Taut Obligation: abi_order_lock_lo::ensures_0 [ensures] sha256=2cbf223135d2ec0f
+theorem taut_obl_abi_order_lock_lo_ensures_0 (a : Int) (b : Int) : (let result := (abi_order_lock_lo a b); ((result ≤ a) ∧ (result ≤ b))) := by
+  dsimp only [abi_order_lock_lo] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_order_lock_lo::ensures_1 [ensures] sha256=14cb132d764f9f34
+theorem taut_obl_abi_order_lock_lo_ensures_1 (a : Int) (b : Int) : (let result := (abi_order_lock_lo a b); ((¬ (a ≤ b)) ∨ (result = a))) := by
+  dsimp only [abi_order_lock_lo] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_order_lock_lo::ensures_2 [ensures] sha256=4c05b943f10c4e3f
+theorem taut_obl_abi_order_lock_lo_ensures_2 (a : Int) (b : Int) : (let result := (abi_order_lock_lo a b); ((¬ (a > b)) ∨ (result = b))) := by
+  dsimp only [abi_order_lock_lo] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def abi_order_lock_hi (a : Int) (b : Int) : Int :=
+  (if (a ≤ b) then b else a)
+
+-- Taut Obligation: abi_order_lock_hi::ensures_0 [ensures] sha256=416b902dcf93b831
+theorem taut_obl_abi_order_lock_hi_ensures_0 (a : Int) (b : Int) : (let result := (abi_order_lock_hi a b); ((result ≥ a) ∧ (result ≥ b))) := by
+  dsimp only [abi_order_lock_hi] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_order_lock_hi::ensures_1 [ensures] sha256=8b74af95555e3ea3
+theorem taut_obl_abi_order_lock_hi_ensures_1 (a : Int) (b : Int) : (let result := (abi_order_lock_hi a b); ((¬ (a ≤ b)) ∨ (result = b))) := by
+  dsimp only [abi_order_lock_hi] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_order_lock_hi::ensures_2 [ensures] sha256=dcb4f19522030909
+theorem taut_obl_abi_order_lock_hi_ensures_2 (a : Int) (b : Int) : (let result := (abi_order_lock_hi a b); ((¬ (a > b)) ∨ (result = a))) := by
+  dsimp only [abi_order_lock_hi] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def abi_rt_color_upper_mask (color : Int) : Int :=
+  (if (color = 0) then 0 else (if (color = 1) then 135 else 255))
+
+-- Taut Obligation: abi_rt_color_upper_mask::ensures_0 [ensures] sha256=9f8c41c658e1254f
+theorem taut_obl_abi_rt_color_upper_mask_ensures_0 (color : Int) (h_ref_color : ((0 ≤ color) ∧ (color ≤ 4))) : (let result := (abi_rt_color_upper_mask color); ((result ≥ 0) ∧ (result ≤ 255))) := by
+  dsimp only [abi_rt_color_upper_mask] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_rt_color_upper_mask::ensures_1 [ensures] sha256=c053cefa254e072e
+theorem taut_obl_abi_rt_color_upper_mask_ensures_1 (color : Int) (h_ref_color : ((0 ≤ color) ∧ (color ≤ 4))) : (let result := (abi_rt_color_upper_mask color); ((¬ (color = 0)) ∨ (result = 0))) := by
+  dsimp only [abi_rt_color_upper_mask] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_rt_color_upper_mask::ensures_2 [ensures] sha256=c72070892521417b
+theorem taut_obl_abi_rt_color_upper_mask_ensures_2 (color : Int) (h_ref_color : ((0 ≤ color) ∧ (color ≤ 4))) : (let result := (abi_rt_color_upper_mask color); ((¬ (color = 1)) ∨ (result = 135))) := by
+  dsimp only [abi_rt_color_upper_mask] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_rt_color_upper_mask::ensures_3 [ensures] sha256=11c02babb7135585
+theorem taut_obl_abi_rt_color_upper_mask_ensures_3 (color : Int) (h_ref_color : ((0 ≤ color) ∧ (color ≤ 4))) : (let result := (abi_rt_color_upper_mask color); ((¬ (color ≥ 2)) ∨ (result = 255))) := by
+  dsimp only [abi_rt_color_upper_mask] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def abi_rt_color_leaf_noalloc_mask  : Int :=
+  134
+
+-- Taut Obligation: abi_rt_color_leaf_noalloc_mask::ensures_0 [ensures] sha256=ee8fe8fa0e928148
+theorem taut_obl_abi_rt_color_leaf_noalloc_mask_ensures_0  : (let result := abi_rt_color_leaf_noalloc_mask; (result = 134)) := by
+  dsimp only [abi_rt_color_leaf_noalloc_mask] <;> decide
+
+def abi_rt_color_effect_ok (eff_bits : Int) (upper_mask : Int) : Int :=
+  (if ((tautBand eff_bits upper_mask) = eff_bits) then 1 else 0)
+
+-- Taut Obligation: abi_rt_color_effect_ok::ensures_0 [ensures] sha256=79eaa4787fb5046b
+theorem taut_obl_abi_rt_color_effect_ok_ensures_0 (eff_bits : Int) (upper_mask : Int) (h_ref_eff_bits : ((0 ≤ eff_bits) ∧ (eff_bits ≤ 255))) (h_ref_upper_mask : ((0 ≤ upper_mask) ∧ (upper_mask ≤ 255))) : (let result := (abi_rt_color_effect_ok eff_bits upper_mask); ((result = 0) ∨ (result = 1))) := by
+  dsimp only [abi_rt_color_effect_ok]
+  repeat (first | omega | split | decide)
+
+-- Taut Obligation: abi_rt_color_effect_ok::ensures_1 [ensures] sha256=82517b1bb8e46925
+theorem taut_obl_abi_rt_color_effect_ok_ensures_1 (eff_bits : Int) (upper_mask : Int) (h_ref_eff_bits : ((0 ≤ eff_bits) ∧ (eff_bits ≤ 255))) (h_ref_upper_mask : ((0 ≤ upper_mask) ∧ (upper_mask ≤ 255))) : (let result := (abi_rt_color_effect_ok eff_bits upper_mask); (result = (if ((tautBand eff_bits upper_mask) = eff_bits) then 1 else 0))) := by
+  first | rfl | (dsimp only [abi_rt_color_effect_ok]; rfl)
+
+def abi_rt_color_two_sided_ok (eff_bits : Int) (upper_mask : Int) (req_bits : Int) : Int :=
+  (if (((tautBand eff_bits upper_mask) = eff_bits) ∧ ((tautBand eff_bits req_bits) = req_bits)) then 1 else 0)
+
+-- Taut Obligation: abi_rt_color_two_sided_ok::ensures_0 [ensures] sha256=cd5de9c98427c159
+theorem taut_obl_abi_rt_color_two_sided_ok_ensures_0 (eff_bits : Int) (upper_mask : Int) (req_bits : Int) (h_ref_eff_bits : ((0 ≤ eff_bits) ∧ (eff_bits ≤ 255))) (h_ref_upper_mask : ((0 ≤ upper_mask) ∧ (upper_mask ≤ 255))) (h_ref_req_bits : ((0 ≤ req_bits) ∧ (req_bits ≤ 255))) : (let result := (abi_rt_color_two_sided_ok eff_bits upper_mask req_bits); ((result = 0) ∨ (result = 1))) := by
+  dsimp only [abi_rt_color_two_sided_ok]
+  repeat (first | omega | split | decide)
+
+-- Taut Obligation: abi_rt_color_two_sided_ok::ensures_1 [ensures] sha256=38a28d2f38e1f685
+theorem taut_obl_abi_rt_color_two_sided_ok_ensures_1 (eff_bits : Int) (upper_mask : Int) (req_bits : Int) (h_ref_eff_bits : ((0 ≤ eff_bits) ∧ (eff_bits ≤ 255))) (h_ref_upper_mask : ((0 ≤ upper_mask) ∧ (upper_mask ≤ 255))) (h_ref_req_bits : ((0 ≤ req_bits) ∧ (req_bits ≤ 255))) : (let result := (abi_rt_color_two_sided_ok eff_bits upper_mask req_bits); (result = (if (((tautBand eff_bits upper_mask) = eff_bits) ∧ ((tautBand eff_bits req_bits) = req_bits)) then 1 else 0))) := by
+  first | rfl | (dsimp only [abi_rt_color_two_sided_ok]; rfl)
+
+def abi_rt_color_edge_allowed (caller_color : Int) (callee_color : Int) : Int :=
+  (if (caller_color = 0) then (if (callee_color = 0) then 1 else 0) else (if (caller_color = 1) then (if (callee_color ≤ 1) then 1 else 0) else 1))
+
+-- Taut Obligation: abi_rt_color_edge_allowed::ensures_0 [ensures] sha256=d12e5bf0a4890327
+theorem taut_obl_abi_rt_color_edge_allowed_ensures_0 (caller_color : Int) (callee_color : Int) (h_ref_caller_color : ((0 ≤ caller_color) ∧ (caller_color ≤ 4))) (h_ref_callee_color : ((0 ≤ callee_color) ∧ (callee_color ≤ 4))) : (let result := (abi_rt_color_edge_allowed caller_color callee_color); ((result = 0) ∨ (result = 1))) := by
+  dsimp only [abi_rt_color_edge_allowed] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_rt_color_edge_allowed::ensures_1 [ensures] sha256=40e45a36c8aa80be
+theorem taut_obl_abi_rt_color_edge_allowed_ensures_1 (caller_color : Int) (callee_color : Int) (h_ref_caller_color : ((0 ≤ caller_color) ∧ (caller_color ≤ 4))) (h_ref_callee_color : ((0 ≤ callee_color) ∧ (callee_color ≤ 4))) : (let result := (abi_rt_color_edge_allowed caller_color callee_color); ((¬ ((caller_color = 0) ∧ (callee_color = 0))) ∨ (result = 1))) := by
+  dsimp only [abi_rt_color_edge_allowed] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_rt_color_edge_allowed::ensures_2 [ensures] sha256=d179fd6724194f61
+theorem taut_obl_abi_rt_color_edge_allowed_ensures_2 (caller_color : Int) (callee_color : Int) (h_ref_caller_color : ((0 ≤ caller_color) ∧ (caller_color ≤ 4))) (h_ref_callee_color : ((0 ≤ callee_color) ∧ (callee_color ≤ 4))) : (let result := (abi_rt_color_edge_allowed caller_color callee_color); ((¬ ((caller_color = 0) ∧ (callee_color > 0))) ∨ (result = 0))) := by
+  dsimp only [abi_rt_color_edge_allowed] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_rt_color_edge_allowed::ensures_3 [ensures] sha256=23c2705c811a75d6
+theorem taut_obl_abi_rt_color_edge_allowed_ensures_3 (caller_color : Int) (callee_color : Int) (h_ref_caller_color : ((0 ≤ caller_color) ∧ (caller_color ≤ 4))) (h_ref_callee_color : ((0 ≤ callee_color) ∧ (callee_color ≤ 4))) : (let result := (abi_rt_color_edge_allowed caller_color callee_color); ((¬ ((caller_color = 1) ∧ (callee_color ≤ 1))) ∨ (result = 1))) := by
+  dsimp only [abi_rt_color_edge_allowed] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_rt_color_edge_allowed::ensures_4 [ensures] sha256=c73535e11fab509c
+theorem taut_obl_abi_rt_color_edge_allowed_ensures_4 (caller_color : Int) (callee_color : Int) (h_ref_caller_color : ((0 ≤ caller_color) ∧ (caller_color ≤ 4))) (h_ref_callee_color : ((0 ≤ callee_color) ∧ (callee_color ≤ 4))) : (let result := (abi_rt_color_edge_allowed caller_color callee_color); ((¬ ((caller_color = 1) ∧ (callee_color > 1))) ∨ (result = 0))) := by
+  dsimp only [abi_rt_color_edge_allowed] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+-- Taut Obligation: abi_rt_color_edge_allowed::ensures_5 [ensures] sha256=7ba266c917f79401
+theorem taut_obl_abi_rt_color_edge_allowed_ensures_5 (caller_color : Int) (callee_color : Int) (h_ref_caller_color : ((0 ≤ caller_color) ∧ (caller_color ≤ 4))) (h_ref_callee_color : ((0 ≤ callee_color) ∧ (callee_color ≤ 4))) : (let result := (abi_rt_color_edge_allowed caller_color callee_color); ((¬ (caller_color ≥ 2)) ∨ (result = 1))) := by
+  dsimp only [abi_rt_color_edge_allowed] at *
+  repeat' (first | omega | decide | split | apply And.intro | apply Iff.intro | (apply Bool.eq_iff_iff.mpr; try simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff]) | simp only [Bool.false_eq_true, Bool.true_eq_false, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', Bool.not_eq_false', Bool.and_eq_false_iff, Bool.or_eq_false_iff, decide_eq_true_eq, decide_eq_false_iff_not, beq_iff_eq, beq_eq_false_iff_ne, bne_iff_ne, bne_eq_false_iff_eq, ite_eq_left_iff, ite_eq_right_iff, imp_false, Decidable.not_not, eq_self, and_true, true_and, true_iff, false_iff] at * | intro _h | trivial)
+
+def RtColorTier_eq (self : RtColorTier) (other : RtColorTier) : Bool :=
+  (let __a := (match self with | RtColorTier.PureLeaf => 0 | RtColorTier.LeafLock => 1 | RtColorTier.EngineSwitch => 2 | RtColorTier.MayRaise => 3 | RtColorTier.AllocGc => 4); let __b := (match other with | RtColorTier.PureLeaf => 0 | RtColorTier.LeafLock => 1 | RtColorTier.EngineSwitch => 2 | RtColorTier.MayRaise => 3 | RtColorTier.AllocGc => 4); (__a == __b))
+
 def QsbrSlotIdx_try_from (v : Int) : (Option Int) :=
   (if ((0 ≤ v) ∧ (v < QSBR_SLOTS)) then (Option.some v) else Option.none)
-
-def PyObjPtr_try_from (v : Int) : (Option Int) :=
-  (if (v ≥ 0) then (Option.some v) else Option.none)
 
 def TypeId_try_from (v : Int) : (Option Int) :=
   (if (v ≥ 0) then (Option.some v) else Option.none)
@@ -2548,5 +2710,41 @@ def BigIntLimb_try_from (v : Int) : (Option Int) :=
 
 def AccelModId_try_from (v : Int) : (Option Int) :=
   (if (v ≥ 0) then (Option.some v) else Option.none)
+
+def RtColorTier_Eq_law_refl (x : RtColorTier) : Bool :=
+  (RtColorTier_eq x x)
+
+-- Taut Obligation: RtColorTier_Eq_law_refl::ensures_0 [trait_law] sha256=e77a67de59bb1a62
+theorem taut_obl_RtColorTier_Eq_law_refl_ensures_0 (x : RtColorTier) : (let result := (RtColorTier_Eq_law_refl x); (result = true)) := by
+  dsimp only [RtColorTier_Eq_law_refl]
+  try simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+  try simp only [RtColorTier_eq, RtColorTier_name, RtColorTier_tag]
+  try simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+  all_goals repeat (first | rfl | omega | constructor | split | simp_all | (apply Bool.eq_iff_iff.mpr; simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]; constructor <;> intro h <;> simp_all) | exact ⟨by omega, by omega⟩)
+  all_goals (try simp_all <;> try omega)
+
+def RtColorTier_Eq_law_sym (x : RtColorTier) (y : RtColorTier) : Bool :=
+  ((RtColorTier_eq x y) == (RtColorTier_eq y x))
+
+-- Taut Obligation: RtColorTier_Eq_law_sym::ensures_0 [trait_law] sha256=6c0a2ee21acf9f4a
+theorem taut_obl_RtColorTier_Eq_law_sym_ensures_0 (x : RtColorTier) (y : RtColorTier) : (let result := (RtColorTier_Eq_law_sym x y); (result = true)) := by
+  dsimp only [RtColorTier_Eq_law_sym]
+  try simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+  try simp only [RtColorTier_eq, RtColorTier_name, RtColorTier_tag]
+  try simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+  all_goals repeat (first | rfl | omega | constructor | split | simp_all | (apply Bool.eq_iff_iff.mpr; simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]; constructor <;> intro h <;> simp_all) | exact ⟨by omega, by omega⟩)
+  all_goals (try simp_all <;> try omega)
+
+def RtColorTier_Eq_law_trans (x : RtColorTier) (y : RtColorTier) (z : RtColorTier) : Bool :=
+  ((!((RtColorTier_eq x y) && (RtColorTier_eq y z))) || (RtColorTier_eq x z))
+
+-- Taut Obligation: RtColorTier_Eq_law_trans::ensures_0 [trait_law] sha256=f3711826be05b4eb
+theorem taut_obl_RtColorTier_Eq_law_trans_ensures_0 (x : RtColorTier) (y : RtColorTier) (z : RtColorTier) : (let result := (RtColorTier_Eq_law_trans x y z); (result = true)) := by
+  dsimp only [RtColorTier_Eq_law_trans]
+  try simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+  try simp only [RtColorTier_eq, RtColorTier_name, RtColorTier_tag]
+  try simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+  all_goals repeat (first | rfl | omega | constructor | split | simp_all | (apply Bool.eq_iff_iff.mpr; simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]; constructor <;> intro h <;> simp_all) | exact ⟨by omega, by omega⟩)
+  all_goals (try simp_all <;> try omega)
 
 end core

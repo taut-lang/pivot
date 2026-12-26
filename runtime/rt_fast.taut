@@ -2,7 +2,10 @@
 // Leaf-Scalar Direct Teardown, and Entry-Verified Infallible OSR Dict/List Helpers.
 
 import std.ffi
+import std.mem
 import pivot.abi
+
+extern "C" fn taut_thread_sleep_ms(ms Int) Int
 
 fn parse_hex_u64_at(base Ptr[UInt8], off Int) (Bool, Int) {
     let addr = base.as(USize)
@@ -32,9 +35,9 @@ fn parse_pid_hex_ptr_cstr(p CStr, cur_pid Int) Int {
     addr_v
 }
 
-fn fmt_hex_ptr(addr Int) Text {
+fn fmt_hex_ptr(addr USize) Text {
     let hx = "0123456789abcdef"
-    let u = addr.wrapping_as(UInt64)
+    let u = addr.as(UInt64)
     var out = ""
     var sh = 60
     while sh >= 0 {
@@ -92,6 +95,104 @@ fn rt_ctrl_cached_set(c Int) {
     unsafe { G_RT_CTRL = c }
 }
 
+/// Cold out-of-line process control-block initialization (`A-09` cold-bloat split):
+/// keeps `getenv` / `setenv` / `fmt_hex_ptr` / `mem_alloc` strictly out of hot `rt_ctrl()` callers.
+fn rt_ctrl_init_slow() Int {
+    let cur_pid = os_getpid_raw()
+    let ep = unsafe { getenv(c"PIVOT_RT_CTRL") }
+    let existing = parse_pid_hex_ptr_cstr(ep, cur_pid)
+    if existing != 0 {
+        rt_ctrl_cached_set(existing)
+        return existing
+    }
+    let ctrl = mem_alloc(CTRL_BLOCK_SIZE)
+    write_i64(ctrl, CTRL_NEXT_TID, 1)
+    write_i64(ctrl, CTRL_QSBR_EPOCH, 1)
+    write_i64(ctrl, CTRL_ACTIVE_THREADS, 1)
+    write_i64(ctrl, CTRL_JIT_ENABLED, 1)
+    write_i64(ctrl, CTRL_CLASS_VER, 100)
+    let seg0 = mem_alloc(TSEG_BYTES)
+    write_i64(ctrl, CTRL_THREAD_EPOCHS, 0)
+    write_i64(ctrl, CTRL_THREAD_SLOTS, seg0)
+    set_env_ro_cstr(c"PIVOT_RT_CTRL", f"{fmt_hex_ptr(cur_pid.wrapping_as(USize))}:{fmt_hex_ptr(ctrl.wrapping_as(USize))}")
+    rt_ctrl_cached_set(ctrl)
+    ctrl
+}
+
+/// Cold out-of-line adaptive spinlock contention backoff (`A-09` cold-bloat split):
+/// keeps `sync.sleep_ms` and multi-stage spin backoff strictly out of hot container/lock fast paths.
+@mem.no_heap
+fn spinlock_wait_slow(addr Int, off Int) {
+    var spins = 0
+    var yields = 0
+    while true {
+        if atomic_load32(addr, off) == 0 && atomic_cas32(addr, off, 0, 1) {
+            return
+        }
+        if spins < 32 {
+            spins += 1
+        } else if spins < 96 {
+            if atomic_load32(addr, off) == 0 && atomic_cas32(addr, off, 0, 1) {
+                return
+            }
+            spins += 1
+        } else {
+            if yields < 64 {
+                discard unsafe { taut_thread_sleep_ms(0) }
+                yields += 1
+            } else {
+                discard unsafe { taut_thread_sleep_ms(1) }
+            }
+            spins = 0
+        }
+    }
+}
+
+/// Deadlock-free & callback-free dictionary copy builder (`A-09`): populates a freshly allocated dict
+/// from pre-snapshotted `(hash, key, val)` entries strictly outside the source dict's `py_lock` without
+/// spuriously re-invoking user `__hash__` or `__eq__`.
+fn dict_copy_build_from_snapshot(bcap_hint Int, hs List[Int], ks List[Int], vs List[Int]) Int {
+    let n = len(ks)
+    var need_bcap = if bcap_hint < 8 { 8 } else { bcap_hint }
+    while (need_bcap * 2) / 3 < n && need_bcap < 67108864 {
+        need_bcap = need_bcap * 2
+    }
+    let out = py_dict_new_cap(need_bcap)
+    let op = val_as_ptr(out)
+    let ents = read_i64(op, 48)
+    let bkts = read_i64(op, 72)
+    let bcap = read_len(op, 80)
+    let ecap = read_len(op, 64)
+    let mask = if bcap > 0 { bcap - 1 } else { 0 }
+    var shape = read_i64(op, 88)
+    var written = 0
+    var i = 0
+    while i < n && written < ecap {
+        let h = hs[i]
+        let k = ks[i]
+        let v = vs[i]
+        write_i64(ents, written * 24, h)
+        write_i64(ents, written * 24 + 8, k)
+        write_i64(ents, written * 24 + 16, v)
+        var slot = clamp_nonneg_len(h & mask)
+        var probes = 0
+        while probes < bcap && slot >= 0 && slot < bcap && read_i64(bkts, slot * 8) != -1 {
+            slot = clamp_nonneg_len(wrapping { slot + 1 } & mask)
+            probes += 1
+        }
+        if slot >= 0 && slot < bcap {
+            write_i64(bkts, slot * 8, written)
+        }
+        shape = dict_mix_shape_hash(shape, h)
+        written += 1
+        i += 1
+    }
+    write_i64(op, OFF_OB_SIZE, written)
+    write_i64(op, 56, written)
+    atomic_store64(op, 88, shape)
+    out
+}
+
 fn tls_tid_get() Int {
     unsafe { TLS_TID }
 }
@@ -126,7 +227,7 @@ fn tls_drain_pools_on_exit() {
     }
     while stk_h != 0 {
         let nxt = read_i64(stk_h, 0)
-        mem_free(stk_h)
+        mem_free(stk_h.as(MutPtr[CVoid]))
         stk_h = nxt
     }
     var lb_h = unsafe { TLS_LBUF_FREE }
@@ -136,7 +237,7 @@ fn tls_drain_pools_on_exit() {
     }
     while lb_h != 0 {
         let nxt = read_i64(lb_h, 0)
-        mem_free(lb_h)
+        mem_free(lb_h.as(MutPtr[CVoid]))
         lb_h = nxt
     }
     var fr_h = unsafe { TLS_FRAME_FREE }
@@ -146,7 +247,7 @@ fn tls_drain_pools_on_exit() {
     }
     while fr_h != 0 {
         let nxt = read_i64(fr_h, 0)
-        mem_free(fr_h)
+        mem_free(fr_h.as(MutPtr[CVoid]))
         fr_h = nxt
     }
     var tp_h = unsafe { TLS_TUP_FREE }
@@ -156,7 +257,7 @@ fn tls_drain_pools_on_exit() {
     }
     while tp_h != 0 {
         let nxt = read_i64(tp_h, 0)
-        mem_free(tp_h)
+        mem_free(tp_h.as(MutPtr[CVoid]))
         tp_h = nxt
     }
 }
@@ -187,7 +288,7 @@ pub fn vm_pool_free_stk256(p Int) {
         }
         return
     }
-    mem_free(p)
+    mem_free(p.as(MutPtr[CVoid]))
 }
 
 pub fn vm_pool_alloc_lbuf(nlocals Int) Int {
@@ -238,7 +339,7 @@ pub fn vm_pool_free_lbuf(p Int, nlocals Int) {
             return
         }
     }
-    mem_free(p)
+    mem_free(p.as(MutPtr[CVoid]))
 }
 
 fn vm_pool_alloc_frame() Int {
@@ -267,7 +368,7 @@ fn vm_pool_free_frame(p Int) {
         }
         return
     }
-    mem_free(p)
+    mem_free(p.as(MutPtr[CVoid]))
 }
 
 fn vm_pool_alloc_tup4() Int {
@@ -297,7 +398,7 @@ fn py_tuple_new_inline4(sz Int) Int {
     write_i64(obj, OFF_OB_SIZE, sz)
     write_i64(obj, 48, items)
     write_i64(obj, 56, 0)
-    val_ptr(obj)
+    val_ptr(obj.as(MutPtr[CVoid]))
 }
 
 fn vm_pool_free_tup4(p Int) {
@@ -312,7 +413,7 @@ fn vm_pool_free_tup4(p Int) {
         }
         return
     }
-    mem_free(p)
+    mem_free(p.as(MutPtr[CVoid]))
 }
 
 // Fast direct teardown for non-weakrefable, non-GC-tracked, child-free leaf scalar objects.
@@ -321,18 +422,18 @@ fn destroy_leaf_fast(obj Int) Bool {
     let k = obj_kind(obj)
     if k == KIND_STR {
         let dp = read_i64(obj, 48)
-        if dp != 0 && dp != addr_add(obj, 64) { mem_free(dp) }
-        mem_free(obj)
+        if dp != 0 && dp != addr_add(obj, 64) { mem_free(dp.as(MutPtr[CVoid])) }
+        mem_free(obj.as(MutPtr[CVoid]))
         return true
     }
     if k.match(KIND_INT_BIG | KIND_FLOAT_BOX | KIND_COMPLEX) {
-        mem_free(obj)
+        mem_free(obj.as(MutPtr[CVoid]))
         return true
     }
     if k == KIND_BYTES || k == KIND_BYTEARRAY {
         let dp = read_i64(obj, 48)
-        if dp != 0 { mem_free(dp) }
-        mem_free(obj)
+        if dp != 0 { mem_free(dp.as(MutPtr[CVoid])) }
+        mem_free(obj.as(MutPtr[CVoid]))
         return true
     }
     false
@@ -575,4 +676,343 @@ pub fn py_dict_set_int_i64_infallible_st(d Int, k_i64 Int, v_i64 Int) Int {
         dict_bump_ver(p)
     }
     0
+}
+
+pub fn py_dict_copy(d Int) Int {
+    let p = val_as_ptr(d)
+    var hs List[Int] = []
+    var ks List[Int] = []
+    var vs List[Int] = []
+    py_lock(p)
+    let used = read_len(p, 56)
+    let ents = read_i64(p, 48)
+    let bcap_hint = read_len(p, 80)
+    var i = 0
+    while i < used {
+        let k = read_i64(ents, i * 24 + 8)
+        if k != VAL_UNBOUND {
+            let v = read_i64(ents, i * 24 + 16)
+            py_incref(k)
+            py_incref(v)
+            hs.push(read_i64(ents, i * 24))
+            ks.push(k)
+            vs.push(v)
+        }
+        i += 1
+    }
+    py_unlock(p)
+    dict_copy_build_from_snapshot(bcap_hint, hs, ks, vs)
+}
+
+// In-place merge/timsort-style stable sort for Python list (re-entrancy-safe: compares strictly outside `py_lock`!)
+pub fn py_list_sort_inplace(lst Int, reverse Bool) {
+    let p = val_as_ptr(lst)
+    py_lock(p)
+    let n = read_len(p, OFF_OB_SIZE)
+    if n <= 1 {
+        py_unlock(p)
+        return
+    }
+    let items_src = read_i64(p, 48)
+    let work = mem_alloc(n * 8)
+    var s = 0
+    while s < n {
+        let v = read_i64(items_src, s * 8)
+        py_incref(v)
+        write_i64(work, s * 8, v)
+        s += 1
+    }
+    py_unlock(p)
+
+    let tmp = mem_alloc(n * 8)
+    var width = 1
+    while width > 0 && width < n {
+        let step = width * 2
+        var lo = 0
+        while lo >= 0 && lo < n {
+            let mid = if lo + width < n { lo + width } else { n }
+            let hi = if lo + step < n { lo + step } else { n }
+            var i = lo
+            var j = mid
+            var k = lo
+            while i >= 0 && i < mid && j >= 0 && j < hi && k >= 0 && k < hi {
+                let va = read_i64(work, i * 8)
+                let vb = read_i64(work, j * 8)
+                let c = py_val_cmp(va, vb)
+                let take_left = if reverse { c >= 0 } else { c <= 0 }
+                if take_left {
+                    write_i64(tmp, k * 8, va)
+                    i += 1
+                } else {
+                    write_i64(tmp, k * 8, vb)
+                    j += 1
+                }
+                k += 1
+            }
+            while i >= 0 && i < mid && k >= 0 && k < hi {
+                write_i64(tmp, k * 8, read_i64(work, i * 8))
+                i += 1
+                k += 1
+            }
+            while j >= 0 && j < hi && k >= 0 && k < hi {
+                write_i64(tmp, k * 8, read_i64(work, j * 8))
+                j += 1
+                k += 1
+            }
+            var m = lo
+            while m >= 0 && m < hi {
+                write_i64(work, m * 8, read_i64(tmp, m * 8))
+                m += 1
+            }
+            lo += step
+        }
+        width = step
+    }
+    mem_free(tmp.as(MutPtr[CVoid]))
+
+    var old_vals List[Int] = []
+    py_lock(p)
+    let cur_n = read_len(p, OFF_OB_SIZE)
+    let cur_items = read_i64(p, 48)
+    if cur_n == n {
+        var wi = 0
+        while wi < n {
+            old_vals.push(read_i64(cur_items, wi * 8))
+            write_i64(cur_items, wi * 8, read_i64(work, wi * 8))
+            wi += 1
+        }
+        list_bump_ver(p)
+    } else {
+        var wi = 0
+        while wi < n {
+            old_vals.push(read_i64(work, wi * 8))
+            wi += 1
+        }
+    }
+    py_unlock(p)
+    mem_free(work.as(MutPtr[CVoid]))
+    var di = 0
+    while di < len(old_vals) {
+        py_decref(old_vals[di])
+        di += 1
+    }
+}
+
+/// Stable O(N log N) type-specialized fast sort directly on a detached homogeneous `SmallInt` buffer
+/// (32-elem stable insertion sort + ping-pong bottom-up merge with pre-sorted run skip; 0 incref/decref,
+/// 0 `Result` overhead, 100% CPython stability for both forward and `reverse=True`!).
+pub fn sort_fast_small_int_buf(buf Int, n Int, rev Bool) {
+    if n <= 1 || n > 134217728 { return }
+    // Phase 1: Stable insertion sort on 32-element L1-resident blocks
+    var blk = 0
+    while blk >= 0 && blk < n {
+        let hi = if blk + 32 < n { blk + 32 } else { n }
+        var i = blk + 1
+        while i < hi {
+            let kv = read_i64(buf, i * 8)
+            let ki = val_as_small_int(kv)
+            var j = i - 1
+            if !rev {
+                while j >= blk {
+                    let pv = read_i64(buf, j * 8)
+                    if ki < val_as_small_int(pv) {
+                        write_i64(buf, (j + 1) * 8, pv)
+                        j -= 1
+                    } else {
+                        break
+                    }
+                }
+            } else {
+                while j >= blk {
+                    let pv = read_i64(buf, j * 8)
+                    if val_as_small_int(pv) < ki {
+                        write_i64(buf, (j + 1) * 8, pv)
+                        j -= 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            write_i64(buf, (j + 1) * 8, kv)
+            i += 1
+        }
+        blk += 32
+    }
+    if n <= 32 { return }
+    // Phase 2: Bottom-up ping-pong stable merge (`src <-> dst`) with O(N) ordered-run skip
+    let tmp = mem_alloc_raw(n * 8)
+    var src = buf
+    var dst = tmp
+    var width = 32
+    while width > 0 && width < n {
+        let step = width * 2
+        var lo = 0
+        while lo >= 0 && lo < n {
+            let mid = if lo + width < n { lo + width } else { n }
+            let hi = if lo + step < n { lo + step } else { n }
+            if mid >= hi {
+                mem_copy(addr_add(dst, lo * 8), addr_add(src, lo * 8), (hi - lo) * 8)
+            } else {
+                let l_last = val_as_small_int(read_i64(src, (mid - 1) * 8))
+                let r_first = val_as_small_int(read_i64(src, mid * 8))
+                let already_sorted = if rev { !(l_last < r_first) } else { !(r_first < l_last) }
+                if already_sorted {
+                    mem_copy(addr_add(dst, lo * 8), addr_add(src, lo * 8), (hi - lo) * 8)
+                } else {
+                    var i = lo
+                    var j = mid
+                    var k = lo
+                    if !rev {
+                        while i < mid && j < hi {
+                            let va = read_i64(src, i * 8)
+                            let vb = read_i64(src, j * 8)
+                            if val_as_small_int(vb) < val_as_small_int(va) {
+                                write_i64(dst, k * 8, vb)
+                                j += 1
+                            } else {
+                                write_i64(dst, k * 8, va)
+                                i += 1
+                            }
+                            k += 1
+                        }
+                    } else {
+                        while i < mid && j < hi {
+                            let va = read_i64(src, i * 8)
+                            let vb = read_i64(src, j * 8)
+                            if val_as_small_int(va) < val_as_small_int(vb) {
+                                write_i64(dst, k * 8, vb)
+                                j += 1
+                            } else {
+                                write_i64(dst, k * 8, va)
+                                i += 1
+                            }
+                            k += 1
+                        }
+                    }
+                    if i < mid {
+                        mem_copy(addr_add(dst, k * 8), addr_add(src, i * 8), (mid - i) * 8)
+                    } else if j < hi {
+                        mem_copy(addr_add(dst, k * 8), addr_add(src, j * 8), (hi - j) * 8)
+                    }
+                }
+            }
+            lo = hi
+        }
+        let sw = src
+        src = dst
+        dst = sw
+        width = step
+    }
+    if src != buf {
+        mem_copy(buf, src, n * 8)
+    }
+    mem_free(tmp.as(MutPtr[CVoid]))
+}
+
+/// Stable O(N log N) type-specialized fast sort directly on a detached homogeneous IEEE-754 `Float64` buffer.
+/// Strict IEEE-754 `<` preserves exact CPython stability for `-0.0` vs `+0.0`, `±inf`, and `NaN`!
+pub fn sort_fast_float_buf(buf Int, n Int, rev Bool) {
+    if n <= 1 || n > 134217728 { return }
+    var blk = 0
+    while blk >= 0 && blk < n {
+        let hi = if blk + 32 < n { blk + 32 } else { n }
+        var i = blk + 1
+        while i < hi {
+            let kv = read_i64(buf, i * 8)
+            let kf = val_as_float(kv)
+            var j = i - 1
+            if !rev {
+                while j >= blk {
+                    let pv = read_i64(buf, j * 8)
+                    if kf < val_as_float(pv) {
+                        write_i64(buf, (j + 1) * 8, pv)
+                        j -= 1
+                    } else {
+                        break
+                    }
+                }
+            } else {
+                while j >= blk {
+                    let pv = read_i64(buf, j * 8)
+                    if val_as_float(pv) < kf {
+                        write_i64(buf, (j + 1) * 8, pv)
+                        j -= 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            write_i64(buf, (j + 1) * 8, kv)
+            i += 1
+        }
+        blk += 32
+    }
+    if n <= 32 { return }
+    let tmp = mem_alloc_raw(n * 8)
+    var src = buf
+    var dst = tmp
+    var width = 32
+    while width > 0 && width < n {
+        let step = width * 2
+        var lo = 0
+        while lo >= 0 && lo < n {
+            let mid = if lo + width < n { lo + width } else { n }
+            let hi = if lo + step < n { lo + step } else { n }
+            if mid >= hi {
+                mem_copy(addr_add(dst, lo * 8), addr_add(src, lo * 8), (hi - lo) * 8)
+            } else {
+                let l_last = val_as_float(read_i64(src, (mid - 1) * 8))
+                let r_first = val_as_float(read_i64(src, mid * 8))
+                let already_sorted = if rev { !(l_last < r_first) } else { !(r_first < l_last) }
+                if already_sorted {
+                    mem_copy(addr_add(dst, lo * 8), addr_add(src, lo * 8), (hi - lo) * 8)
+                } else {
+                    var i = lo
+                    var j = mid
+                    var k = lo
+                    if !rev {
+                        while i < mid && j < hi {
+                            let va = read_i64(src, i * 8)
+                            let vb = read_i64(src, j * 8)
+                            if val_as_float(vb) < val_as_float(va) {
+                                write_i64(dst, k * 8, vb)
+                                j += 1
+                            } else {
+                                write_i64(dst, k * 8, va)
+                                i += 1
+                            }
+                            k += 1
+                        }
+                    } else {
+                        while i < mid && j < hi {
+                            let va = read_i64(src, i * 8)
+                            let vb = read_i64(src, j * 8)
+                            if val_as_float(va) < val_as_float(vb) {
+                                write_i64(dst, k * 8, vb)
+                                j += 1
+                            } else {
+                                write_i64(dst, k * 8, va)
+                                i += 1
+                            }
+                            k += 1
+                        }
+                    }
+                    if i < mid {
+                        mem_copy(addr_add(dst, k * 8), addr_add(src, i * 8), (mid - i) * 8)
+                    } else if j < hi {
+                        mem_copy(addr_add(dst, k * 8), addr_add(src, j * 8), (hi - j) * 8)
+                    }
+                }
+            }
+            lo = hi
+        }
+        let sw = src
+        src = dst
+        dst = sw
+        width = step
+    }
+    if src != buf {
+        mem_copy(buf, src, n * 8)
+    }
+    mem_free(tmp.as(MutPtr[CVoid]))
 }
