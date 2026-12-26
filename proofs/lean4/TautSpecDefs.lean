@@ -2735,4 +2735,16 @@ theorem taut_obl_RtColorTier_Eq_law_sym_ensures_0 (x : RtColorTier) (y : RtColor
   all_goals repeat (first | rfl | omega | constructor | split | simp_all | (apply Bool.eq_iff_iff.mpr; simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]; constructor <;> intro h <;> simp_all) | exact ⟨by omega, by omega⟩)
   all_goals (try simp_all <;> try omega)
 
+def RtColorTier_Eq_law_trans (x : RtColorTier) (y : RtColorTier) (z : RtColorTier) : Bool :=
+  ((!((RtColorTier_eq x y) && (RtColorTier_eq y z))) || (RtColorTier_eq x z))
+
+-- Taut Obligation: RtColorTier_Eq_law_trans::ensures_0 [trait_law] sha256=f3711826be05b4eb
+theorem taut_obl_RtColorTier_Eq_law_trans_ensures_0 (x : RtColorTier) (y : RtColorTier) (z : RtColorTier) : (let result := (RtColorTier_Eq_law_trans x y z); (result = true)) := by
+  dsimp only [RtColorTier_Eq_law_trans]
+  try simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+  try simp only [RtColorTier_eq, RtColorTier_name, RtColorTier_tag]
+  try simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq]
+  all_goals repeat (first | rfl | omega | constructor | split | simp_all | (apply Bool.eq_iff_iff.mpr; simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq]; constructor <;> intro h <;> simp_all) | exact ⟨by omega, by omega⟩)
+  all_goals (try simp_all <;> try omega)
+
 end core
