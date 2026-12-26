@@ -1,0 +1,640 @@
+// jit/py_tier2_schema.taut — Recursive Structural Sequence Schemas & Entry Validators for Tier-2 JIT
+//
+// Infers, validates, and canonicalizes immutable-shape nested Python tuple/list structures
+// (e.g. `(int, list[float])`, `list[((list[float], list[float], float), ...)]`) at Tier-2 entry
+// so nested `OP_UNPACK_SEQ` and constant leaf subscripts compile into zero-branch unboxed SSA IR
+// with 100% sound fail-closed entry deopt on length, type, or container-kind mismatches.
+
+import std.ffi
+import pivot.abi
+import pivot.runtime
+import taut_kit.kova_kbc.{
+    K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_EQ, K_OP_AND, K_OP_ASHR, K_OP_BITCAST, K_OP_FEXT, K_OP_ICMP, K_OP_LSHR, K_OP_MUL,
+    K_OP_PTR_ADD, K_OP_SHL, K_OP_ZEXT, K_TY_F32, K_TY_F64, K_TY_I1, K_TY_I64, K_TY_I8, K_TY_PTR, MK_A0_A1_VID,
+    MK_A0_VID,
+}
+
+pub const SCHEMA_MAX_DEPTH    Int = 4
+pub const SCHEMA_MAX_CHILDREN Int = 8
+const SCHEMA_NODE_BYTES       Int = 96
+const SCHEMA_MAX_SAFE_IDX     Int = 64
+
+/// Recursive sequence schema node kinds (`@ffi.repr(UInt8)` closed enum).
+@derive(Eq)
+@ffi.repr(UInt8)
+pub enum SchemaKind {
+    ScalarInt   = 1
+    ScalarFloat = 2
+    ListF64     = 3
+    ListI64     = 4
+    TupleFixed  = 5
+    ListHomog   = 6
+    Inst        = 7
+}
+
+/// Typed handle to an immutable C-heap `SeqSchemaNode` descriptor (`0` = null/absent).
+///
+/// Layout (96B):
+///   +0       : kind (`SchemaKind` tag 1..7)
+///   +8       : exact_len (0 = unconstrained; > 0 => runtime `len == exact_len` required at entry)
+///   +16      : min_len   (0 = unconstrained; > 0 => runtime `len >= min_len` required at entry)
+///   +24      : n_children (1..8 for `TupleFixed`, 1 for `ListHomog`, 0 otherwise)
+///   +32..+88 : children[0..7] (child `SchemaNodePtr` addresses, or `shape_desc` in slot 0 for `Inst`)
+@derive(Eq)
+pub type SchemaNodePtr = MutPtr[CVoid]
+
+impl SchemaNodePtr {
+    pub pure fn null() SchemaNodePtr { SchemaNodePtr.from(0.as(MutPtr[CVoid])) }
+    pub pure fn from_raw(raw Int) SchemaNodePtr { SchemaNodePtr.from(raw.as(MutPtr[CVoid])) }
+    pub pure fn is_null(self) Bool { (self.raw().as(USize)) == 0usize }
+    pub pure fn addr(self) Int { self.raw().as(Int) }
+
+    pub fn kind_raw(self) Int {
+        if self.is_null() { return 0 }
+        runtime.read_i64(self.addr(), 0)
+    }
+
+    pub fn kind(self) Option[SchemaKind] {
+        if self.is_null() { return None }
+        let k = runtime.read_i64(self.addr(), 0)
+        if k < 1 || k > 7 { return None }
+        SchemaKind.from_tag(k.wrapping_as(UInt8))
+    }
+
+    pub fn exact_len(self) Int {
+        if self.is_null() { return 0 }
+        runtime.read_i64(self.addr(), 8)
+    }
+
+    pub fn min_len(self) Int {
+        if self.is_null() { return 0 }
+        runtime.read_i64(self.addr(), 16)
+    }
+
+    pub fn child_count(self) Int
+        ensures result >= 0 && result <= SCHEMA_MAX_CHILDREN
+    {
+        if self.is_null() { return 0 }
+        let nc = runtime.read_i64(self.addr(), 24)
+        if nc < 0 { 0 } else if nc > SCHEMA_MAX_CHILDREN { SCHEMA_MAX_CHILDREN } else { nc }
+    }
+
+    pub fn child(self, idx Int) SchemaNodePtr
+        requires idx >= 0 && idx < SCHEMA_MAX_CHILDREN
+    {
+        if self.is_null() { return SchemaNodePtr.null() }
+        SchemaNodePtr.from_raw(runtime.read_i64(self.addr(), 32 + idx * 8))
+    }
+
+    pub fn shape_desc(self) Int {
+        if self.is_null() { return 0 }
+        runtime.read_i64(self.addr(), 32)
+    }
+
+    /// Tighten the entry-checked exact length constraint (`exact_len == k`); fails closed on conflict.
+    pub fn require_exact_len(self, k Int) Bool
+        requires k > 0 && k <= SCHEMA_MAX_SAFE_IDX
+    {
+        if self.is_null() { return false }
+        let cur = runtime.read_i64(self.addr(), 8)
+        if cur > 0 && cur != k { return false }
+        let cur_min = runtime.read_i64(self.addr(), 16)
+        if cur_min > k { return false }
+        runtime.write_i64(self.addr(), 8, k)
+        true
+    }
+
+    /// Tighten the entry-checked minimum length constraint (`len >= req_min`); fails closed if `exact_len < req_min`.
+    pub fn require_min_len(self, req_min Int) Bool
+        requires req_min > 0 && req_min <= SCHEMA_MAX_SAFE_IDX
+    {
+        if self.is_null() { return false }
+        let cur_ex = runtime.read_i64(self.addr(), 8)
+        if cur_ex > 0 && req_min > cur_ex { return false }
+        let cur_min = runtime.read_i64(self.addr(), 16)
+        if req_min > cur_min {
+            runtime.write_i64(self.addr(), 16, req_min)
+        }
+        true
+    }
+
+    /// Map this schema node to the corresponding Tier-2 `JTY_*` tag and meta pointer.
+    pub fn to_jty_and_meta(self) (Int, Int) {
+        match self.kind() {
+            Some(sk) => match sk {
+                SchemaKind.ScalarInt => (JTY_INT, 0)
+                SchemaKind.ScalarFloat => (JTY_FLOAT, 0)
+                SchemaKind.ListF64 => (JTY_LIST_F64, self.addr())
+                SchemaKind.ListI64 => (JTY_LIST_I64, self.addr())
+                SchemaKind.TupleFixed => (JTY_TUPLE_SCHEMA, self.addr())
+                SchemaKind.ListHomog => (JTY_LIST_SCHEMA, self.addr())
+                SchemaKind.Inst => (JTY_INST, self.shape_desc())
+            }
+            None => (JTY_UNKNOWN, 0)
+        }
+    }
+
+    /// Infer a structural schema tree from a live `PyVal` (bounded depth <= `SCHEMA_MAX_DEPTH`).
+    pub fn infer_from_val(v Int, depth Int) SchemaNodePtr
+        requires depth >= 0 && depth <= SCHEMA_MAX_DEPTH + 1
+    {
+        if depth > SCHEMA_MAX_DEPTH { return SchemaNodePtr.null() }
+        if runtime.py_is_int(v) && !runtime.val_is_bool(v) && !runtime.py_is_bigint_mp(v) {
+            return SchemaNodePtr.alloc_leaf(SchemaKind.ScalarInt, 0)
+        }
+        if runtime.val_is_float(v) {
+            return SchemaNodePtr.alloc_leaf(SchemaKind.ScalarFloat, 0)
+        }
+        if !runtime.val_is_ptr(v) { return SchemaNodePtr.null() }
+        let p = runtime.val_as_ptr(v)
+        let k = runtime.obj_kind(p)
+        if k == runtime.KIND_INSTANCE {
+            let desc = class_shape_from_inst(v)
+            if desc == 0 { return SchemaNodePtr.null() }
+            return SchemaNodePtr.alloc_leaf(SchemaKind.Inst, desc)
+        }
+        if k == runtime.KIND_TUPLE {
+            let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
+            if n <= 0 || n > SCHEMA_MAX_CHILDREN || depth >= SCHEMA_MAX_DEPTH {
+                return SchemaNodePtr.null()
+            }
+            let items = runtime.read_i64(p, 48)
+            var children List[Int] = []
+            var i = 0
+            while i < n {
+                let ch = SchemaNodePtr.infer_from_val(runtime.read_i64(items, i * 8), depth + 1)
+                if ch.is_null() { return SchemaNodePtr.null() }
+                children.push(ch.addr())
+                i += 1
+            }
+            return SchemaNodePtr.alloc_tuple(children)
+        }
+        if k == runtime.KIND_LIST {
+            let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
+            if n <= 0 { return SchemaNodePtr.null() }
+            let items = runtime.read_i64(p, 48)
+            let first = runtime.read_i64(items, 0)
+            if runtime.val_is_float(first) {
+                if !runtime.py_list_verify_all_float_st(p) { return SchemaNodePtr.null() }
+                return SchemaNodePtr.alloc_leaf(SchemaKind.ListF64, 0)
+            }
+            if runtime.val_is_small_int(first) && !runtime.val_is_bool(first) {
+                let scan_n = if n < 64 { n } else { 64 }
+                var si = 1
+                while si < scan_n {
+                    let ev = runtime.read_i64(items, si * 8)
+                    if !runtime.val_is_small_int(ev) || runtime.val_is_bool(ev) {
+                        return SchemaNodePtr.null()
+                    }
+                    si += 1
+                }
+                return SchemaNodePtr.alloc_leaf(SchemaKind.ListI64, 0)
+            }
+            if depth >= SCHEMA_MAX_DEPTH { return SchemaNodePtr.null() }
+            let elem = SchemaNodePtr.infer_from_val(first, depth + 1)
+            if elem.is_null() { return SchemaNodePtr.null() }
+            let scan_n = if n < 64 { n } else { 64 }
+            var si = 1
+            while si < scan_n {
+                if !elem.validate_val(runtime.read_i64(items, si * 8), depth + 1) {
+                    return SchemaNodePtr.null()
+                }
+                si += 1
+            }
+            return SchemaNodePtr.alloc_homog(elem)
+        }
+        SchemaNodePtr.null()
+    }
+
+    /// Recursively validate a runtime `PyVal` against this schema node (single-threaded Tier-2 entry guard).
+    pub fn validate_val(self, v Int, depth Int) Bool
+        requires depth >= 0 && depth <= SCHEMA_MAX_DEPTH + 1
+    {
+        if self.is_null() || depth > SCHEMA_MAX_DEPTH { return false }
+        match self.kind() {
+            None => false
+            Some(sk) => match sk {
+                SchemaKind.ScalarInt => jit_val_fits_int_slot(v)
+                SchemaKind.ScalarFloat => runtime.val_is_float(v)
+                SchemaKind.Inst => class_shape_validate_inst(v, self.shape_desc())
+                SchemaKind.ListF64 => {
+                    if !runtime.val_is_ptr(v) { return false }
+                    let p = runtime.val_as_ptr(v)
+                    if runtime.obj_kind(p) != runtime.KIND_LIST { return false }
+                    let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
+                    let ex = self.exact_len()
+                    if ex > 0 && n != ex { return false }
+                    let mn = self.min_len()
+                    if mn > 0 && n < mn { return false }
+                    runtime.py_list_verify_all_float_st(p)
+                }
+                SchemaKind.ListI64 => {
+                    if !runtime.val_is_ptr(v) { return false }
+                    let p = runtime.val_as_ptr(v)
+                    if runtime.obj_kind(p) != runtime.KIND_LIST { return false }
+                    let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
+                    let ex = self.exact_len()
+                    if ex > 0 && n != ex { return false }
+                    let mn = self.min_len()
+                    if mn > 0 && n < mn { return false }
+                    let items = runtime.read_i64(p, 48)
+                    var i = 0
+                    while i < n {
+                        let ev = runtime.read_i64(items, i * 8)
+                        if !runtime.val_is_small_int(ev) || runtime.val_is_bool(ev) { return false }
+                        i += 1
+                    }
+                    true
+                }
+                SchemaKind.TupleFixed => {
+                    if !runtime.val_is_ptr(v) { return false }
+                    let p = runtime.val_as_ptr(v)
+                    if runtime.obj_kind(p) != runtime.KIND_TUPLE { return false }
+                    let nc = self.child_count()
+                    if nc <= 0 || runtime.read_i64(p, runtime.OFF_OB_SIZE) != nc { return false }
+                    let items = runtime.read_i64(p, 48)
+                    var i = 0
+                    while i < nc {
+                        if !self.child(i).validate_val(runtime.read_i64(items, i * 8), depth + 1) {
+                            return false
+                        }
+                        i += 1
+                    }
+                    true
+                }
+                SchemaKind.ListHomog => {
+                    if !runtime.val_is_ptr(v) { return false }
+                    let p = runtime.val_as_ptr(v)
+                    if runtime.obj_kind(p) != runtime.KIND_LIST { return false }
+                    let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
+                    let ex = self.exact_len()
+                    if ex > 0 && n != ex { return false }
+                    let mn = self.min_len()
+                    if mn > 0 && n < mn { return false }
+                    let elem = self.child(0)
+                    let items = runtime.read_i64(p, 48)
+                    var i = 0
+                    while i < n {
+                        if !elem.validate_val(runtime.read_i64(items, i * 8), depth + 1) {
+                            return false
+                        }
+                        i += 1
+                    }
+                    true
+                }
+            }
+        }
+    }
+
+    /// Recursively canonicalize any negative/payload NaNs written into nested `ListF64` leaves on JIT exit.
+    pub fn canon_nan_f64_st(self, v Int, depth Int)
+        requires depth >= 0 && depth <= SCHEMA_MAX_DEPTH + 1
+    {
+        if self.is_null() || depth > SCHEMA_MAX_DEPTH || !runtime.val_is_ptr(v) { return }
+        match self.kind() {
+            Some(SchemaKind.ListF64) => {
+                let p = runtime.val_as_ptr(v)
+                if runtime.obj_kind(p) == runtime.KIND_LIST {
+                    runtime.py_list_canon_nan_f64_st(p)
+                }
+            }
+            Some(SchemaKind.TupleFixed) => {
+                let p = runtime.val_as_ptr(v)
+                if runtime.obj_kind(p) != runtime.KIND_TUPLE { return }
+                let nc = self.child_count()
+                if runtime.read_i64(p, runtime.OFF_OB_SIZE) != nc { return }
+                let items = runtime.read_i64(p, 48)
+                var i = 0
+                while i < nc {
+                    self.child(i).canon_nan_f64_st(runtime.read_i64(items, i * 8), depth + 1)
+                    i += 1
+                }
+            }
+            Some(SchemaKind.ListHomog) => {
+                let p = runtime.val_as_ptr(v)
+                if runtime.obj_kind(p) != runtime.KIND_LIST { return }
+                let elem = self.child(0)
+                let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
+                let items = runtime.read_i64(p, 48)
+                var i = 0
+                while i < n {
+                    elem.canon_nan_f64_st(runtime.read_i64(items, i * 8), depth + 1)
+                    i += 1
+                }
+            }
+            Some(SchemaKind.ScalarInt) | Some(SchemaKind.ScalarFloat) | Some(SchemaKind.ListI64)
+                | Some(SchemaKind.Inst) | None => {}
+        }
+    }
+
+    fn alloc_leaf(kind SchemaKind, extra0 Int) SchemaNodePtr {
+        let p = runtime.mem_alloc(SCHEMA_NODE_BYTES)
+        runtime.write_i64(p, 0, kind.tag().as(Int))
+        runtime.write_i64(p, 8, 0)
+        runtime.write_i64(p, 16, 0)
+        runtime.write_i64(p, 24, 0)
+        runtime.write_i64(p, 32, extra0)
+        SchemaNodePtr.from_raw(p)
+    }
+
+    fn alloc_tuple(children List[Int]) SchemaNodePtr {
+        let nc = len(children)
+        if nc <= 0 || nc > SCHEMA_MAX_CHILDREN { return SchemaNodePtr.null() }
+        let p = runtime.mem_alloc(SCHEMA_NODE_BYTES)
+        runtime.write_i64(p, 0, SchemaKind.TupleFixed.tag().as(Int))
+        runtime.write_i64(p, 8, nc)
+        runtime.write_i64(p, 16, nc)
+        runtime.write_i64(p, 24, nc)
+        var i = 0
+        while i < nc {
+            runtime.write_i64(p, 32 + i * 8, children[i])
+            i += 1
+        }
+        SchemaNodePtr.from_raw(p)
+    }
+
+    fn alloc_homog(elem SchemaNodePtr) SchemaNodePtr {
+        let p = runtime.mem_alloc(SCHEMA_NODE_BYTES)
+        runtime.write_i64(p, 0, SchemaKind.ListHomog.tag().as(Int))
+        runtime.write_i64(p, 8, 0)
+        runtime.write_i64(p, 16, 0)
+        runtime.write_i64(p, 24, 1)
+        runtime.write_i64(p, 32, elem.addr())
+        SchemaNodePtr.from_raw(p)
+    }
+}
+
+/// Virtual 2-tuple pair table used during Tier-2 lowering of `enumerate(...)` and `zip(...)`.
+pub record VirtualPairTable {
+    first  List[JitVal]
+    second List[JitVal]
+}
+
+impl VirtualPairTable {
+    pub pure fn new() VirtualPairTable {
+        VirtualPairTable { first = [], second = [] }
+    }
+
+    pub pure fn push_pair(inout self, a JitVal, b JitVal) Int
+        ensures result >= 0
+    {
+        let idx = len(self.first)
+        self.first.push(a)
+        self.second.push(b)
+        idx
+    }
+
+    pub pure fn get_pair(self, idx Int) Option[(JitVal, JitVal)] {
+        if idx < 0 || idx >= len(self.first) || idx >= len(self.second) { return None }
+        Some((self.first[idx], self.second[idx]))
+    }
+}
+
+impl KbcBuilder {
+    /// Extract an entry-validated child element from a raw NaN-boxed `PyVal` word according to `child_node`.
+    pub fn emit_schema_decode_word(inout self, raw_word Int, child_node SchemaNodePtr) Result[JitVal, Text] {
+        match child_node.kind() {
+            None => Err("invalid schema node in Tier-2 unpack")
+            Some(sk) => match sk {
+                SchemaKind.ScalarFloat => {
+                    let fv = self.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_F64, 0, raw_word, 0, MK_A0_VID)
+                    Ok(mk_jv(fv, JTY_FLOAT))
+                }
+                SchemaKind.ScalarInt => {
+                    let sh16 = self.const_i64(16)
+                    let sl = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, raw_word, sh16, MK_A0_A1_VID)
+                    let iv = self.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sl, sh16, MK_A0_A1_VID)
+                    Ok(mk_jv(iv, JTY_INT))
+                }
+                SchemaKind.Inst => {
+                    let sd = child_node.shape_desc()
+                    if sd == 0 { return Err("missing instance shape descriptor in schema") }
+                    let ents_p = self.emit_inst_load_ents_proven(raw_word)
+                    Ok(mk_inst_ents(ents_p, sd))
+                }
+                SchemaKind.ListF64 | SchemaKind.ListI64 | SchemaKind.TupleFixed | SchemaKind.ListHomog => {
+                    let lo_mask = self.const_i64(281474976710655)
+                    let oaddr = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, raw_word, lo_mask, MK_A0_A1_VID)
+                    let op = self.emit_int_to_ptr(oaddr)
+                    let len_p = self.ptr_add_off(op, runtime.OFF_OB_SIZE)
+                    let len_v = self.load_ty(len_p, K_TY_I64, 8)
+                    let dp_p = self.ptr_add_off(op, 48)
+                    let dp = self.load_ty(dp_p, K_TY_PTR, 8)
+                    let (cjty, cmeta) = child_node.to_jty_and_meta()
+                    Ok(JitVal {
+                            vid = dp,
+                            jty = cjty,
+                            special = 26,
+                            aux_a = len_v,
+                            aux_b = cmeta,
+                            aux_c = -1,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Lower `OP_UNPACK_SEQ count` on a virtual pair, fixed-arity tuple schema, or entry-validated list.
+    pub fn emit_lower_unpack_seq(
+        inout self,
+        count Int,
+        env_vid Int,
+        local_slots List[Int],
+        local_len_slots List[Int],
+        vpairs VirtualPairTable,
+        inout stk List[JitVal],
+    ) Result[Int, Text] {
+        if count <= 0 || count > SCHEMA_MAX_CHILDREN || len(stk) == 0 {
+            return Err("invalid OP_UNPACK_SEQ count or stack underflow in Tier-2 JIT")
+        }
+        let seq = pop_jv(stk)
+        // Case 1: Virtual pair produced by `enumerate(...)` or `zip(...)`
+        if seq.special == 27 {
+            if count != 2 { return Err("OP_UNPACK_SEQ count mismatch on virtual pair") }
+            match vpairs.get_pair(seq.aux_a) {
+                Some((a, b)) => {
+                    stk.push(b)
+                    stk.push(a)
+                    return Ok(0)
+                }
+                None => { return Err("invalid virtual pair index in OP_UNPACK_SEQ") }
+            }
+        }
+        // Resolve base items pointer and optional schema node for local (`special == 10`) or transient (`special == 26`)
+        var dp = -1
+        var len_v = -1
+        let node = SchemaNodePtr.from_raw(seq.aux_b)
+        if seq.special == 10 {
+            let ls = seq.aux_a
+            if ls < 0 || ls >= len(local_slots) || ls >= len(local_len_slots) || local_len_slots[ls] < 0 {
+                return Err("bad container local in OP_UNPACK_SEQ")
+            }
+            dp = self.load_ty(local_slots[ls], K_TY_PTR, 8)
+            len_v = self.load_ty(local_len_slots[ls], K_TY_I64, 8)
+        } else if seq.special == 26 {
+            dp = seq.vid
+            len_v = seq.aux_a
+        } else {
+            return Err("unsupported operand in OP_UNPACK_SEQ")
+        }
+        if dp < 0 { return Err("missing data pointer in OP_UNPACK_SEQ") }
+
+        // Case 2: Fixed-arity tuple schema
+        if seq.jty == JTY_TUPLE_SCHEMA {
+            if node.is_null() || node.child_count() != count {
+                return Err("tuple arity mismatch in OP_UNPACK_SEQ")
+            }
+            var j = count - 1
+            while j >= 0 {
+                let ep = self.ptr_add_off(dp, j * 8)
+                let raw_w = self.load_ty(ep, K_TY_I64, 8)
+                let ev = self.emit_schema_decode_word(raw_w, node.child(j))?
+                stk.push(ev)
+                j -= 1
+            }
+            return Ok(0)
+        }
+
+        // Case 3: Unpacking a homogeneous `ListF64` or `ListI64` (e.g. `[x1, y1, z1]`)
+        if seq.jty == JTY_LIST_F64 || seq.jty == JTY_LIST_I64 {
+            if !node.is_null() {
+                if !node.require_exact_len(count) {
+                    return Err("conflicting exact_len requirement on schema list unpack")
+                }
+            } else {
+                if env_vid < 0 || len_v < 0 { return Err("cannot guard dynamic list unpack length") }
+                let exp_c = self.const_i64(count)
+                let ok_l = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, len_v, exp_c, MK_A0_A1_VID)
+                self.emit_deopt_bail(env_vid, ok_l)
+            }
+            var j = count - 1
+            while j >= 0 {
+                let ep = self.ptr_add_off(dp, j * 8)
+                if seq.jty == JTY_LIST_F64 {
+                    stk.push(mk_jv(self.load_ty(ep, K_TY_F64, 8), JTY_FLOAT))
+                } else {
+                    let raw_w = self.load_ty(ep, K_TY_I64, 8)
+                    if node.is_null() {
+                        if env_vid < 0 { return Err("cannot guard top-level ListI64 element tag") }
+                        let sh48 = self.const_i64(48)
+                        let hi16 = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, raw_w, sh48, MK_A0_A1_VID)
+                        let tag_i = self.const_i64(runtime.TAG_INT_HI)
+                        let is_i = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, hi16, tag_i, MK_A0_A1_VID)
+                        self.emit_deopt_bail(env_vid, is_i)
+                    }
+                    let sh16 = self.const_i64(16)
+                    let sl = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, raw_w, sh16, MK_A0_A1_VID)
+                    let iv = self.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sl, sh16, MK_A0_A1_VID)
+                    stk.push(mk_jv(iv, JTY_INT))
+                }
+                j -= 1
+            }
+            return Ok(0)
+        }
+
+        // Case 4: Unpacking a homogeneous `ListHomog` of fixed count
+        if seq.jty == JTY_LIST_SCHEMA && !node.is_null() {
+            if !node.require_exact_len(count) {
+                return Err("conflicting exact_len requirement on ListHomog unpack")
+            }
+            let elem_node = node.child(0)
+            var j = count - 1
+            while j >= 0 {
+                let ep = self.ptr_add_off(dp, j * 8)
+                let raw_w = self.load_ty(ep, K_TY_I64, 8)
+                let ev = self.emit_schema_decode_word(raw_w, elem_node)?
+                stk.push(ev)
+                j -= 1
+            }
+            return Ok(0)
+        }
+        Err("unsupported sequence kind in OP_UNPACK_SEQ")
+    }
+
+    /// Load element `idx_vid` from entry-validated container local `c_lslot` as a typed `JitVal`
+    /// (shared by `FOR_ITER`, `enumerate(...)`, and `zip(...)`).
+    pub fn emit_load_cont_elem_jv(
+        inout self,
+        c_lslot Int,
+        idx_vid Int,
+        env_vid Int,
+        local_slots List[Int],
+        local_tys List[Int],
+        local_metas List[Int],
+    ) Result[JitVal, Text] {
+        if c_lslot < 0 || c_lslot >= len(local_slots) || c_lslot >= len(local_tys) || c_lslot >= len(local_metas) {
+            return Err("invalid container local slot in FOR_ITER")
+        }
+        let cty = local_tys[c_lslot]
+        let cmeta = local_metas[c_lslot]
+        let dp = self.load_ty(local_slots[c_lslot], K_TY_PTR, 8)
+        let sh3 = self.const_i64(3)
+        match cty {
+            JTY_LIST_INST => {
+                if cmeta == 0 || env_vid < 0 { return Err("unsupported container kind in FOR_ITER") }
+                let off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx_vid, sh3, MK_A0_A1_VID)
+                let ep = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                let raw_b = self.load_ty(ep, K_TY_I64, 8)
+                let ents_p = self.emit_inst_load_ents_proven_desc(raw_b, cmeta)
+                Ok(JitVal { vid = ents_p, jty = JTY_INST, special = 18, aux_a = raw_b, aux_b = cmeta, aux_c = -1 })
+            }
+            JTY_STRUCT_ARR => {
+                if cmeta == 0 { return Err("unsupported container kind in FOR_ITER") }
+                let nf = runtime.read_i64(runtime.val_as_ptr(cmeta), 64)
+                let st_v = self.const_i64(nf * 8)
+                let off = self.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, idx_vid, st_v, MK_A0_A1_VID)
+                let ep = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                Ok(mk_struct_ptr(ep, cmeta))
+            }
+            JTY_ARR_F64 | JTY_LIST_F64 => {
+                let off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx_vid, sh3, MK_A0_A1_VID)
+                let ep = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                Ok(mk_jv(self.load_ty(ep, K_TY_F64, 8), JTY_FLOAT))
+            }
+            JTY_ARR_F32 => {
+                let sh2 = self.const_i64(2)
+                let off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx_vid, sh2, MK_A0_A1_VID)
+                let ep = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                let f32v = self.load_ty(ep, K_TY_F32, 4)
+                Ok(mk_jv(self.emit(K_OP_FEXT, K_FLAG_NONE, K_TY_F64, 0, f32v, 0, MK_A0_VID), JTY_FLOAT))
+            }
+            JTY_ARR_I64 => {
+                let off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx_vid, sh3, MK_A0_A1_VID)
+                let ep = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                Ok(mk_jv(self.load_ty(ep, K_TY_I64, 8), JTY_INT))
+            }
+            JTY_LIST_I64 => {
+                if env_vid < 0 { return Err("unsupported container kind in FOR_ITER") }
+                let off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx_vid, sh3, MK_A0_A1_VID)
+                let ep = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                let raw_b = self.load_ty(ep, K_TY_I64, 8)
+                if cmeta == 0 {
+                    let sh48 = self.const_i64(48)
+                    let hi16 = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, raw_b, sh48, MK_A0_A1_VID)
+                    let ti = self.const_i64(runtime.TAG_INT_HI)
+                    let is_i = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, hi16, ti, MK_A0_A1_VID)
+                    self.emit_deopt_bail(env_vid, is_i)
+                }
+                let sh16 = self.const_i64(16)
+                let sl = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, raw_b, sh16, MK_A0_A1_VID)
+                Ok(mk_jv(self.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sl, sh16, MK_A0_A1_VID), JTY_INT))
+            }
+            JTY_BYTES | JTY_BYTEARRAY => {
+                let ep = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, idx_vid, MK_A0_A1_VID)
+                let b8 = self.load_ty(ep, K_TY_I8, 1)
+                var bjv = mk_jv(self.emit(K_OP_ZEXT, K_FLAG_NONE, K_TY_I64, 0, b8, 0, MK_A0_VID), JTY_INT)
+                bjv.aux_c = 255
+                Ok(bjv)
+            }
+            JTY_LIST_SCHEMA => {
+                let sn = SchemaNodePtr.from_raw(cmeta)
+                if sn.is_null() { return Err("missing schema node in FOR_ITER") }
+                let off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx_vid, sh3, MK_A0_A1_VID)
+                let ep = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                let raw_b = self.load_ty(ep, K_TY_I64, 8)
+                self.emit_schema_decode_word(raw_b, sn.child(0))
+            }
+            _ => Err("unsupported container kind in FOR_ITER")
+        }
+    }
+}

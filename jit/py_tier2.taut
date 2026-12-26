@@ -5,6 +5,7 @@
 // unboxed `list[float]`/`list[int]`/`array.array('d'|'q')`/`bytearray`/`memoryview`, and
 // `@pivot.struct` / `StructArray` / `@pivot.kernel`!) into native Kova -O3 machine code.
 
+import std.ffi
 import std.os.env
 import std.os.io
 import pivot.abi
@@ -39,11 +40,27 @@ pub const JTY_DICT       Int = abi.ABI_JTY_DICT
 pub const JTY_LIST_ANY   Int = abi.ABI_JTY_LIST_ANY
 pub const JTY_PYVAL      Int = abi.ABI_JTY_PYVAL
 pub const JTY_NONE       Int = abi.ABI_JTY_NONE
-pub const JTY_BOOL       Int = abi.ABI_JTY_BOOL
-pub const JTY_ARR_F32    Int = 18
+pub const JTY_BOOL         Int = abi.ABI_JTY_BOOL
+@ffi.repr(UInt8)
+pub enum JitExtTy {
+    ArrF32       = 18
+    TupleSchema  = 19
+    ListSchema   = 20
+    LocalListI64 = 21
+    BoundInsert  = 22
+    BoundPop     = 23
+}
+
+pub const JTY_ARR_F32        Int = abi.ABI_JTY_BOOL + 1
+pub const JTY_TUPLE_SCHEMA   Int = abi.ABI_JTY_BOOL + 2
+pub const JTY_LIST_SCHEMA    Int = abi.ABI_JTY_BOOL + 3
+pub const JTY_LOCAL_LIST_I64 Int = abi.ABI_JTY_BOOL + 4
+pub const JTY_BOUND_INSERT   Int = abi.ABI_JTY_BOOL + 5
+pub const JTY_BOUND_POP      Int = abi.ABI_JTY_BOOL + 6
 
 pub pure fn is_jty_container(jt Int) Bool {
     (jt >= JTY_LIST_F64 && jt <= JTY_LIST_INST) || jt == JTY_ARR_F32
+        || jt == JTY_TUPLE_SCHEMA || jt == JTY_LIST_SCHEMA
 }
 
 pub pure fn is_jty_numeric(jt Int) Bool {
@@ -96,7 +113,9 @@ pub record JitHelperSpec {
     co           abi.CodeObjPtr
     fn_idx       KbcFnId
     arg_jtys     List[Int]
+    arg_metas    List[Int]
     ret_jty      Int
+    ret_meta     Int
     bounded_args Bool
 }
 
@@ -186,15 +205,26 @@ fn classify_arg_val(v Int) (Int, Int) {
             if desc != 0 { return (JTY_INST, desc) }
             return (JTY_UNKNOWN, 0)
         }
+        if k == runtime.KIND_TUPLE {
+            let sn = SchemaNodePtr.infer_from_val(v, 0)
+            if !sn.is_null() { return (JTY_TUPLE_SCHEMA, sn.addr()) }
+            return (JTY_UNKNOWN, 0)
+        }
         if k == runtime.KIND_LIST {
             let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
             if n <= 0 { return (JTY_UNKNOWN, 0) }
             let first = runtime.read_i64(runtime.read_i64(p, 48), 0)
             if runtime.val_is_float(first) { return (JTY_LIST_F64, 0) }
-            if runtime.val_is_small_int(first) { return (JTY_LIST_I64, 0) }
-            if runtime.val_is_ptr(first) && runtime.obj_kind(runtime.val_as_ptr(first)) == runtime.KIND_INSTANCE {
-                let desc = class_shape_from_list(v)
-                if desc != 0 { return (JTY_LIST_INST, desc) }
+            if runtime.val_is_small_int(first) && !runtime.val_is_bool(first) { return (JTY_LIST_I64, 0) }
+            if runtime.val_is_ptr(first) {
+                let fk = runtime.obj_kind(runtime.val_as_ptr(first))
+                if fk == runtime.KIND_INSTANCE {
+                    let desc = class_shape_from_list(v)
+                    if desc != 0 { return (JTY_LIST_INST, desc) }
+                } else if fk == runtime.KIND_TUPLE || fk == runtime.KIND_LIST {
+                    let sn = SchemaNodePtr.infer_from_val(v, 0)
+                    if !sn.is_null() { return (JTY_LIST_SCHEMA, sn.addr()) }
+                }
             }
         }
     }
@@ -555,6 +585,10 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) Result[(Bool, Int),
                 need_single_entry = true
                 ok = single_th && class_shape_validate_list(v, exp_m)
             }
+            JTY_TUPLE_SCHEMA | JTY_LIST_SCHEMA => {
+                need_single_entry = true
+                ok = single_th && SchemaNodePtr.from_raw(exp_m).validate_val(v, 0)
+            }
             _ => {}
         }
         if !ok {
@@ -643,10 +677,11 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) Result[(Bool, Int),
             runtime.write_i64(env_buf, (2 + i * 2) * 8, runtime.read_i64(p, 48)) // data_buf
             runtime.write_i64(env_buf, (3 + i * 2) * 8, runtime.read_i64(p, 40)) // struct_type_val
         } else if exp_t == JTY_INST {
+            let desc = runtime.read_i64(jmeta, 160 + i * 8)
             let p = runtime.val_as_ptr(v)
-            let dp = runtime.val_as_ptr(runtime.read_i64(p, 48))
+            let dp = runtime.val_as_ptr(runtime.read_i64(p, class_shape_dict_off(desc)))
             runtime.write_i64(env_buf, (2 + i * 2) * 8, runtime.read_i64(dp, 48)) // dict.ents
-            runtime.write_i64(env_buf, (3 + i * 2) * 8, runtime.read_i64(jmeta, 160 + i * 8)) // shape_desc
+            runtime.write_i64(env_buf, (3 + i * 2) * 8, desc) // shape_desc
         } else {
             // LIST, BYTES, BYTEARRAY, MEMVIEW, ARRAY, STRUCT_ARRAY all have ob_size at +40 and data_ptr at +48!
             let p = runtime.val_as_ptr(v)
@@ -677,7 +712,12 @@ fn invoke_compiled_jit(jmeta Int, gdict Int, args List[Int]) Result[(Bool, Int),
         var mi = 0
         while mi < argc && mi < 16 {
             if (mut_f64_mask & (1 << mi)) != 0 {
-                runtime.py_list_canon_nan_f64_st(runtime.val_as_ptr(args[mi]))
+                let mt = runtime.read_i64(jmeta, 32 + mi * 8)
+                if mt == JTY_LIST_F64 {
+                    runtime.py_list_canon_nan_f64_st(runtime.val_as_ptr(args[mi]))
+                } else if mt == JTY_TUPLE_SCHEMA || mt == JTY_LIST_SCHEMA {
+                    SchemaNodePtr.from_raw(runtime.read_i64(jmeta, 160 + mi * 8)).canon_nan_f64_st(args[mi], 0)
+                }
             }
             mi += 1
         }
@@ -736,7 +776,6 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
             return Err("too many sibling helpers for Tier-2 JIT module")
         }
         let hs = helpers[hi]
-        let h_metas = List.filled(len(hs.arg_jtys), 0)
         var no_par List[ParWorkerArtifact] = []
         let hr = lower_code_to_kbc_fn(
             hs.co.addr(),
@@ -745,7 +784,7 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
             hs.fn_idx.index(),
             true,
             hs.arg_jtys,
-            h_metas,
+            hs.arg_metas,
             hs.bounded_args,
             helpers,
             deps,
@@ -775,7 +814,7 @@ fn compile_code_to_kova_jit(co Int, gdict Int, p_jtys List[Int], p_metas List[In
     }
 
     // Module-wide interprocedural soundness gate (blocks P0-05 across sibling helper calls & verifies workers!)
-    match verify_kbc_module_soundness(fbs, env_vids, false, []) {
+    match verify_kbc_module_soundness(fbs, env_vids, false, tier2_pure_call_addrs()) {
         Ok(_) => {}
         Err(e) => {
             if mdict0 != 0 { runtime.py_decref(mdict0) }

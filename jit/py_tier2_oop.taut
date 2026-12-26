@@ -11,15 +11,24 @@ import taut_kit.kova_kbc.{
     K_OP_SELECT, K_OP_SHL, K_OP_SITOFP, K_TY_F64, K_TY_I1, K_TY_I64, K_TY_PTR, MK_A0_A1_VID, MK_A0_VID, MK_POOL_A0_A1,
 }
 
-// ClassShapeDesc (C-heap, 808B, immutable after type inference):
+// ClassShapeDesc (C-heap, 816B, immutable after type inference):
 //   +0   : cls_val (NaN-boxed KIND_CLASS)
 //   +8   : shape_id (expected KIND_DICT +88 shape_id)
 //   +16  : used_entries (expected KIND_DICT +56 used, 1..32)
 //   +24  : n_fields (0..32)
 //   +32 + k * 24 : [name_str_val (+0), slot_idx (+8), field_jty (+16)]
 //   +800 : expected_class_ver (snapshot of CTRL_CLASS_VER for MRO/descriptor invalidation — P1-07!)
-const SHAPE_DESC_SIZE Int = 808
+//   +808 : dict_off (48 = `__dict__` at KIND_INSTANCE +48, 72 = `__slots__` dict at KIND_INSTANCE +72)
+const SHAPE_DESC_SIZE Int = 816
 const SHAPE_MAX_FIELDS Int = 32
+
+pub fn class_shape_dict_off(desc Int) Int
+    ensures result == 48 || result == 72
+{
+    if desc == 0 { return 48 }
+    let off = runtime.read_i64(desc, 808)
+    if off == 72 { 72 } else { 48 }
+}
 
 fn class_has_custom_attr_hooks(cls_val Int) Bool {
     match runtime.py_class_lookup(cls_val, "__getattribute__") {
@@ -56,21 +65,36 @@ pub fn class_shape_from_inst(inst_val Int) Int {
     }
     if class_has_custom_attr_hooks(cls_val) { return 0 }
     let idict = runtime.read_i64(ip, 48)
-    if !runtime.val_is_ptr(idict) || runtime.obj_kind(runtime.val_as_ptr(idict)) != runtime.KIND_DICT {
+    let sdict = runtime.read_i64(ip, 72)
+    let id_ok = runtime.val_is_ptr(idict) && runtime.obj_kind(runtime.val_as_ptr(idict)) == runtime.KIND_DICT
+    let sd_ok = runtime.val_is_ptr(sdict) && runtime.obj_kind(runtime.val_as_ptr(sdict)) == runtime.KIND_DICT
+    let id_used = if id_ok { runtime.read_i64(runtime.val_as_ptr(idict), 56) } else { 0 }
+    let sd_used = if sd_ok { runtime.read_i64(runtime.val_as_ptr(sdict), 56) } else { 0 }
+    var dict_off = 0
+    var target_dict = 0
+    if sd_ok && sd_used > 0 && id_used == 0 {
+        dict_off = 72
+        target_dict = sdict
+    } else if id_ok && id_used > 0 && sd_used == 0 {
+        dict_off = 48
+        target_dict = idict
+    } else {
         return 0
     }
-    let dp = runtime.val_as_ptr(idict)
+    let dp = runtime.val_as_ptr(target_dict)
     let used = runtime.read_i64(dp, 56)
     if used <= 0 || used > SHAPE_MAX_FIELDS { return 0 }
     let shape_id = runtime.read_i64(dp, 88)
     let ents = runtime.read_i64(dp, 48)
 
     let desc = runtime.mem_alloc(SHAPE_DESC_SIZE)
+    discard runtime.py_class_fast_flags(cls_val)
     runtime.py_incref(cls_val)
     runtime.write_i64(desc, 0, cls_val)
     runtime.write_i64(desc, 8, shape_id)
     runtime.write_i64(desc, 16, used)
     runtime.write_i64(desc, 800, runtime.atomic_load64(runtime.rt_ctrl(), runtime.CTRL_CLASS_VER))
+    runtime.write_i64(desc, 808, dict_off)
 
     var nf = 0
     var slot = 0
@@ -102,8 +126,10 @@ pub fn class_shape_from_inst(inst_val Int) Int {
                     fjty = JTY_INT
                 }
                 if fjty != JTY_UNKNOWN {
-                    runtime.py_incref(ek)
-                    runtime.write_i64(desc, 32 + nf * 24, ek)
+                    let ek_imm = runtime.py_str_new(kname)
+                    discard runtime.py_str_hash(runtime.val_as_ptr(ek_imm))
+                    runtime.obj_set_immortal(runtime.val_as_ptr(ek_imm))
+                    runtime.write_i64(desc, 32 + nf * 24, ek_imm)
                     runtime.write_i64(desc, 32 + nf * 24 + 8, slot)
                     runtime.write_i64(desc, 32 + nf * 24 + 16, fjty)
                     nf += 1
@@ -131,6 +157,20 @@ pub fn class_shape_from_list(lst_val Int) Int {
     let exp_cls = runtime.read_i64(desc, 0)
     let exp_sh = runtime.read_i64(desc, 8)
     let nf = runtime.read_i64(desc, 24)
+    let dict_off = class_shape_dict_off(desc)
+    let other_off = if dict_off == 72 { 48 } else { 72 }
+    // Quick tail check avoids classifying a half-initialized list (`[Point(0), ..., None]`) as `JTY_LIST_INST`!
+    if n > 1 {
+        let last_v = runtime.read_i64(items, (n - 1) * 8)
+        if !runtime.val_is_ptr(last_v) { return 0 }
+        let lip = runtime.val_as_ptr(last_v)
+        if runtime.obj_kind(lip) != runtime.KIND_INSTANCE || runtime.read_i64(lip, 40) != exp_cls {
+            return 0
+        }
+        let ldv = runtime.read_i64(lip, dict_off)
+        if !runtime.val_is_ptr(ldv) || runtime.obj_kind(runtime.val_as_ptr(ldv)) != runtime.KIND_DICT { return 0 }
+        if runtime.read_i64(runtime.val_as_ptr(ldv), 88) != exp_sh { return 0 }
+    }
     let scan_n = if n < 64 { n } else { 64 }
     var i = 1
     while i < scan_n {
@@ -140,8 +180,15 @@ pub fn class_shape_from_list(lst_val Int) Int {
         if runtime.obj_kind(ip) != runtime.KIND_INSTANCE || runtime.read_i64(ip, 40) != exp_cls {
             return 0
         }
-        let idict = runtime.read_i64(ip, 48)
-        let dp = runtime.val_as_ptr(idict)
+        let other_d = runtime.read_i64(ip, other_off)
+        if other_d != 0 && runtime.val_is_ptr(other_d) && runtime.read_i64(runtime.val_as_ptr(other_d), 56) != 0 {
+            return 0
+        }
+        let dval = runtime.read_i64(ip, dict_off)
+        if !runtime.val_is_ptr(dval) || runtime.obj_kind(runtime.val_as_ptr(dval)) != runtime.KIND_DICT {
+            return 0
+        }
+        let dp = runtime.val_as_ptr(dval)
         if runtime.read_i64(dp, 88) != exp_sh { return 0 }
         let ents = runtime.read_i64(dp, 48)
         var fi = 0
@@ -222,9 +269,15 @@ pub fn class_shape_validate_inst(inst_val Int, desc Int) Bool {
     let ip = runtime.val_as_ptr(inst_val)
     if runtime.obj_kind(ip) != runtime.KIND_INSTANCE { return false }
     if runtime.read_i64(ip, 40) != runtime.read_i64(desc, 0) { return false }
-    let idict = runtime.read_i64(ip, 48)
-    if !runtime.val_is_ptr(idict) { return false }
-    let dp = runtime.val_as_ptr(idict)
+    let dict_off = class_shape_dict_off(desc)
+    let other_off = if dict_off == 72 { 48 } else { 72 }
+    let other_d = runtime.read_i64(ip, other_off)
+    if other_d != 0 && runtime.val_is_ptr(other_d) && runtime.read_i64(runtime.val_as_ptr(other_d), 56) != 0 {
+        return false
+    }
+    let dval = runtime.read_i64(ip, dict_off)
+    if !runtime.val_is_ptr(dval) || runtime.obj_kind(runtime.val_as_ptr(dval)) != runtime.KIND_DICT { return false }
+    let dp = runtime.val_as_ptr(dval)
     if runtime.read_i64(dp, 88) != runtime.read_i64(desc, 8)
         || runtime.read_i64(dp, 56) != runtime.read_i64(desc, 16) {
         return false
@@ -244,6 +297,66 @@ pub fn class_shape_validate_list(lst_val Int, desc Int) Bool {
     let exp_cls = runtime.read_i64(desc, 0)
     let exp_sh = runtime.read_i64(desc, 8)
     let exp_used = runtime.read_i64(desc, 16)
+    let nf = runtime.read_i64(desc, 24)
+    let dict_off = class_shape_dict_off(desc)
+    let other_off = if dict_off == 72 { 48 } else { 72 }
+    // Fast hoisted-descriptor loop for common 1..4 field classes (cuts 100k validation cost ~4x!)
+    if nf >= 1 && nf <= 4 {
+        let s0 = runtime.read_i64(desc, 32 + 8)
+        let t0 = runtime.read_i64(desc, 32 + 16)
+        let s1 = if nf > 1 { runtime.read_i64(desc, 56 + 8) } else { 0 }
+        let t1 = if nf > 1 { runtime.read_i64(desc, 56 + 16) } else { 0 }
+        let s2 = if nf > 2 { runtime.read_i64(desc, 80 + 8) } else { 0 }
+        let t2 = if nf > 2 { runtime.read_i64(desc, 80 + 16) } else { 0 }
+        let s3 = if nf > 3 { runtime.read_i64(desc, 104 + 8) } else { 0 }
+        let t3 = if nf > 3 { runtime.read_i64(desc, 104 + 16) } else { 0 }
+        var i = 0
+        while i < n {
+            let ev = runtime.read_i64(items, i * 8)
+            if !runtime.val_is_ptr(ev) { return false }
+            let ip = runtime.val_as_ptr(ev)
+            if runtime.obj_kind(ip) != runtime.KIND_INSTANCE || runtime.read_i64(ip, 40) != exp_cls {
+                return false
+            }
+            let other_d = runtime.read_i64(ip, other_off)
+            if other_d != 0 && runtime.val_is_ptr(other_d) && runtime.read_i64(runtime.val_as_ptr(other_d), 56) != 0 {
+                return false
+            }
+            let dval = runtime.read_i64(ip, dict_off)
+            if !runtime.val_is_ptr(dval) || runtime.obj_kind(runtime.val_as_ptr(dval)) != runtime.KIND_DICT {
+                return false
+            }
+            let dp = runtime.val_as_ptr(dval)
+            if runtime.read_i64(dp, 88) != exp_sh || runtime.read_i64(dp, 56) != exp_used {
+                return false
+            }
+            let ents = runtime.read_i64(dp, 48)
+            let v0 = runtime.read_i64(ents, s0 * 24 + 16)
+            if t0 == JTY_FLOAT { if !runtime.val_is_float(v0) { return false } }
+            else if t0 == JTY_INT { if !runtime.val_is_small_int(v0) || runtime.val_is_bool(v0) { return false } }
+            else { return false }
+            if nf > 1 {
+                let v1 = runtime.read_i64(ents, s1 * 24 + 16)
+                if t1 == JTY_FLOAT { if !runtime.val_is_float(v1) { return false } }
+                else if t1 == JTY_INT { if !runtime.val_is_small_int(v1) || runtime.val_is_bool(v1) { return false } }
+                else { return false }
+            }
+            if nf > 2 {
+                let v2 = runtime.read_i64(ents, s2 * 24 + 16)
+                if t2 == JTY_FLOAT { if !runtime.val_is_float(v2) { return false } }
+                else if t2 == JTY_INT { if !runtime.val_is_small_int(v2) || runtime.val_is_bool(v2) { return false } }
+                else { return false }
+            }
+            if nf > 3 {
+                let v3 = runtime.read_i64(ents, s3 * 24 + 16)
+                if t3 == JTY_FLOAT { if !runtime.val_is_float(v3) { return false } }
+                else if t3 == JTY_INT { if !runtime.val_is_small_int(v3) || runtime.val_is_bool(v3) { return false } }
+                else { return false }
+            }
+            i += 1
+        }
+        return true
+    }
     var i = 0
     while i < n {
         let ev = runtime.read_i64(items, i * 8)
@@ -252,7 +365,15 @@ pub fn class_shape_validate_list(lst_val Int, desc Int) Bool {
         if runtime.obj_kind(ip) != runtime.KIND_INSTANCE || runtime.read_i64(ip, 40) != exp_cls {
             return false
         }
-        let dp = runtime.val_as_ptr(runtime.read_i64(ip, 48))
+        let other_d = runtime.read_i64(ip, other_off)
+        if other_d != 0 && runtime.val_is_ptr(other_d) && runtime.read_i64(runtime.val_as_ptr(other_d), 56) != 0 {
+            return false
+        }
+        let dval = runtime.read_i64(ip, dict_off)
+        if !runtime.val_is_ptr(dval) || runtime.obj_kind(runtime.val_as_ptr(dval)) != runtime.KIND_DICT {
+            return false
+        }
+        let dp = runtime.val_as_ptr(dval)
         if runtime.read_i64(dp, 88) != exp_sh || runtime.read_i64(dp, 56) != exp_used {
             return false
         }
@@ -265,10 +386,15 @@ pub fn class_shape_validate_list(lst_val Int, desc Int) Bool {
 impl KbcBuilder {
     // M9 Entry-Proven Zero-Branch Instance `dict.ents` Pointer Extraction (used after `class_shape_validate_list`!).
     pub fn emit_inst_load_ents_proven(inout self, raw_val_vid Int) Int {
+        self.emit_inst_load_ents_proven_desc(raw_val_vid, 0)
+    }
+
+    /// Entry-proven zero-branch `dict.ents` extraction supporting both `__dict__` (+48) and `__slots__` (+72).
+    pub fn emit_inst_load_ents_proven_desc(inout self, raw_val_vid Int, desc Int) Int {
         let lo_mask = self.const_i64(281474976710655)
         let iaddr = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, raw_val_vid, lo_mask, MK_A0_A1_VID)
         let inst_p = self.emit_int_to_ptr(iaddr)
-        let dval_p = self.ptr_add_off(inst_p, 48)
+        let dval_p = self.ptr_add_off(inst_p, class_shape_dict_off(desc))
         let dval = self.load_ty(dval_p, K_TY_I64, 8)
         let daddr = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, dval, lo_mask, MK_A0_A1_VID)
         let dp = self.emit_int_to_ptr(daddr)
@@ -315,7 +441,8 @@ impl KbcBuilder {
         let off = abi.abi_slot_attr_offset(slot_idx, used)
         let fp = self.ptr_add_off(ents_p, off)
         if fjty == JTY_FLOAT || val.jty == JTY_FLOAT {
-            let fv = self.to_f64_vid(val)
+            let fv0 = self.to_f64_vid(val)
+            let fv = self.emit_canon_f64_nanbox(fv0)
             self.store_ty(fp, fv, 8)
         } else {
             self.emit_guard_small_int48(val.vid, env_vid)
@@ -354,8 +481,11 @@ impl KbcBuilder {
         let cls_ok = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, cls, exp_cls, MK_A0_A1_VID)
         self.emit_deopt_bail(env_vid, cls_ok)
 
-        let dval_p = self.ptr_add_off(inst_p, 48)
+        let dval_p = self.ptr_add_off(inst_p, class_shape_dict_off(desc))
         let dval = self.load_ty(dval_p, K_TY_I64, 8)
+        let d_hi = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, dval, sh48, MK_A0_A1_VID)
+        let d_isp = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, d_hi, tag_ptr, MK_A0_A1_VID)
+        self.emit_deopt_bail(env_vid, d_isp)
         let daddr = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, dval, lo_mask, MK_A0_A1_VID)
         let dp = self.emit_int_to_ptr(daddr)
 

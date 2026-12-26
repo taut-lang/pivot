@@ -1,0 +1,771 @@
+// jit/py_tier2_local_list.taut — Non-Escaping Stack `list[int]`, Exact Python Slices & Stack-Merge Analysis
+//
+// Lowers non-escaping local integer lists (`list(range(...))`, `[x] * n`, slices, slice assignment,
+// `.pop()`, `.insert()`, `.append()`) into `MAY_STACK` unboxed `i64` buffers with 100% CPython-exact
+// negative indexing, slice index clamping, step==0 ValueError deopt, and capacity overflow deopt.
+// Because all writes target `MAY_STACK` stack slots, `verify_ir.taut` proves zero committed external
+// mutations (P0-05), allowing sound fail-closed deopt on any edge case.
+
+import pivot.compiler
+import pivot.runtime
+import taut_kit.kova_kbc.{
+    K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_EQ, K_ICMP_NE, K_ICMP_SGE, K_ICMP_SGT, K_ICMP_SLE, K_ICMP_SLT, K_ICMP_ULE,
+    K_ICMP_ULT, K_OP_ADD, K_OP_ICMP, K_OP_MUL, K_OP_PTR_ADD, K_OP_SDIV, K_OP_SELECT, K_OP_SHL, K_OP_SUB, K_TY_F64,
+    K_TY_I1, K_TY_I64, K_TY_PTR, MK_A0_A1_VID, MK_POOL_A0_A1,
+}
+
+pub const LOCAL_LIST_MAX_CAP Int = 256
+
+/// Compile-time table of active `OP_BUILD_SLICE` operand triples `(start, stop, step)`.
+pub record SliceSpecTable {
+    starts List[JitVal]
+    stops  List[JitVal]
+    steps  List[JitVal]
+}
+
+impl SliceSpecTable {
+    pub pure fn new() SliceSpecTable {
+        SliceSpecTable { starts = [], stops = [], steps = [] }
+    }
+
+    pub pure fn push_slice(inout self, start_jv JitVal, stop_jv JitVal, step_jv JitVal) Int
+        ensures result >= 0
+    {
+        let idx = len(self.starts)
+        self.starts.push(start_jv)
+        self.stops.push(stop_jv)
+        self.steps.push(step_jv)
+        idx
+    }
+
+    pub pure fn get_slice(self, idx Int) Option[(JitVal, JitVal, JitVal)] {
+        if idx < 0 || idx >= len(self.starts) || idx >= len(self.stops) || idx >= len(self.steps) {
+            return None
+        }
+        Some((self.starts[idx], self.stops[idx], self.steps[idx]))
+    }
+}
+
+pure fn is_mergeable_scalar_jty(jt Int) Bool {
+    jt.match(JTY_INT | JTY_FLOAT | JTY_BOOL | JTY_NONE)
+}
+
+/// Merge two scalar `JTY_*` types arriving at a single-value stack-merge PC (e.g. `and`/`or`/`ifexp`).
+pure fn merge_scalar_jty(cur Int, incoming Int) Int
+    ensures result == -99 || result == JTY_INT || result == JTY_FLOAT || result == JTY_BOOL || result == JTY_NONE
+{
+    if !is_mergeable_scalar_jty(incoming) { return -99 }
+    if cur == 0 { return incoming }
+    if !is_mergeable_scalar_jty(cur) { return -99 }
+    if cur == incoming { return cur }
+    if (cur == JTY_INT || cur == JTY_FLOAT) && (incoming == JTY_INT || incoming == JTY_FLOAT) {
+        return JTY_FLOAT
+    }
+    if (cur == JTY_BOOL && incoming == JTY_INT) || (cur == JTY_INT && incoming == JTY_BOOL) {
+        return JTY_INT
+    }
+    -99
+}
+
+/// Analyze bytecode PCs entered with a depth-1 scalar operand stack (`OP_JUMP_IF_FALSE_POP`,
+/// `OP_JUMP_IF_TRUE_POP`, and forward `EX_IFEXP` jumps). Returns `merge_jty[0..ins_len]`.
+pub fn analyze_stack_merge_pcs(
+    co Int,
+    reachable List[Bool],
+    local_tys List[Int],
+    local_metas List[Int],
+) List[Int] {
+    let ins_ptr = runtime.InsBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_INS_PTR))
+    let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
+    let consts_ptr = runtime.ConstsBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_CONSTS_PTR))
+    let consts_len = runtime.read_i64(co, compiler.CODE_OFF_CONSTS_LEN)
+    let names_ptr = runtime.NamesBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_NAMES_PTR))
+    let names_len = runtime.read_i64(co, compiler.CODE_OFF_NAMES_LEN)
+    let nlocals = runtime.read_i64(co, compiler.CODE_OFF_NLOCALS)
+    if ins_len <= 0 || ins_len > 65536 { return [] }
+    var merge_jty = List.filled(ins_len + 1, 0)
+    var ts List[Int] = []
+    var ms List[Int] = []
+    var iter_elem_ty = List.filled(ins_len + 1, JTY_INT)
+    var iter_elem_meta = List.filled(ins_len + 1, 0)
+    var pair_infos List[(Int, Int, Int, Int)] = []
+    var method_infos List[(Int, Int)] = []
+    var tmp_lt = local_tys
+    var tmp_lm = local_metas
+    var dummy_ret = JTY_UNKNOWN
+    var dummy_rm = 0
+    let fn_name = runtime.py_str_to_text(runtime.read_i64(co, compiler.CODE_OFF_NAME))
+
+    var pc = 0
+    while pc < ins_len {
+        if pc < len(reachable) && !reachable[pc] {
+            pc += 1
+            continue
+        }
+        if merge_jty[pc] > 0 {
+            if len(ts) == 1 {
+                merge_jty[pc] = merge_scalar_jty(merge_jty[pc], ts[0])
+            }
+            ts = [merge_jty[pc]]
+            ms = [0]
+        }
+        let raw = ins_ptr.read_instr(pc)
+        let raw_op = compiler.decode_op(raw)
+        let aux = compiler.decode_aux(raw)
+        let arg = compiler.decode_arg(raw)
+        let op = if raw_op == compiler.OP_INPLACE_OP { inplace_bin_to_op(arg) } else { raw_op }
+        if op == compiler.OP_JUMP_IF_FALSE_POP || op == compiler.OP_JUMP_IF_TRUE_POP {
+            let top_t = if len(ts) > 0 { ts.pop().unwrap_or(JTY_BOOL) } else { JTY_BOOL }
+            discard ms.pop()
+            if arg >= 0 && arg < ins_len {
+                merge_jty[arg] = merge_scalar_jty(merge_jty[arg], top_t)
+            }
+            pc += 1
+            continue
+        }
+        if op == compiler.OP_JUMP {
+            if len(ts) == 1 && arg > pc && arg < ins_len {
+                let top_t = ts.pop().unwrap_or(JTY_UNKNOWN)
+                discard ms.pop()
+                if top_t.match(JTY_INT | JTY_FLOAT | JTY_BOOL) {
+                    merge_jty[arg] = merge_scalar_jty(merge_jty[arg], top_t)
+                }
+            } else {
+                ts = []
+                ms = []
+            }
+            pc += 1
+            continue
+        }
+        discard infer_step_op(
+            co, 0, consts_ptr, consts_len, names_ptr, names_len,
+            nlocals, ins_len, fn_name, 2, pc, op, aux, arg,
+            tmp_lt, tmp_lm, ts, ms, iter_elem_ty, iter_elem_meta, pair_infos, method_infos,
+            dummy_ret, dummy_rm,
+        )
+        pc += 1
+    }
+    merge_jty
+}
+
+impl KbcBuilder {
+    /// Store a scalar value into a stack-merge slot, converting `int -> float` if the merge type is `JTY_FLOAT`.
+    pub fn emit_store_merge_val(inout self, slot_ptr Int, merge_ty Int, jv JitVal) Result[Int, Text] {
+        if slot_ptr < 0 || !jv.is_scalar() || jv.vid < 0 {
+            return Err("non-scalar value at stack-merge point in Tier-2 JIT")
+        }
+        if merge_ty == JTY_FLOAT {
+            let fv = self.to_f64_vid(jv)
+            self.store_ty(slot_ptr, fv, 8)
+            return Ok(0)
+        }
+        if merge_ty.match(JTY_INT | JTY_BOOL) && jv.jty.match(JTY_INT | JTY_BOOL) {
+            self.store_ty(slot_ptr, jv.vid, 8)
+            return Ok(0)
+        }
+        Err("incompatible scalar type at stack-merge point in Tier-2 JIT")
+    }
+
+    /// Normalize a signed Python index `idx` against `len_v`, bailing to VM on out-of-bounds.
+    pub fn emit_norm_index_checked(inout self, idx_v Int, len_v Int, env_vid Int) Int {
+        let z0 = self.const_i64(0)
+        let is_neg = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, idx_v, z0, MK_A0_A1_VID)
+        let adj = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, idx_v, len_v, MK_A0_A1_VID)
+        let ps = self.push_pool([is_neg, adj, idx_v])
+        let ii = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps, 3, MK_POOL_A0_A1)
+        let inb = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, ii, len_v, MK_A0_A1_VID)
+        self.emit_deopt_bail(env_vid, inb)
+        ii
+    }
+
+    /// Exact CPython `PySlice_AdjustIndices` lowering for `(start, stop, step)` on length `len_v`.
+    /// Returns `(lo, hi, step, slicelen)`. Deopts to VM on `step == 0` (exact `ValueError`) or invalid types.
+    pub fn emit_py_slice_indices(
+        inout self,
+        start_jv JitVal,
+        stop_jv JitVal,
+        step_jv JitVal,
+        len_v Int,
+        env_vid Int,
+    ) Result[(Int, Int, Int, Int), Text] {
+        let z0 = self.const_i64(0)
+        let c1 = self.const_i64(1)
+        let cm1 = self.const_i64(-1)
+        let len_m1 = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, len_v, c1, MK_A0_A1_VID)
+
+        // 1. Resolve `step` (default 1; guard `step != 0`)
+        var step_v = c1
+        if step_jv.jty == JTY_NONE {
+            step_v = c1
+        } else if step_jv.is_scalar() && step_jv.jty == JTY_INT {
+            step_v = step_jv.vid
+            if !(step_jv.special == 20 && step_jv.aux_a != 0) {
+                let nz = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, step_v, z0, MK_A0_A1_VID)
+                self.emit_deopt_bail(env_vid, nz)
+            }
+            // Guard `step != INT64_MIN` so `-step` never overflows
+            let min_i64 = self.const_i64(-9223372036854775807 - 1)
+            let ok_min = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, step_v, min_i64, MK_A0_A1_VID)
+            self.emit_deopt_bail(env_vid, ok_min)
+        } else {
+            return Err("non-int slice step falls back to VM")
+        }
+        let step_pos = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, step_v, z0, MK_A0_A1_VID)
+
+        // Clamp bounds depend on sign of `step`:
+        //   step > 0: clamp to `[0, len]`
+        //   step < 0: clamp to `[-1, len - 1]`
+        let p_lo_lim = self.push_pool([step_pos, z0, cm1])
+        let clamp_lo = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, p_lo_lim, 3, MK_POOL_A0_A1)
+        let p_hi_lim = self.push_pool([step_pos, len_v, len_m1])
+        let clamp_hi = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, p_hi_lim, 3, MK_POOL_A0_A1)
+
+        // 2. Resolve `start`
+        var lo_v = z0
+        if start_jv.jty == JTY_NONE {
+            let ps_ds = self.push_pool([step_pos, z0, len_m1])
+            lo_v = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps_ds, 3, MK_POOL_A0_A1)
+        } else if start_jv.is_scalar() && start_jv.jty == JTY_INT {
+            let s_raw = start_jv.vid
+            let s_neg = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, s_raw, z0, MK_A0_A1_VID)
+            let s_adj = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, s_raw, len_v, MK_A0_A1_VID)
+            let ps0 = self.push_pool([s_neg, s_adj, s_raw])
+            let s0 = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps0, 3, MK_POOL_A0_A1)
+            let s_lt_lo = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, s0, clamp_lo, MK_A0_A1_VID)
+            let ps1 = self.push_pool([s_lt_lo, clamp_lo, s0])
+            let s1 = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps1, 3, MK_POOL_A0_A1)
+            let s_gt_hi = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, s1, clamp_hi, MK_A0_A1_VID)
+            let ps2 = self.push_pool([s_gt_hi, clamp_hi, s1])
+            lo_v = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps2, 3, MK_POOL_A0_A1)
+        } else {
+            return Err("non-int slice start falls back to VM")
+        }
+
+        // 3. Resolve `stop`
+        var hi_v = len_v
+        if stop_jv.jty == JTY_NONE {
+            let ps_de = self.push_pool([step_pos, len_v, cm1])
+            hi_v = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps_de, 3, MK_POOL_A0_A1)
+        } else if stop_jv.is_scalar() && stop_jv.jty == JTY_INT {
+            let e_raw = stop_jv.vid
+            let e_neg = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, e_raw, z0, MK_A0_A1_VID)
+            let e_adj = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, e_raw, len_v, MK_A0_A1_VID)
+            let pe0 = self.push_pool([e_neg, e_adj, e_raw])
+            let e0 = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, pe0, 3, MK_POOL_A0_A1)
+            let e_lt_lo = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, e0, clamp_lo, MK_A0_A1_VID)
+            let pe1 = self.push_pool([e_lt_lo, clamp_lo, e0])
+            let e1 = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, pe1, 3, MK_POOL_A0_A1)
+            let e_gt_hi = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, e1, clamp_hi, MK_A0_A1_VID)
+            let pe2 = self.push_pool([e_gt_hi, clamp_hi, e1])
+            hi_v = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, pe2, 3, MK_POOL_A0_A1)
+        } else {
+            return Err("non-int slice stop falls back to VM")
+        }
+
+        // 4. Compute exact `slicelen`:
+        //   step > 0: lo < hi ? (hi - lo - 1) / step + 1 : 0
+        //   step < 0: lo > hi ? (lo - hi - 1) / (-step) + 1 : 0
+        let pos_ne = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, lo_v, hi_v, MK_A0_A1_VID)
+        let neg_ne = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, lo_v, hi_v, MK_A0_A1_VID)
+        let ps_ne = self.push_pool([step_pos, pos_ne, neg_ne])
+        let nonempty = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I1, 0, ps_ne, 3, MK_POOL_A0_A1)
+
+        var slen_v = z0
+        if step_jv.jty == JTY_NONE || (step_jv.special == 20 && step_jv.aux_a == 1) {
+            let diff = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, hi_v, lo_v, MK_A0_A1_VID)
+            let ps_sl = self.push_pool([nonempty, diff, z0])
+            slen_v = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps_sl, 3, MK_POOL_A0_A1)
+        } else if step_jv.special == 20 && step_jv.aux_a == -1 {
+            let diff = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, lo_v, hi_v, MK_A0_A1_VID)
+            let ps_sl = self.push_pool([nonempty, diff, z0])
+            slen_v = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps_sl, 3, MK_POOL_A0_A1)
+        } else {
+            let neg_step = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, z0, step_v, MK_A0_A1_VID)
+            let p_ast = self.push_pool([step_pos, step_v, neg_step])
+            let abs_step = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, p_ast, 3, MK_POOL_A0_A1)
+            let d_pos = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, hi_v, lo_v, MK_A0_A1_VID)
+            let d_neg = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, lo_v, hi_v, MK_A0_A1_VID)
+            let p_d = self.push_pool([step_pos, d_pos, d_neg])
+            let dist = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, p_d, 3, MK_POOL_A0_A1)
+            let dm1 = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, dist, c1, MK_A0_A1_VID)
+            let q = self.emit(K_OP_SDIV, K_FLAG_NONE, K_TY_I64, 0, dm1, abs_step, MK_A0_A1_VID)
+            let qp1 = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, q, c1, MK_A0_A1_VID)
+            let ps_sl = self.push_pool([nonempty, qp1, z0])
+            slen_v = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps_sl, 3, MK_POOL_A0_A1)
+        }
+        Ok((lo_v, hi_v, step_v, slen_v))
+    }
+
+    /// Emit `list(range(start, stop[, step]))` into `scratch_buf` (`MAY_STACK`), returning `(scratch_buf, len)`.
+    pub fn emit_local_list_from_range(
+        inout self,
+        r JitVal,
+        scratch_buf Int,
+        env_vid Int,
+    ) Result[JitVal, Text] {
+        if scratch_buf < 0 || !r.special.match(9 | 19) {
+            return Err("unsupported list(range(...)) in Tier-2 JIT")
+        }
+        let z0 = self.const_i64(0)
+        let c1 = self.const_i64(1)
+        let sh3 = self.const_i64(3)
+        let cap_v = self.const_i64(LOCAL_LIST_MAX_CAP)
+        let start_v = r.aux_a
+        let stop_v = r.aux_b
+        let step_v = if r.special == 19 { c1 } else { r.aux_c }
+        if r.special == 9 {
+            let nz = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, step_v, z0, MK_A0_A1_VID)
+            self.emit_deopt_bail(env_vid, nz)
+            let min_i64 = self.const_i64(-9223372036854775807 - 1)
+            let ok_min = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, step_v, min_i64, MK_A0_A1_VID)
+            self.emit_deopt_bail(env_vid, ok_min)
+        }
+        // Compute exact element count `cnt`
+        let step_pos = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, step_v, z0, MK_A0_A1_VID)
+        let pos_ne = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, start_v, stop_v, MK_A0_A1_VID)
+        let neg_ne = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, start_v, stop_v, MK_A0_A1_VID)
+        let p_ne = self.push_pool([step_pos, pos_ne, neg_ne])
+        let nonempty = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I1, 0, p_ne, 3, MK_POOL_A0_A1)
+        let d_pos = self.emit_checked_sub_i64(stop_v, start_v, env_vid)
+        var cnt_v = z0
+        if r.special == 19 {
+            let p_c = self.push_pool([nonempty, d_pos, z0])
+            cnt_v = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, p_c, 3, MK_POOL_A0_A1)
+        } else {
+            let d_neg = self.emit_checked_sub_i64(start_v, stop_v, env_vid)
+            let p_d = self.push_pool([step_pos, d_pos, d_neg])
+            let dist = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, p_d, 3, MK_POOL_A0_A1)
+            let neg_s = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, z0, step_v, MK_A0_A1_VID)
+            let p_as = self.push_pool([step_pos, step_v, neg_s])
+            let abs_s = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, p_as, 3, MK_POOL_A0_A1)
+            let dm1 = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, dist, c1, MK_A0_A1_VID)
+            let q = self.emit(K_OP_SDIV, K_FLAG_NONE, K_TY_I64, 0, dm1, abs_s, MK_A0_A1_VID)
+            let qp1 = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, q, c1, MK_A0_A1_VID)
+            let p_c = self.push_pool([nonempty, qp1, z0])
+            cnt_v = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, p_c, 3, MK_POOL_A0_A1)
+        }
+        let ok_cap = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULE, cnt_v, cap_v, MK_A0_A1_VID)
+        self.emit_deopt_bail(env_vid, ok_cap)
+
+        // Fill `scratch_buf[0..cnt_v]`
+        let hdr_bb = self.new_block()
+        let body_bb = self.new_block()
+        let done_bb = self.new_block()
+        let idx_p = self.add_block_param(hdr_bb, K_TY_I64)
+        let val_p = self.add_block_param(hdr_bb, K_TY_I64)
+        self.emit_jmp_args(hdr_bb, [z0, start_v])
+        self.switch_to(hdr_bb)
+        let cond = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, idx_p, cnt_v, MK_A0_A1_VID)
+        self.emit_br(cond, body_bb, done_bb)
+        self.switch_to(body_bb)
+        let off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx_p, sh3, MK_A0_A1_VID)
+        let dp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, scratch_buf, off, MK_A0_A1_VID)
+        self.store_ty(dp, val_p, 8)
+        let ni = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, idx_p, c1, MK_A0_A1_VID)
+        let nv = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, val_p, step_v, MK_A0_A1_VID)
+        self.emit_jmp_args(hdr_bb, [ni, nv])
+        self.switch_to(done_bb)
+
+        Ok(JitVal {
+                vid = scratch_buf,
+                jty = JTY_LOCAL_LIST_I64,
+                special = 37,
+                aux_a = cnt_v,
+                aux_b = -1,
+                aux_c = -1,
+        })
+    }
+
+    /// Copy `cnt_v` elements from `src_buf[0..cnt_v]` into `dst_buf[0..cnt_v]` (forward non-aliasing copy).
+    pub fn emit_local_list_copy(inout self, dst_buf Int, src_buf Int, cnt_v Int) {
+        let z0 = self.const_i64(0)
+        let c1 = self.const_i64(1)
+        let sh3 = self.const_i64(3)
+        let hdr_bb = self.new_block()
+        let body_bb = self.new_block()
+        let done_bb = self.new_block()
+        let i_p = self.add_block_param(hdr_bb, K_TY_I64)
+        self.emit_jmp_args(hdr_bb, [z0])
+        self.switch_to(hdr_bb)
+        let cond = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, i_p, cnt_v, MK_A0_A1_VID)
+        self.emit_br(cond, body_bb, done_bb)
+        self.switch_to(body_bb)
+        let off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, i_p, sh3, MK_A0_A1_VID)
+        let sp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, src_buf, off, MK_A0_A1_VID)
+        let dp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dst_buf, off, MK_A0_A1_VID)
+        let vv = self.load_ty(sp, K_TY_I64, 8)
+        self.store_ty(dp, vv, 8)
+        let ni = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, i_p, c1, MK_A0_A1_VID)
+        self.emit_jmp_args(hdr_bb, [ni])
+        self.switch_to(done_bb)
+    }
+
+    /// Slice load `src_buf[start:stop:step]` into `scratch_buf` (`MAY_STACK`).
+    pub fn emit_local_list_slice_load(
+        inout self,
+        src_buf Int,
+        src_len Int,
+        start_jv JitVal,
+        stop_jv JitVal,
+        step_jv JitVal,
+        scratch_buf Int,
+        env_vid Int,
+    ) Result[JitVal, Text] {
+        let (lo_v, _, step_v, slen_v) = self.emit_py_slice_indices(start_jv, stop_jv, step_jv, src_len, env_vid)?
+        let z0 = self.const_i64(0)
+        let c1 = self.const_i64(1)
+        let sh3 = self.const_i64(3)
+        let hdr_bb = self.new_block()
+        let body_bb = self.new_block()
+        let done_bb = self.new_block()
+        let i_p = self.add_block_param(hdr_bb, K_TY_I64)
+        let cur_p = self.add_block_param(hdr_bb, K_TY_I64)
+        self.emit_jmp_args(hdr_bb, [z0, lo_v])
+        self.switch_to(hdr_bb)
+        let cond = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, i_p, slen_v, MK_A0_A1_VID)
+        self.emit_br(cond, body_bb, done_bb)
+        self.switch_to(body_bb)
+        let s_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, cur_p, sh3, MK_A0_A1_VID)
+        let sp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, src_buf, s_off, MK_A0_A1_VID)
+        let vv = self.load_ty(sp, K_TY_I64, 8)
+        let d_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, i_p, sh3, MK_A0_A1_VID)
+        let dp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, scratch_buf, d_off, MK_A0_A1_VID)
+        self.store_ty(dp, vv, 8)
+        let ni = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, i_p, c1, MK_A0_A1_VID)
+        let nc = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, cur_p, step_v, MK_A0_A1_VID)
+        self.emit_jmp_args(hdr_bb, [ni, nc])
+        self.switch_to(done_bb)
+
+        Ok(JitVal {
+                vid = scratch_buf,
+                jty = JTY_LOCAL_LIST_I64,
+                special = 37,
+                aux_a = slen_v,
+                aux_b = -1,
+                aux_c = -1,
+        })
+    }
+
+    /// Slice store `dst_buf[start:stop:step] = rhs_buf[0..rhs_len]` (handles step==1 resize + extended slice).
+    pub fn emit_local_list_slice_store(
+        inout self,
+        dst_buf Int,
+        dst_len_slot Int,
+        start_jv JitVal,
+        stop_jv JitVal,
+        step_jv JitVal,
+        rhs_buf_in Int,
+        rhs_len Int,
+        same_buf Bool,
+        scratch_buf Int,
+        env_vid Int,
+    ) Result[Int, Text] {
+        var rhs_buf = rhs_buf_in
+        if same_buf {
+            self.emit_local_list_copy(scratch_buf, rhs_buf_in, rhs_len)
+            rhs_buf = scratch_buf
+        }
+        let dst_len = self.load_ty(dst_len_slot, K_TY_I64, 8)
+        let (d_lo, d_hi, d_step, d_slen) = self.emit_py_slice_indices(start_jv, stop_jv, step_jv, dst_len, env_vid)?
+        let z0 = self.const_i64(0)
+        let c1 = self.const_i64(1)
+        let sh3 = self.const_i64(3)
+        let cap_v = self.const_i64(LOCAL_LIST_MAX_CAP)
+
+        let is_step1 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, d_step, c1, MK_A0_A1_VID)
+        let step1_bb = self.new_block()
+        let ext_bb = self.new_block()
+        let exit_bb = self.new_block()
+        self.emit_br(is_step1, step1_bb, ext_bb)
+
+        // Branch 1: `step == 1` (handles same-length, growing, and shrinking slice replacement!)
+        self.switch_to(step1_bb)
+        let delta = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, rhs_len, d_slen, MK_A0_A1_VID)
+        let new_len = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, dst_len, delta, MK_A0_A1_VID)
+        let ok_cap = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULE, new_len, cap_v, MK_A0_A1_VID)
+        self.emit_deopt_bail(env_vid, ok_cap)
+
+        // If `delta != 0`, shift tail `[d_hi .. dst_len)`
+        let tail_start = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, d_lo, d_slen, MK_A0_A1_VID)
+        let need_grow = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, delta, z0, MK_A0_A1_VID)
+        let grow_bb = self.new_block()
+        let chk_shrink_bb = self.new_block()
+        let shrink_bb = self.new_block()
+        let copy_bb = self.new_block()
+        self.emit_br(need_grow, grow_bb, chk_shrink_bb)
+
+        // Grow: backward shift `j = dst_len - 1` down to `tail_start`
+        self.switch_to(grow_bb)
+        let gh_bb = self.new_block()
+        let gb_bb = self.new_block()
+        let j_init = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, dst_len, c1, MK_A0_A1_VID)
+        let jg_p = self.add_block_param(gh_bb, K_TY_I64)
+        self.emit_jmp_args(gh_bb, [j_init])
+        self.switch_to(gh_bb)
+        let g_cond = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, jg_p, tail_start, MK_A0_A1_VID)
+        self.emit_br(g_cond, gb_bb, copy_bb)
+        self.switch_to(gb_bb)
+        let gs_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, jg_p, sh3, MK_A0_A1_VID)
+        let gsp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dst_buf, gs_off, MK_A0_A1_VID)
+        let gv = self.load_ty(gsp, K_TY_I64, 8)
+        let gd_idx = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, jg_p, delta, MK_A0_A1_VID)
+        let gd_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, gd_idx, sh3, MK_A0_A1_VID)
+        let gdp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dst_buf, gd_off, MK_A0_A1_VID)
+        self.store_ty(gdp, gv, 8)
+        let jg_nxt = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, jg_p, c1, MK_A0_A1_VID)
+        self.emit_jmp_args(gh_bb, [jg_nxt])
+
+        // Shrink: forward shift `j = tail_start` up to `dst_len`
+        self.switch_to(chk_shrink_bb)
+        let need_shrink = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, delta, z0, MK_A0_A1_VID)
+        self.emit_br(need_shrink, shrink_bb, copy_bb)
+        self.switch_to(shrink_bb)
+        let sh_bb = self.new_block()
+        let sb_bb = self.new_block()
+        let js_p = self.add_block_param(sh_bb, K_TY_I64)
+        self.emit_jmp_args(sh_bb, [tail_start])
+        self.switch_to(sh_bb)
+        let s_cond = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, js_p, dst_len, MK_A0_A1_VID)
+        self.emit_br(s_cond, sb_bb, copy_bb)
+        self.switch_to(sb_bb)
+        let ss_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, js_p, sh3, MK_A0_A1_VID)
+        let ssp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dst_buf, ss_off, MK_A0_A1_VID)
+        let sv = self.load_ty(ssp, K_TY_I64, 8)
+        let sd_idx = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, js_p, delta, MK_A0_A1_VID)
+        let sd_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, sd_idx, sh3, MK_A0_A1_VID)
+        let sdp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dst_buf, sd_off, MK_A0_A1_VID)
+        self.store_ty(sdp, sv, 8)
+        let js_nxt = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, js_p, c1, MK_A0_A1_VID)
+        self.emit_jmp_args(sh_bb, [js_nxt])
+
+        // Copy `rhs[0..rhs_len]` into `dst[d_lo .. d_lo + rhs_len]` and commit `new_len`
+        self.switch_to(copy_bb)
+        self.store_ty(dst_len_slot, new_len, 8)
+        let ch_bb = self.new_block()
+        let cb_bb = self.new_block()
+        let ci_p = self.add_block_param(ch_bb, K_TY_I64)
+        self.emit_jmp_args(ch_bb, [z0])
+        self.switch_to(ch_bb)
+        let c_cond = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, ci_p, rhs_len, MK_A0_A1_VID)
+        self.emit_br(c_cond, cb_bb, exit_bb)
+        self.switch_to(cb_bb)
+        let rs_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, ci_p, sh3, MK_A0_A1_VID)
+        let rsp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, rhs_buf, rs_off, MK_A0_A1_VID)
+        let rv = self.load_ty(rsp, K_TY_I64, 8)
+        let dst_i = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, d_lo, ci_p, MK_A0_A1_VID)
+        let rd_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, dst_i, sh3, MK_A0_A1_VID)
+        let rdp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dst_buf, rd_off, MK_A0_A1_VID)
+        self.store_ty(rdp, rv, 8)
+        let ci_nxt = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, ci_p, c1, MK_A0_A1_VID)
+        self.emit_jmp_args(ch_bb, [ci_nxt])
+
+        // Branch 2: extended slice (`step != 1`) — Python requires exact length match!
+        self.switch_to(ext_bb)
+        let eq_len = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, rhs_len, d_slen, MK_A0_A1_VID)
+        self.emit_deopt_bail(env_vid, eq_len)
+        let eh_bb = self.new_block()
+        let eb_bb = self.new_block()
+        let ei_p = self.add_block_param(eh_bb, K_TY_I64)
+        let ec_p = self.add_block_param(eh_bb, K_TY_I64)
+        self.emit_jmp_args(eh_bb, [z0, d_lo])
+        self.switch_to(eh_bb)
+        let e_cond = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, ei_p, d_slen, MK_A0_A1_VID)
+        self.emit_br(e_cond, eb_bb, exit_bb)
+        self.switch_to(eb_bb)
+        let es_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, ei_p, sh3, MK_A0_A1_VID)
+        let esp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, rhs_buf, es_off, MK_A0_A1_VID)
+        let ev = self.load_ty(esp, K_TY_I64, 8)
+        let ed_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, ec_p, sh3, MK_A0_A1_VID)
+        let edp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dst_buf, ed_off, MK_A0_A1_VID)
+        self.store_ty(edp, ev, 8)
+        let ei_nxt = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, ei_p, c1, MK_A0_A1_VID)
+        let ec_nxt = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, ec_p, d_step, MK_A0_A1_VID)
+        self.emit_jmp_args(eh_bb, [ei_nxt, ec_nxt])
+
+        self.switch_to(exit_bb)
+        discard d_hi
+        Ok(0)
+    }
+
+    /// Emit `lst.pop([idx])` on a `MAY_STACK` `JTY_LOCAL_LIST_I64`.
+    pub fn emit_local_list_pop(
+        inout self,
+        buf_ptr Int,
+        len_slot Int,
+        has_idx Bool,
+        idx_v Int,
+        env_vid Int,
+    ) Int {
+        let z0 = self.const_i64(0)
+        let c1 = self.const_i64(1)
+        let sh3 = self.const_i64(3)
+        let len_v = self.load_ty(len_slot, K_TY_I64, 8)
+        let nonempty = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, len_v, z0, MK_A0_A1_VID)
+        self.emit_deopt_bail(env_vid, nonempty)
+        let new_len = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, len_v, c1, MK_A0_A1_VID)
+        let ii = if has_idx { self.emit_norm_index_checked(idx_v, len_v, env_vid) } else { new_len }
+        let p_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, ii, sh3, MK_A0_A1_VID)
+        let pp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, buf_ptr, p_off, MK_A0_A1_VID)
+        let ret_v = self.load_ty(pp, K_TY_I64, 8)
+
+        // Shift `[ii + 1 .. len_v)` left by 1
+        let hdr_bb = self.new_block()
+        let body_bb = self.new_block()
+        let done_bb = self.new_block()
+        let j_p = self.add_block_param(hdr_bb, K_TY_I64)
+        self.emit_jmp_args(hdr_bb, [ii])
+        self.switch_to(hdr_bb)
+        let cond = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, j_p, new_len, MK_A0_A1_VID)
+        self.emit_br(cond, body_bb, done_bb)
+        self.switch_to(body_bb)
+        let jp1 = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, j_p, c1, MK_A0_A1_VID)
+        let s_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, jp1, sh3, MK_A0_A1_VID)
+        let sp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, buf_ptr, s_off, MK_A0_A1_VID)
+        let vv = self.load_ty(sp, K_TY_I64, 8)
+        let d_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, j_p, sh3, MK_A0_A1_VID)
+        let dp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, buf_ptr, d_off, MK_A0_A1_VID)
+        self.store_ty(dp, vv, 8)
+        self.emit_jmp_args(hdr_bb, [jp1])
+        self.switch_to(done_bb)
+        self.store_ty(len_slot, new_len, 8)
+        ret_v
+    }
+
+    /// Emit `lst.insert(idx, val)` on a `MAY_STACK` `JTY_LOCAL_LIST_I64` with exact Python index clamping.
+    pub fn emit_local_list_insert(
+        inout self,
+        buf_ptr Int,
+        len_slot Int,
+        idx_v Int,
+        val_v Int,
+        env_vid Int,
+    ) {
+        let z0 = self.const_i64(0)
+        let c1 = self.const_i64(1)
+        let sh3 = self.const_i64(3)
+        let cap_v = self.const_i64(LOCAL_LIST_MAX_CAP)
+        let len_v = self.load_ty(len_slot, K_TY_I64, 8)
+        let ok_cap = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, len_v, cap_v, MK_A0_A1_VID)
+        self.emit_deopt_bail(env_vid, ok_cap)
+
+        // Exact Python `list.insert`: negative index -> `idx + len`, then clamp to `[0, len]`
+        let is_neg = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, idx_v, z0, MK_A0_A1_VID)
+        let adj = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, idx_v, len_v, MK_A0_A1_VID)
+        let p0 = self.push_pool([is_neg, adj, idx_v])
+        let i0 = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, p0, 3, MK_POOL_A0_A1)
+        let lt0 = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, i0, z0, MK_A0_A1_VID)
+        let p1 = self.push_pool([lt0, z0, i0])
+        let i1 = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, p1, 3, MK_POOL_A0_A1)
+        let gt_l = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, i1, len_v, MK_A0_A1_VID)
+        let p2 = self.push_pool([gt_l, len_v, i1])
+        let ii = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, p2, 3, MK_POOL_A0_A1)
+
+        // Backward shift `[ii .. len_v)` right by 1
+        let hdr_bb = self.new_block()
+        let body_bb = self.new_block()
+        let done_bb = self.new_block()
+        let j_p = self.add_block_param(hdr_bb, K_TY_I64)
+        self.emit_jmp_args(hdr_bb, [len_v])
+        self.switch_to(hdr_bb)
+        let cond = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, j_p, ii, MK_A0_A1_VID)
+        self.emit_br(cond, body_bb, done_bb)
+        self.switch_to(body_bb)
+        let jm1 = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, j_p, c1, MK_A0_A1_VID)
+        let s_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, jm1, sh3, MK_A0_A1_VID)
+        let sp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, buf_ptr, s_off, MK_A0_A1_VID)
+        let vv = self.load_ty(sp, K_TY_I64, 8)
+        let d_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, j_p, sh3, MK_A0_A1_VID)
+        let dp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, buf_ptr, d_off, MK_A0_A1_VID)
+        self.store_ty(dp, vv, 8)
+        self.emit_jmp_args(hdr_bb, [jm1])
+        self.switch_to(done_bb)
+
+        let ins_off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, ii, sh3, MK_A0_A1_VID)
+        let ins_p = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, buf_ptr, ins_off, MK_A0_A1_VID)
+        self.store_ty(ins_p, val_v, 8)
+        let new_len = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, len_v, c1, MK_A0_A1_VID)
+        self.store_ty(len_slot, new_len, 8)
+    }
+
+    /// Emit `lst.append(val)` on a `MAY_STACK` `JTY_LOCAL_LIST_I64`.
+    pub fn emit_local_list_append(
+        inout self,
+        buf_ptr Int,
+        len_slot Int,
+        val_v Int,
+        env_vid Int,
+    ) {
+        let c1 = self.const_i64(1)
+        let sh3 = self.const_i64(3)
+        let cap_v = self.const_i64(LOCAL_LIST_MAX_CAP)
+        let len_v = self.load_ty(len_slot, K_TY_I64, 8)
+        let ok_cap = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, len_v, cap_v, MK_A0_A1_VID)
+        self.emit_deopt_bail(env_vid, ok_cap)
+        let off = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, len_v, sh3, MK_A0_A1_VID)
+        let dp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, buf_ptr, off, MK_A0_A1_VID)
+        self.store_ty(dp, val_v, 8)
+        let new_len = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, len_v, c1, MK_A0_A1_VID)
+        self.store_ty(len_slot, new_len, 8)
+    }
+}
+
+fn lower_op_call_method(
+    names_ptr runtime.NamesBufPtr,
+    names_len Int,
+    nargs Int,
+    name_idx Int,
+    env_vid Int,
+    local_len_slots List[Int],
+    local_buf_vids List[Int],
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if nargs < 0 || len(stk) < nargs + 1 || name_idx < 0 || name_idx >= names_len || env_vid < 0 {
+        return Err("bad OP_CALL_METHOD in Tier-2 JIT")
+    }
+    var rev_args List[JitVal] = []
+    var ci = 0
+    while ci < nargs {
+        rev_args.push(pop_jv(stk))
+        ci += 1
+    }
+    var pos_args List[JitVal] = []
+    ci = len(rev_args) - 1
+    while ci >= 0 {
+        pos_args.push(rev_args[ci])
+        ci -= 1
+    }
+    let recv = pop_jv(stk)
+    let mname = runtime.py_str_to_text(names_ptr.read_name(name_idx))
+    if recv.special == 10 && recv.jty == JTY_LOCAL_LIST_I64 {
+        let ls = recv.aux_a
+        if ls < 0 || ls >= len(local_buf_vids) || ls >= len(local_len_slots)
+            || local_buf_vids[ls] < 0 || local_len_slots[ls] < 0 {
+            return Err("bad local list receiver in OP_CALL_METHOD")
+        }
+        if mname == "pop" && (nargs == 0 || (nargs == 1 && len(pos_args) == 1 && pos_args[0].jty == JTY_INT)) {
+            let idx_v = if nargs == 1 { pos_args[0].vid } else { fb.const_i64(0) }
+            let rv = fb.emit_local_list_pop(local_buf_vids[ls], local_len_slots[ls], nargs == 1, idx_v, env_vid)
+            stk.push(mk_jv(rv, JTY_INT))
+            return Ok(0)
+        }
+        if mname == "append" && nargs == 1 && len(pos_args) == 1 && pos_args[0].jty == JTY_INT {
+            fb.emit_local_list_append(local_buf_vids[ls], local_len_slots[ls], pos_args[0].vid, env_vid)
+            stk.push(mk_jv(fb.const_i64(0), JTY_NONE))
+            return Ok(0)
+        }
+        if mname == "insert" && nargs == 2 && len(pos_args) == 2
+            && pos_args[0].jty == JTY_INT && pos_args[1].jty == JTY_INT {
+            fb.emit_local_list_insert(
+                local_buf_vids[ls],
+                local_len_slots[ls],
+                pos_args[0].vid,
+                pos_args[1].vid,
+                env_vid
+            )
+            stk.push(mk_jv(fb.const_i64(0), JTY_NONE))
+            return Ok(0)
+        }
+    }
+    Err(f"unsupported OP_CALL_METHOD `{mname}` in Tier-2 JIT")
+}

@@ -226,25 +226,38 @@ pub fn vm_exec_code_raw(
                         let stop = runtime.read_i64(tp, 48)
                         let step = runtime.read_i64(ip, 56)
                         if (step > 0 && cur < stop) || (step < 0 && cur > stop) {
+                            var osr_done = false
                             if jit_on {
                                 let hdr = pc - 1
                                 if hdr != osr_last_hdr {
                                     osr_last_hdr = hdr; osr_backedges = 0; osr_tier = 0
                                 }
-                                if osr_tier < 2 && vm_osr_should_promote(osr_tier, osr_backedges + 1) {
+                                let osr_ready = osr_tier < 2
+                                    && (vm_osr_should_promote(osr_tier, osr_backedges + 1)
+                                    || (osr_tier == 0 && jit.osr_is_compiled(co.addr(), hdr, ctrl.addr())))
+                                if osr_ready {
                                     osr_backedges += 1; osr_tier = 2
                                     let (ok, new_pc) = jit.try_osr_loop(
                                         co.addr(), hdr, arg, jit.OSR_LOOP_RANGE, gdict.val(), lbuf.addr(), nlocals, it,
                                         ctrl.addr()
                                     )
                                     if ok {
-                                        sp -= 1; runtime.py_decref_tid(it, cur_tid); pc = new_pc; continue
+                                        osr_done = true
+                                        sp -= 1; runtime.py_decref_tid(it, cur_tid)
+                                        if runtime.exc_occurred() {
+                                            has_err = true
+                                        } else {
+                                            pc = new_pc
+                                            continue
+                                        }
                                     }
                                 } else if osr_tier < 2 { osr_backedges += 1 }
                             }
-                            runtime.write_i64(ip, 48, cur + step)
-                            stk.write_slot(sp, runtime.py_int_val(cur))
-                            sp += 1
+                            if !osr_done {
+                                runtime.write_i64(ip, 48, cur + step)
+                                stk.write_slot(sp, runtime.py_int_val(cur))
+                                sp += 1
+                            }
                         } else {
                             sp -= 1; runtime.py_decref(it); pc = arg
                         }
@@ -274,26 +287,39 @@ pub fn vm_exec_code_raw(
                             let idx = runtime.read_i64(ip, 48)
                             let n = runtime.read_i64(tp, runtime.OFF_OB_SIZE)
                             if idx < n {
+                                var osr_done = false
                                 if jit_on {
                                     let hdr = pc - 1
                                     if hdr != osr_last_hdr {
                                         osr_last_hdr = hdr; osr_backedges = 0; osr_tier = 0
                                     }
-                                    if osr_tier < 2 && vm_osr_should_promote(osr_tier, osr_backedges + 1) {
+                                    let osr_ready = osr_tier < 2
+                                        && (vm_osr_should_promote(osr_tier, osr_backedges + 1)
+                                        || (osr_tier == 0 && jit.osr_is_compiled(co.addr(), hdr, ctrl.addr())))
+                                    if osr_ready {
                                         osr_backedges += 1; osr_tier = 2
                                         let (ok, new_pc) = jit.try_osr_loop(
                                             co.addr(), hdr, arg, jit.OSR_LOOP_LIST, gdict.val(), lbuf.addr(), nlocals,
                                             it, ctrl.addr()
                                         )
                                         if ok {
-                                            sp -= 1; runtime.py_decref_tid(it, cur_tid); pc = new_pc; continue
+                                            osr_done = true
+                                            sp -= 1; runtime.py_decref_tid(it, cur_tid)
+                                            if runtime.exc_occurred() {
+                                                has_err = true
+                                            } else {
+                                                pc = new_pc
+                                                continue
+                                            }
                                         }
                                     } else if osr_tier < 2 { osr_backedges += 1 }
                                 }
-                                runtime.write_i64(ip, 48, idx + 1)
-                                let ev = runtime.read_i64(runtime.read_i64(tp, 48), idx * 8)
-                                runtime.py_incref_tid(ev, cur_tid)
-                                stk.write_slot(sp, ev); sp += 1
+                                if !osr_done {
+                                    runtime.write_i64(ip, 48, idx + 1)
+                                    let ev = runtime.read_i64(runtime.read_i64(tp, 48), idx * 8)
+                                    runtime.py_incref_tid(ev, cur_tid)
+                                    stk.write_slot(sp, ev); sp += 1
+                                }
                             } else {
                                 runtime.write_i64(ip, 56, 8); sp -= 1; runtime.py_decref_tid(it, cur_tid); pc = arg
                             }
@@ -305,22 +331,46 @@ pub fn vm_exec_code_raw(
                 }
                 compiler.BytecodeOp.LoadAttrCached => {
                     let obj = stk.read_slot(sp - 1)
-                    let st_ok = ctrl.atomic_load64(runtime.CTRL_ACTIVE_THREADS) <= 1
-                    if st_ok && !ic_ptr.is_null() && aux < ic_len && ic_ptr.read_i64(aux * 32) == obj {
-                        let p = runtime.val_as_ptr(obj)
-                        if runtime.py_dict_ver(runtime.read_i64(p, 48)) == ic_ptr.read_i64(aux * 32 + 16) {
-                            let cv = ic_ptr.read_i64(aux * 32 + 8)
-                            runtime.py_incref(cv); runtime.py_decref(obj)
-                            stk.write_slot(sp - 1, cv)
-                        } else {
-                            vm_ic_clear_slot(ic_ptr, aux)
-                            quicken_opcode(ins_ptr, pc - 1, compiler.OP_LOAD_ATTR)
-                            pc -= 1
+                    var pic_done = false
+                    if ctrl.atomic_load64(runtime.CTRL_ACTIVE_THREADS) <= 1 {
+                        let (hit, rv, npc) = vm_pic_load_hit(
+                            obj, ic_ptr, ic_len, aux, ins_ptr, ins_len, consts_ptr, lbuf, pc, frame_node,
+                            cur_tid, ctrl.addr(), bdict.val(),
+                        )
+                        if hit {
+                            pic_done = true
+                            runtime.py_decref_tid(obj, cur_tid)
+                            pc = npc
+                            if rv == runtime.VAL_UNBOUND {
+                                sp -= 1
+                                if !runtime.exc_occurred() { vm_set_err("RuntimeError") }
+                                has_err = true
+                            } else {
+                                stk.write_slot(sp - 1, rv)
+                                continue
+                            }
                         }
-                    } else {
-                        if st_ok && !ic_ptr.is_null() && aux < ic_len { vm_ic_clear_slot(ic_ptr, aux) }
-                        quicken_opcode(ins_ptr, pc - 1, compiler.OP_LOAD_ATTR)
-                        pc -= 1
+                    }
+                    if !pic_done {
+                        let name_val = names_ptr.read_i64(arg * 8)
+                        match vm_pic_load_miss_fill(obj, name_val, ic_ptr, ic_len, aux, ctrl.addr(), ins_ptr, pc - 1) {
+                            Some(v) => {
+                                runtime.py_decref_tid(obj, cur_tid)
+                                stk.write_slot(sp - 1, v)
+                            }
+                            None => {
+                                if !runtime.exc_occurred() {
+                                    let aname = runtime.py_str_to_text(name_val)
+                                    if runtime.val_is_ptr(obj)
+                                        && runtime.obj_kind(runtime.val_as_ptr(obj)) == runtime.KIND_MODULE {
+                                        vm_set_err(runtime.py_module_missing_attr_err(runtime.val_as_ptr(obj), aname))
+                                    } else {
+                                        vm_set_err(f"AttributeError: '{runtime.py_type_name(obj)}' object has no attribute '{aname}'")
+                                    }
+                                }
+                                has_err = true
+                            }
+                        }
                     }
                 }
 
@@ -528,6 +578,7 @@ pub fn vm_exec_code_raw(
 
                 // === CONTROL FLOW & LOOPS ===
                 compiler.BytecodeOp.Jump => {
+                    var osr_done = false
                     if jit_on && arg < pc - 1 {
                         let top_op = compiler.decode_op(ins_ptr.read_instr(arg))
                         if !top_op.match(compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE |
@@ -547,13 +598,18 @@ pub fn vm_exec_code_raw(
                                     ctrl.addr()
                                 )
                                 if ok {
-                                    pc = new_pc
-                                    continue
+                                    osr_done = true
+                                    if runtime.exc_occurred() {
+                                        has_err = true
+                                    } else {
+                                        pc = new_pc
+                                        continue
+                                    }
                                 }
                             } else if osr_tier < 2 { osr_backedges += 1 }
                         }
                     }
-                    pc = arg
+                    if !osr_done { pc = arg }
                 }
                 compiler.BytecodeOp.PopJumpIfFalse => {
                     sp -= 1
@@ -822,18 +878,9 @@ pub fn vm_exec_code_raw(
                 }
                 compiler.BytecodeOp.StoreAttr => {
                     sp -= 2; let val = stk.read_slot(sp); let obj = stk.read_slot(sp + 1)
-                    let aname = runtime.py_str_to_text(names_ptr.read_i64(arg * 8))
-                    match runtime.py_setattr_val(obj, aname, val) {
-                        Ok(_) => {
-                            runtime.py_decref(val)
-                            runtime.py_decref(obj)
-                        }
-                        Err(e) => {
-                            runtime.py_decref(val)
-                            runtime.py_decref(obj)
-                            vm_set_err(e)
-                            has_err = true
-                        }
+                    let name_val = names_ptr.read_i64(arg * 8)
+                    if vm_pic_store_attr(obj, name_val, val, ic_ptr, ic_len, aux, cur_tid, ctrl.addr()) {
+                        has_err = true
                     }
                 }
                 compiler.BytecodeOp.DeleteAttr => {

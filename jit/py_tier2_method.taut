@@ -1,0 +1,433 @@
+// jit/py_tier2_method.taut — Pure Math Libm Lowering, Monomorphic Instance Method Inlining,
+// Read-Only Slice Iteration Analysis & Shaped Class Instantiation Eligibility for Tier-2 / OSR JIT.
+
+import std.ffi
+import pivot.abi
+import pivot.compiler
+import pivot.runtime
+import taut_kit.kova_kbc.{
+    K_FCMP_OEQ, K_FLAG_NONE, K_OP_BITCAST, K_OP_FCMP, K_OP_SELECT, K_TY_F64, K_TY_I1, K_TY_I64, MK_A0_A1_VID,
+    MK_A0_VID, MK_POOL_A0_A1,
+}
+
+extern "C" fn sin(x Float64) Float64
+extern "C" fn cos(x Float64) Float64
+extern "C" fn tan(x Float64) Float64
+extern "C" fn exp(x Float64) Float64
+extern "C" fn log(x Float64) Float64
+
+fn jit_rt_sin(x Float64) Float64 { unsafe { sin(x) } }
+fn jit_rt_cos(x Float64) Float64 { unsafe { cos(x) } }
+fn jit_rt_tan(x Float64) Float64 { unsafe { tan(x) } }
+fn jit_rt_exp(x Float64) Float64 { unsafe { exp(x) } }
+fn jit_rt_log(x Float64) Float64 { unsafe { log(x) } }
+
+/// Canonical pure libm C function addresses safe to treat as non-mutating in `verify_ir.taut`.
+pub fn tier2_pure_call_addrs() List[Int] {
+    [
+        c_fn_ptr(jit_rt_sin).as(Int),
+        c_fn_ptr(jit_rt_cos).as(Int),
+        c_fn_ptr(jit_rt_tan).as(Int),
+        c_fn_ptr(jit_rt_exp).as(Int),
+        c_fn_ptr(jit_rt_log).as(Int),
+    ]
+}
+
+/// Map `math.*` function name to Tier-2 special stack tag (`-1` if not specialized).
+pub pure fn math_name_to_special(name Text) Int
+    ensures result == -1 || result == 7 || (result >= 15 && result <= 17) || (result >= 40 && result <= 44)
+{
+    match name {
+        "sqrt" => 7
+        "fabs" => 15
+        "floor" => 16
+        "ceil" => 17
+        "sin" => 40
+        "cos" => 41
+        "tan" => 42
+        "exp" => 43
+        "log" => 44
+        _ => -1
+    }
+}
+
+impl KbcBuilder {
+    /// Canonicalize IEEE-754 NaN to positive quiet NaN (`0x7FF8_0000_0000_0000`) in 2 branchless ops
+    /// so no negative/payload NaN written to a NaN-boxed float slot can alias `TAG_SPECIAL_HI`!
+    pub fn emit_canon_f64_nanbox(inout self, fv Int) Int {
+        let is_ord = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OEQ, fv, fv, MK_A0_A1_VID)
+        let qnan_bits = self.const_i64(0x7FF8000000000000u64.wrapping_as(Int))
+        let qnan = self.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_F64, 0, qnan_bits, 0, MK_A0_VID)
+        let ps = self.push_pool([is_ord, fv, qnan])
+        self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_F64, 0, ps, 3, MK_POOL_A0_A1)
+    }
+
+    /// Lower pure unary `math.{sin,cos,tan,exp,log}` (`special` 40..44) via direct IEEE-754 libm
+    /// wrappers matching `runtime/stdlib.taut` (`S_MATH_{SIN,COS,TAN,EXP,LOG}`) 100% with zero
+    /// post-mutation deopt bails (`P0-05`-safe inside mutating Tier-2/OSR loops!).
+    pub fn emit_math_unary_call(
+        inout self,
+        sp Int,
+        a JitVal,
+        _env_vid Int,
+    ) Result[JitVal, Text] {
+        if !a.is_scalar() || !is_jty_numeric(a.jty) {
+            return Err("non-numeric argument to math unary fn in Tier-2 JIT")
+        }
+        let fa = self.to_f64_vid(a)
+        let fn_addr = match sp {
+            40 => c_fn_ptr(jit_rt_sin).as(Int)
+            41 => c_fn_ptr(jit_rt_cos).as(Int)
+            42 => c_fn_ptr(jit_rt_tan).as(Int)
+            43 => c_fn_ptr(jit_rt_exp).as(Int)
+            44 => c_fn_ptr(jit_rt_log).as(Int)
+            _ => { return Err("unknown math unary special tag") }
+        }
+        let fp_c = self.const_i64(fn_addr)
+        let fp = self.emit_int_to_ptr(fp_c)
+        let rv = self.emit_call_ind(fp, K_TY_F64, [fa])
+        Ok(mk_jv(rv, JTY_FLOAT))
+    }
+}
+
+/// Look up a non-field Python method (`KIND_FUNC`) on a `ClassShapeDesc`'s class MRO.
+/// Returns `(method_co, method_gdict)` if the method is plain & JIT-eligible, else `(0, 0)`.
+/// Soundness relies on `class_shape_validate_inst`/`class_shape_validate_list` checking
+/// `CTRL_CLASS_VER == read_i64(desc, 800)` on every entry (instant invalidation on monkey-patch!).
+pub fn lookup_inst_method_fn(desc Int, mname Text) (Int, Int) {
+    if desc == 0 { return (0, 0) }
+    let (slot_idx, _, _) = class_shape_find_field(desc, mname)
+    if slot_idx >= 0 { return (0, 0) }
+    let cls_val = runtime.read_i64(desc, 0)
+    match runtime.py_class_lookup(cls_val, mname) {
+        Some(v) => {
+            var co_out = 0
+            var gd_out = 0
+            if runtime.val_is_ptr(v) && runtime.obj_kind(runtime.val_as_ptr(v)) == runtime.KIND_FUNC {
+                let fp = runtime.val_as_ptr(v)
+                let cco = runtime.read_i64(fp, 40)
+                let fl = runtime.read_i64(cco, compiler.CODE_OFF_FLAGS)
+                let nc = runtime.read_i64(cco, compiler.CODE_OFF_NCELLS)
+                let ac = runtime.read_i64(cco, compiler.CODE_OFF_ARGCOUNT)
+                let kwonly = (fl >> 16) & 65535
+                // Note: omit `CODE_FLAG_NO_JIT` here because standalone Tier-2 may have rejected an
+                // earlier polymorphic/empty-self call (e.g. `__init__` on uninitialized `self`), while
+                // sibling inlining compiles with the caller's concrete shaped `ClassShapeDesc`!
+                if nc == 0 && kwonly == 0 && ac >= 1 && ac <= 8
+                    && (fl
+                    & (compiler.CODE_FLAG_GENERATOR | compiler.CODE_FLAG_COROUTINE | compiler.CODE_FLAG_VARARG
+                        | compiler.CODE_FLAG_KWARG)) == 0 {
+                    co_out = cco
+                    gd_out = runtime.read_i64(fp, 48)
+                }
+            }
+            runtime.py_decref(v)
+            (co_out, gd_out)
+        }
+        None => (0, 0)
+    }
+}
+
+/// Check that a `KIND_CLASS` has default `object.__new__` instantiation semantics (no custom metaclass,
+/// no custom `__new__`/`__del__`/attribute hooks, no abstract methods, and no builtin base class other
+/// than `object`) so OSR can allocate shaped instances directly via `py_inst_alloc_shaped_st`.
+pub fn class_is_osr_alloc_eligible(cls_val Int) Bool {
+    if !runtime.val_is_ptr(cls_val) { return false }
+    let cp = runtime.val_as_ptr(cls_val)
+    if runtime.obj_kind(cp) != runtime.KIND_CLASS { return false }
+    if runtime.read_i64(cp, 80) != 0 { return false } // custom metaclass
+    if class_has_custom_attr_hooks(cls_val) { return false }
+    match runtime.py_class_lookup(cls_val, "__new__") {
+        Some(v) => {
+            runtime.py_decref(v)
+            return false
+        }
+        None => {}
+    }
+    match runtime.py_class_lookup(cls_val, "__del__") {
+        Some(v) => {
+            runtime.py_decref(v)
+            return false
+        }
+        None => {}
+    }
+    match runtime.py_class_lookup(cls_val, "__abstractmethods__") {
+        Some(v) => {
+            runtime.py_decref(v)
+            return false
+        }
+        None => {}
+    }
+    let mro_tup = runtime.read_i64(cp, 72)
+    if mro_tup == 0 || !runtime.val_is_ptr(mro_tup) { return false }
+    let mn = runtime.py_tuple_len(mro_tup)
+    var i = 0
+    while i < mn {
+        let base = runtime.py_tuple_get_borrowed(mro_tup, i)
+        if runtime.val_is_ptr(base) {
+            let bk = runtime.obj_kind(runtime.val_as_ptr(base))
+            if bk == runtime.KIND_BUILTIN {
+                if runtime.read_i64(runtime.val_as_ptr(base), 40) != runtime.B_OBJECT {
+                    return false
+                }
+            } else if bk != runtime.KIND_CLASS {
+                return false
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+/// Straight-line / acyclic soundness verifier ensuring `init_co` DEFINITELY writes EVERY field `[0..nf)`
+/// in `desc` on `self` (local 0) before returning, NEVER reads an unwritten attribute of `self`, and
+/// NEVER lets `self` escape into arbitrary calls or containers before initialization completes.
+pub fn verify_init_writes_all_desc_fields(init_co Int, desc Int) Bool {
+    if init_co == 0 || desc == 0 { return false }
+    let nf = runtime.read_i64(desc, 24)
+    let used = runtime.read_i64(desc, 16)
+    if nf <= 0 || nf > 5 || nf != used { return false }
+    let ins_ptr = runtime.InsBufPtr.from_raw(runtime.read_i64(init_co, compiler.CODE_OFF_INS_PTR))
+    let ins_len = runtime.read_i64(init_co, compiler.CODE_OFF_INS_LEN)
+    let names_ptr = runtime.NamesBufPtr.from_raw(runtime.read_i64(init_co, compiler.CODE_OFF_NAMES_PTR))
+    let names_len = runtime.read_i64(init_co, compiler.CODE_OFF_NAMES_LEN)
+    if ins_len <= 0 || ins_len > 256 { return false }
+    let all_mask = (1 << nf) - 1
+    var written_mask = 0
+    var stk_is_self List[Bool] = []
+    var saw_return = false
+    var pc = 0
+    while pc < ins_len {
+        let raw = ins_ptr.read_instr(pc)
+        let op = compiler.decode_op(raw)
+        let arg = compiler.decode_arg(raw)
+        match op {
+            compiler.OP_NOP => {}
+            compiler.OP_LOAD_CONST => { stk_is_self.push(false) }
+            compiler.OP_LOAD_FAST => { stk_is_self.push(arg == 0) }
+            compiler.OP_STORE_FAST => {
+                if arg == 0 { return false } // forbids rebinding `self`
+                let v = stk_is_self.pop().unwrap_or(false)
+                if v { return false } // forbids aliasing `self` into another local
+            }
+            compiler.OP_LOAD_GLOBAL => { stk_is_self.push(false) }
+            compiler.OP_DUP_TOP => {
+                let top = if len(stk_is_self) > 0 { stk_is_self[len(stk_is_self) - 1] } else { false }
+                stk_is_self.push(top)
+            }
+            compiler.OP_POP_TOP => { discard stk_is_self.pop() }
+            compiler.OP_UNARY_NEG | compiler.OP_UNARY_POS | compiler.OP_UNARY_NOT | compiler.OP_UNARY_INVERT => {
+                if stk_is_self.pop().unwrap_or(false) { return false }
+                stk_is_self.push(false)
+            }
+            compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT | compiler.OP_BIN_SUB
+                | compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT | compiler.OP_BIN_MUL | compiler.OP_MUL_INT
+                | compiler.OP_MUL_FLOAT | compiler.OP_BIN_DIV | compiler.OP_BIN_POW | compiler.OP_BIN_FLOORDIV
+                | compiler.OP_BIN_MOD | compiler.OP_BIN_AND | compiler.OP_BIN_OR | compiler.OP_BIN_XOR
+                | compiler.OP_BIN_LSHIFT | compiler.OP_BIN_RSHIFT | compiler.OP_CMP | compiler.OP_LT_INT
+                | compiler.OP_LT_FLOAT => {
+                let b = stk_is_self.pop().unwrap_or(false)
+                let a = stk_is_self.pop().unwrap_or(false)
+                if a || b { return false }
+                stk_is_self.push(false)
+            }
+            compiler.OP_CALL => {
+                var ci = 0
+                while ci < arg {
+                    if stk_is_self.pop().unwrap_or(false) { return false }
+                    ci += 1
+                }
+                if stk_is_self.pop().unwrap_or(false) { return false }
+                stk_is_self.push(false)
+            }
+            compiler.OP_LOAD_ATTR | compiler.OP_LOAD_ATTR_CACHED => {
+                let is_s = stk_is_self.pop().unwrap_or(false)
+                if is_s {
+                    if arg < 0 || arg >= names_len { return false }
+                    let an = runtime.py_str_to_text(names_ptr.read_name(arg))
+                    let (slot_idx, _, _) = class_shape_find_field(desc, an)
+                    if slot_idx < 0 || slot_idx >= nf || (written_mask & (1 << slot_idx)) == 0 {
+                        return false
+                    }
+                }
+                stk_is_self.push(false)
+            }
+            compiler.OP_STORE_ATTR => {
+                let obj_is_s = stk_is_self.pop().unwrap_or(false)
+                let val_is_s = stk_is_self.pop().unwrap_or(false)
+                if !obj_is_s || val_is_s || arg < 0 || arg >= names_len { return false }
+                let an = runtime.py_str_to_text(names_ptr.read_name(arg))
+                let (slot_idx, _, _) = class_shape_find_field(desc, an)
+                if slot_idx < 0 || slot_idx >= nf { return false }
+                written_mask = written_mask | (1 << slot_idx)
+            }
+            compiler.OP_RETURN_VALUE => {
+                if stk_is_self.pop().unwrap_or(false) { return false }
+                if written_mask != all_mask { return false }
+                saw_return = true
+                break
+            }
+            // Any control-flow branch/loop/store_subscr/raise in `__init__` falls back conservatively!
+            // @allow(wildcard_match: Int opcode dispatch; non-straight-line __init__ falls back conservatively)
+            _ => { return false }
+        }
+        pc += 1
+    }
+    saw_return && written_mask == all_mask
+}
+
+/// Discover `(desc, init_co, init_gdict)` for OSR shaped class instantiation `Cls(args...)` using an
+/// already-constructed sample instance in `sample_list_val` (from iterations `0..63` before OSR).
+pub fn osr_find_class_alloc_spec(cls_val Int, sample_list_val Int, nargs Int, caller_gdict Int) (Int, Int, Int) {
+    if !class_is_osr_alloc_eligible(cls_val) { return (0, 0, 0) }
+    if !runtime.val_is_ptr(sample_list_val)
+        || runtime.obj_kind(runtime.val_as_ptr(sample_list_val)) != runtime.KIND_LIST {
+        return (0, 0, 0)
+    }
+    let lp = runtime.val_as_ptr(sample_list_val)
+    if runtime.read_i64(lp, runtime.OFF_OB_SIZE) <= 0 { return (0, 0, 0) }
+    let first = runtime.read_i64(runtime.read_i64(lp, 48), 0)
+    if !runtime.val_is_ptr(first) || runtime.obj_kind(runtime.val_as_ptr(first)) != runtime.KIND_INSTANCE {
+        return (0, 0, 0)
+    }
+    if runtime.read_i64(runtime.val_as_ptr(first), 40) != cls_val { return (0, 0, 0) }
+    let desc = class_shape_from_inst(first)
+    if desc == 0 { return (0, 0, 0) }
+    let (init_co, init_gdict) = lookup_inst_method_fn(desc, "__init__")
+    if init_co == 0 || init_gdict != caller_gdict { return (0, 0, 0) }
+    if runtime.read_i64(init_co, compiler.CODE_OFF_ARGCOUNT) != nargs + 1 { return (0, 0, 0) }
+    if !verify_init_writes_all_desc_fields(init_co, desc) { return (0, 0, 0) }
+    (desc, init_co, init_gdict)
+}
+
+/// Verify that container local `cont_lslot` is NEVER mutated or reassigned in `[start_pc .. end_pc)`,
+/// making zero-copy read-only slice iteration (`for x in seq[a:b:c]:`) 100% semantically identical
+/// to CPython's shallow slice copy!
+pub fn container_slot_readonly_in_range(
+    ins_ptr runtime.InsBufPtr,
+    ins_len Int,
+    start_pc Int,
+    end_pc Int,
+    cont_lslot Int,
+) Bool {
+    if start_pc < 0 || end_pc > ins_len || start_pc >= end_pc || cont_lslot < 0 { return false }
+    var pc = start_pc
+    while pc < end_pc {
+        let raw = ins_ptr.read_instr(pc)
+        let op = compiler.decode_op(raw)
+        let arg = compiler.decode_arg(raw)
+        if (op == compiler.OP_STORE_FAST || op == compiler.OP_DELETE_FAST) && arg == cont_lslot {
+            return false
+        }
+        // Conservatively reject any reference to `cont_lslot` followed by `STORE_SUBSCR` or method mutation
+        if op == compiler.OP_STORE_SUBSCR {
+            // Check if `cont_lslot` could be the target container: reject conservatively if `cont_lslot`
+            // is loaded anywhere in the loop body alongside a `STORE_SUBSCR`.
+            var q = start_pc
+            while q < end_pc {
+                let qr = ins_ptr.read_instr(q)
+                if compiler.decode_op(qr) == compiler.OP_LOAD_FAST && compiler.decode_arg(qr) == cont_lslot {
+                    return false
+                }
+                q += 1
+            }
+        }
+        if op == compiler.OP_LOAD_FAST && arg == cont_lslot && pc + 1 < end_pc {
+            let nxt = compiler.decode_op(ins_ptr.read_instr(pc + 1))
+            if nxt.match(compiler.OP_CALL_METHOD | compiler.OP_LOAD_ATTR | compiler.OP_LOAD_ATTR_CACHED) {
+                return false
+            }
+        }
+        pc += 1
+    }
+    true
+}
+
+impl KbcBuilder {
+    /// Lower a monomorphic instance method call (`callee.special == 38`, `aux_a = recv_pyval_vid`,
+    /// `aux_b = shape_desc`, `aux_c = method_co`) into a direct KBC sibling-helper call so Kova `-O3`
+    /// automatically inlines methods like `Point.normalize` / `Point.maximize` into caller loops!
+    pub fn lower_inst_method_call(
+        inout self,
+        callee JitVal,
+        pos_args List[JitVal],
+        gdict Int,
+        env_vid Int,
+        local_pyval_slots List[Int],
+        local_has_pyval List[Bool],
+        inout helpers List[JitHelperSpec],
+        inout stk List[JitVal],
+    ) Result[Int, Text] {
+        let mco = callee.aux_c
+        let recv_desc = callee.aux_b
+        let recv_pyval = callee.aux_a
+        if mco == 0 || recv_desc == 0 || recv_pyval < 0 || env_vid < 0 {
+            return Err("invalid monomorphic method call state in Tier-2 JIT")
+        }
+        let arg = len(pos_args)
+        let m_argc = runtime.read_i64(mco, compiler.CODE_OFF_ARGCOUNT)
+        let m_kwonly = (runtime.read_i64(mco, compiler.CODE_OFF_FLAGS) >> 16) & 65535
+        if m_kwonly != 0 || arg + 1 != m_argc {
+            return Err("monomorphic method arity mismatch in Tier-2 JIT")
+        }
+        var h_jtys List[Int] = [JTY_INST]
+        var h_metas List[Int] = [recv_desc]
+        var raw_vids List[Int] = [env_vid, recv_pyval]
+        var ci = 0
+        while ci < arg {
+            let pa = pos_args[ci]
+            if pa.jty == JTY_INT {
+                h_jtys.push(JTY_INT); h_metas.push(0); raw_vids.push(pa.vid)
+            } else if pa.jty == JTY_FLOAT {
+                h_jtys.push(JTY_FLOAT); h_metas.push(0)
+                raw_vids.push(self.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_I64, 0, pa.vid, 0, MK_A0_VID))
+            } else if pa.jty == JTY_INST && pa.aux_b != 0 {
+                var pv_vid = -1
+                if pa.special == 10 && pa.aux_a >= 0 && pa.aux_a < len(local_pyval_slots)
+                    && pa.aux_a < len(local_has_pyval) && local_pyval_slots[pa.aux_a] >= 0
+                    && local_has_pyval[pa.aux_a] {
+                    pv_vid = self.load_ty(local_pyval_slots[pa.aux_a], K_TY_I64, 8)
+                } else if pa.special == 18 && pa.aux_a >= 0 {
+                    pv_vid = pa.aux_a
+                }
+                if pv_vid < 0 { return Err("missing pyval for instance method argument in Tier-2 JIT") }
+                h_jtys.push(JTY_INST); h_metas.push(pa.aux_b); raw_vids.push(pv_vid)
+            } else {
+                return Err("unsupported argument type to monomorphic instance method in Tier-2 JIT")
+            }
+            ci += 1
+        }
+        let (h_idx, h_ret, h_ret_meta) = find_or_add_helper_ex(helpers, mco, gdict, h_jtys, h_metas, false)
+        let rv = self.emit_call(h_idx, K_TY_I64, raw_vids)
+        self.emit_propagate_call_deopt(env_vid)
+        if h_ret == JTY_FLOAT {
+            stk.push(mk_jv(self.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_F64, 0, rv, 0, MK_A0_VID), JTY_FLOAT))
+        } else if h_ret == JTY_INST && h_ret_meta != 0 {
+            let rents = self.emit_inst_load_ents_proven_desc(rv, h_ret_meta)
+            stk.push(JitVal {
+                    vid = rents,
+                    jty = JTY_INST,
+                    special = 18,
+                    aux_a = rv,
+                    aux_b = h_ret_meta,
+                    aux_c = -1,
+            })
+        } else if h_ret.match(JTY_INT | JTY_BOOL | JTY_NONE) {
+            stk.push(mk_jv(rv, h_ret))
+        } else {
+            return Err("unsupported return type from monomorphic instance method in Tier-2 JIT")
+        }
+        Ok(0)
+    }
+
+    /// Check `(can_deopt, can_exc)` on a lowered KBC helper function using `verify_ir.taut` & `verify_ir_exc.taut`.
+    /// Used by OSR to ensure every helper called inside a mutating loop is 100% deopt-free (and `__init__`
+    /// helpers are both deopt-free and exception-free before transferring newly allocated instances).
+    pub fn helper_effects(self, env_vid Int, pure_addrs List[Int]) Result[(Bool, Bool), Text] {
+        let reach = compute_reachable_blocks(self)?
+        let prov = build_fn_ssa_prov(self, reach, env_vid, pure_addrs)?
+        let (cd, _, _) = summarize_fn_direct_effects(self, reach, prov, env_vid)
+        let ce = summarize_fn_exc_direct(self, reach, prov, env_vid)
+        Ok((cd, ce))
+    }
+}

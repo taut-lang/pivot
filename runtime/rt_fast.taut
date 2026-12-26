@@ -436,6 +436,53 @@ fn destroy_leaf_fast(obj Int) Bool {
         mem_free(obj.as(MutPtr[CVoid]))
         return true
     }
+    if k == KIND_INSTANCE {
+        let meta = atomic_load64(obj, OFF_OB_META)
+        if (meta & 0xC0000) == 0 && read_i64(obj, 48) == 0 && read_i64(obj, 64) == 0 {
+            let sd = read_i64(obj, 72)
+            let cls = read_i64(obj, 40)
+            let ctrl = rt_ctrl_cached_get()
+            let tid = tls_tid_get()
+            if ctrl != 0 && tid != 0 && sd != 0 && val_is_ptr(sd) && val_as_ptr(sd) == addr_add(obj, 80)
+                && val_is_ptr(cls) {
+                let cp = val_as_ptr(cls)
+                let cver = atomic_load64(ctrl, CTRL_CLASS_VER)
+                let cached = atomic_load64(cp, 104)
+                if (cached & 129) == 129 && (cached >> 8) == cver
+                    && read_i64(cp, OFF_OB_TID) == tid {
+                    let cls_lc = read_u32(cp, OFF_OB_REF_LOCAL)
+                    if cls_lc > 1 {
+                        let sdp = val_as_ptr(sd)
+                        let used = read_len(sdp, 56)
+                        let ents = read_i64(sdp, 48)
+                        let bkts = read_i64(sdp, 72)
+                        if ents == addr_add(sdp, 96) && bkts == addr_add(sdp, 216) {
+                            // Strictly Color-1 leaf teardown: zero `py_decref` / zero re-entrancy!
+                            // Only fires when every slot holds an immortal key + non-pointer scalar.
+                            var all_leaf = true
+                            var i = 0
+                            while i < used {
+                                let key = read_i64(ents, i * 24 + 8)
+                                if key != VAL_UNBOUND {
+                                    if !val_is_ptr(key) || (obj_gc_bits(val_as_ptr(key)) & GC_IMMORTAL) == 0
+                                        || val_is_ptr(read_i64(ents, i * 24 + 16)) {
+                                        all_leaf = false
+                                        break
+                                    }
+                                }
+                                i += 1
+                            }
+                            if all_leaf {
+                                write_u32(cp, OFF_OB_REF_LOCAL, cls_lc - 1)
+                                mem_free(obj.as(MutPtr[CVoid]))
+                                return true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     false
 }
 
@@ -1015,4 +1062,223 @@ pub fn sort_fast_float_buf(buf Int, n Int, rev Bool) {
         mem_copy(buf, src, n * 8)
     }
     mem_free(tmp.as(MutPtr[CVoid]))
+}
+
+/// Lazily materialize an instance's `__dict__` (`+48`) when a shaped pure-`__slots__` instance
+/// transitions to storing a non-slot attribute.
+pub fn py_inst_ensure_dict(p Int) Int {
+    let cur = read_i64(p, 48)
+    if cur != 0 { return cur }
+    let nd = py_dict_new()
+    write_i64(p, 48, nd)
+    nd
+}
+
+/// Ensure a lazily-untracked container/instance is registered in the cyclic GC table before storing
+/// a potentially cyclic child pointer or exposing its `__dict__`.
+pub fn py_gc_ensure_tracked(obj Int) {
+    if obj > 1 && (atomic_load64(obj, OFF_OB_META) & 0x40000) == 0 {
+        gc_track(obj)
+    }
+}
+
+pub fn py_inst_note_ptr_store(p Int, val Int) {
+    if !val_is_ptr(val) { return }
+    if !gc_kind_is_tracked(obj_kind(val_as_ptr(val))) { return }
+    py_gc_ensure_tracked(p)
+    let id = read_i64(p, 48)
+    if id != 0 && val_is_ptr(id) { py_gc_ensure_tracked(val_as_ptr(id)) }
+    let sd = read_i64(p, 72)
+    if sd != 0 && val_is_ptr(sd) && val_as_ptr(sd) != addr_add(p, 80) {
+        py_gc_ensure_tracked(val_as_ptr(sd))
+    }
+}
+
+/// Class-level fast-flag cache stored at `KIND_CLASS + 104` as `(CTRL_CLASS_VER << 8) | 128 | flags`:
+///   - bit 0 (`1`): `CLS_FLAG_NO_DEL` — class MRO has no `__del__` finalizer
+///   - bit 1 (`2`): `CLS_FLAG_SIMPLE_ATTR` — plain Python class with no custom `__getattribute__`/
+///     `__getattr__`/`__setattr__`/`__delattr__`, no `__slots__`, no property/custom descriptors in MRO,
+///     and no builtin container/primitive base class (enables sound O(1) VM PIC field/method/store hits!).
+pub fn py_class_fast_flags(cls_val Int) Int {
+    if !val_is_ptr(cls_val) { return 0 }
+    let cp = val_as_ptr(cls_val)
+    if obj_kind(cp) != KIND_CLASS { return 0 }
+    let cver = atomic_load64(rt_ctrl(), CTRL_CLASS_VER)
+    let cached = atomic_load64(cp, 104)
+    if (cached & 128) != 0 && (cached >> 8) == cver {
+        return cached & 127
+    }
+    var flags = 3 // start optimistic: NO_DEL (1) | SIMPLE_ATTR (2)
+    let mro_tup = read_i64(cp, 72)
+    if mro_tup == 0 || !val_is_ptr(mro_tup) {
+        flags = 0
+    } else {
+        let mn = py_tuple_len(mro_tup)
+        var mi = 0
+        while mi < mn {
+            let base = py_tuple_get_borrowed(mro_tup, mi)
+            if val_is_ptr(base) {
+                let bp = val_as_ptr(base)
+                let bk = obj_kind(bp)
+                if bk == KIND_BUILTIN {
+                    if read_i64(bp, 40) != B_OBJECT {
+                        flags = flags & (~2)
+                    }
+                } else if bk == KIND_CLASS {
+                    let cd = read_i64(bp, 56)
+                    if val_is_ptr(cd) && obj_kind(val_as_ptr(cd)) == KIND_DICT {
+                        let cdp = val_as_ptr(cd)
+                        let used = read_len(cdp, 56)
+                        let ents = read_i64(cdp, 48)
+                        var ei = 0
+                        while ei < used {
+                            let ek = read_i64(ents, ei * 24 + 8)
+                            if ek != VAL_UNBOUND && val_is_ptr(ek) && obj_kind(val_as_ptr(ek)) == KIND_STR {
+                                let kn = py_str_to_text(ek)
+                                if kn == "__del__" { flags = flags & (~1) }
+                                if kn.match("__getattribute__" | "__getattr__" | "__setattr__" | "__delattr__" |
+                                    "__slots__") {
+                                    flags = flags & (~2)
+                                }
+                                let ev = read_i64(ents, ei * 24 + 16)
+                                if val_is_ptr(ev) {
+                                    let ekind = obj_kind(val_as_ptr(ev))
+                                    if ekind.match(KIND_PROPERTY | KIND_INSTANCE | KIND_CLASSMETHOD |
+                                        KIND_STATICMETHOD) {
+                                        flags = flags & (~2)
+                                    }
+                                }
+                            }
+                            ei += 1
+                        }
+                    }
+                } else {
+                    flags = flags & (~2)
+                }
+            }
+            mi += 1
+        }
+    }
+    atomic_store64(cp, 104, (cver << 8) | 128 | flags)
+    flags
+}
+
+fn obj_alloc_untracked_tid(kind Int, size Int, tid Int) Int {
+    let obj = mem_alloc_raw(size)
+    write_i64(obj, OFF_OB_TID, tid)
+    write_u32(obj, OFF_OB_REF_LOCAL, 1)
+    write_u32(obj, OFF_OB_MUTEX, 0)
+    write_i64(obj, OFF_OB_REF_SHARED, 0)
+    write_i64(obj, OFF_OB_TYPE, 0)
+    write_i64(obj, OFF_OB_META, kind & 65535)
+    obj
+}
+
+/// Fast single-threaded allocation of a `KIND_INSTANCE` pre-populated with a shaped inline 280B
+/// attribute dictionary matching `ClassShapeDesc` (`nf == used`, `1 <= nf <= 5`).
+/// All fields in `desc` are guaranteed non-pointer scalars (`JTY_FLOAT`/`JTY_INT`) with string keys,
+/// so neither object can form a reference cycle unless a pointer child is later written (`py_inst_note_ptr_store`).
+pub fn py_inst_alloc_shaped_st(desc Int) Int {
+    let tid = current_tid()
+    let cls_val = read_i64(desc, 0)
+    let shape_id = read_i64(desc, 8)
+    let nf = read_i64(desc, 24)
+    let dict_off = read_i64(desc, 808)
+
+    // Single combined 360B allocation for pure `__slots__` instances (`obj` at +0..79, private
+    // inline `sdict` at +80..359): 50% fewer libc malloc/free calls & 100% cache-line locality!
+    var obj = 0
+    var dobj = 0
+    if dict_off == 72 {
+        obj = obj_alloc_untracked_tid(KIND_INSTANCE, 360, tid)
+        dobj = addr_add(obj, 80)
+        write_i64(dobj, OFF_OB_TID, tid)
+        write_u32(dobj, OFF_OB_REF_LOCAL, 1)
+        write_u32(dobj, OFF_OB_MUTEX, 0)
+        write_i64(dobj, OFF_OB_REF_SHARED, 0)
+        write_i64(dobj, OFF_OB_TYPE, 0)
+        write_i64(dobj, OFF_OB_META, KIND_DICT)
+    } else {
+        dobj = obj_alloc_untracked_tid(KIND_DICT, 280, tid)
+        obj = obj_alloc_untracked_tid(KIND_INSTANCE, 80, tid)
+    }
+    let ents = addr_add(dobj, 96)
+    let bkts = addr_add(dobj, 216)
+    write_i64(bkts, 0, -1); write_i64(bkts, 8, -1); write_i64(bkts, 16, -1); write_i64(bkts, 24, -1)
+    write_i64(bkts, 32, -1); write_i64(bkts, 40, -1); write_i64(bkts, 48, -1); write_i64(bkts, 56, -1)
+    var fi = 0
+    while fi < nf && fi < 5 {
+        let ek = read_i64(desc, 32 + fi * 24)
+        let slot = read_i64(desc, 32 + fi * 24 + 8)
+        let fjty = read_i64(desc, 32 + fi * 24 + 16)
+        let ekp = val_as_ptr(ek)
+        let h0 = read_i64(ekp, 56)
+        let h = if h0 != 0 { h0 } else { py_str_hash(ekp) }
+        py_incref_tid(ek, tid)
+        let init_v = if fjty == abi.ABI_JTY_FLOAT { 0 } else { val_small_int(0) }
+        write_i64(ents, slot * 24, h)
+        write_i64(ents, slot * 24 + 8, ek)
+        write_i64(ents, slot * 24 + 16, init_v)
+        var bidx = h & 7
+        var probes = 0
+        while probes < 8 && read_i64(bkts, bidx * 8) != -1 {
+            bidx = (bidx + 1) & 7
+            probes += 1
+        }
+        if bidx >= 0 && bidx < 8 {
+            write_i64(bkts, bidx * 8, slot)
+        }
+        fi += 1
+    }
+    write_i64(dobj, OFF_OB_SIZE, nf)
+    write_i64(dobj, 48, ents)
+    write_i64(dobj, 56, nf)
+    write_i64(dobj, 64, 5)
+    write_i64(dobj, 72, bkts)
+    write_i64(dobj, 80, 8)
+    write_i64(dobj, 88, shape_id)
+    let dval = val_ptr(dobj.as(MutPtr[CVoid]))
+
+    py_incref_tid(cls_val, tid)
+    write_i64(obj, 40, cls_val)
+    write_i64(obj, 56, 1)
+    write_i64(obj, 64, 0)
+    if dict_off == 72 {
+        write_i64(obj, 48, 0)
+        write_i64(obj, 72, dval)
+    } else {
+        write_i64(obj, 48, dval)
+        write_i64(obj, 72, 0)
+    }
+    val_ptr(obj.as(MutPtr[CVoid]))
+}
+
+/// Ownership-transferring unlocked `lst[idx] = val` for OSR loops that already proved
+/// `0 <= idx < len(lst)` in `bb0` BEFORE any observable mutation (P0-05).
+pub fn py_list_set_move_st(lst Int, idx Int, val Int) Int {
+    let p = val_as_ptr(lst)
+    let items = read_i64(p, 48)
+    let off = idx * 8
+    let old = read_i64(items, off)
+    write_i64(items, off, val)
+    let meta = read_i64(p, OFF_OB_META)
+    let clear_mask = LIST_META_ALL_FLOAT | LIST_META_ALL_STR
+    if (meta & clear_mask) != 0 {
+        write_i64(p, OFF_OB_META, meta & (~clear_mask))
+    }
+    if val_is_ptr(old) { py_decref_tid(old, current_tid()) }
+    0
+}
+
+/// Fast single-threaded string-key entry index lookup in `KIND_DICT` (returns entry slot `>= 0` or `-1`).
+/// Used by the VM 4-way Polymorphic Inline Cache (`vm/vm_pic.taut`) on IC fill.
+pub fn py_dict_find_str_slot_st(d Int, key_str Int) Int {
+    if !val_is_ptr(d) || !val_is_ptr(key_str) { return -1 }
+    let p = val_as_ptr(d)
+    if obj_kind(p) != KIND_DICT { return -1 }
+    let kp = val_as_ptr(key_str)
+    if obj_kind(kp) != KIND_STR { return -1 }
+    let h = py_str_hash(kp)
+    let (_, eidx) = dict_find_slot_impl(p, key_str, h, false)
+    if eidx >= 0 && eidx < 134217728 { eidx } else { -1 }
 }

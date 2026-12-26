@@ -1,0 +1,464 @@
+// vm/vm_pic.taut — 4-Way Polymorphic Inline Cache (PIC) for Instance Field Loads/Stores,
+// Zero-Allocation Fused Bound-Method Calls & Module Attribute Lookups.
+//
+// Each IC slot occupies `160` bytes (`4` ways × `40` bytes):
+//   way offset = `aux * 160 + w * 40` (`w in 0..4`):
+//     +0  : key_val (`0` = empty; Module IC = owned mod PyVal; Instance ICs = owned cls PyVal)
+//     +8  : val_or_shape (Module IC = owned attr PyVal; Field/Store IC = dict shape_id; Method IC = owned func PyVal)
+//     +16 : expected_ver (Module IC = dict_ver; Instance ICs = CTRL_CLASS_VER)
+//     +24 : kind_slot (`kind = ks & 255`: 0=Module, 1=InstField, 2=InstMethod, 3=InstStore;
+//                      `slot_idx = (ks >> 8) & 16777215`)
+//     +32 : aux2 (Method IC = expected inst.__dict__ shape_id proving method is unshadowed)
+//
+// Strictly single-threaded (`CTRL_ACTIVE_THREADS <= 1`) for lock-free zero-overhead hits;
+// multi-threaded NoGIL execution bypasses PIC cleanly to locked runtime paths (P0-11).
+
+import std.ffi
+import pivot.compiler
+import pivot.jit
+import pivot.runtime
+
+const PIC_SLOT_STRIDE Int = 160
+const PIC_WAY_STRIDE  Int = 40
+const PIC_WAYS        Int = 4
+
+@ffi.repr(UInt8)
+enum PicKind {
+    Mod    = 0
+    Field  = 1
+    Method = 2
+    Store  = 3
+}
+
+fn vm_pic_clear_way(ic_ptr runtime.IcTablePtr, base_off Int) {
+    let old_k = ic_ptr.read_i64(base_off)
+    if old_k == 0 { return }
+    let old_v = ic_ptr.read_i64(base_off + 8)
+    let kind = ic_ptr.read_i64(base_off + 24) & 255
+    ic_ptr.write_i64(base_off, 0)
+    ic_ptr.write_i64(base_off + 8, 0)
+    ic_ptr.write_i64(base_off + 16, 0)
+    ic_ptr.write_i64(base_off + 24, 0)
+    ic_ptr.write_i64(base_off + 32, 0)
+    if kind == PicKind.Mod.tag().as(Int) || kind == PicKind.Method.tag().as(Int) {
+        runtime.py_decref(old_v)
+    }
+    runtime.py_decref(old_k)
+}
+
+pub fn vm_pic_clear_slot(ic_ptr runtime.IcTablePtr, aux Int) {
+    var w = 0
+    while w < PIC_WAYS {
+        vm_pic_clear_way(ic_ptr, aux * PIC_SLOT_STRIDE + w * PIC_WAY_STRIDE)
+        w += 1
+    }
+}
+
+fn vm_pic_pick_way(ic_ptr runtime.IcTablePtr, aux Int, cur_cver Int) Int {
+    let slot_base = aux * PIC_SLOT_STRIDE
+    var w = 0
+    while w < PIC_WAYS {
+        let off = slot_base + w * PIC_WAY_STRIDE
+        let k = ic_ptr.read_i64(off)
+        if k == 0 { return off }
+        let kind = ic_ptr.read_i64(off + 24) & 255
+        if kind != PicKind.Mod.tag().as(Int) && ic_ptr.read_i64(off + 16) != cur_cver {
+            vm_pic_clear_way(ic_ptr, off)
+            return off
+        }
+        w += 1
+    }
+    let evict = slot_base + (PIC_WAYS - 1) * PIC_WAY_STRIDE
+    vm_pic_clear_way(ic_ptr, evict)
+    evict
+}
+
+/// Direct zero-`KIND_BOUND_METHOD`-allocation Python method call for 0/1/2-arg fused PIC hits.
+pub fn vm_call_bound_func_raw(
+    fn_v Int,
+    self_v Int,
+    a0 Int,
+    a1 Int,
+    nargs Int,
+    ctrl Int,
+    bdict Int,
+) Int {
+    let fp = runtime.val_as_ptr(fn_v)
+    let co = runtime.read_i64(fp, 40)
+    let flags = runtime.read_i64(co, compiler.CODE_OFF_FLAGS)
+    let argcount = runtime.read_i64(co, compiler.CODE_OFF_ARGCOUNT)
+    if (flags
+        & (compiler.CODE_FLAG_GENERATOR | compiler.CODE_FLAG_COROUTINE | compiler.CODE_FLAG_VARARG
+            | compiler.CODE_FLAG_KWARG)) == 0
+        && ((flags >> 16) & 65535) == 0
+        && nargs + 1 == argcount {
+        let gdict = runtime.read_i64(fp, 48)
+        if runtime.read_i64(ctrl, runtime.CTRL_JIT_ENABLED) != 0 && (flags & compiler.CODE_FLAG_NO_JIT) == 0 {
+            var margs List[Int] = [self_v]
+            if nargs >= 1 { margs.push(a0) }
+            if nargs >= 2 { margs.push(a1) }
+            match jit.try_call_jit(co, gdict, margs, false) {
+                Ok((true, jres)) => { return jres }
+                Ok((false, _)) => {}
+                Err(emsg) => {
+                    if !runtime.exc_occurred_c(ctrl) { vm_set_err(emsg) }
+                    return runtime.VAL_UNBOUND
+                }
+            }
+        }
+        let closure = runtime.read_i64(fp, 64)
+        let nlocals = runtime.read_i64(co, compiler.CODE_OFF_NLOCALS)
+        let lbuf = runtime.vm_pool_alloc_lbuf(nlocals)
+        let cur_tid = runtime.current_tid()
+        runtime.py_incref_tid(self_v, cur_tid)
+        runtime.write_i64(lbuf, 0, self_v)
+        if nargs >= 1 {
+            runtime.py_incref_tid(a0, cur_tid)
+            runtime.write_i64(lbuf, 8, a0)
+        }
+        if nargs >= 2 {
+            runtime.py_incref_tid(a1, cur_tid)
+            runtime.write_i64(lbuf, 16, a1)
+        }
+        let res = vm_exec_code_raw(
+            runtime.CodePtr.from_raw(co),
+            runtime.DictVal.from(gdict),
+            runtime.LocalsBufPtr.from_raw(lbuf),
+            nlocals,
+            runtime.TupleVal.from(closure),
+            runtime.GenPtr.null(),
+            runtime.ClassScopeVal.from(runtime.read_i64(fp, runtime.FUNC_OFF_OWNER_CLS)),
+            runtime.RtCtrlPtr.from_raw(ctrl),
+            runtime.DictVal.from(bdict),
+        )
+        free_locals_buf(lbuf, nlocals)
+        return res
+    }
+    let bm = runtime.py_bound_method_new(fn_v, self_v)
+    var pos List[Int] = []
+    if nargs >= 1 { pos.push(a0) }
+    if nargs >= 2 { pos.push(a1) }
+    let r = match vm_call_value(bm, pos, [], []) {
+        Ok(v) => v
+        Err(msg) => {
+            if !runtime.exc_occurred() { vm_set_err(msg) }
+            runtime.VAL_UNBOUND
+        }
+    }
+    runtime.py_decref(bm)
+    r
+}
+
+fn vm_pic_try_fused_method_call(
+    fn_v Int,
+    obj Int,
+    ins_ptr runtime.InsBufPtr,
+    ins_len Int,
+    consts_ptr runtime.RawBufPtr,
+    lbuf runtime.LocalsBufPtr,
+    pc Int,
+    frame_node Int,
+    ctrl Int,
+    bdict Int,
+) (Bool, Int, Int) {
+    if pc >= ins_len { return (false, 0, pc) }
+    let ins0 = ins_ptr.read_instr(pc)
+    let op0 = compiler.decode_op(ins0)
+    let arg0 = compiler.decode_arg(ins0)
+    if op0 == compiler.OP_CALL && arg0 == 0 {
+        if frame_node != 0 { runtime.vm_frame_set_pc(frame_node, pc) }
+        let rv = vm_call_bound_func_raw(fn_v, obj, 0, 0, 0, ctrl, bdict)
+        return (true, rv, pc + 1)
+    }
+    if pc + 1 < ins_len && (op0 == compiler.OP_LOAD_FAST || op0 == compiler.OP_LOAD_CONST) {
+        let ins1 = ins_ptr.read_instr(pc + 1)
+        let op1 = compiler.decode_op(ins1)
+        let arg1 = compiler.decode_arg(ins1)
+        if op1 == compiler.OP_CALL && arg1 == 1 {
+            let v0 = if op0 == compiler.OP_LOAD_FAST { lbuf.read_slot(arg0) } else { consts_ptr.read_i64(arg0 * 8) }
+            if v0 != runtime.VAL_UNBOUND {
+                if frame_node != 0 { runtime.vm_frame_set_pc(frame_node, pc + 1) }
+                let rv = vm_call_bound_func_raw(fn_v, obj, v0, 0, 1, ctrl, bdict)
+                return (true, rv, pc + 2)
+            }
+        } else if pc + 2 < ins_len && (op1 == compiler.OP_LOAD_FAST || op1 == compiler.OP_LOAD_CONST) {
+            let ins2 = ins_ptr.read_instr(pc + 2)
+            if compiler.decode_op(ins2) == compiler.OP_CALL && compiler.decode_arg(ins2) == 2 {
+                let v0 = if op0 == compiler.OP_LOAD_FAST { lbuf.read_slot(arg0) } else { consts_ptr.read_i64(arg0 * 8) }
+                let v1 = if op1 == compiler.OP_LOAD_FAST { lbuf.read_slot(arg1) } else { consts_ptr.read_i64(arg1 * 8) }
+                if v0 != runtime.VAL_UNBOUND && v1 != runtime.VAL_UNBOUND {
+                    if frame_node != 0 { runtime.vm_frame_set_pc(frame_node, pc + 2) }
+                    let rv = vm_call_bound_func_raw(fn_v, obj, v0, v1, 2, ctrl, bdict)
+                    return (true, rv, pc + 3)
+                }
+            }
+        }
+    }
+    (false, 0, pc)
+}
+
+/// Fast 4-way PIC probe for `OP_LOAD_ATTR_CACHED`.
+/// Returns `(hit, result_pyval_or_UNBOUND, new_pc)`.
+pub fn vm_pic_load_hit(
+    obj Int,
+    ic_ptr runtime.IcTablePtr,
+    ic_len Int,
+    aux Int,
+    ins_ptr runtime.InsBufPtr,
+    ins_len Int,
+    consts_ptr runtime.RawBufPtr,
+    lbuf runtime.LocalsBufPtr,
+    pc Int,
+    frame_node Int,
+    cur_tid Int,
+    ctrl Int,
+    bdict Int,
+) (Bool, Int, Int) {
+    if ic_ptr.is_null() || aux < 0 || aux >= ic_len || !runtime.val_is_ptr(obj) {
+        return (false, 0, pc)
+    }
+    let p = runtime.val_as_ptr(obj)
+    let ok = runtime.obj_kind(p)
+    let slot_base = aux * PIC_SLOT_STRIDE
+    if ok == runtime.KIND_INSTANCE {
+        let cls = runtime.read_i64(p, 40)
+        let sdict = runtime.read_i64(p, 72)
+        if sdict != 0 { return (false, 0, pc) }
+        let idict = runtime.read_i64(p, 48)
+        if !runtime.val_is_ptr(idict) { return (false, 0, pc) }
+        let dp = runtime.val_as_ptr(idict)
+        let sh = runtime.read_i64(dp, 88)
+        let cver = runtime.atomic_load64(ctrl, runtime.CTRL_CLASS_VER)
+        var w = 0
+        while w < PIC_WAYS {
+            let off = slot_base + w * PIC_WAY_STRIDE
+            let wk = ic_ptr.read_i64(off)
+            if wk == 0 { return (false, 0, pc) }
+            if wk == cls && ic_ptr.read_i64(off + 16) == cver {
+                let ks = ic_ptr.read_i64(off + 24)
+                let kind = ks & 255
+                if kind == PicKind.Field.tag().as(Int) && ic_ptr.read_i64(off + 8) == sh {
+                    let sidx = (ks >> 8) & 16777215
+                    let ents = runtime.read_i64(dp, 48)
+                    let fv = runtime.read_i64(ents, sidx * 24 + 16)
+                    runtime.py_incref_tid(fv, cur_tid)
+                    return (true, fv, pc)
+                }
+                if kind == PicKind.Method.tag().as(Int) && ic_ptr.read_i64(off + 32) == sh {
+                    let fn_v = ic_ptr.read_i64(off + 8)
+                    runtime.py_incref_tid(fn_v, cur_tid)
+                    let (fused, rv, npc) = vm_pic_try_fused_method_call(
+                        fn_v, obj, ins_ptr, ins_len, consts_ptr, lbuf, pc, frame_node, ctrl, bdict,
+                    )
+                    if fused {
+                        runtime.py_decref_tid(fn_v, cur_tid)
+                        return (true, rv, npc)
+                    }
+                    let bm = runtime.py_bound_method_new(fn_v, obj)
+                    runtime.py_decref_tid(fn_v, cur_tid)
+                    return (true, bm, pc)
+                }
+            }
+            w += 1
+        }
+        return (false, 0, pc)
+    }
+    if ok == runtime.KIND_MODULE {
+        let mdict = runtime.read_i64(p, 48)
+        let mver = runtime.py_dict_ver(mdict)
+        var w = 0
+        while w < PIC_WAYS {
+            let off = slot_base + w * PIC_WAY_STRIDE
+            let wk = ic_ptr.read_i64(off)
+            if wk == 0 { return (false, 0, pc) }
+            if wk == obj && (ic_ptr.read_i64(off + 24) & 255) == PicKind.Mod.tag().as(Int)
+                && ic_ptr.read_i64(off + 16) == mver {
+                let cv = ic_ptr.read_i64(off + 8)
+                runtime.py_incref_tid(cv, cur_tid)
+                return (true, cv, pc)
+            }
+            w += 1
+        }
+    }
+    (false, 0, pc)
+}
+
+/// Slow path / PIC miss fill for `OP_LOAD_ATTR` and `OP_LOAD_ATTR_CACHED`.
+pub fn vm_pic_load_miss_fill(
+    obj Int,
+    name_val Int,
+    ic_ptr runtime.IcTablePtr,
+    ic_len Int,
+    aux Int,
+    ctrl Int,
+    ins_ptr runtime.InsBufPtr,
+    instr_pc Int,
+) Option[Int] {
+    if aux == 255 {
+        return vm_load_special_attr(obj, runtime.py_str_to_text(name_val))
+    }
+    let st0 = runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1
+    let can_ic = st0 && !ic_ptr.is_null() && aux >= 0 && aux < ic_len
+    if runtime.val_is_ptr(obj) {
+        let p = runtime.val_as_ptr(obj)
+        let ok = runtime.obj_kind(p)
+        if ok == runtime.KIND_INSTANCE && can_ic && runtime.read_i64(p, 72) == 0 {
+            let cls = runtime.read_i64(p, 40)
+            let idict = runtime.read_i64(p, 48)
+            if (runtime.py_class_fast_flags(cls) & 2) != 0 && runtime.val_is_ptr(idict) {
+                let aname = runtime.py_str_to_text(name_val)
+                if aname != "__dict__" && aname != "__class__" {
+                    let cver = runtime.atomic_load64(ctrl, runtime.CTRL_CLASS_VER)
+                    let dp = runtime.val_as_ptr(idict)
+                    let sh = runtime.read_i64(dp, 88)
+                    let sidx = runtime.py_dict_find_str_slot_st(idict, name_val)
+                    if sidx >= 0 && sidx < 16777215 {
+                        let fv = runtime.read_i64(runtime.read_i64(dp, 48), sidx * 24 + 16)
+                        runtime.py_incref(fv)
+                        if runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1 {
+                            let woff = vm_pic_pick_way(ic_ptr, aux, cver)
+                            runtime.py_incref(cls)
+                            ic_ptr.write_i64(woff, cls)
+                            ic_ptr.write_i64(woff + 8, sh)
+                            ic_ptr.write_i64(woff + 16, cver)
+                            ic_ptr.write_i64(woff + 24, (sidx << 8) | PicKind.Field.tag().as(Int))
+                            ic_ptr.write_i64(woff + 32, 0)
+                            quicken_opcode(ins_ptr, instr_pc, compiler.OP_LOAD_ATTR_CACHED)
+                        }
+                        return Some(fv)
+                    }
+                    match runtime.py_class_lookup(cls, aname) {
+                        Some(cv) => {
+                            if runtime.val_is_ptr(cv) && runtime.obj_kind(runtime.val_as_ptr(cv)) == runtime.KIND_FUNC {
+                                let bm = runtime.py_bound_method_new(cv, obj)
+                                if runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1 {
+                                    let woff = vm_pic_pick_way(ic_ptr, aux, cver)
+                                    runtime.py_incref(cls)
+                                    ic_ptr.write_i64(woff, cls)
+                                    ic_ptr.write_i64(woff + 8, cv) // transfer owned ref from py_class_lookup!
+                                    ic_ptr.write_i64(woff + 16, cver)
+                                    ic_ptr.write_i64(woff + 24, PicKind.Method.tag().as(Int))
+                                    ic_ptr.write_i64(woff + 32, sh)
+                                    quicken_opcode(ins_ptr, instr_pc, compiler.OP_LOAD_ATTR_CACHED)
+                                } else {
+                                    runtime.py_decref(cv)
+                                }
+                                return Some(bm)
+                            }
+                            runtime.py_decref(cv)
+                        }
+                        None => {}
+                    }
+                }
+            }
+        } else if ok == runtime.KIND_MODULE {
+            let mdict = runtime.read_i64(p, 48)
+            let (ver, mv) = runtime.py_dict_get_raw_with_ver(mdict, name_val)
+            if mv != runtime.VAL_UNBOUND {
+                if can_ic
+                    && runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1
+                    && runtime.py_dict_ver(mdict) == ver {
+                    let woff = vm_pic_pick_way(ic_ptr, aux, 0)
+                    runtime.py_incref(obj)
+                    runtime.py_incref(mv)
+                    ic_ptr.write_i64(woff, obj)
+                    ic_ptr.write_i64(woff + 8, mv)
+                    ic_ptr.write_i64(woff + 16, ver)
+                    ic_ptr.write_i64(woff + 24, PicKind.Mod.tag().as(Int))
+                    ic_ptr.write_i64(woff + 32, 0)
+                    quicken_opcode(ins_ptr, instr_pc, compiler.OP_LOAD_ATTR_CACHED)
+                }
+                return Some(mv)
+            }
+        }
+    }
+    runtime.py_getattr_opt(obj, runtime.py_str_to_text(name_val))
+}
+
+/// Fast 4-way PIC `OP_STORE_ATTR` for existing instance `__dict__` slots on simple Python classes.
+/// Consumes (releases) caller's references to BOTH `val` and `obj`. Returns `true` on error.
+pub fn vm_pic_store_attr(
+    obj Int,
+    name_val Int,
+    val Int,
+    ic_ptr runtime.IcTablePtr,
+    ic_len Int,
+    aux Int,
+    cur_tid Int,
+    ctrl Int,
+) Bool {
+    let st_ok = runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1
+    if st_ok && !ic_ptr.is_null() && aux >= 0 && aux < ic_len && runtime.val_is_ptr(obj) {
+        let p = runtime.val_as_ptr(obj)
+        if runtime.obj_kind(p) == runtime.KIND_INSTANCE && runtime.read_i64(p, 72) == 0 {
+            let cls = runtime.read_i64(p, 40)
+            let idict = runtime.read_i64(p, 48)
+            if runtime.val_is_ptr(idict) {
+                let dp = runtime.val_as_ptr(idict)
+                let sh = runtime.read_i64(dp, 88)
+                let cver = runtime.atomic_load64(ctrl, runtime.CTRL_CLASS_VER)
+                let slot_base = aux * PIC_SLOT_STRIDE
+                var w = 0
+                while w < PIC_WAYS {
+                    let off = slot_base + w * PIC_WAY_STRIDE
+                    let wk = ic_ptr.read_i64(off)
+                    if wk == 0 { break }
+                    if wk == cls && ic_ptr.read_i64(off + 16) == cver
+                        && (ic_ptr.read_i64(off + 24) & 255) == PicKind.Store.tag().as(Int)
+                        && ic_ptr.read_i64(off + 8) == sh {
+                        let sidx = (ic_ptr.read_i64(off + 24) >> 8) & 16777215
+                        let ents = runtime.read_i64(dp, 48)
+                        let old_v = runtime.read_i64(ents, sidx * 24 + 16)
+                        // Move `val` directly into the entry slot (zero incref!) and release `old_v` + `obj`
+                        runtime.write_i64(ents, sidx * 24 + 16, val)
+                        discard runtime.atomic_add64(dp, runtime.OFF_OB_META, 4294967296)
+                        runtime.write_i64(p, 56, wrapping { runtime.read_i64(p, 56) + 1 })
+                        runtime.py_inst_note_ptr_store(p, val)
+                        runtime.py_decref_tid(old_v, cur_tid)
+                        runtime.py_decref_tid(obj, cur_tid)
+                        return false
+                    }
+                    w += 1
+                }
+            }
+        }
+    }
+    let aname = runtime.py_str_to_text(name_val)
+    let res = runtime.py_setattr_val(obj, aname, val)
+    match res {
+        Ok(_) => {
+            if st_ok && !ic_ptr.is_null() && aux >= 0 && aux < ic_len
+                && runtime.val_is_ptr(obj) && aname != "__dict__" && aname != "__class__" {
+                let p = runtime.val_as_ptr(obj)
+                if runtime.obj_kind(p) == runtime.KIND_INSTANCE && runtime.read_i64(p, 72) == 0 {
+                    let cls = runtime.read_i64(p, 40)
+                    let idict = runtime.read_i64(p, 48)
+                    if (runtime.py_class_fast_flags(cls) & 2) != 0 && runtime.val_is_ptr(idict)
+                        && runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1 {
+                        let sidx = runtime.py_dict_find_str_slot_st(idict, name_val)
+                        if sidx >= 0 && sidx < 16777215 {
+                            let cver = runtime.atomic_load64(ctrl, runtime.CTRL_CLASS_VER)
+                            let sh = runtime.read_i64(runtime.val_as_ptr(idict), 88)
+                            let woff = vm_pic_pick_way(ic_ptr, aux, cver)
+                            runtime.py_incref(cls)
+                            ic_ptr.write_i64(woff, cls)
+                            ic_ptr.write_i64(woff + 8, sh)
+                            ic_ptr.write_i64(woff + 16, cver)
+                            ic_ptr.write_i64(woff + 24, (sidx << 8) | PicKind.Store.tag().as(Int))
+                            ic_ptr.write_i64(woff + 32, 0)
+                        }
+                    }
+                }
+            }
+            runtime.py_decref_tid(val, cur_tid)
+            runtime.py_decref_tid(obj, cur_tid)
+            false
+        }
+        Err(e) => {
+            runtime.py_decref_tid(val, cur_tid)
+            runtime.py_decref_tid(obj, cur_tid)
+            vm_set_err(e)
+            true
+        }
+    }
+}

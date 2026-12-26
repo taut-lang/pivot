@@ -154,7 +154,7 @@ pub fn lower_code_to_kbc_fn(
     if !ret_jty.match(JTY_INT | JTY_FLOAT | JTY_NONE | JTY_BOOL) && !ret_is_cont {
         return Err("heterogeneous or unsupported return type in Tier-2 JIT (P1-01)")
     }
-    if ret_is_cont && use_direct {
+    if ret_is_cont && use_direct && ret_jty != JTY_INST {
         return Err("cannot return container in direct scalar Tier-2 mode (P1-01)")
     }
     var chk_l = 0
@@ -179,6 +179,7 @@ pub fn lower_code_to_kbc_fn(
         let op = compiler.decode_op(raw)
         let arg = compiler.decode_arg(raw)
         if op.match(compiler.OP_JUMP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE |
+            compiler.OP_JUMP_IF_FALSE_POP | compiler.OP_JUMP_IF_TRUE_POP |
             compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST) {
             if arg >= 0 && arg < ins_len { is_bb_start[arg] = true }
             if pc + 1 < ins_len { is_bb_start[pc + 1] = true }
@@ -204,23 +205,33 @@ pub fn lower_code_to_kbc_fn(
     var local_len_slots = List.filled(nlocals, -1)
     var local_pyval_slots = List.filled(nlocals, -1)
     var local_has_pyval = List.filled(nlocals, false)
+    var local_buf_vids = List.filled(nlocals, -1)
+    var scratch_buf_vid = -1
     var li = 0
     while li < nlocals {
         local_slots[li] = fb.stack_slot8()
         if is_jty_container(local_tys[li]) {
             local_len_slots[li] = fb.stack_slot8()
             local_pyval_slots[li] = fb.stack_slot8()
+        } else if local_tys[li] == JTY_LOCAL_LIST_I64 {
+            local_buf_vids[li] = fb.stack_slot_bytes(LOCAL_LIST_MAX_CAP * 8, 8)
+            local_len_slots[li] = fb.stack_slot8()
+            if scratch_buf_vid < 0 {
+                scratch_buf_vid = fb.stack_slot_bytes(LOCAL_LIST_MAX_CAP * 8, 8)
+            }
         }
         li += 1
     }
     var iter_cur_slots = List.filled(16, -1)
     var iter_stop_slots = List.filled(16, -1)
     var iter_step_slots = List.filled(16, -1)
+    var iter_start_slots = List.filled(16, -1)
     var ii = 0
     while ii < 16 {
         iter_cur_slots[ii] = fb.stack_slot8()
         iter_stop_slots[ii] = fb.stack_slot8()
         iter_step_slots[ii] = fb.stack_slot8()
+        iter_start_slots[ii] = fb.stack_slot8()
         ii += 1
     }
     let simd_k_slot = fb.stack_slot8()
@@ -234,6 +245,13 @@ pub fn lower_code_to_kbc_fn(
             if p_jtys[pi] == JTY_FLOAT {
                 let fv = fb.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_F64, 0, pv, 0, MK_A0_VID)
                 fb.store_ty(local_slots[pi], fv, 8)
+            } else if p_jtys[pi] == JTY_INST && pi < len(p_metas) && p_metas[pi] != 0 {
+                let ents_p = fb.emit_inst_load_ents_proven_desc(pv, p_metas[pi])
+                fb.store_ty(local_slots[pi], ents_p, 8)
+                if local_pyval_slots[pi] >= 0 {
+                    fb.store_ty(local_pyval_slots[pi], pv, 8)
+                    local_has_pyval[pi] = true
+                }
             } else {
                 fb.store_ty(local_slots[pi], pv, 8)
             }
@@ -267,6 +285,9 @@ pub fn lower_code_to_kbc_fn(
     while li < nlocals {
         if local_tys[li] == JTY_FLOAT { fb.store_ty(local_slots[li], zero_f, 8) }
         else { fb.store_ty(local_slots[li], zero_i, 8) }
+        if local_tys[li] == JTY_LOCAL_LIST_I64 && local_len_slots[li] >= 0 {
+            fb.store_ty(local_len_slots[li], zero_i, 8)
+        }
         li += 1
     }
 
@@ -275,6 +296,20 @@ pub fn lower_code_to_kbc_fn(
     while pc < ins_len {
         if is_bb_start[pc] && (pc >= len(reachable) || reachable[pc]) { pc_to_bb[pc] = fb.new_block() }
         pc += 1
+    }
+    let merge_jty = analyze_stack_merge_pcs(co, reachable, local_tys, local_metas)
+    var merge_slots = List.filled(ins_len + 1, -1)
+    var mp = 0
+    while mp < ins_len && mp < len(merge_jty) {
+        if merge_jty[mp] == -99 {
+            return Err("heterogeneous scalar type at stack-merge point in Tier-2 JIT")
+        }
+        if merge_jty[mp] > 0 && pc_to_bb[mp] >= 0 {
+            merge_slots[mp] = fb.stack_slot8()
+            if merge_jty[mp] == JTY_FLOAT { fb.store_ty(merge_slots[mp], zero_f, 8) }
+            else { fb.store_ty(merge_slots[mp], zero_i, 8) }
+        }
+        mp += 1
     }
     let precheck = if (!use_direct && env_vid >= 0) || bounded_args {
         analyze_tier2_precheck_ex(co, gdict, argc, local_tys, reachable, is_bb_start, bounded_args)
@@ -300,9 +335,15 @@ pub fn lower_code_to_kbc_fn(
     fb.emit_jmp(pc_to_bb[0])
 
     var stk List[JitVal] = []
+    var vpairs = VirtualPairTable.new()
+    var slices = SliceSpecTable.new()
+    var stk_preserved_pc = -1
+    var local_vers = List.filled(if nlocals > 0 { nlocals } else { 1 }, 0)
     var iter_depth = 0
     var loop_iter_map = List.filled(ins_len + 1, -1)
     var loop_iter_cont = List.filled(ins_len + 1, -1)
+    var loop_iter_kind = List.filled(ins_len + 1, 0)
+    var loop_iter_cont2 = List.filled(ins_len + 1, -1)
     var canon_active = List.filled(ins_len + 1, false)
     var canon_init = List.filled(ins_len + 1, -1)
     var canon_stop = List.filled(ins_len + 1, -1)
@@ -331,10 +372,25 @@ pub fn lower_code_to_kbc_fn(
             continue
         }
         if pc_to_bb[pc] >= 0 {
-            if pc > 0 && !fb.is_sealed() { fb.emit_jmp(pc_to_bb[pc]) }
+            if pc > 0 && !fb.is_sealed() {
+                if merge_slots[pc] >= 0 && pc < len(merge_jty) {
+                    if len(stk) != 1 { return Err("stack depth mismatch falling into merge block") }
+                    discard fb.emit_store_merge_val(merge_slots[pc], merge_jty[pc], pop_jv(stk))?
+                }
+                fb.emit_jmp(pc_to_bb[pc])
+            }
             fb.switch_to(pc_to_bb[pc])
             let nxt_op = compiler.decode_op(ins_ptr.read_instr(pc))
-            if !nxt_op.match(compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST) {
+            if merge_slots[pc] >= 0 && pc < len(merge_jty) {
+                let mty = merge_jty[pc]
+                let mv = if mty == JTY_FLOAT {
+                    fb.load_ty(merge_slots[pc], K_TY_F64, 8)
+                } else {
+                    fb.load_ty(merge_slots[pc], K_TY_I64, 8)
+                }
+                stk = [mk_jv(mv, mty)]
+            } else if !nxt_op.match(compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST)
+                && pc != stk_preserved_pc {
                 stk = []
             }
         }
@@ -354,12 +410,26 @@ pub fn lower_code_to_kbc_fn(
                 discard lower_op_load_const(consts_ptr, consts_len, arg, fb, stk)?
             }
             compiler.OP_LOAD_FAST => {
-                discard lower_op_load_fast(arg, nlocals, local_tys, local_metas, local_slots, canon_slot_vid, fb, stk)?
+                discard lower_op_load_fast(
+                    arg, nlocals, local_tys, local_metas, local_slots, local_vers, canon_slot_vid, fb, stk,
+                )?
             }
             compiler.OP_STORE_FAST => {
                 discard lower_op_store_fast(
-                    arg, nlocals, local_tys, local_slots, local_len_slots, local_pyval_slots, local_has_pyval, fb, stk,
+                    arg, nlocals, local_tys, local_metas, local_slots, local_len_slots, local_pyval_slots,
+                    local_buf_vids, local_has_pyval, local_vers, fb, stk,
                 )?
+            }
+            compiler.OP_BUILD_SLICE => {
+                if len(stk) < 3 { return Err("stack underflow in build_slice") }
+                let step_jv = pop_jv(stk)
+                let stop_jv = pop_jv(stk)
+                let start_jv = pop_jv(stk)
+                let sid = slices.push_slice(start_jv, stop_jv, step_jv)
+                stk.push(mk_spec(36, sid, -1, -1))
+            }
+            compiler.OP_UNPACK_SEQ => {
+                discard fb.emit_lower_unpack_seq(arg, env_vid, local_slots, local_len_slots, vpairs, stk)?
             }
             compiler.OP_POP_TOP => {
                 if len(stk) > 0 { discard stk.pop() }
@@ -431,7 +501,19 @@ pub fn lower_code_to_kbc_fn(
                     }
                     stk.push(mk_jv(fb.emit(kop, K_FLAG_WRAP, K_TY_I64, 0, a.vid, b.vid, MK_A0_A1_VID), JTY_INT))
                 } else {
-                    stk.push(fb.emit_py_binop_num_ex(op, a, b, env_vid, env_vid >= 0)?)
+                    var res_jv = fb.emit_py_binop_num_ex(op, a, b, env_vid, env_vid >= 0)?
+                    if res_jv.jty == JTY_FLOAT {
+                        if op.match(compiler.OP_BIN_MUL | compiler.OP_MUL_FLOAT) {
+                            let same_sq = a.vid == b.vid
+                                || (a.special == 0 && b.special == 0 && a.aux_a >= 0
+                                && a.aux_a == b.aux_a && a.aux_b == b.aux_b)
+                            if same_sq || (a.aux_c == 77 && b.aux_c == 77) { res_jv.aux_c = 77 }
+                        } else if op.match(compiler.OP_BIN_ADD | compiler.OP_ADD_FLOAT)
+                            && a.aux_c == 77 && b.aux_c == 77 {
+                            res_jv.aux_c = 77
+                        }
+                    }
+                    stk.push(res_jv)
                 }
             }
             compiler.OP_BIN_POW => {
@@ -459,16 +541,25 @@ pub fn lower_code_to_kbc_fn(
                 stk.push(fb.emit_py_cmp(cop, a, b, env_vid)?)
             }
             compiler.OP_LOAD_SUBSCR => {
-                discard lower_op_load_subscr(pc, env_vid, local_slots, local_len_slots, precheck, fb, stk)?
+                discard lower_op_load_subscr(
+                    ins_ptr, ins_len, pc, env_vid, local_slots, local_len_slots, local_buf_vids, scratch_buf_vid,
+                    precheck, slices, fb, stk,
+                )?
             }
             compiler.OP_STORE_SUBSCR => {
-                discard lower_op_store_subscr(pc, env_vid, local_slots, local_len_slots, precheck, fb, stk)?
+                discard lower_op_store_subscr(
+                    pc, env_vid, local_slots, local_len_slots, local_buf_vids, scratch_buf_vid,
+                    precheck, slices, fb, stk,
+                )?
             }
             compiler.OP_LOAD_GLOBAL => {
                 discard lower_op_load_global(co, gdict, fn_name, use_direct, names_ptr, names_len, arg, deps, stk)?
             }
             compiler.OP_LOAD_ATTR | compiler.OP_LOAD_ATTR_CACHED => {
-                discard lower_op_load_attr(gdict, names_ptr, names_len, arg, env_vid, local_slots, fb, deps, stk)?
+                discard lower_op_load_attr(
+                    gdict, names_ptr, names_len, arg, env_vid, local_slots, local_pyval_slots, local_has_pyval,
+                    fb, deps, stk,
+                )?
             }
             compiler.OP_STORE_ATTR => {
                 discard lower_op_store_attr(names_ptr, names_len, arg, env_vid, local_slots, fb, stk)?
@@ -476,7 +567,14 @@ pub fn lower_code_to_kbc_fn(
             compiler.OP_CALL => {
                 discard lower_op_call(
                     gdict, my_fn_idx, use_direct, argc, p_jtys, ret_jty, pc, arg, env_vid,
-                    local_len_slots, precheck, fb, helpers, stk,
+                    local_len_slots, local_pyval_slots, local_has_pyval, local_buf_vids, scratch_buf_vid,
+                    precheck, fb, helpers, stk,
+                )?
+            }
+            compiler.OP_CALL_METHOD => {
+                discard lower_op_call_method(
+                    names_ptr, names_len, compiler.decode_aux(raw), arg, env_vid,
+                    local_len_slots, local_buf_vids, fb, stk,
                 )?
             }
             compiler.OP_CALL_KW => {
@@ -485,25 +583,31 @@ pub fn lower_code_to_kbc_fn(
             compiler.OP_GET_ITER => {
                 discard lower_op_get_iter(
                     co, ins_ptr, ins_len, names_ptr, names_len, gdict, argc, nlocals, pc, env_vid,
-                    local_slots, local_len_slots, local_tys, reachable, precheck, canon,
-                    iter_cur_slots, iter_stop_slots, iter_step_slots, pc_to_bb,
-                    fb, stk, iter_depth, loop_iter_map, loop_iter_cont,
+                    local_slots, local_len_slots, local_tys, reachable, precheck, canon, slices,
+                    iter_cur_slots, iter_stop_slots, iter_step_slots, iter_start_slots, pc_to_bb,
+                    fb, stk, iter_depth, loop_iter_map, loop_iter_cont, loop_iter_kind, loop_iter_cont2,
                     canon_active, canon_init, canon_stop, canon_iv_vid, par_workers,
                 )?
             }
             compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST => {
                 let inc = lower_op_for_iter(
                     ins_ptr, ins_len, names_ptr, names_len, gdict, nlocals, pc, arg, env_vid,
-                    simd_k_slot, simd_tmp16, local_slots, local_len_slots, local_tys, local_metas,
-                    iter_cur_slots, iter_stop_slots, iter_step_slots, loop_iter_map, loop_iter_cont,
+                    simd_k_slot, simd_tmp16, local_slots, local_len_slots, local_pyval_slots, local_tys, local_metas,
+                    iter_cur_slots, iter_stop_slots, iter_step_slots, iter_start_slots,
+                    loop_iter_map, loop_iter_cont, loop_iter_kind, loop_iter_cont2,
                     canon, canon_active, canon_init, canon_stop, canon_iv_vid,
                     fb, pc_to_bb, canon_slot_vid, canon_scope_end, canon_scope_slot,
+                    local_has_pyval, local_vers, vpairs, stk, stk_preserved_pc,
                 )?
                 pc += inc
                 continue
             }
             compiler.OP_JUMP => {
                 if arg < 0 || arg >= ins_len || pc_to_bb[arg] < 0 { return Err("bad jump") }
+                if merge_slots[arg] >= 0 && arg < len(merge_jty) {
+                    if len(stk) != 1 { return Err("stack depth mismatch on merge jump") }
+                    discard fb.emit_store_merge_val(merge_slots[arg], merge_jty[arg], pop_jv(stk))?
+                }
                 if canon_active[arg] {
                     fb.emit_canon_counted_latch(canon_iv_vid[arg], pc_to_bb[arg])
                 } else {
@@ -511,16 +615,40 @@ pub fn lower_code_to_kbc_fn(
                 }
             }
             compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE => {
-                if len(stk) == 0 || arg < 0 || arg >= ins_len || pc_to_bb[arg] < 0 || pc + 1 >= ins_len
-                    || pc_to_bb[pc + 1] < 0 {
+                if len(stk) == 0 || arg < 0 || arg >= ins_len || pc + 1 >= ins_len {
                     return Err("bad cond jump")
                 }
                 let c = pop_jv(stk)
+                let tgt_bb = pc_to_bb[arg]
+                let fall_bb = pc_to_bb[pc + 1]
+                if tgt_bb < 0 && fall_bb >= 0 {
+                    fb.emit_jmp(fall_bb)
+                } else if fall_bb < 0 && tgt_bb >= 0 {
+                    fb.emit_jmp(tgt_bb)
+                } else if tgt_bb >= 0 && fall_bb >= 0 {
+                    discard fb.emit_py_truthy_branch(
+                        c,
+                        op == compiler.OP_POP_JUMP_IF_TRUE,
+                        tgt_bb,
+                        fall_bb,
+                    )?
+                } else {
+                    return Err("bad cond jump")
+                }
+            }
+            compiler.OP_JUMP_IF_FALSE_POP | compiler.OP_JUMP_IF_TRUE_POP => {
+                if len(stk) != 1 || arg < 0 || arg >= ins_len || pc_to_bb[arg] < 0
+                    || pc + 1 >= ins_len || pc_to_bb[pc + 1] < 0
+                    || merge_slots[arg] < 0 || arg >= len(merge_jty) {
+                    return Err("bad short-circuit jump")
+                }
+                let c = pop_jv(stk)
+                discard fb.emit_store_merge_val(merge_slots[arg], merge_jty[arg], c)?
                 discard fb.emit_py_truthy_branch(
                     c,
-                    op == compiler.OP_POP_JUMP_IF_TRUE,
+                    op == compiler.OP_JUMP_IF_TRUE_POP,
                     pc_to_bb[arg],
-                    pc_to_bb[pc + 1]
+                    pc_to_bb[pc + 1],
                 )?
             }
             compiler.OP_RETURN_VALUE => {
