@@ -1,0 +1,632 @@
+// runtime/rt_mem.taut — Canonical Contract-Checked Memory, Pointer, Atomic, TLS/Global,
+// Indirect-Call, Dynamic-Library, Libm & OS-Sync Confinement Kernel (`A-10` Pillar 4)
+
+import std.ffi
+import std.mem
+import std.sync
+import std.verify
+import pivot.abi
+
+// --- 1. C-ABI Extern Declarations ---
+
+extern "C" {
+    fn malloc(size USize) MutPtr[CVoid]
+    fn calloc(nmemb USize, size USize) MutPtr[CVoid]
+    fn realloc(ptr MutPtr[CVoid], size USize) MutPtr[CVoid]
+    fn free(ptr MutPtr[CVoid])
+    fn memcpy(dst MutPtr[CVoid], src Ptr[CVoid], n USize) MutPtr[CVoid]
+    fn memmove(dst MutPtr[CVoid], src Ptr[CVoid], n USize) MutPtr[CVoid]
+    fn memset(dst MutPtr[CVoid], c CInt, n USize) MutPtr[CVoid]
+    fn getenv(name CStr) CStr
+    fn strtod(nptr CStr, endptr MutPtr[CStr]) Float64
+    fn taut_atomic_mem_load(addr USize, width Int) Int
+    fn taut_atomic_mem_store(addr USize, width Int, val Int) Int
+    fn taut_atomic_mem_cas(addr USize, width Int, expected Int, desired Int) Int
+    fn taut_thread_sleep_ms(ms Int) Int
+    fn sqrt(x Float64) Float64
+    fn sin(x Float64) Float64
+    fn cos(x Float64) Float64
+    fn tan(x Float64) Float64
+    fn asin(x Float64) Float64
+    fn acos(x Float64) Float64
+    fn atan(x Float64) Float64
+    fn atan2(y Float64, x Float64) Float64
+    fn exp(x Float64) Float64
+    fn log(x Float64) Float64
+    fn log2(x Float64) Float64
+    fn log10(x Float64) Float64
+    fn pow(x Float64, y Float64) Float64
+    fn floor(x Float64) Float64
+    fn ceil(x Float64) Float64
+    fn fabs(x Float64) Float64
+    fn lgamma(x Float64) Float64
+    fn tgamma(x Float64) Float64
+    fn erf(x Float64) Float64
+    fn erfc(x Float64) Float64
+    fn ldexp(x Float64, e CInt) Float64
+    fn fmod(x Float64, y Float64) Float64
+    fn log1p(x Float64) Float64
+    fn expm1(x Float64) Float64
+    fn sinh(x Float64) Float64
+    fn cosh(x Float64) Float64
+    fn tanh(x Float64) Float64
+    fn asinh(x Float64) Float64
+    fn acosh(x Float64) Float64
+    fn atanh(x Float64) Float64
+    fn cbrt(x Float64) Float64
+    fn exp2(x Float64) Float64
+    fn copysign(x Float64, y Float64) Float64
+    fn hypot(x Float64, y Float64) Float64
+}
+
+@target(os = "macos")
+extern "C" {
+    fn arc4random_buf(buf MutPtr[CVoid], nbytes USize)
+    fn posix_memalign(memptr MutPtr[MutPtr[CVoid]], alignment USize, size USize) CInt
+}
+
+@target(unix)
+extern "C" {
+    fn dlopen(path CStr, mode CInt) USize
+    fn dlsym(handle USize, sym CStr) USize
+    fn dlerror() CStr
+    fn pthread_self() PthreadHandle
+    fn pthread_create(tid MutPtr[PthreadHandle], attr Ptr[CVoid], start_fn Ptr[CVoid], arg MutPtr[CVoid]) CInt
+    fn pthread_join(tid PthreadHandle, retval MutPtr[MutPtr[CVoid]]) CInt
+    fn setenv(name CStr, val CStr, overwrite CInt) CInt
+    fn unsetenv(name CStr) CInt
+}
+
+@target(os = "windows")
+extern "C" {
+    fn LoadLibraryA(path CStr) USize
+    fn GetProcAddress(handle USize, sym CStr) USize
+    fn GetLastError() UInt32
+    fn GetCurrentThreadId() UInt32
+    fn CreateThread(
+        sa Ptr[CVoid],
+        stack USize,
+        start_fn Ptr[CVoid],
+        arg MutPtr[CVoid],
+        fl UInt32,
+        tid MutPtr[UInt32]
+    ) WinHandle
+    fn WaitForSingleObject(h WinHandle, ms UInt32) UInt32
+    fn CloseHandle(h WinHandle) CInt
+    fn _putenv_s(name CStr, val CStr) CInt
+}
+
+// --- 2. Compile-Time Verified Non-Null Nominal Handles (`D-54` + `D-64`) ---
+
+@derive(Eq)
+pub type NativeFnPtr = USize where self != 0usize
+
+impl NativeFnPtr {
+    pub pure fn try_from_raw(raw Int) Option[NativeFnPtr] {
+        let u = raw.wrapping_as(USize)
+        if u == 0usize { None } else { Some(NativeFnPtr.from(u)) }
+    }
+    pub pure fn addr(self) Int { self.raw().wrapping_as(Int) }
+    pub fn call0(self) Int requires self.raw() != 0usize { unsafe { c_call_ptr(self.addr()) } }
+    pub fn call1(self, a0 Int) Int requires self.raw() != 0usize { unsafe { c_call_ptr(self.addr(), a0) } }
+    pub fn call2(self, a0 Int, a1 Int) Int requires self.raw() != 0usize { unsafe { c_call_ptr(self.addr(), a0, a1) } }
+    pub fn call3(self, a0 Int, a1 Int, a2 Int) Int requires self.raw() != 0usize {
+        unsafe { c_call_ptr(self.addr(), a0, a1, a2) }
+    }
+    pub fn call4(self, a0 Int, a1 Int, a2 Int, a3 Int) Int requires self.raw() != 0usize {
+        unsafe { c_call_ptr(self.addr(), a0, a1, a2, a3) }
+    }
+    pub fn call5(self, a0 Int, a1 Int, a2 Int, a3 Int, a4 Int) Int requires self.raw() != 0usize {
+        unsafe { c_call_ptr(self.addr(), a0, a1, a2, a3, a4) }
+    }
+    pub fn call6(self, a0 Int, a1 Int, a2 Int, a3 Int, a4 Int, a5 Int) Int requires self.raw() != 0usize {
+        unsafe { c_call_ptr(self.addr(), a0, a1, a2, a3, a4, a5) }
+    }
+}
+
+@derive(Eq)
+pub type NonNullReadPtr = USize where self != 0usize
+
+impl NonNullReadPtr {
+    pub pure fn try_from_cstr(p CStr) Option[NonNullReadPtr] {
+        let u = p.as(USize)
+        if u == 0usize { None } else { Some(NonNullReadPtr.from(u)) }
+    }
+    pub pure fn as_ptr(self) Ptr[CVoid] { self.raw().as(Ptr[CVoid]) }
+    pub pure fn as_cstr(self) CStr { self.raw().as(CStr) }
+    pub fn read_u8(self, off Int) Int
+        requires self.raw() != 0usize && off >= 0 && off <= 16777216
+        ensures 0 <= result && result <= 255
+    {
+        unsafe { (wrapping { self.raw() + off.as(USize) }).as(Ptr[UInt8]).read().as(Int) } & 255
+    }
+    pub fn strtod(self) Float64 requires self.raw() != 0usize { unsafe { strtod(self.as_cstr(), 0.as(MutPtr[CStr])) } }
+}
+
+@derive(Eq)
+pub type NonNullBuf = USize where self != 0usize
+
+impl NonNullBuf {
+    pub pure fn try_from_raw(raw Int) Option[NonNullBuf] {
+        let u = raw.wrapping_as(USize)
+        if u == 0usize { None } else { Some(NonNullBuf.from(u)) }
+    }
+    pub pure fn addr(self) Int { self.raw().wrapping_as(Int) }
+    pub pure fn as_mut_ptr(self) MutPtr[CVoid] { self.raw().as(MutPtr[CVoid]) }
+    pub fn free(self) requires self.raw() != 0usize { unsafe { free(self.as_mut_ptr()) } }
+    pub fn copy_from(self, src NonNullReadPtr, n Int)
+        requires self.raw() != 0usize && src.raw() != 0usize && n >= 0 && n <= 1073741824
+    { if n > 0 { unsafe { discard memcpy(self.as_mut_ptr(), src.as_ptr(), n.as(USize)) } } }
+    pub fn move_from(self, src NonNullReadPtr, n Int)
+        requires self.raw() != 0usize && src.raw() != 0usize && n >= 0 && n <= 1073741824
+    { if n > 0 { unsafe { discard memmove(self.as_mut_ptr(), src.as_ptr(), n.as(USize)) } } }
+    pub fn zero_range(self, n Int) requires self.raw() != 0usize && n >= 0 && n <= 1073741824 {
+        if n > 0 { unsafe { discard memset(self.as_mut_ptr(), 0i32, n.as(USize)) } }
+    }
+    pub fn read_f32(self, off Int) Float64 requires self.raw() != 0usize && off >= 0 {
+        unsafe { ((wrapping { self.addr() + off }).as(Ptr[Float32])).read().as(Float64) }
+    }
+    pub fn write_f32(self, off Int, v Float64) requires self.raw() != 0usize && off >= 0 {
+        unsafe { ((wrapping { self.addr() + off }).as(MutPtr[Float32])).write(v.as!(Float32)) }
+    }
+    pub fn fill_os_random(self, n Int) requires self.raw() != 0usize && n > 0 && n <= 1073741824 {
+        os_arc4random_raw(self.as_mut_ptr(), n.as(USize))
+    }
+}
+
+// --- 3. Contract-Checked Heap Allocation, Bulk Memory & Typed Pointer Ops ---
+
+impl RawBufPtr {
+    pub fn alloc_zeroed(size Int) RawBufPtr requires size > 0 && size <= 1073741824 {
+        RawBufPtr.from(unsafe { calloc(1usize, size.as(USize)) })
+    }
+    pub fn alloc_uninit(size Int) RawBufPtr requires size > 0 && size <= 1073741824 {
+        RawBufPtr.from(unsafe { malloc(size.as(USize)) })
+    }
+    pub fn realloc(self, new_size Int) RawBufPtr {
+        let sz = if new_size < 8 { 8 } else if new_size > 1073741824 { 1073741824 } else { new_size }
+        RawBufPtr.from(unsafe { realloc(self.raw(), sz.as(USize)) })
+    }
+    pub fn read_f32(self, off Int) Float64 requires off >= 0 {
+        let u = self.raw().as(USize)
+        if u == 0usize { 0.0 } else { NonNullBuf.from(u).read_f32(off) }
+    }
+    pub fn write_f32(self, off Int, v Float64) requires off >= 0 {
+        let u = self.raw().as(USize)
+        if u != 0usize { NonNullBuf.from(u).write_f32(off, v) }
+    }
+}
+
+pub fn mem_alloc(size Int) Int {
+    RawBufPtr.alloc_zeroed(if size < 8 { 8 } else if size > 1073741824 { 1073741824 } else { size }).addr()
+}
+pub fn mem_alloc_raw(size Int) Int {
+    RawBufPtr.alloc_uninit(if size < 8 { 8 } else if size > 1073741824 { 1073741824 } else { size }).addr()
+}
+pub fn mem_free(ptr MutPtr[CVoid]) {
+    let u = ptr.as(USize)
+    if u != 0usize { NonNullBuf.from(u).free() }
+}
+pub fn mem_copy(dst Int, src Int, n Int) {
+    let du = dst.wrapping_as(USize)
+    let su = src.wrapping_as(USize)
+    if n > 0 && n <= 1073741824 && du != 0usize && su != 0usize {
+        NonNullBuf.from(du).copy_from(NonNullReadPtr.from(su), n)
+    }
+}
+pub fn mem_move(dst Int, src Int, n Int) {
+    let du = dst.wrapping_as(USize)
+    let su = src.wrapping_as(USize)
+    if n > 0 && n <= 1073741824 && du != 0usize && su != 0usize {
+        NonNullBuf.from(du).move_from(NonNullReadPtr.from(su), n)
+    }
+}
+pub fn mem_zero(dst Int, n Int) {
+    let du = dst.wrapping_as(USize)
+    if n > 0 && n <= 1073741824 && du != 0usize { NonNullBuf.from(du).zero_range(n) }
+}
+
+@target(os = "macos")
+pub fn rt_posix_memalign_16k(aligned_sz Int) RawBufPtr requires aligned_sz > 0 && aligned_sz <= 1073741824 {
+    let slot = RawBufPtr.alloc_zeroed(8)
+    let rc = unsafe { posix_memalign(slot.raw().as(MutPtr[MutPtr[CVoid]]), 16384usize, aligned_sz.as(USize)) }
+    let ptr = if rc == 0i32 { slot.read_i64(0) } else { 0 }
+    slot.free()
+    RawBufPtr.from_raw(ptr)
+}
+@target(os = "macos")
+fn os_arc4random_raw(buf MutPtr[CVoid], n USize) { unsafe { arc4random_buf(buf, n) } }
+@target(os = "linux")
+fn os_arc4random_raw(_buf MutPtr[CVoid], _n USize) {}
+@target(os = "windows")
+fn os_arc4random_raw(_buf MutPtr[CVoid], _n USize) {}
+
+pub fn read_i64(addr Int, off Int) Int { unsafe { ((wrapping { addr + off }).as(Ptr[Int])).read() } }
+pub fn write_i64(addr Int, off Int, v Int) { unsafe { ((wrapping { addr + off }).as(MutPtr[Int])).write(v) } }
+pub fn read_u32(addr Int, off Int) Int ensures 0 <= result && result <= 4294967295 {
+    unsafe { ((wrapping { addr + off }).as(Ptr[UInt32])).read().as(Int) } & 4294967295
+}
+pub fn write_u32(addr Int, off Int, v Int) {
+    unsafe { ((wrapping { addr + off }).as(MutPtr[UInt32])).write(v.wrapping_as(UInt32)) }
+}
+pub fn read_u8(addr Int, off Int) Int ensures 0 <= result && result <= 255 {
+    unsafe { ((wrapping { addr + off }).as(Ptr[UInt8])).read().as(Int) } & 255
+}
+pub fn write_u8(addr Int, off Int, v Int) {
+    unsafe { ((wrapping { addr + off }).as(MutPtr[UInt8])).write(v.wrapping_as(UInt8)) }
+}
+pub fn read_f64(addr Int, off Int) Float64 { Float.from_bits(read_i64(addr, off)) }
+pub fn write_f64(addr Int, off Int, v Float64) { write_i64(addr, off, v.to_bits()) }
+
+// --- 4. Atomic Memory Primitives (`@mem.no_heap` Preserved for A-09 LeafLock) ---
+
+pub fn atomic_load64(addr Int, off Int) Int {
+    unsafe { sync.atomic_mem_load((wrapping { addr + off }).as(Ptr[UInt8]), 8) }
+}
+pub fn atomic_store64(addr Int, off Int, v Int) {
+    unsafe { sync.atomic_mem_store((wrapping { addr + off }).as(MutPtr[UInt8]), 8, v) }
+}
+pub fn atomic_add64(addr Int, off Int, delta Int) Int {
+    unsafe { sync.atomic_mem_rmw((wrapping { addr + off }).as(MutPtr[UInt8]), 8, sync.RMW_ADD, delta) }
+}
+@mem.no_heap
+pub fn atomic_cas32(addr Int, off Int, expected Int, desired Int) Bool {
+    let prev = unsafe { taut_atomic_mem_cas((wrapping { addr + off }).wrapping_as(USize), 4, expected, desired) }
+    prev == expected
+}
+pub fn atomic_cas64(addr Int, off Int, expected Int, desired Int) Bool {
+    let prev = unsafe { sync.atomic_mem_cas((wrapping { addr + off }).as(MutPtr[UInt8]), 8, expected, desired) }
+    prev == expected
+}
+@mem.no_heap
+pub fn atomic_store32(addr Int, off Int, v Int) {
+    discard unsafe { taut_atomic_mem_store((wrapping { addr + off }).wrapping_as(USize), 4, v) }
+}
+@mem.no_heap
+pub fn atomic_load32(addr Int, off Int) Int {
+    unsafe { taut_atomic_mem_load((wrapping { addr + off }).wrapping_as(USize), 4) }
+}
+
+// --- 5. Process Global, Thread-Local & Freelist Pool Storage Kernel ---
+
+@static_global var G_RT_CTRL Int = 0
+@static_global var G_ABC_INVAL_COUNTER Int = 1
+@static_global var G_EMPTY_TUPLE_SINGLETON Int = 0
+@static_global var G_BZ2_TBL Int = 0
+
+@thread_local var TLS_TID Int = 0
+@thread_local var TLS_SLOT Int = 0
+@thread_local var TLS_CTX_DICT Int = 0
+@thread_local var TLS_STK_FREE Int = 0
+@thread_local var TLS_STK_CNT Int = 0
+@thread_local var TLS_LBUF_FREE Int = 0
+@thread_local var TLS_LBUF_CNT Int = 0
+@thread_local var TLS_FRAME_FREE Int = 0
+@thread_local var TLS_FRAME_CNT Int = 0
+@thread_local var TLS_TUP_FREE Int = 0
+@thread_local var TLS_TUP_CNT Int = 0
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum RtGlobalSlot {
+    RtCtrl          = 0
+    AbcInvalCounter = 1
+    EmptyTuple      = 2
+    Bz2Table        = 3
+}
+
+impl RtGlobalSlot {
+    @inline
+    pub fn get(self) Int {
+        unsafe {
+            match self {
+                RtGlobalSlot.RtCtrl => G_RT_CTRL
+                RtGlobalSlot.AbcInvalCounter => G_ABC_INVAL_COUNTER
+                RtGlobalSlot.EmptyTuple => G_EMPTY_TUPLE_SINGLETON
+                RtGlobalSlot.Bz2Table => G_BZ2_TBL
+            }
+        }
+    }
+
+    @inline
+    pub fn set(self, v Int) {
+        unsafe {
+            match self {
+                RtGlobalSlot.RtCtrl => { G_RT_CTRL = v }
+                RtGlobalSlot.AbcInvalCounter => { G_ABC_INVAL_COUNTER = v }
+                RtGlobalSlot.EmptyTuple => { G_EMPTY_TUPLE_SINGLETON = v }
+                RtGlobalSlot.Bz2Table => { G_BZ2_TBL = v }
+            }
+        }
+    }
+}
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum TlsSlot {
+    Tid        = 0
+    ThreadSlot = 1
+    CtxDict    = 2
+}
+
+impl TlsSlot {
+    @inline
+    pub fn get(self) Int {
+        unsafe {
+            match self {
+                TlsSlot.Tid => TLS_TID
+                TlsSlot.ThreadSlot => TLS_SLOT
+                TlsSlot.CtxDict => TLS_CTX_DICT
+            }
+        }
+    }
+
+    @inline
+    pub fn set(self, v Int) {
+        unsafe {
+            match self {
+                TlsSlot.Tid => { TLS_TID = v }
+                TlsSlot.ThreadSlot => { TLS_SLOT = v }
+                TlsSlot.CtxDict => { TLS_CTX_DICT = v }
+            }
+        }
+    }
+}
+
+pub fn rt_tls_reset_after_fork(ctrl Int) {
+    RtGlobalSlot.RtCtrl.set(ctrl)
+    TlsSlot.Tid.set(0)
+    TlsSlot.ThreadSlot.set(0)
+    TlsSlot.CtxDict.set(0)
+}
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum TlsPoolSlot {
+    Stk256 = 0
+    Lbuf16 = 1
+    Frame  = 2
+    Tup4   = 3
+}
+
+impl TlsPoolSlot {
+    @inline
+    fn read_slot(self, is_cnt Bool) Int {
+        unsafe {
+            match self {
+                TlsPoolSlot.Stk256 => if is_cnt { TLS_STK_CNT } else { TLS_STK_FREE }
+                TlsPoolSlot.Lbuf16 => if is_cnt { TLS_LBUF_CNT } else { TLS_LBUF_FREE }
+                TlsPoolSlot.Frame => if is_cnt { TLS_FRAME_CNT } else { TLS_FRAME_FREE }
+                TlsPoolSlot.Tup4 => if is_cnt { TLS_TUP_CNT } else { TLS_TUP_FREE }
+            }
+        }
+    }
+
+    @inline
+    fn write_slot(self, is_cnt Bool, v Int) {
+        unsafe {
+            match self {
+                TlsPoolSlot.Stk256 => { if is_cnt { TLS_STK_CNT = v } else { TLS_STK_FREE = v } }
+                TlsPoolSlot.Lbuf16 => { if is_cnt { TLS_LBUF_CNT = v } else { TLS_LBUF_FREE = v } }
+                TlsPoolSlot.Frame => { if is_cnt { TLS_FRAME_CNT = v } else { TLS_FRAME_FREE = v } }
+                TlsPoolSlot.Tup4 => { if is_cnt { TLS_TUP_CNT = v } else { TLS_TUP_FREE = v } }
+            }
+        }
+    }
+
+    @inline
+    pub fn pop(self) Int {
+        let h = self.read_slot(false)
+        if h != 0 {
+            let c = self.read_slot(true)
+            self.write_slot(false, read_i64(h, 0))
+            self.write_slot(true, if c > 0 { c - 1 } else { 0 })
+        }
+        h
+    }
+
+    @inline
+    pub fn push(self, node NonNullBuf, max_depth Int) Bool
+        requires node.raw() != 0usize && max_depth >= 1 && max_depth <= 64
+    {
+        let c = self.read_slot(true)
+        if c >= max_depth { return false }
+        let p = node.addr()
+        write_i64(p, 0, self.read_slot(false))
+        self.write_slot(false, p)
+        self.write_slot(true, c + 1)
+        true
+    }
+
+    pub fn take_all(self) Int {
+        let h = self.read_slot(false)
+        self.write_slot(false, 0)
+        self.write_slot(true, 0)
+        h
+    }
+}
+
+// --- 6. Unified Strict IEEE-754 C-Libm & C-String Number Parsing Kernel ---
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum LibmUnaryOp {
+    Sqrt   = 0
+    Sin    = 1
+    Cos    = 2
+    Tan    = 3
+    Asin   = 4
+    Acos   = 5
+    Atan   = 6
+    Exp    = 7
+    Log    = 8
+    Log2   = 9
+    Log10  = 10
+    Floor  = 11
+    Ceil   = 12
+    Fabs   = 13
+    Lgamma = 14
+    Tgamma = 15
+    Erf    = 16
+    Erfc   = 17
+    Log1p  = 18
+    Expm1  = 19
+    Sinh   = 20
+    Cosh   = 21
+    Tanh   = 22
+    Asinh  = 23
+    Acosh  = 24
+    Atanh  = 25
+    Cbrt   = 26
+    Exp2   = 27
+}
+
+impl LibmUnaryOp {
+    @inline
+    pub fn eval(self, x Float64) Float64 {
+        unsafe {
+            match self {
+                LibmUnaryOp.Sqrt => sqrt(x)
+                LibmUnaryOp.Sin => sin(x)
+                LibmUnaryOp.Cos => cos(x)
+                LibmUnaryOp.Tan => tan(x)
+                LibmUnaryOp.Asin => asin(x)
+                LibmUnaryOp.Acos => acos(x)
+                LibmUnaryOp.Atan => atan(x)
+                LibmUnaryOp.Exp => exp(x)
+                LibmUnaryOp.Log => log(x)
+                LibmUnaryOp.Log2 => log2(x)
+                LibmUnaryOp.Log10 => log10(x)
+                LibmUnaryOp.Floor => floor(x)
+                LibmUnaryOp.Ceil => ceil(x)
+                LibmUnaryOp.Fabs => fabs(x)
+                LibmUnaryOp.Lgamma => lgamma(x)
+                LibmUnaryOp.Tgamma => tgamma(x)
+                LibmUnaryOp.Erf => erf(x)
+                LibmUnaryOp.Erfc => erfc(x)
+                LibmUnaryOp.Log1p => log1p(x)
+                LibmUnaryOp.Expm1 => expm1(x)
+                LibmUnaryOp.Sinh => sinh(x)
+                LibmUnaryOp.Cosh => cosh(x)
+                LibmUnaryOp.Tanh => tanh(x)
+                LibmUnaryOp.Asinh => asinh(x)
+                LibmUnaryOp.Acosh => acosh(x)
+                LibmUnaryOp.Atanh => atanh(x)
+                LibmUnaryOp.Cbrt => cbrt(x)
+                LibmUnaryOp.Exp2 => exp2(x)
+            }
+        }
+    }
+}
+
+@ffi.repr(UInt8)
+@derive(Eq)
+pub enum LibmBinaryOp {
+    Pow      = 0
+    Atan2    = 1
+    Hypot    = 2
+    Fmod     = 3
+    Copysign = 4
+}
+
+impl LibmBinaryOp {
+    @inline
+    pub fn eval(self, a Float64, b Float64) Float64 {
+        unsafe {
+            match self {
+                LibmBinaryOp.Pow => pow(a, b)
+                LibmBinaryOp.Atan2 => atan2(a, b)
+                LibmBinaryOp.Hypot => hypot(a, b)
+                LibmBinaryOp.Fmod => fmod(a, b)
+                LibmBinaryOp.Copysign => copysign(a, b)
+            }
+        }
+    }
+}
+
+pub fn rt_ldexp(x Float64, e Int) Float64 {
+    let ce = if e > 2147483647 { 2147483647i32 } else if e < -2147483648 { -2147483648i32 } else { e.as(CInt) }
+    unsafe { ldexp(x, ce) }
+}
+
+pub fn c_pow(x Float64, y Float64) Float64 { LibmBinaryOp.Pow.eval(x, y) }
+pub fn c_floor(x Float64) Float64 { LibmUnaryOp.Floor.eval(x) }
+
+// --- 7. OS Dynamic Loader, Threads & Env Primitives ---
+
+@target(unix)
+fn os_dl_open_raw(path CStr, mode CInt) MutPtr[CVoid] { unsafe { dlopen(path, mode).as(MutPtr[CVoid]) } }
+@target(os = "windows")
+fn os_dl_open_raw(path CStr, _mode CInt) MutPtr[CVoid] { unsafe { LoadLibraryA(path).as(MutPtr[CVoid]) } }
+@target(unix)
+fn os_dl_sym_raw(handle MutPtr[CVoid], sym CStr) Ptr[CVoid] { unsafe { dlsym(handle.as(USize), sym).as(Ptr[CVoid]) } }
+@target(os = "windows")
+fn os_dl_sym_raw(handle MutPtr[CVoid], sym CStr) Ptr[CVoid] {
+    unsafe { GetProcAddress(handle.as(USize), sym).as(Ptr[CVoid]) }
+}
+@target(unix)
+fn os_dl_last_err() Text {
+    let msg = cstr_to_text(unsafe { dlerror() })
+    if msg.len() == 0 { "" } else { f": {msg}" }
+}
+@target(os = "windows")
+fn os_dl_last_err() Text { f" (win32 err={unsafe { GetLastError().as(Int) }})" }
+
+@target(unix)
+pub fn rt_current_tid_raw() Int { unsafe { pthread_self().as_int() } }
+@target(os = "windows")
+pub fn rt_current_tid_raw() Int { unsafe { GetCurrentThreadId().as(Int) } }
+
+@verify.requires_gate(qsbr_enter_spawn_gate)
+@target(unix)
+fn os_thread_spawn_raw(start_fn Int, arg Int) Int {
+    let slot = RawBufPtr.alloc_zeroed(8)
+    let rc = unsafe { pthread_create(slot.raw().as(MutPtr[PthreadHandle]), 0.as(Ptr[CVoid]), start_fn.as(Ptr[CVoid]), arg.as(MutPtr[CVoid])) }
+    let tid = if rc == 0i32 { slot.read_i64(0) } else { 0 }
+    slot.free()
+    tid
+}
+
+@verify.requires_gate(qsbr_enter_spawn_gate)
+@target(os = "windows")
+fn os_thread_spawn_raw(start_fn Int, arg Int) Int {
+    unsafe { CreateThread(0.as(Ptr[CVoid]), 0usize, start_fn.as(Ptr[CVoid]), arg.as(MutPtr[CVoid]), 0u32, 0.as(MutPtr[UInt32])).as_int() }
+}
+
+@target(unix)
+pub fn os_thread_join(h Int) {
+    if h != 0 { discard unsafe { pthread_join(PthreadHandle.from_int(h), 0.as(MutPtr[MutPtr[CVoid]])) } }
+}
+@target(os = "windows")
+pub fn os_thread_join(h Int) {
+    if h != 0 {
+        let wh = WinHandle.from_int(h)
+        unsafe {
+            discard WaitForSingleObject(wh, 0xFFFFFFFFu32)
+            discard CloseHandle(wh)
+        }
+    }
+}
+
+pub fn rt_getenv_cstr(name CStr) CStr { unsafe { getenv(name) } }
+@target(unix)
+fn set_env_ro_cstr(k CStr, v Text) { unsafe { discard setenv(k, v.as_cstr_ptr().as(CStr), 1i32) } }
+@target(os = "windows")
+fn set_env_ro_cstr(k CStr, v Text) { unsafe { discard _putenv_s(k, v.as_cstr_ptr().as(CStr)) } }
+@target(unix)
+pub fn os_setenv_raw(k Text, v Text) Int {
+    if k == "PIVOT_RT_CTRL" || k.is_empty() { return 0 }
+    unsafe { setenv(k.as_cstr_ptr().as(CStr), v.as_cstr_ptr().as(CStr), 1i32).as(Int) }
+}
+@target(os = "windows")
+pub fn os_setenv_raw(_k Text, _v Text) Int { 0 }
+@target(unix)
+pub fn os_unsetenv_raw(k Text) Int {
+    if k == "PIVOT_RT_CTRL" || k.is_empty() { return 0 }
+    unsafe { unsetenv(k.as_cstr_ptr().as(CStr)).as(Int) }
+}
+@target(os = "windows")
+pub fn os_unsetenv_raw(_k Text) Int { 0 }
+
+@mem.no_heap
+pub fn rt_thread_sleep_ms(ms Int) requires ms >= 0 && ms <= 60000 { discard unsafe { taut_thread_sleep_ms(ms) } }

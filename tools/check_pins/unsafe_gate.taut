@@ -1,0 +1,349 @@
+// tools/check_pins/unsafe_gate.taut — A-10 Pillar 4 Permanent Unsafe-Confinement & S061 Filename Ratchet Gate
+//
+// Fail-closed architectural guard enforcing:
+//   1. Raw `unsafe {` occurrences in `runtime/*.taut` OUTSIDE `runtime/rt_mem.taut` stay <= `MAX_RT_UNSAFE_OUTSIDE`.
+//   2. Total raw `unsafe {` occurrences across ALL of `runtime/*.taut` stay <= `MAX_RT_UNSAFE_TOTAL`.
+//   3. Canonical contract-checked `runtime/rt_mem.taut` exists and stays <= `MAX_RT_MEM_LOC` (650 LOC).
+//   4. Zero NEW mechanical overflow filenames (`*_helpers`, `*_ext`, `*_extra`, `*_part[0-9]`, `*_aux`)
+//      outside the frozen 9-file legacy allowlist (`S061` anti-bloat discipline).
+
+import std.os.fs
+
+pub const MAX_RT_UNSAFE_OUTSIDE Int = 40
+pub const MAX_RT_UNSAFE_TOTAL   Int = 99
+pub const MAX_RT_MEM_LOC        Int = 650
+
+pub record UnsafeGateSummary {
+    pub rt_files        Int
+    pub outside_rt_mem  Int
+    pub inside_rt_mem   Int
+    pub total_rt_unsafe Int
+    pub rt_mem_loc      Int
+    pub checked_files   Int
+}
+
+pure fn is_ident_byte(b Int) Bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+pure fn is_ws_byte(b Int) Bool {
+    b.match(32 | 9 | 10 | 13)
+}
+
+/// Counts genuine lexical `unsafe {` block headers in Taut source, skipping `//` comments,
+/// `/* ... */` block comments, and `"..."` string literals.
+pub pure fn count_unsafe_blocks_in_src(src Text) Int
+    ensures result >= 0
+{
+    let n = src.len()
+    var i = 0
+    var count = 0
+    var in_line_comment = false
+    var block_depth = 0
+    var in_str = false
+    while i < n {
+        let b = src.byte_at(i).as(Int)
+        if in_line_comment {
+            if b == 10 { in_line_comment = false }
+            i += 1
+            continue
+        }
+        if block_depth > 0 {
+            if b == 47 && i + 1 < n && src.byte_at(i + 1).as(Int) == 42 {
+                block_depth += 1
+                i += 2
+                continue
+            }
+            if b == 42 && i + 1 < n && src.byte_at(i + 1).as(Int) == 47 {
+                block_depth -= 1
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if in_str {
+            if b == 92 && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == 34 { in_str = false }
+            i += 1
+            continue
+        }
+        if b == 47 && i + 1 < n {
+            let nxt = src.byte_at(i + 1).as(Int)
+            if nxt == 47 {
+                in_line_comment = true
+                i += 2
+                continue
+            }
+            if nxt == 42 {
+                block_depth = 1
+                i += 2
+                continue
+            }
+        }
+        if b == 34 {
+            in_str = true
+            i += 1
+            continue
+        }
+        // Match keyword `unsafe` with word boundaries followed by whitespace and `{`
+        if b == 117 && i + 6 <= n && src[i..i + 6] == "unsafe" {
+            let prev_ok = i == 0 || !is_ident_byte(src.byte_at(i - 1).as(Int))
+            let after_ok = i + 6 == n || !is_ident_byte(src.byte_at(i + 6).as(Int))
+            if prev_ok && after_ok {
+                var j = i + 6
+                while j < n && is_ws_byte(src.byte_at(j).as(Int)) {
+                    j += 1
+                }
+                if j < n && src.byte_at(j).as(Int) == 123 {
+                    if count < 1000000 { count += 1 }
+                    i = j + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    count
+}
+
+pure fn count_lines_in_src(src Text) Int
+    ensures result >= 0
+{
+    if src.is_empty() { return 0 }
+    let lines = src.split("\n")
+    let n = len(lines)
+    if n > 0 && lines[n - 1].is_empty() { n - 1 } else { n }
+}
+
+pure fn is_legacy_overflow_allowlisted(rel_path Text) Bool {
+    rel_path.match(
+        "capi/capi_ext.taut"
+        | "runtime/builtins_ext.taut"
+        | "runtime/exc_helpers.taut"
+        | "runtime/stdlib_ext.taut"
+        | "runtime/stdlib_float_ext.taut"
+        | "runtime/stdlib_time_ext.taut"
+        | "vm/vm_dispatch_ext.taut"
+        | "vm/vm_ext.taut"
+        | "vm/vm_helpers.taut"
+    )
+}
+
+/// Returns `true` iff `rel_path` introduces a forbidden new `S061` mechanical overflow filename.
+pub pure fn is_forbidden_new_overflow_file(rel_path Text) Bool {
+    if is_legacy_overflow_allowlisted(rel_path) { return false }
+    if rel_path.ends_with("_helpers.taut")
+        || rel_path.ends_with("_ext.taut")
+        || rel_path.ends_with("_extra.taut")
+        || rel_path.ends_with("_aux.taut") {
+        return true
+    }
+    if rel_path.ends_with(".taut") && rel_path.len() >= 11 {
+        let stem = rel_path[0..rel_path.len() - 5]
+        let slen = stem.len()
+        if slen >= 6 {
+            let last_b = stem.byte_at(slen - 1).as(Int)
+            if last_b >= 48 && last_b <= 57 && stem[slen - 6..slen - 1] == "_part" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub pure fn check_unsafe_budgets(
+    outside Int,
+    inside Int,
+    rt_mem_loc Int,
+    max_outside Int,
+    max_total Int,
+    max_rt_mem_loc Int,
+) Result[Bool, Text] {
+    if rt_mem_loc <= 0 {
+        return Err("E_RT_MEM_MISSING: canonical `runtime/rt_mem.taut` is missing or empty")
+    }
+    if rt_mem_loc > max_rt_mem_loc {
+        return Err(
+            f"E_RT_MEM_LOC: `runtime/rt_mem.taut` has {rt_mem_loc} LOC (cap <= {max_rt_mem_loc} LOC)"
+        )
+    }
+    if outside > max_outside {
+        return Err(
+            f"E_RT_UNSAFE_OUTSIDE: {outside} raw `unsafe {{` block(s) outside `runtime/rt_mem.taut` (cap <= {max_outside})"
+        )
+    }
+    let total = wrapping { outside + inside }
+    if total > max_total {
+        return Err(
+            f"E_RT_UNSAFE_TOTAL: {total} total raw `unsafe {{` block(s) in `runtime/` (cap <= {max_total})"
+        )
+    }
+    Ok(true)
+}
+
+fn collect_sorted_taut_in_dir(dir Text) List[Text] {
+    var out List[Text] = []
+    let entries = fs.read_dir(dir)
+    for _, name in entries {
+        if name.ends_with(".taut") {
+            let p = f"{dir}/{name}"
+            if fs.is_file(p) {
+                out.push(p)
+            }
+        }
+    }
+    var i = 1
+    while i < len(out) {
+        let key = out[i]
+        var j = i - 1
+        while j >= 0 && out[j] > key {
+            out[j + 1] = out[j]
+            j -= 1
+        }
+        out[j + 1] = key
+        i += 1
+    }
+    out
+}
+
+pub fn audit_runtime_unsafe_and_s061() Result[UnsafeGateSummary, Text] {
+    let prod_dirs = [
+        "abi",
+        "front",
+        "runtime",
+        "compiler",
+        "jit",
+        "vm",
+        "capi",
+        "cmd/pivot",
+        "proofs",
+        "tools/bench",
+        "tools/check_pins",
+        "tools/lint_oop",
+        "tools/run_audit_oracle",
+        "tools/run_libtest",
+        "tools/run_py_conformance",
+        "tools/run_tests",
+        "tools/verify_lean4",
+    ]
+    var checked_files = 0
+    for _, d in prod_dirs {
+        let files = collect_sorted_taut_in_dir(d)
+        for _, p in files {
+            checked_files += 1
+            if is_forbidden_new_overflow_file(p) {
+                return Err(f"E_S061_OVERFLOW_FILE: forbidden new mechanical overflow file `{p}` (`S061`)")
+            }
+        }
+    }
+
+    let rt_files = collect_sorted_taut_in_dir("runtime")
+    var outside = 0
+    var inside = 0
+    var rt_mem_loc = 0
+    var rt_count = 0
+    for _, p in rt_files {
+        if p.ends_with("_test.taut") { continue }
+        rt_count += 1
+        let src = match fs.read(p) {
+            Ok(s) => s
+            Err(e) => { return Err(f"E_RT_UNSAFE_IO: cannot read `{p}`: {e.message()}") }
+        }
+        let u = count_unsafe_blocks_in_src(src)
+        if p == "runtime/rt_mem.taut" {
+            inside += u
+            rt_mem_loc = count_lines_in_src(src)
+        } else {
+            outside += u
+        }
+    }
+
+    discard check_unsafe_budgets(
+        outside,
+        inside,
+        rt_mem_loc,
+        MAX_RT_UNSAFE_OUTSIDE,
+        MAX_RT_UNSAFE_TOTAL,
+        MAX_RT_MEM_LOC
+    )?
+    Ok(UnsafeGateSummary {
+            rt_files = rt_count,
+            outside_rt_mem = outside,
+            inside_rt_mem = inside,
+            total_rt_unsafe = outside + inside,
+            rt_mem_loc,
+            checked_files,
+    })
+}
+
+pub pure fn run_unsafe_gate_self_test() Result[Bool, Text] {
+    // 1. Lexical scanner skips comments/strings and counts multiple real blocks accurately.
+    let sample = "// unsafe { comment }\n/* unsafe { block } */\nlet s = \"unsafe { str }\"\nlet a = unsafe { 1 } + unsafe { 2 }\nlet my_unsafe = 3\n"
+    let got = count_unsafe_blocks_in_src(sample)
+    if got != 2 {
+        return Err(f"E_UNSAFE_GATE_SELFTEST: expected 2 real unsafe blocks, got {got}")
+    }
+    // 2. Exceeding outside-rt_mem cap MUST fail closed.
+    match check_unsafe_budgets(
+        MAX_RT_UNSAFE_OUTSIDE + 1,
+        10,
+        400,
+        MAX_RT_UNSAFE_OUTSIDE,
+        MAX_RT_UNSAFE_TOTAL,
+        MAX_RT_MEM_LOC
+    ) {
+        Ok(_) => { return Err("E_UNSAFE_GATE_SELFTEST: failed to reject outside-rt_mem unsafe regression") }
+        Err(msg) => {
+            if !msg.contains("E_RT_UNSAFE_OUTSIDE") {
+                return Err(f"E_UNSAFE_GATE_SELFTEST: wrong outside error: {msg}")
+            }
+        }
+    }
+    // 3. Exceeding total runtime/ cap MUST fail closed.
+    match check_unsafe_budgets(
+        10,
+        MAX_RT_UNSAFE_TOTAL,
+        400,
+        MAX_RT_UNSAFE_OUTSIDE,
+        MAX_RT_UNSAFE_TOTAL,
+        MAX_RT_MEM_LOC
+    ) {
+        Ok(_) => { return Err("E_UNSAFE_GATE_SELFTEST: failed to reject total runtime unsafe regression") }
+        Err(msg) => {
+            if !msg.contains("E_RT_UNSAFE_TOTAL") {
+                return Err(f"E_UNSAFE_GATE_SELFTEST: wrong total error: {msg}")
+            }
+        }
+    }
+    // 4. Exceeding rt_mem.taut 650 LOC cap MUST fail closed.
+    match check_unsafe_budgets(0, 10, MAX_RT_MEM_LOC + 1, MAX_RT_UNSAFE_OUTSIDE, MAX_RT_UNSAFE_TOTAL, MAX_RT_MEM_LOC) {
+        Ok(_) => { return Err("E_UNSAFE_GATE_SELFTEST: failed to reject rt_mem.taut > 650 LOC") }
+        Err(msg) => {
+            if !msg.contains("E_RT_MEM_LOC") {
+                return Err(f"E_UNSAFE_GATE_SELFTEST: wrong rt_mem LOC error: {msg}")
+            }
+        }
+    }
+    // 5. New S061 mechanical overflow filenames MUST fail closed; legacy allowlist & rt_mem.taut pass.
+    let bad_names = [
+        "runtime/foo_helpers.taut",
+        "runtime/bar_ext.taut",
+        "runtime/baz_extra.taut",
+        "vm/ops_part2.taut",
+        "jit/emit_aux.taut",
+    ]
+    for _, bn in bad_names {
+        if !is_forbidden_new_overflow_file(bn) {
+            return Err(f"E_UNSAFE_GATE_SELFTEST: failed to reject S061 overflow file `{bn}`")
+        }
+    }
+    if is_forbidden_new_overflow_file("runtime/rt_mem.taut")
+        || is_forbidden_new_overflow_file("runtime/builtins_ext.taut") {
+        return Err("E_UNSAFE_GATE_SELFTEST: falsely rejected valid/legacy file")
+    }
+    Ok(true)
+}
