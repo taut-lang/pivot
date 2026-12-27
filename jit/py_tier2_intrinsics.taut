@@ -19,15 +19,9 @@ import taut_kit.kova_kbc.{
     K_OP_FPTOSI, K_OP_INTRIN, K_OP_SUB, K_OP_XOR, K_TY_F64, K_TY_I1, K_TY_I64, MK_A0_A1_VID, MK_A0_VID, MK_POOL_A0_A1,
 }
 
-@target(arch = "aarch64")
+/// Structured `TargetCaps`-driven single-rounding hardware FMA eligibility (`OPT-06` + `DEF-295`).
 pub pure fn host_has_hw_single_round_fma() Bool {
-    abi.abi_jit_fma_hw_allowed(1, 1) == 1
-}
-
-@target(arch = "x86_64")
-pub pure fn host_has_hw_single_round_fma() Bool {
-    // Kova v1.4.0 `x64_shared_caps()` does not assert `FEAT_FMA` (`DEF-295`); keep exact single-round libm `fma`.
-    abi.abi_jit_fma_hw_allowed(0, 0) == 1
+    TargetCaps.host().allows_hw_single_round_fma(64)
 }
 
 /// Map `ABI_JIT_EXC_*` non-replaying Tier-2 exception code (`1..=6`) to Python exception error text.
@@ -95,7 +89,7 @@ impl KbcBuilder {
         self.switch_to(ok_bb)
     }
 
-    /// `OPT-01`: Guarded native `K_INTRIN_FSQRT` for `math.sqrt(x)`.
+    /// `OPT-01` + `OPT-06`: Guarded native `K_INTRIN_FSQRT` for `math.sqrt(x)` gated by `TargetCaps`.
     /// Uses `FCMP_OLT(x, 0.0)` so `-0.0`, `+0.0`, `+Inf`, and `NaN` pass straight to hardware `FSQRT`
     /// while strictly negative non-NaN inputs (`-1.0`, `-5e-324`, `-Inf`) raise `ValueError`.
     pub fn emit_hw_sqrt(
@@ -106,6 +100,9 @@ impl KbcBuilder {
     ) Result[JitVal, Text] {
         if !a.is_scalar() || !is_jty_numeric(a.jty) {
             return Err("non-numeric argument to math.sqrt in JIT")
+        }
+        if !TargetCaps.host().query_intrin(CapIntrinKind.Fsqrt, 64).is_supported() {
+            return Err("host TargetCaps does not support hardware f64 sqrt")
         }
         let fa = self.to_f64_vid(a)
         if a.aux_c != 77 {
@@ -122,10 +119,13 @@ impl KbcBuilder {
         Ok(rjv)
     }
 
-    /// `OPT-01`: Native `K_INTRIN_FABS` for `math.fabs(x)` / `abs(float)` (exact IEEE-754 bit parity).
+    /// `OPT-01` + `OPT-06`: Native `K_INTRIN_FABS` for `math.fabs(x)` / `abs(float)` (exact IEEE-754 bit parity).
     pub fn emit_hw_fabs(inout self, a JitVal) Result[JitVal, Text] {
         if !a.is_scalar() || !is_jty_numeric(a.jty) {
             return Err("non-numeric argument to math.fabs in JIT")
+        }
+        if !TargetCaps.host().query_intrin(CapIntrinKind.Fabs, 64).is_supported() {
+            return Err("host TargetCaps does not support f64 fabs")
         }
         let fa = self.to_f64_vid(a)
         let ps = self.push_pool([fa])
@@ -137,7 +137,7 @@ impl KbcBuilder {
         Ok(rjv)
     }
 
-    /// `OPT-01`: Guarded native `K_INTRIN_{FFLOOR,FCEIL,FTRUNC}` + trap-free `K_OP_FPTOSI` for `math.{floor,ceil,trunc}`.
+    /// `OPT-01` + `OPT-06`: Guarded native `K_INTRIN_{FFLOOR,FCEIL,FTRUNC}` + trap-free `K_OP_FPTOSI` for `math.{floor,ceil,trunc}`.
     /// Fast path executes hardware `frintm`/`frintp`/`frintz` (`roundsd`) + range check `[-2^63, 2^63)` + `fcvtzs`.
     /// Cold path classifies `NaN` -> `ValueError`, `±Inf` -> `OverflowError`, and finite `|x| >= 2^63` -> VM BigInt deopt.
     pub fn emit_hw_round_int(
@@ -154,8 +154,17 @@ impl KbcBuilder {
         if a.jty == JTY_INT || a.jty == JTY_BOOL {
             return Ok(mk_jv(a.vid, JTY_INT))
         }
-        if !intrin_id.match(K_INTRIN_FFLOOR | K_INTRIN_FCEIL | K_INTRIN_FTRUNC) {
+        let cap_kind = if intrin_id == K_INTRIN_FFLOOR {
+            CapIntrinKind.Ffloor
+        } else if intrin_id == K_INTRIN_FCEIL {
+            CapIntrinKind.Fceil
+        } else if intrin_id == K_INTRIN_FTRUNC {
+            CapIntrinKind.Ftrunc
+        } else {
             return Err("unsupported rounding intrinsic in JIT")
+        }
+        if !TargetCaps.host().query_intrin(cap_kind, 64).is_supported() {
+            return Err("host TargetCaps does not support f64 rounding intrinsic")
         }
         let fa = self.to_f64_vid(a)
         let ps = self.push_pool([fa])
@@ -203,11 +212,12 @@ impl KbcBuilder {
         Ok(mk_jv(iv, JTY_INT))
     }
 
-    /// `OPT-01` + `DEF-295`: Strict single-rounding `math.fma(x, y, z)`.
-    /// Emits native `K_INTRIN_FMA` (`fmadd`) ONLY when hardware single-rounding is guaranteed (`host_has_hw_single_round_fma()`);
-    /// otherwise calls exact single-rounded C99 `jit_rt_fma`. Fast path checks `fabs(r) < +Inf` in 1 compare.
-    pub fn emit_hw_fma(
+    /// `OPT-01` + `OPT-06` + `DEF-295`: Strict single-rounding `math.fma(x, y, z)` driven by `TargetCaps`.
+    /// Emits native `K_INTRIN_FMA` (`fmadd`) ONLY when `caps.query_intrin(CapIntrinKind.Fma, 64).is_native()`
+    /// guarantees hardware single-rounding; otherwise calls exact single-rounded C99 `jit_rt_fma`.
+    pub fn emit_hw_fma_with_caps(
         inout self,
+        caps TargetCaps,
         a JitVal,
         b JitVal,
         c JitVal,
@@ -221,7 +231,11 @@ impl KbcBuilder {
         let fa = self.to_f64_vid(a)
         let fbv = self.to_f64_vid(b)
         let fc = self.to_f64_vid(c)
-        let rv = if host_has_hw_single_round_fma() {
+        if caps.can_contract_fma(FpContractMode.FiniteOnly, false) {
+            return Err("DEF-295 invariant violation: FiniteOnly cannot authorize FMA contraction")
+        }
+        let fma_q = caps.query_intrin(CapIntrinKind.Fma, 64)
+        let rv = if fma_q.is_native() && caps.allows_hw_single_round_fma(64) {
             let ps = self.push_pool([fa, fbv, fc])
             self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_F64, K_INTRIN_FMA, ps, 3, MK_POOL_A0_A1)
         } else {
@@ -277,6 +291,18 @@ impl KbcBuilder {
         Ok(mk_jv(rv, JTY_FLOAT))
     }
 
+    /// Host-target `math.fma(x, y, z)` delegating to `emit_hw_fma_with_caps(TargetCaps.host(), ...)`.
+    pub fn emit_hw_fma(
+        inout self,
+        a JitVal,
+        b JitVal,
+        c JitVal,
+        exc_env_vid Int,
+        osr_exc_bb Int,
+    ) Result[JitVal, Text] {
+        self.emit_hw_fma_with_caps(TargetCaps.host(), a, b, c, exc_env_vid, osr_exc_bb)
+    }
+
     /// Branchless 64-bit unsigned magnitude `|x|` for ALL `Int64` (including `INT64_MIN = -2^63`):
     /// `mask = x >>s 63; mag = (x ^ mask) -w mask` (proved in Lean 4 `PivotMetatheory.intAbsU64_eq_natAbs`).
     fn emit_abs_u64_i64(inout self, x_vid Int) Int {
@@ -286,10 +312,13 @@ impl KbcBuilder {
         self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, xored, mask, MK_A0_A1_VID)
     }
 
-    /// `OPT-02`: Native hardware `K_INTRIN_POPCNT` for `int.bit_count()` (branchless, exact on all 2^64 `Int64`).
-    pub fn emit_hw_int_bit_count(inout self, a JitVal) Result[JitVal, Text] {
+    /// `OPT-02` + `OPT-06` + `DEF-296`: `TargetCaps`-driven `K_INTRIN_POPCNT` for `int.bit_count()`.
+    pub fn emit_hw_int_bit_count_with_caps(inout self, caps TargetCaps, a JitVal) Result[JitVal, Text] {
         if !a.is_scalar() || (a.jty != JTY_INT && a.jty != JTY_BOOL) {
             return Err("non-int receiver for bit_count() in JIT")
+        }
+        if !caps.query_intrin(CapIntrinKind.Popcnt, 64).is_supported() {
+            return Err("target caps cannot lower 64-bit POPCNT")
         }
         let mag = self.emit_abs_u64_i64(a.vid)
         let ps = self.push_pool([mag])
@@ -297,10 +326,18 @@ impl KbcBuilder {
         Ok(mk_jv(cnt, JTY_INT))
     }
 
-    /// `OPT-02`: Native hardware `K_INTRIN_CLZ` for `int.bit_length()` (`64 - clz(|x|)`, branchless, exact on all 2^64 `Int64`).
-    pub fn emit_hw_int_bit_length(inout self, a JitVal) Result[JitVal, Text] {
+    /// `OPT-02`: Native hardware `K_INTRIN_POPCNT` for `int.bit_count()` (branchless, exact on all 2^64 `Int64`).
+    pub fn emit_hw_int_bit_count(inout self, a JitVal) Result[JitVal, Text] {
+        self.emit_hw_int_bit_count_with_caps(TargetCaps.host(), a)
+    }
+
+    /// `OPT-02` + `OPT-06` + `DEF-296`: `TargetCaps`-driven `K_INTRIN_CLZ` for `int.bit_length()` (`64 - clz(|x|)`).
+    pub fn emit_hw_int_bit_length_with_caps(inout self, caps TargetCaps, a JitVal) Result[JitVal, Text] {
         if !a.is_scalar() || (a.jty != JTY_INT && a.jty != JTY_BOOL) {
             return Err("non-int receiver for bit_length() in JIT")
+        }
+        if !caps.query_intrin(CapIntrinKind.Clz, 64).is_supported() {
+            return Err("target caps cannot lower 64-bit CLZ")
         }
         let mag = self.emit_abs_u64_i64(a.vid)
         let ps = self.push_pool([mag])
@@ -308,5 +345,10 @@ impl KbcBuilder {
         let c64 = self.const_i64(64)
         let bl = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, c64, lz, MK_A0_A1_VID)
         Ok(mk_jv(bl, JTY_INT))
+    }
+
+    /// `OPT-02`: Native hardware `K_INTRIN_CLZ` for `int.bit_length()` (`64 - clz(|x|)`, branchless, exact on all 2^64 `Int64`).
+    pub fn emit_hw_int_bit_length(inout self, a JitVal) Result[JitVal, Text] {
+        self.emit_hw_int_bit_length_with_caps(TargetCaps.host(), a)
     }
 }
