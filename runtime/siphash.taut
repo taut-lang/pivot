@@ -1,0 +1,231 @@
+// runtime/siphash.taut — CPython 3.14 SipHash-1-3 & `PYTHONHASHSEED` String/Bytes/MemoryView Hashing
+//
+// Matches CPython `Python/pyhash.c::_Py_HashBytes` (Py_HASH_SIPHASH13, 64-bit little-endian):
+//   - Empty `""`, `b""`, `memoryview(b"")` -> `0`
+//   - `PYTHONHASHSEED=0` -> zero 128-bit key `(0, 0)`
+//   - `PYTHONHASHSEED=<1..4294967295>` -> exact CPython `lcg_urandom` 16-byte key derivation
+//   - `PYTHONHASHSEED=random` or unset -> 16 bytes from OS CSPRNG (`fill_os_random`)
+//   - `str` hashes its compact UCS-1/UCS-2/UCS-4 little-endian representation (identical to CPython)
+//   - Final hash `-1` is mapped to `-2` per CPython `Py_hash_t` convention.
+
+import std.os.env
+
+fn sip_rotl64(x UInt64, b UInt64) UInt64 {
+    (x << b) | (x >> (64u64 - b))
+}
+
+fn sip_load_le64(buf Int, off Int) UInt64 {
+    let b0 = read_u8(buf, off).as(UInt64)
+    let b1 = read_u8(buf, off + 1).as(UInt64) << 8u64
+    let b2 = read_u8(buf, off + 2).as(UInt64) << 16u64
+    let b3 = read_u8(buf, off + 3).as(UInt64) << 24u64
+    let b4 = read_u8(buf, off + 4).as(UInt64) << 32u64
+    let b5 = read_u8(buf, off + 5).as(UInt64) << 40u64
+    let b6 = read_u8(buf, off + 6).as(UInt64) << 48u64
+    let b7 = read_u8(buf, off + 7).as(UInt64) << 56u64
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}
+
+fn sip_parse_seed_u32(s Text) Option[Int] {
+    if s.is_empty() { return None }
+    var acc = 0
+    var i = 0
+    while i < s.len() {
+        let c = s.byte_at(i)
+        if c < 48 || c > 57 { return None }
+        acc = acc * 10 + (c - 48)
+        if acc > 4294967295 { return None }
+        i += 1
+    }
+    Some(acc)
+}
+
+fn sip_init_secret_once(ctrl Int) {
+    var k0 UInt64 = 0u64
+    var k1 UInt64 = 0u64
+    let raw_env = env.Env.get("PYTHONHASHSEED") ?? "random"
+    match sip_parse_seed_u32(raw_env.trim()) {
+        Some(seed) => {
+            if seed > 0 {
+                let sec = mem_alloc(16)
+                var x = seed
+                var i = 0
+                while i < 16 {
+                    x = wrapping { (214013 * x + 2531011) & 0x7fffffff }
+                    write_u8(sec, i, (x >> 16) & 255)
+                    i += 1
+                }
+                k0 = sip_load_le64(sec, 0)
+                k1 = sip_load_le64(sec, 8)
+                mem_free(sec.as(MutPtr[CVoid]))
+            }
+        }
+        None => {
+            let sec = mem_alloc(16)
+            let u = sec.wrapping_as(USize)
+            if u != 0usize {
+                NonNullBuf.from(u).fill_os_random(16)
+            }
+            k0 = sip_load_le64(sec, 0)
+            k1 = sip_load_le64(sec, 8)
+            mem_free(sec.as(MutPtr[CVoid]))
+        }
+    }
+    write_i64(ctrl, CTRL_HASH_K0, k0.wrapping_as(Int))
+    write_i64(ctrl, CTRL_HASH_K1, k1.wrapping_as(Int))
+    atomic_store64(ctrl, CTRL_HASH_INITED, 1)
+}
+
+fn sip_get_keys() (UInt64, UInt64) {
+    let ctrl = rt_ctrl()
+    if atomic_load64(ctrl, CTRL_HASH_INITED) == 0 {
+        sip_init_secret_once(ctrl)
+    }
+    (
+        read_i64(ctrl, CTRL_HASH_K0).wrapping_as(UInt64),
+        read_i64(ctrl, CTRL_HASH_K1).wrapping_as(UInt64),
+    )
+}
+
+pub fn py_siphash13_raw(base Int, n Int) Int {
+    if n <= 0 || base == 0 { return 0 }
+    let (k0, k1) = sip_get_keys()
+    var v0 = 0x736f6d6570736575u64 ^ k0
+    var v1 = 0x646f72616e646f6du64 ^ k1
+    var v2 = 0x6c7967656e657261u64 ^ k0
+    var v3 = 0x7465646279746573u64 ^ k1
+    var b = (n.wrapping_as(UInt64) & 255u64) << 56u64
+    var i = 0
+    while i + 8 <= n {
+        let m = sip_load_le64(base, i)
+        v3 = v3 ^ m
+        v0 = wrapping { v0 + v1 }; v1 = sip_rotl64(v1, 13u64); v1 = v1 ^ v0; v0 = sip_rotl64(v0, 32u64)
+        v2 = wrapping { v2 + v3 }; v3 = sip_rotl64(v3, 16u64); v3 = v3 ^ v2
+        v0 = wrapping { v0 + v3 }; v3 = sip_rotl64(v3, 21u64); v3 = v3 ^ v0
+        v2 = wrapping { v2 + v1 }; v1 = sip_rotl64(v1, 17u64); v1 = v1 ^ v2; v2 = sip_rotl64(v2, 32u64)
+        v0 = v0 ^ m
+        i += 8
+    }
+    var tail = 0u64
+    var j = 0
+    while i + j < n {
+        tail = tail | (read_u8(base, i + j).as(UInt64) << ((j * 8).wrapping_as(UInt64)))
+        j += 1
+    }
+    b = b | tail
+    v3 = v3 ^ b
+    v0 = wrapping { v0 + v1 }; v1 = sip_rotl64(v1, 13u64); v1 = v1 ^ v0; v0 = sip_rotl64(v0, 32u64)
+    v2 = wrapping { v2 + v3 }; v3 = sip_rotl64(v3, 16u64); v3 = v3 ^ v2
+    v0 = wrapping { v0 + v3 }; v3 = sip_rotl64(v3, 21u64); v3 = v3 ^ v0
+    v2 = wrapping { v2 + v1 }; v1 = sip_rotl64(v1, 17u64); v1 = v1 ^ v2; v2 = sip_rotl64(v2, 32u64)
+    v0 = v0 ^ b
+    v2 = v2 ^ 0xffu64
+    var r = 0
+    while r < 3 {
+        v0 = wrapping { v0 + v1 }; v1 = sip_rotl64(v1, 13u64); v1 = v1 ^ v0; v0 = sip_rotl64(v0, 32u64)
+        v2 = wrapping { v2 + v3 }; v3 = sip_rotl64(v3, 16u64); v3 = v3 ^ v2
+        v0 = wrapping { v0 + v3 }; v3 = sip_rotl64(v3, 21u64); v3 = v3 ^ v0
+        v2 = wrapping { v2 + v1 }; v1 = sip_rotl64(v1, 17u64); v1 = v1 ^ v2; v2 = sip_rotl64(v2, 32u64)
+        r += 1
+    }
+    let h = ((v0 ^ v1) ^ (v2 ^ v3)).wrapping_as(Int)
+    if h == -1 { -2 } else { h }
+}
+
+/// Hash UTF-8 `KIND_STR` using CPython's exact compact UCS-1/UCS-2/UCS-4 little-endian buffer.
+pub fn py_siphash13_str_ptr(p Int) Int {
+    let n = read_len(p, OFF_OB_SIZE)
+    if n <= 0 { return 0 }
+    let cached = read_i64(p, STR_OFF_HASH)
+    if cached != 0 { return cached }
+    let base = read_i64(p, STR_OFF_DATA)
+    var is_ascii = true
+    var i = 0
+    while i < n {
+        if read_u8(base, i) >= 128 {
+            is_ascii = false
+            break
+        }
+        i += 1
+    }
+    let h = if is_ascii {
+        py_siphash13_raw(base, n)
+    } else {
+        py_siphash13_utf8_as_ucs(base, n)
+    }
+    if h != 0 { write_i64(p, STR_OFF_HASH, h) }
+    h
+}
+
+fn py_siphash13_utf8_as_ucs(base Int, n Int) Int {
+    var cps List[Int] = []
+    var max_cp = 0
+    var i = 0
+    while i < n {
+        let b0 = read_u8(base, i)
+        var cp = b0
+        if b0 < 128 {
+            i += 1
+        } else if (b0 & 0xe0) == 0xc0 && i + 1 < n {
+            cp = ((b0 & 0x1f) << 6) | (read_u8(base, i + 1) & 0x3f)
+            i += 2
+        } else if (b0 & 0xf0) == 0xe0 && i + 2 < n {
+            cp = ((b0 & 0x0f) << 12) | ((read_u8(base, i + 1) & 0x3f) << 6) | (read_u8(base, i + 2) & 0x3f)
+            i += 3
+        } else if (b0 & 0xf8) == 0xf0 && i + 3 < n {
+            let c0 = (b0 & 0x07) << 18
+            let c1 = (read_u8(base, i + 1) & 0x3f) << 12
+            let c2 = (read_u8(base, i + 2) & 0x3f) << 6
+            cp = c0 | c1 | c2 | (read_u8(base, i + 3) & 0x3f)
+            i += 4
+        } else {
+            i += 1
+        }
+        if cp > max_cp { max_cp = cp }
+        cps.push(cp)
+    }
+    let nc = cps.len()
+    let kind_bytes = if max_cp <= 255 { 1 } else if max_cp <= 65535 { 2 } else { 4 }
+    let tot = nc * kind_bytes
+    let tmp = mem_alloc(tot)
+    var j = 0
+    while j < nc {
+        let cp = cps[j]
+        let off = j * kind_bytes
+        write_u8(tmp, off, cp & 255)
+        if kind_bytes >= 2 { write_u8(tmp, off + 1, (cp >> 8) & 255) }
+        if kind_bytes >= 4 {
+            write_u8(tmp, off + 2, (cp >> 16) & 255)
+            write_u8(tmp, off + 3, (cp >> 24) & 255)
+        }
+        j += 1
+    }
+    let h = py_siphash13_raw(tmp, tot)
+    mem_free(tmp.as(MutPtr[CVoid]))
+    h
+}
+
+pub fn py_siphash13_bytes_ptr(p Int) Int {
+    let n = read_len(p, OFF_OB_SIZE)
+    if n <= 0 { return 0 }
+    let cached = read_i64(p, BYTES_OFF_HASH)
+    if cached != 0 { return cached }
+    let h = py_siphash13_raw(read_i64(p, BYTES_OFF_DATA), n)
+    if h != 0 { write_i64(p, BYTES_OFF_HASH, h) }
+    h
+}
+
+pub fn py_memview_hash_ptr(p Int) Int {
+    let fl = read_i64(p, MEMVIEW_OFF_FLAGS)
+    if (fl & MV_FLAG_RELEASED) != 0 {
+        exc_set(py_exc_new(EXC_VALUE_ERROR, "operation forbidden on released memoryview object"))
+        return -1
+    }
+    if (fl & MV_FLAG_RO) == 0 {
+        exc_set(py_exc_new(EXC_TYPE_ERROR, "cannot hash writable memoryview object"))
+        return -1
+    }
+    let n = read_len(p, OFF_OB_SIZE)
+    if n <= 0 { return 0 }
+    py_siphash13_raw(read_i64(p, MEMVIEW_OFF_DATA), n)
+}

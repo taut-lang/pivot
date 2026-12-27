@@ -1,0 +1,659 @@
+// runtime/builtin_open.taut — Builtin `open()` Implementation & Text Stream Encoding/Decoding
+//
+// Extracted from `runtime/builtins_ext.taut` to keep `open()` mode validation, OS fd/opener
+// dispatch, text decoding, and binary/text file creation cleanly modularized under `S060`
+// (`<= 150 LOC/fn`) with canonical `@ffi.repr(C)` layout constants.
+
+import std.os.fs
+import std.text
+
+fn py_decode_text_bytes(bs Bytes, enc_in Text, errs_in Text, univ_nl Bool) Result[Text, Text] {
+    let enc = to_ascii_lower(enc_in).replace_all("_", "-")
+    let errs = if errs_in.is_empty() { "strict" } else { to_ascii_lower(errs_in) }
+    let n = clamp_nonneg_len(bs.len())
+    if n > bs.len() || n > 1073741824 { return Err("MemoryError: bytes too large") }
+    var tb = text.TextBuilder.new()
+    var i = 0
+    if enc.match("latin-1" | "latin1" | "iso-8859-1" | "iso8859-1") {
+        while i >= 0 && i < n {
+            let b = bs[i].as(Int)
+            if univ_nl && b == 13 {
+                tb.push_byte(10)
+                if i + 1 < n && bs[i + 1].as(Int) == 10 { i += 2 } else { i += 1 }
+                continue
+            }
+            if b < 128 { tb.push_byte(b) }
+            else {
+                tb.push_byte(0xC0 | (b >> 6))
+                tb.push_byte(0x80 | (b & 0x3F))
+            }
+            i += 1
+        }
+        return Ok(tb.finish())
+    }
+    if enc.match("utf-7" | "utf7" | "u7") { return py_decode_utf7_bytes(bs, univ_nl) }
+    let is_ascii = enc == "ascii" || enc == "us-ascii"
+    while i >= 0 && i < n {
+        let b0 = bs[i].as(Int)
+        if b0 < 128 {
+            if univ_nl && b0 == 13 {
+                tb.push_byte(10)
+                if i + 1 < n && bs[i + 1].as(Int) == 10 { i += 2 } else { i += 1 }
+                continue
+            }
+            tb.push_byte(b0); i += 1; continue
+        }
+        if !is_ascii {
+            var seq = 0
+            if (b0 & 0xE0) == 0xC0 && i + 1 < n && (bs[i + 1].as(Int) & 0xC0) == 0x80 && b0 >= 0xC2 {
+                seq = 2
+            } else if (b0 & 0xF0) == 0xE0 && i + 2 < n
+                && (bs[i + 1].as(Int) & 0xC0) == 0x80 && (bs[i + 2].as(Int) & 0xC0) == 0x80 {
+                let cp = ((b0 & 0x0F) << 12) | ((bs[i + 1].as(Int) & 0x3F) << 6) | (bs[i + 2].as(Int) & 0x3F)
+                if cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF) { seq = 3 }
+            } else if (b0 & 0xF8) == 0xF0 && i + 3 < n
+                && (bs[i + 1].as(Int) & 0xC0) == 0x80 && (bs[i + 2].as(Int) & 0xC0) == 0x80
+                && (bs[i + 3].as(Int) & 0xC0) == 0x80 {
+                let cp = ((b0 & 0x07) << 18) | ((bs[i + 1].as(Int) & 0x3F) << 12) | ((bs[i + 2].as(Int) & 0x3F) << 6) | (bs[i + 3].as(Int) & 0x3F)
+                if cp >= 0x10000 && cp <= 0x10FFFF { seq = 4 }
+            }
+            if seq > 0 && seq <= 4 && i + seq <= n {
+                var j = 0
+                while j < seq && i + j < n {
+                    tb.push_byte(bs[i + j].as(Int))
+                    j += 1
+                }
+                i += seq; continue
+            }
+        }
+        if errs == "ignore" { i += 1 }
+        else if errs == "replace" {
+            tb.push_byte(0xEF)
+            tb.push_byte(0xBF)
+            tb.push_byte(0xBD)
+            i += 1
+        }
+        else if errs == "surrogateescape" {
+            let scp = 0xDC00 + b0
+            tb.push_byte(0xE0 | (scp >> 12)); tb.push_byte(0x80 | ((scp >> 6) & 0x3F)); tb.push_byte(0x80 |
+                (scp & 0x3F))
+            i += 1
+        } else if errs == "backslashreplace" {
+            let hx = "0123456789abcdef"
+            tb.push_byte(92); tb.push_byte(120); tb.push_byte(hx.byte_at((b0 >> 4) & 15)); tb.push_byte(hx.byte_at(b0 & 15))
+            i += 1
+        } else {
+            return Err(f"UnicodeDecodeError: '{enc}' codec can't decode byte 0x{b0:02x} in position {i}")
+        }
+    }
+    Ok(tb.finish())
+}
+
+fn py_decode_utf7_bytes(bs Bytes, univ_nl Bool) Result[Text, Text] {
+    let n = bs.len()
+    var tb = text.TextBuilder.new()
+    var i = 0
+    while i < n {
+        let b = bs[i].as(Int)
+        if b == 43 {
+            i += 1
+            if i < n && bs[i].as(Int) == 45 {
+                tb.push_byte(43)
+                i += 1
+                continue
+            }
+            var bitbuf = 0
+            var bits = 0
+            while i < n {
+                let c = bs[i].as(Int)
+                let v = if c >= 65 && c <= 90 { c - 65 }
+                else if c >= 97 && c <= 122 { c - 71 }
+                else if c >= 48 && c <= 57 { c + 4 }
+                else if c == 43 { 62 }
+                else if c == 47 { 63 }
+                else { -1 }
+                if v < 0 {
+                    if c == 45 { i += 1 }
+                    break
+                }
+                bitbuf = (bitbuf << 6) | v
+                bits += 6
+                if bits >= 16 {
+                    bits -= 16
+                    let cp = (bitbuf >> bits) & 0xFFFF
+                    if cp < 0x80 { tb.push_byte(cp) }
+                    else if cp < 0x800 {
+                        tb.push_byte(0xC0 | (cp >> 6))
+                        tb.push_byte(0x80 | (cp & 0x3F))
+                    }
+                    else {
+                        tb.push_byte(0xE0 | (cp >> 12))
+                        tb.push_byte(0x80 | ((cp >> 6) & 0x3F))
+                        tb.push_byte(0x80 | (cp & 0x3F))
+                    }
+                }
+                i += 1
+            }
+            continue
+        }
+        if univ_nl && b == 13 {
+            tb.push_byte(10)
+            if i + 1 < n && bs[i + 1].as(Int) == 10 { i += 2 } else { i += 1 }
+            continue
+        }
+        tb.push_byte(b); i += 1
+    }
+    Ok(tb.finish())
+}
+
+pub fn py_sio_set_codec(sio Int, enc Text, errs Text) {
+    if !val_is_ptr(sio) { return }
+    let p = val_as_ptr(sio)
+    write_i64(p, SIO_OFF_ENCODING, py_str_new(enc))
+    write_i64(p, SIO_OFF_ERRORS, py_str_new(errs))
+}
+
+pub fn py_sio_check_pending_err(p Int) Result[Int, Text] {
+    let pe = read_i64(p, SIO_OFF_PENDING_ERR)
+    if pe != 0 {
+        let msg = py_str_to_text(pe)
+        write_i64(p, SIO_OFF_PENDING_ERR, 0)
+        py_decref(pe)
+        return Err(msg)
+    }
+    Ok(0)
+}
+
+pub fn py_flush_text_encoded(path_s Text, txt Text, enc_v Int, err_v Int) {
+    let enc = if enc_v != 0 && val_is_ptr(enc_v) { py_str_to_text(enc_v) } else { "utf-8" }
+    let errs = if err_v != 0 && val_is_ptr(err_v) { py_str_to_text(err_v) } else { "strict" }
+    let enc_l = to_ascii_lower(enc).replace_all("_", "-")
+    if (enc_l == "utf-8" || enc_l == "utf8") && errs == "strict" {
+        discard fs.write(path_s, txt)
+        return
+    }
+    match py_str_encode_codec(txt, enc, errs) {
+        Ok(bv) => {
+            let bp = val_as_ptr(bv)
+            let bn = read_len(bp, OFF_OB_SIZE)
+            let bdp = read_i64(bp, BYTES_OFF_DATA)
+            var bs = Bytes.new(0)
+            var i = 0
+            while i < bn {
+                bs.push(read_u8(bdp, i).as(UInt8))
+                i += 1
+            }
+            py_decref(bv)
+            discard fs.write_bytes(path_s, bs)
+        }
+        Err(_) => { discard fs.write(path_s, txt) }
+    }
+}
+
+fn validate_open_mode(mode Text, buffering Int, has_enc Bool, has_err Bool, has_nl Bool) Result[Int, Text] {
+    var cnt_r = 0; var cnt_w = 0; var cnt_a = 0; var cnt_x = 0
+    var cnt_p = 0; var cnt_b = 0; var cnt_t = 0; var cnt_u = 0
+    var mi = 0
+    while mi < mode.len() {
+        let mc = mode.byte_at(mi)
+        if mc == 114 { cnt_r += 1 }
+        else if mc == 119 { cnt_w += 1 }
+        else if mc == 97 { cnt_a += 1 }
+        else if mc == 120 { cnt_x += 1 }
+        else if mc == 43 { cnt_p += 1 }
+        else if mc == 98 { cnt_b += 1 }
+        else if mc == 116 { cnt_t += 1 }
+        else if mc == 85 { cnt_u += 1 }
+        else { return Err(f"ValueError: invalid mode: '{mode}'") }
+        mi += 1
+    }
+    if mode.is_empty() || cnt_r > 1 || cnt_w > 1 || cnt_a > 1 || cnt_x > 1
+        || cnt_p > 1 || cnt_b > 1 || cnt_t > 1 || cnt_u > 1 {
+        return Err(f"ValueError: invalid mode: '{mode}'")
+    }
+    if cnt_t > 0 && cnt_b > 0 { return Err("ValueError: can't have text and binary mode at once") }
+    let rwax = cnt_r + cnt_w + cnt_a + cnt_x
+    if cnt_u > 0 && (cnt_w + cnt_a + cnt_x + cnt_p > 0) {
+        return Err("ValueError: mode U cannot be combined with 'x', 'w', 'a', or '+'")
+    }
+    if rwax == 0 && cnt_u == 0 {
+        return Err("ValueError: Must have exactly one of create/read/write/append mode and at most one plus")
+    }
+    if rwax > 1 { return Err("ValueError: must have exactly one of create/read/write/append mode") }
+    if cnt_b > 0 && buffering == 1 {
+        discard py_emit_warning("line buffering (buffering=1) isn't supported in binary mode, the default buffer size will be used", "RuntimeWarning")
+    }
+    if mode.contains("b") {
+        if has_enc { return Err("ValueError: binary mode doesn't take an encoding argument") }
+        if has_err { return Err("ValueError: binary mode doesn't take an errors argument") }
+        if has_nl { return Err("ValueError: binary mode doesn't take a newline argument") }
+    }
+    Ok(0)
+}
+
+pub fn os_diagnose_creat_error(path Text) Text {
+    var i = 1
+    while i < path.len() {
+        if path.byte_at(i) == 47 {
+            let pref = path[0..i]
+            if fs.is_file(pref) {
+                return f"NotADirectoryError: [Errno 20] Not a directory: '{path}'"
+            }
+        }
+        i += 1
+    }
+    var last_slash = -1
+    var j = 0
+    while j < path.len() {
+        if path.byte_at(j) == 47 { last_slash = j }
+        j += 1
+    }
+    if last_slash > 0 {
+        let par = path[0..last_slash]
+        if !fs.exists(par) {
+            return f"FileNotFoundError: [Errno 2] No such file or directory: '{path}'"
+        }
+    }
+    f"PermissionError: [Errno 13] Permission denied: '{path}'"
+}
+
+fn open_binary_file(path_s Text, mode Text, nm_v Int, closefd Bool) Result[Int, Text] {
+    if !path_s.is_empty() && host_os_name() != "nt" {
+        let is_w = mode.contains("w") || mode.contains("a") || mode.contains("x") || mode.contains("+")
+        var oflags = if mode.contains("+") { 2 } else if is_w { 1 } else { 0 }
+        if mode.contains("w") { oflags = oflags | 0x200 | 0x400 }
+        if mode.contains("a") { oflags = oflags | 0x200 | 0x008 }
+        if mode.contains("x") { oflags = oflags | 0x200 | 0x800 }
+        match os_open_raw(path_s, oflags, 0o666) {
+            Ok(real_fd) => {
+                let io_v = py_io_open_os_fd(real_fd, true, is_w, closefd)
+                let p_io = val_as_ptr(io_v)
+                let old_nm = read_i64(p_io, BIO_OFF_NAME)
+                write_i64(p_io, BIO_OFF_NAME, nm_v)
+                if old_nm != 0 { py_decref(old_nm) }
+                py_io_set_mode_bits(io_v, mode)
+                return Ok(io_v)
+            }
+            Err(e) => {
+                py_decref(nm_v)
+                return Err(e)
+            }
+        }
+    }
+    if mode.contains("x") && !path_s.is_empty() && fs.exists(path_s) {
+        py_decref(nm_v)
+        return Err(f"FileExistsError: [Errno 17] File exists: '{path_s}'")
+    }
+    if mode.contains("w") || mode.contains("a") || mode.contains("x") || mode.contains("+") {
+        if (mode.contains("w") || mode.contains("x") || (mode.contains("a") && !fs.exists(path_s)))
+            && !path_s.is_empty() {
+            match fs.write(path_s, "") {
+                Ok(_) => {}
+                Err(_) => {
+                    let exists_f = fs.exists(path_s)
+                    py_decref(nm_v)
+                    return Err(if exists_f {
+                            f"PermissionError: [Errno 13] Permission denied: '{path_s}'"
+                        } else {
+                            f"FileNotFoundError: [Errno 2] No such file or directory: '{path_s}'"
+                    })
+                }
+            }
+        }
+        var bio = py_bytesio_new(0.as(Ptr[UInt8]), 0)
+        if (mode.contains("a") || mode.contains("r")) && !mode.contains("w") && !path_s.is_empty() {
+            match fs.read_bytes(path_s) {
+                Ok(bs) => {
+                    let n = bs.len()
+                    if n > 0 {
+                        let raw = mem_alloc(n)
+                        var bi = 0
+                        while bi < n {
+                            write_u8(raw, bi, bs[bi].as(Int))
+                            bi += 1
+                        }
+                        py_decref(bio)
+                        bio = py_bytesio_new(raw.as(Ptr[UInt8]), n)
+                        mem_free(raw.as(MutPtr[CVoid]))
+                        if mode.contains("a") { write_i64(val_as_ptr(bio), BIO_OFF_POS, n) }
+                    }
+                }
+                Err(_) => {
+                    if mode.contains("r") {
+                        py_decref(bio); py_decref(nm_v)
+                        return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path_s}'")
+                    }
+                }
+            }
+        }
+        py_io_set_disk_path(bio, nm_v, true)
+        py_io_set_mode_bits(bio, mode)
+        py_decref(nm_v)
+        return Ok(bio)
+    }
+    match fs.read_bytes(path_s) {
+        Ok(bs) => {
+            let n = bs.len()
+            let raw = mem_alloc(if n > 0 { n } else { 1 })
+            var i = 0
+            while i < n {
+                write_u8(raw, i, bs[i].as(Int))
+                i += 1
+            }
+            let bio = py_bytesio_new(raw.as(Ptr[UInt8]), n)
+            mem_free(raw.as(MutPtr[CVoid]))
+            py_io_set_disk_path(bio, nm_v, false)
+            py_io_set_mode_bits(bio, mode)
+            py_decref(nm_v)
+            Ok(bio)
+        }
+        Err(_) => {
+            py_decref(nm_v)
+            Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path_s}'")
+        }
+    }
+}
+
+fn open_text_file(path_s Text, mode Text, nm_v Int, encoding Text, errors Text, univ_nl Bool) Result[Int, Text] {
+    if mode.contains("x") && !path_s.is_empty() && fs.exists(path_s) {
+        py_decref(nm_v)
+        return Err(f"FileExistsError: [Errno 17] File exists: '{path_s}'")
+    }
+    if mode.contains("w") || mode.contains("a") || mode.contains("x") || mode.contains("+") {
+        if (mode.contains("w") || mode.contains("x") || (mode.contains("a") && !fs.exists(path_s)))
+            && !path_s.is_empty() {
+            match fs.write(path_s, "") {
+                Ok(_) => {}
+                Err(_) => {
+                    let exists_f = fs.exists(path_s)
+                    py_decref(nm_v)
+                    return Err(if exists_f {
+                            f"PermissionError: [Errno 13] Permission denied: '{path_s}'"
+                        } else {
+                            f"FileNotFoundError: [Errno 2] No such file or directory: '{path_s}'"
+                    })
+                }
+            }
+        }
+        var init_s = ""
+        if (mode.contains("a") || mode.contains("r")) && !mode.contains("w") && !path_s.is_empty() {
+            match fs.read(path_s) {
+                Ok(s) => { init_s = s }
+                Err(_) => {
+                    if mode.contains("r") {
+                        py_decref(nm_v)
+                        return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path_s}'")
+                    }
+                }
+            }
+        }
+        let sio = py_stringio_new(init_s)
+        if univ_nl { write_i64(val_as_ptr(sio), SIO_OFF_FLAGS, read_i64(val_as_ptr(sio), SIO_OFF_FLAGS) | 256) }
+        if mode.contains("a") { write_i64(val_as_ptr(sio), SIO_OFF_POS, init_s.len()) }
+        py_sio_set_codec(sio, encoding, errors)
+        py_io_set_disk_path(sio, nm_v, true)
+        py_io_set_mode_bits(sio, mode)
+        py_decref(nm_v)
+        return Ok(sio)
+    }
+    match fs.read_bytes(path_s) {
+        Ok(bs) => {
+            match py_decode_text_bytes(bs, encoding, errors, false) {
+                Ok(s) => {
+                    let sio = py_stringio_new(s)
+                    if univ_nl {
+                        write_i64(val_as_ptr(sio), SIO_OFF_FLAGS, read_i64(val_as_ptr(sio), SIO_OFF_FLAGS) | 256)
+                    }
+                    py_sio_set_codec(sio, encoding, errors)
+                    py_io_set_disk_path(sio, nm_v, false)
+                    py_io_set_mode_bits(sio, mode)
+                    py_decref(nm_v)
+                    Ok(sio)
+                }
+                Err(e) => {
+                    if bs.len() > 8192 {
+                        var pref = Bytes.new(0)
+                        var pi = 0
+                        while pi < 4096 {
+                            pref.push(bs[pi])
+                            pi += 1
+                        }
+                        match py_decode_text_bytes(pref, encoding, errors, univ_nl) {
+                            Ok(ps) => {
+                                let sio = py_stringio_new(ps)
+                                py_sio_set_codec(sio, encoding, errors)
+                                write_i64(val_as_ptr(sio), SIO_OFF_PENDING_ERR, py_str_new(e))
+                                py_io_set_disk_path(sio, nm_v, false)
+                                py_decref(nm_v)
+                                return Ok(sio)
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    py_decref(nm_v)
+                    Err(e)
+                }
+            }
+        }
+        Err(_) => {
+            py_decref(nm_v)
+            Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path_s}'")
+        }
+    }
+}
+
+pub fn validate_open_encoding(enc_raw Text) Result[Int, Text] {
+    let enc = normalize_codec_name(enc_raw)
+    if enc.match("utf_8" | "utf8" | "u8" | "utf_8_sig" | "utf8_sig" | "ascii" | "us_ascii" | "latin_1" | "latin1" |
+        "latin" | "iso_8859_1" | "iso8859_1" | "l1" | "utf_16" | "utf16" | "u16" | "utf_16_le" | "utf_16le" |
+        "utf16le" | "utf_16_be" | "utf_16be" | "utf16be" | "utf_32" | "utf32" | "u32" | "utf_32_le" | "utf_32le" |
+        "utf32le" | "utf_32_be" | "utf_32be" | "utf32be" | "shift_jis" | "shiftjis" | "sjis" | "s_jis" | "cp932" |
+        "ms932" | "shift_jis_2004" | "shift_jisx0213" | "utf_7" | "utf7" | "locale") {
+        return Ok(0)
+    }
+    match codec_lookup_registered(enc_raw)? {
+        Some(ci) => {
+            py_decref(ci)
+            Ok(0)
+        }
+        None => Err(f"LookupError: unknown encoding: {enc_raw}")
+    }
+}
+
+fn call_builtin_open(args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    if args.len() < 1 { return Err("TypeError: open() missing required argument 'file'") }
+    var mode = if args.len() >= 2 && args[1] != VAL_NONE { py_str_to_text(args[1]) } else { "r" }
+    var buffering = if args.len() >= 3 && args[2] != VAL_NONE { py_as_int(args[2]) } else { -1 }
+    var has_enc_arg = args.len() >= 4 && args[3] != VAL_NONE
+    var has_err_arg = args.len() >= 5 && args[4] != VAL_NONE
+    var has_nl_arg = args.len() >= 6 && args[5] != VAL_NONE
+    var encoding = if has_enc_arg { py_str_to_text(args[3]) } else { "utf-8" }
+    var errors = if has_err_arg { py_str_to_text(args[4]) } else { "strict" }
+    var univ_nl = !has_nl_arg
+    var empty_nl = has_nl_arg && py_str_to_text(args[5]).is_empty()
+    var opener_fn = 0
+    var closefd = true
+    var ki = 0
+    while ki < kw_names.len() && ki < kw_vals.len() {
+        if kw_names[ki] == "mode" && kw_vals[ki] != VAL_NONE { mode = py_str_to_text(kw_vals[ki]) }
+        if kw_names[ki] == "buffering" && kw_vals[ki] != VAL_NONE { buffering = py_as_int(kw_vals[ki]) }
+        if kw_names[ki] == "encoding" && kw_vals[ki] != VAL_NONE {
+            has_enc_arg = true; encoding = py_str_to_text(kw_vals[ki])
+        }
+        if kw_names[ki] == "errors" && kw_vals[ki] != VAL_NONE {
+            has_err_arg = true; errors = py_str_to_text(kw_vals[ki])
+        }
+        if kw_names[ki] == "newline" && kw_vals[ki] != VAL_NONE {
+            has_nl_arg = true
+            univ_nl = false
+            empty_nl = py_str_to_text(kw_vals[ki]).is_empty()
+        }
+        if kw_names[ki] == "opener" && kw_vals[ki] != VAL_NONE { opener_fn = kw_vals[ki] }
+        if kw_names[ki] == "closefd" { closefd = py_val_truthy(kw_vals[ki]) }
+        ki += 1
+    }
+    discard validate_open_mode(mode, buffering, has_enc_arg, has_err_arg, has_nl_arg)?
+    if !mode.contains("b") && has_enc_arg { discard validate_open_encoding(encoding)? }
+    if opener_fn != 0 {
+        let is_b = mode.contains("b")
+        let is_w = mode.contains("w") || mode.contains("a") || mode.contains("x") || mode.contains("+")
+        var oflags = if mode.contains("+") { 2 } else if is_w { 1 } else { 0 }
+        if mode.contains("w") { oflags = oflags | 0x200 | 0x400 }
+        if mode.contains("a") { oflags = oflags | 0x200 | 0x008 }
+        if mode.contains("x") { oflags = oflags | 0x200 | 0x800 }
+        let fdv = py_call_reentrant(opener_fn, [args[0], py_int_val(oflags)], 0)?
+        let fd_i = py_as_int(fdv); py_decref(fdv)
+        if fd_i < 0 { return Err("ValueError: negative file descriptor") }
+        let io_v = py_io_open_os_fd(fd_i, is_b, is_w, closefd)
+        let p_io = val_as_ptr(io_v)
+        let old_nm = read_i64(p_io, SIO_OFF_NAME)
+        write_i64(p_io, SIO_OFF_NAME, py_str_new(py_val_to_path_text(args[0])))
+        if old_nm != 0 { py_decref(old_nm) }
+        py_io_set_mode_bits(io_v, mode)
+        if !is_b {
+            if univ_nl { write_i64(p_io, SIO_OFF_FLAGS, read_i64(p_io, SIO_OFF_FLAGS) | 256) }
+            else if empty_nl { write_i64(p_io, SIO_OFF_FLAGS, read_i64(p_io, SIO_OFF_FLAGS) | 4096) }
+            py_sio_set_codec(io_v, encoding, errors)
+        }
+        return Ok(io_v)
+    }
+    if py_is_int(args[0]) {
+        let fd_i = py_as_int(args[0])
+        if fd_i < 0 { return Err("ValueError: negative file descriptor") }
+        let is_b = mode.contains("b")
+        let is_w = mode.contains("w") || mode.contains("a") || mode.contains("x") || mode.contains("+")
+        let io_v = py_io_open_os_fd(fd_i, is_b, is_w, closefd)
+        match posix_fd_lookup_path(fd_i) {
+            Some(ps) => { write_i64(val_as_ptr(io_v), SIO_OFF_NAME, py_str_new(ps)) }
+            None => {}
+        }
+        py_io_set_mode_bits(io_v, mode)
+        if !is_b {
+            let p_io = val_as_ptr(io_v)
+            if univ_nl { write_i64(p_io, SIO_OFF_FLAGS, read_i64(p_io, SIO_OFF_FLAGS) | 256) }
+            else if empty_nl { write_i64(p_io, SIO_OFF_FLAGS, read_i64(p_io, SIO_OFF_FLAGS) | 4096) }
+            py_sio_set_codec(io_v, encoding, errors)
+        }
+        return Ok(io_v)
+    }
+    let path_s = py_val_to_path_text(args[0])
+    if text_has_nul(path_s) { return Err("ValueError: embedded null byte") }
+    if !path_s.is_empty() && fs.is_dir(path_s) {
+        return Err(f"IsADirectoryError: [Errno 21] Is a directory: '{path_s}'")
+    }
+    let nm_v = if val_is_ptr(args[0]) && obj_kind(val_as_ptr(args[0])) == KIND_BYTES {
+        py_incref(args[0]); args[0]
+    } else { py_str_new(path_s) }
+    if mode.contains("b") { return open_binary_file(path_s, mode, nm_v, closefd) }
+    open_text_file(path_s, mode, nm_v, encoding, errors, univ_nl)
+}
+
+pub fn pn_read_exec_origin_obj(origin Text) Result[Int, Text] {
+    if origin.ends_with(".pyc") {
+        let bs = match fs.read_bytes(origin) {
+            Ok(b) => b
+            Err(e) => { return Err(f"ImportError: cannot read '{origin}': {e.message()}") }
+        }
+        if bs.len() <= 16 { return Err(f"ImportError: bad pyc file '{origin}'") }
+        let mlen = bs.len() - 16
+        let raw = mem_alloc(mlen)
+        var bi = 0
+        while bi < mlen {
+            write_u8(raw, bi, bs[16 + bi].as(Int))
+            bi += 1
+        }
+        let bv = py_bytes_new_raw(raw.as(Ptr[UInt8]), mlen)
+        mem_free(raw.as(MutPtr[CVoid]))
+        let mr = call_marshal_atexit_fn(S_MARSHAL_LOADS, [bv], [], [])
+        py_decref(bv)
+        return mr
+    }
+    match fs.read(origin) {
+        Ok(s) => Ok(py_str_new(s))
+        Err(e) => Err(f"ImportError: cannot read '{origin}': {e.message()}")
+    }
+}
+
+pub fn pn_loader_get_source_or_code(fullname Text, dirs List[Text], want_code Bool) Int {
+    let parts = fullname.split(".")
+    var rel = ""
+    var pi = 0
+    while pi < parts.len() {
+        if pi > 0 { rel = f"{rel}/" }
+        rel = f"{rel}{parts[pi]}"
+        pi += 1
+    }
+    var path_s = ""
+    var di = 0
+    while di < dirs.len() {
+        let d = dirs[di]
+        if fs.is_file(d) || path_has_zip_prefix(d) {
+            match py_find_spec_in_zip_entry(d, fullname) {
+                Some(zsp) => {
+                    let ov = py_getattr_opt(zsp, "origin") ?? VAL_NONE
+                    py_decref(zsp)
+                    if val_is_ptr(ov) && obj_kind(val_as_ptr(ov)) == KIND_STR {
+                        path_s = py_str_to_text(ov)
+                    }
+                    if ov != VAL_NONE { py_decref(ov) }
+                    if !path_s.is_empty() { break }
+                }
+                None => {}
+            }
+        }
+        let p1 = f"{d}/{rel}.py"
+        if fs.is_file(p1) {
+            path_s = p1
+            break
+        }
+        let p2 = f"{d}/{rel}/__init__.py"
+        if fs.is_file(p2) {
+            path_s = p2
+            break
+        }
+        if want_code {
+            let p3 = f"{d}/{rel}.pyc"
+            if fs.is_file(p3) {
+                path_s = p3
+                break
+            }
+            let p4 = f"{d}/{rel}/__init__.pyc"
+            if fs.is_file(p4) {
+                path_s = p4
+                break
+            }
+        }
+        di += 1
+    }
+    if path_s.is_empty() { return VAL_NONE }
+    if path_s.ends_with(".pyc") || path_has_zip_prefix(path_s) {
+        if !want_code && path_s.ends_with(".pyc") { return VAL_NONE }
+        let obj = match pn_read_exec_origin_obj(path_s) {
+            Ok(v) => v
+            Err(_) => { return VAL_NONE }
+        }
+        if !want_code { return obj }
+        if val_is_ptr(obj) && obj_kind(val_as_ptr(obj)) == KIND_CODE_VIEW { return obj }
+        let hook_u = read_i64(rt_ctrl(), CTRL_COMPILE_HOOK).wrapping_as(USize)
+        if hook_u == 0usize {
+            py_decref(obj)
+            return VAL_NONE
+        }
+        let fv = py_str_new(path_s); let mv = py_str_new("exec")
+        let rv = NativeFnPtr.from(hook_u).call6(obj, fv, mv, 0, 0, -1)
+        py_decref(obj); py_decref(fv); py_decref(mv)
+        return if rv == VAL_UNBOUND { VAL_NONE } else { rv }
+    }
+    let src = match fs.read(path_s) {
+        Ok(s) => s
+        Err(_) => { return VAL_NONE }
+    }
+    if !want_code { return py_str_new(src) }
+    let hook_u = read_i64(rt_ctrl(), CTRL_COMPILE_HOOK).wrapping_as(USize)
+    if hook_u == 0usize { return VAL_NONE }
+    let sv = py_str_new(src); let fv = py_str_new(path_s); let mv = py_str_new("exec")
+    let rv = NativeFnPtr.from(hook_u).call6(sv, fv, mv, 0, 0, -1)
+    py_decref(sv); py_decref(fv); py_decref(mv)
+    if rv == VAL_UNBOUND { return VAL_NONE }
+    rv
+}

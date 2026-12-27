@@ -1,0 +1,311 @@
+// runtime/asyncio_loop.taut — Stackless Event Loop Ring Buffer, Timers & Async Primitive Constructors
+
+import std.sync
+import std.time as stime
+
+fn evloop_new(ctrl Int) Int {
+    let lp = mem_alloc(EVLOOP_SIZE)
+    let cap = 256
+    write_i64(lp, EVLOOP_OFF_Q_BUF, mem_alloc(cap * 8))
+    write_i64(lp, EVLOOP_OFF_Q_CAP, cap)
+    write_i64(lp, EVLOOP_OFF_Q_HEAD, 0)
+    write_i64(lp, EVLOOP_OFF_Q_TAIL, 0)
+    write_i64(lp, EVLOOP_OFF_Q_SIZE, 0)
+    write_i64(lp, EVLOOP_OFF_HOOK_FN, read_i64(ctrl, CTRL_CORO_STEP_HOOK))
+    write_i64(lp, EVLOOP_OFF_T_BUF, 0)
+    write_i64(lp, EVLOOP_OFF_T_LEN, 0)
+    write_i64(lp, EVLOOP_OFF_T_CAP, 0)
+    write_i64(lp, EVLOOP_OFF_BG_TASKS, 0)
+    write_i64(lp, EVLOOP_OFF_BG_THRESH, 64)
+    lp
+}
+
+fn evloop_retain_bg_task(lp Int, tv Int) {
+    if lp == 0 || tv == 0 { return }
+    var bgl = read_i64(lp, EVLOOP_OFF_BG_TASKS)
+    if bgl == 0 {
+        bgl = py_list_new(4)
+        write_i64(lp, EVLOOP_OFF_BG_TASKS, bgl)
+    } else if py_list_len(bgl) >= read_i64(lp, EVLOOP_OFF_BG_THRESH) {
+        let kept = py_list_new(8)
+        let n = py_list_len(bgl)
+        var i = 0
+        while i < n {
+            let item = py_list_get_fast(bgl, i)
+            if val_is_ptr(item) && obj_kind(val_as_ptr(item)) == KIND_ASYNC_TASK
+                && read_i64(val_as_ptr(item), ATASK_OFF_STATE) == 0 {
+                py_list_append(kept, item)
+            }
+            i += 1
+        }
+        let n_kept = py_list_len(kept)
+        let next_thresh = if n_kept >= 32 && n_kept < 1073741824 {
+            n_kept * 2
+        } else if n_kept >= 1073741824 {
+            2147483647
+        } else {
+            64
+        }
+        write_i64(lp, EVLOOP_OFF_BG_THRESH, next_thresh)
+        write_i64(lp, EVLOOP_OFF_BG_TASKS, kept)
+        py_decref(bgl)
+        bgl = kept
+    }
+    py_list_append(bgl, tv)
+}
+
+fn evloop_free(lp Int) {
+    if lp == 0 { return }
+    let qb = read_i64(lp, EVLOOP_OFF_Q_BUF)
+    let cap = read_len(lp, EVLOOP_OFF_Q_CAP)
+    let head = read_len(lp, EVLOOP_OFF_Q_HEAD)
+    let sz = read_len(lp, EVLOOP_OFF_Q_SIZE)
+    if cap > 0 {
+        let mask = cap - 1
+        var i = 0
+        while i < sz {
+            let idx = (head + i) & mask
+            py_decref(read_i64(qb, idx * 8))
+            i += 1
+        }
+    }
+    mem_free(qb.as(MutPtr[CVoid]))
+    let tb = read_i64(lp, EVLOOP_OFF_T_BUF)
+    let tlen = read_len(lp, EVLOOP_OFF_T_LEN)
+    if tb != 0 {
+        var ti = 0
+        while ti < tlen && ti < 4194304 {
+            let toff = ti * EVTIMER_STRIDE
+            py_decref(read_i64(tb, toff + EVTIMER_OFF_WAITER))
+            py_decref(read_i64(tb, toff + EVTIMER_OFF_PAYLOAD))
+            ti += 1
+        }
+        mem_free(tb.as(MutPtr[CVoid]))
+    }
+    let bgl = read_i64(lp, EVLOOP_OFF_BG_TASKS)
+    if bgl != 0 { py_decref(bgl) }
+    mem_free(lp.as(MutPtr[CVoid]))
+}
+
+fn evloop_add_timer(lp Int, delay_ns Int, waiter Int, payload Int) {
+    let tlen = read_len(lp, EVLOOP_OFF_T_LEN)
+    var tcap = read_len(lp, EVLOOP_OFF_T_CAP)
+    if tlen >= 4194304 { return }
+    if tlen >= tcap {
+        let ncap = if tcap <= 0 { 16 } else if tcap < 4194304 { tcap * 2 } else { return }
+        let old_b = read_i64(lp, EVLOOP_OFF_T_BUF)
+        let nb = mem_alloc(ncap * EVTIMER_STRIDE)
+        if old_b != 0 && tlen > 0 {
+            mem_copy(nb, old_b, tlen * EVTIMER_STRIDE)
+            mem_free(old_b.as(MutPtr[CVoid]))
+        }
+        write_i64(lp, EVLOOP_OFF_T_BUF, nb)
+        write_i64(lp, EVLOOP_OFF_T_CAP, ncap)
+        tcap = ncap
+    }
+    let tb = read_i64(lp, EVLOOP_OFF_T_BUF)
+    let wake_ns = wrapping { stime.monotonic_ns() + delay_ns }
+    py_incref(waiter)
+    py_incref(payload)
+    let toff = tlen * EVTIMER_STRIDE
+    write_i64(tb, toff + EVTIMER_OFF_WAKE_NS, wake_ns)
+    write_i64(tb, toff + EVTIMER_OFF_WAITER, waiter)
+    write_i64(tb, toff + EVTIMER_OFF_PAYLOAD, payload)
+    write_i64(lp, EVLOOP_OFF_T_LEN, tlen + 1)
+}
+
+fn evloop_fire_expired_timers(lp Int) Bool {
+    let tb = read_i64(lp, EVLOOP_OFF_T_BUF)
+    var tlen = read_len(lp, EVLOOP_OFF_T_LEN)
+    if tb == 0 || tlen <= 0 || tlen > 4194304 { return false }
+    let now = stime.monotonic_ns()
+    var fired = false
+    var i = 0
+    while i >= 0 && i < tlen && tlen > 0 && tlen <= 4194304 {
+        let ioff = i * EVTIMER_STRIDE
+        let wake_ns = read_i64(tb, ioff + EVTIMER_OFF_WAKE_NS)
+        if wrapping { now - wake_ns } >= 0 {
+            let waiter = read_i64(tb, ioff + EVTIMER_OFF_WAITER)
+            let pay = read_i64(tb, ioff + EVTIMER_OFF_PAYLOAD)
+            let last = tlen - 1
+            if i < last {
+                let loff = last * EVTIMER_STRIDE
+                write_i64(tb, ioff + EVTIMER_OFF_WAKE_NS, read_i64(tb, loff + EVTIMER_OFF_WAKE_NS))
+                write_i64(tb, ioff + EVTIMER_OFF_WAITER, read_i64(tb, loff + EVTIMER_OFF_WAITER))
+                write_i64(tb, ioff + EVTIMER_OFF_PAYLOAD, read_i64(tb, loff + EVTIMER_OFF_PAYLOAD))
+            }
+            tlen = last
+            write_i64(lp, EVLOOP_OFF_T_LEN, tlen)
+            if val_is_ptr(waiter) && obj_kind(val_as_ptr(waiter)) == KIND_ASYNC_TASK {
+                finish_task_and_wake(lp, waiter, pay)
+            } else {
+                wake_waiter_coro(lp, waiter, pay)
+            }
+            py_decref(waiter)
+            py_decref(pay)
+            fired = true
+        } else {
+            i += 1
+        }
+    }
+    fired
+}
+
+fn evloop_drain_timers(lp Int, allow_sleep Bool) {
+    discard evloop_fire_expired_timers(lp)
+    if !allow_sleep || read_len(lp, EVLOOP_OFF_Q_SIZE) > 0 { return }
+    let tb = read_i64(lp, EVLOOP_OFF_T_BUF)
+    let tlen = read_len(lp, EVLOOP_OFF_T_LEN)
+    if tb == 0 || tlen <= 0 { return }
+    var min_wake = read_i64(tb, EVTIMER_OFF_WAKE_NS)
+    var i = 1
+    while i < tlen && i < 4194304 {
+        let w = read_i64(tb, i * EVTIMER_STRIDE + EVTIMER_OFF_WAKE_NS)
+        if wrapping { w - min_wake } < 0 { min_wake = w }
+        i += 1
+    }
+    let now = stime.monotonic_ns()
+    let rem_ns = wrapping { min_wake - now }
+    if rem_ns > 0 {
+        let clamped = if rem_ns > 3600000000000 { 3600000000000 } else { rem_ns }
+        let ms = (clamped + 999999) / 1000000
+        if ms > 0 { sync.sleep_ms(ms) }
+    }
+    discard evloop_fire_expired_timers(lp)
+}
+
+fn evloop_push(lp Int, item Int) {
+    let sz = read_len(lp, EVLOOP_OFF_Q_SIZE)
+    var cap = read_len(lp, EVLOOP_OFF_Q_CAP)
+    if cap <= 0 { return }
+    if sz >= cap {
+        let old_b = read_i64(lp, EVLOOP_OFF_Q_BUF)
+        let old_h = read_len(lp, EVLOOP_OFF_Q_HEAD)
+        let ncap = cap * 2
+        let nb = mem_alloc(ncap * 8)
+        let old_mask = cap - 1
+        var i = 0
+        while i < sz {
+            let slot = (old_h + i) & old_mask
+            write_i64(nb, i * 8, read_i64(old_b, slot * 8))
+            i += 1
+        }
+        mem_free(old_b.as(MutPtr[CVoid]))
+        write_i64(lp, EVLOOP_OFF_Q_BUF, nb)
+        write_i64(lp, EVLOOP_OFF_Q_CAP, ncap)
+        write_i64(lp, EVLOOP_OFF_Q_HEAD, 0)
+        write_i64(lp, EVLOOP_OFF_Q_TAIL, sz)
+        cap = ncap
+    }
+    let qb = read_i64(lp, EVLOOP_OFF_Q_BUF)
+    let tail = read_len(lp, EVLOOP_OFF_Q_TAIL)
+    py_incref(item)
+    write_i64(qb, tail * 8, item)
+    write_i64(lp, EVLOOP_OFF_Q_TAIL, (tail + 1) & (cap - 1))
+    write_i64(lp, EVLOOP_OFF_Q_SIZE, sz + 1)
+}
+
+fn evloop_pop(lp Int) Int {
+    evloop_drain_timers(lp, false)
+    var sz = read_len(lp, EVLOOP_OFF_Q_SIZE)
+    if sz <= 0 {
+        evloop_drain_timers(lp, true)
+        sz = read_len(lp, EVLOOP_OFF_Q_SIZE)
+        if sz <= 0 { return 0 }
+    }
+    let qb = read_i64(lp, EVLOOP_OFF_Q_BUF)
+    let cap = read_len(lp, EVLOOP_OFF_Q_CAP)
+    if cap <= 0 { return 0 }
+    let head = read_len(lp, EVLOOP_OFF_Q_HEAD)
+    let item = read_i64(qb, head * 8)
+    write_i64(lp, EVLOOP_OFF_Q_HEAD, (head + 1) & (cap - 1))
+    write_i64(lp, EVLOOP_OFF_Q_SIZE, sz - 1)
+    item
+}
+
+pub fn py_async_task_new(coro_val Int) Int {
+    let obj = obj_alloc(KIND_ASYNC_TASK, ATASK_OBJ_SIZE)
+    py_incref(coro_val)
+    write_i64(obj, ATASK_OFF_CORO, coro_val)
+    write_i64(obj, ATASK_OFF_STATE, 0)
+    write_i64(obj, ATASK_OFF_RESULT, VAL_NONE)
+    write_i64(obj, ATASK_OFF_WAITERS, 0)
+    write_i64(obj, ATASK_OFF_EXC, 0)
+    write_i64(obj, ATASK_OFF_FLAGS, 0)
+    let tv = val_ptr(obj.as(MutPtr[CVoid]))
+    if val_is_ptr(coro_val) && obj_kind(val_as_ptr(coro_val)) == KIND_COROUTINE {
+        write_i64(val_as_ptr(coro_val), GEN_OFF_DELEGATE, tv)
+    }
+    let lp = read_i64(rt_ctrl(), CTRL_EVENT_LOOP)
+    if lp != 0 { evloop_push(lp, coro_val) }
+    tv
+}
+
+fn alloc_wrapper_async_task() Int {
+    let obj = obj_alloc(KIND_ASYNC_TASK, ATASK_OBJ_SIZE)
+    write_i64(obj, ATASK_OFF_CORO, VAL_NONE)
+    write_i64(obj, ATASK_OFF_STATE, 0)
+    write_i64(obj, ATASK_OFF_RESULT, VAL_NONE)
+    write_i64(obj, ATASK_OFF_WAITERS, 0)
+    write_i64(obj, ATASK_OFF_EXC, 0)
+    write_i64(obj, ATASK_OFF_FLAGS, 1)
+    val_ptr(obj.as(MutPtr[CVoid]))
+}
+
+pub fn py_async_queue_new(maxsize Int) Int {
+    let obj = obj_alloc(KIND_ASYNC_QUEUE, AQUEUE_OBJ_SIZE)
+    write_i64(obj, AQUEUE_OFF_ITEMS, py_deque_new(-1))
+    write_i64(obj, AQUEUE_OFF_MAXSIZE, maxsize)
+    write_i64(obj, AQUEUE_OFF_GETTERS, py_deque_new(-1))
+    write_i64(obj, AQUEUE_OFF_PUTTERS, py_deque_new(-1))
+    val_ptr(obj.as(MutPtr[CVoid]))
+}
+
+pub fn py_async_lock_new() Int {
+    let obj = obj_alloc(KIND_ASYNC_LOCK, ALOCK_OBJ_SIZE)
+    write_i64(obj, ALOCK_OFF_LOCKED, 0)
+    write_i64(obj, ALOCK_OFF_WAITERS, py_deque_new(-1))
+    val_ptr(obj.as(MutPtr[CVoid]))
+}
+
+fn make_special_await(tag Int, payload Int) Int {
+    let obj = obj_alloc(KIND_SLEEP_AWAIT, AWAIT_OBJ_SIZE)
+    py_incref(payload)
+    write_i64(obj, AWAIT_OFF_TAG, tag)
+    write_i64(obj, AWAIT_OFF_PAYLOAD, payload)
+    val_ptr(obj.as(MutPtr[CVoid]))
+}
+
+fn make_await_iter_drv(aw_iter Int, waiter Int) Int {
+    let obj = obj_alloc(KIND_SLEEP_AWAIT, AWAIT_DRV_OBJ_SIZE)
+    py_incref(aw_iter)
+    py_incref(waiter)
+    write_i64(obj, AWAIT_OFF_TAG, AW_ITER_DRV)
+    write_i64(obj, AWAIT_OFF_PAYLOAD, aw_iter)
+    write_i64(obj, AWAIT_OFF_WAITER, waiter)
+    write_i64(obj, AWAIT_OFF_PENDING, VAL_NONE)
+    write_i64(obj, AWAIT_OFF_STATE, 0)
+    val_ptr(obj.as(MutPtr[CVoid]))
+}
+
+fn make_gather_await(tlist Int, waiter Int) Int {
+    let obj = obj_alloc(KIND_SLEEP_AWAIT, AWAIT_DRV_OBJ_SIZE)
+    py_incref(tlist)
+    if waiter != 0 { py_incref(waiter) }
+    write_i64(obj, AWAIT_OFF_TAG, AW_GATHER)
+    write_i64(obj, AWAIT_OFF_PAYLOAD, tlist)
+    write_i64(obj, AWAIT_OFF_WAITER, waiter)
+    write_i64(obj, AWAIT_OFF_PENDING, 0)
+    write_i64(obj, AWAIT_OFF_STATE, 0)
+    val_ptr(obj.as(MutPtr[CVoid]))
+}
+
+fn class_has_attr(cls Int, name Text) Bool {
+    match py_class_lookup(cls, name) {
+        Some(m) => {
+            py_decref(m)
+            true
+        }
+        None => false
+    }
+}

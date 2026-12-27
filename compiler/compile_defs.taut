@@ -1,0 +1,281 @@
+// compiler/compile_defs.taut — Function, Class, Import, Loop & Context-Manager Statement Compilers
+
+import pivot.abi
+import pivot.front
+import pivot.runtime
+
+impl FnCompiler {
+    fn compile_augassign_stmt(inout self, s front.Stmt) Result[Int, Text] {
+        let lhs = self.ast.exprs[s.a]
+        if lhs.kind == front.EX_NAME {
+            self.emit_load_name(lhs.sval)
+            self.compile_expr(s.b)?
+            discard self.emit(OP_INPLACE_OP, 0, s.op)
+            self.emit_store_name(lhs.sval)
+            return Ok(0)
+        }
+        if lhs.kind == front.EX_SUBSCR {
+            self.compile_expr(lhs.a)?
+            self.compile_expr(lhs.b)?
+            discard self.emit(OP_DUP_TOP_TWO, 0, 0)
+            discard self.emit(OP_LOAD_SUBSCR, 0, 0)
+            self.compile_expr(s.b)?
+            discard self.emit(OP_INPLACE_OP, 0, s.op)
+            discard self.emit(OP_ROT_THREE, 0, 0)
+            discard self.emit(OP_STORE_SUBSCR, 0, 0)
+            return Ok(0)
+        }
+        if lhs.kind == front.EX_ATTR {
+            self.compile_expr(lhs.a)?
+            discard self.emit(OP_DUP_TOP, 0, 0)
+            let ni = self.add_name(self.mangle(lhs.sval))
+            let ic = self.alloc_ic(); discard self.emit(OP_LOAD_ATTR, ic, ni)
+            self.compile_expr(s.b)?
+            discard self.emit(OP_INPLACE_OP, 0, s.op)
+            discard self.emit(OP_ROT_TWO, 0, 0)
+            let ic_s = self.alloc_ic(); discard self.emit(OP_STORE_ATTR, ic_s, ni)
+            return Ok(0)
+        }
+        if lhs.kind == front.EX_GENEXP {
+            return Err("SyntaxError: 'generator expression' is an illegal expression for augmented assignment")
+        }
+        Err("SyntaxError: illegal expression for augmented assignment")
+    }
+
+    fn compile_while_stmt(inout self, s front.Stmt) Result[Int, Text] {
+        let loop_top = abi.BytecodePc.from(self.ins.len())
+        self.loops.push(LoopCtx { start_pc = loop_top, breaks = [], finals_depth = self.finals.len() })
+        self.compile_expr(s.a)?
+        let j_out = self.emit(OP_POP_JUMP_IF_FALSE, 0, 0)
+        discard self.compile_stmts(s.body)?
+        discard self.emit(OP_JUMP, 0, loop_top.index())
+        self.patch_jump(j_out, self.ins.len())
+        let pop_w = self.loops.pop()
+        if s.orelse.len() > 0 {
+            discard self.compile_stmts(s.orelse)?
+        }
+        let after_else = abi.BytecodePc.from(self.ins.len())
+        match pop_w {
+            Some(lctx) => {
+                var bi = 0
+                while bi < lctx.breaks.len() {
+                    self.patch_jump_idx(lctx.breaks[bi], after_else)
+                    bi += 1
+                }
+            }
+            None => {}
+        }
+        Ok(0)
+    }
+
+    fn compile_for_stmt(inout self, s front.Stmt) Result[Int, Text] {
+        if s.op == 1 { return self.compile_async_for(s) }
+        self.compile_expr(s.b)?
+        discard self.emit(OP_GET_ITER, 0, 0)
+        let loop_top = abi.BytecodePc.from(self.ins.len())
+        self.loops.push(LoopCtx { start_pc = loop_top, breaks = [], finals_depth = self.finals.len() })
+        let j_end = self.emit(OP_FOR_ITER, 0, 0)
+        discard self.emit_store_target(s.a)?
+        discard self.compile_stmts(s.body)?
+        discard self.emit(OP_JUMP, 0, loop_top.index())
+        self.patch_jump(j_end, self.ins.len())
+        let pop_f = self.loops.pop()
+        if s.orelse.len() > 0 {
+            discard self.compile_stmts(s.orelse)?
+        }
+        match pop_f {
+            Some(lctx) => {
+                if lctx.breaks.len() > 0 {
+                    let skip_pop = self.emit(OP_JUMP, 0, 0)
+                    let brk_pc = abi.BytecodePc.from(self.ins.len())
+                    discard self.emit(OP_POP_TOP, 0, 0)
+                    var bi = 0
+                    while bi < lctx.breaks.len() {
+                        self.patch_jump_idx(lctx.breaks[bi], brk_pc)
+                        bi += 1
+                    }
+                    self.patch_jump(skip_pop, self.ins.len())
+                }
+            }
+            None => {}
+        }
+        Ok(0)
+    }
+
+    fn compile_funcdef_stmt(inout self, s front.Stmt) Result[Int, Text] {
+        var di = 0
+        while di < s.decorators.len() {
+            self.compile_expr(s.decorators[di])?
+            di += 1
+        }
+        discard self.compile_func_obj(s.name, s.params, s.body, -1, s.op == 1, s.line)?
+        if s.kw_names.len() > 0 {
+            discard self.compile_annotate_fn(s.kw_names, s.kw_vals, s.aliases)?
+            discard self.emit(OP_SET_ANNOTATE, 0, 0)
+        }
+        if s.names.len() > 0 {
+            self.emit_type_params_tuple(s.names)
+            discard self.emit(OP_SET_TYPE_PARAMS, 0, 0)
+        }
+        di = s.decorators.len() - 1
+        while di >= 0 {
+            discard self.emit(OP_CALL, 0, 1)
+            di -= 1
+        }
+        self.emit_store_name(s.name)
+        Ok(0)
+    }
+
+    fn compile_classdef_stmt(inout self, s front.Stmt) Result[Int, Text] {
+        var di = 0
+        while di < s.decorators.len() {
+            self.compile_expr(s.decorators[di])?
+            di += 1
+        }
+        let (cann_names, cann_exes, cann_srcs) = self.collect_class_annotations(s.body)
+        var body_cc = FnCompiler.new(self.ast, s.name, false, true, self.make_outer_set())
+        let cls_qual = self.child_qualname(s.name)
+        body_cc.firstlineno = if s.line > 0 { s.line } else { 1 }
+        body_cc.optimize = self.optimize
+        body_cc.future_flags = self.future_flags
+        body_cc.mangle_cls = s.name
+        body_cc.qualname_pfx = cls_qual
+        if cls_qual != s.name {
+            let qsv = runtime.py_str_new(cls_qual); runtime.obj_set_immortal(runtime.val_as_ptr(qsv))
+            let ci_q = body_cc.add_const(qsv)
+            discard body_cc.emit(OP_LOAD_CONST, 0, ci_q)
+            body_cc.emit_store_name("__qualname__")
+        }
+        let cdoc = self.extract_body_docstring(s.body)
+        if cdoc != runtime.VAL_NONE {
+            let ci_d = body_cc.add_const(cdoc)
+            discard body_cc.emit(OP_LOAD_CONST, 0, ci_d)
+            body_cc.emit_store_name("__doc__")
+        }
+        let cls_cell = if body_cc.stmts_need_cls_cell(s.body) { body_cc.add_cellvar("__class__") } else { -1 }
+        let cdict_cell = if body_cc.stmts_need_classdict_cell(s.body) { body_cc.add_cellvar("__classdict__") } else { -1 }
+        if cdict_cell >= 0 {
+            let c_none_cd = body_cc.add_const(runtime.VAL_NONE)
+            discard body_cc.emit(OP_LOAD_CONST, 0, c_none_cd)
+            discard body_cc.emit(OP_STORE_DEREF, 2, cdict_cell)
+        }
+        body_cc.prescan_stmts(s.body, false)
+        discard body_cc.compile_stmts(s.body)?
+        if cann_names.len() > 0 {
+            discard body_cc.compile_annotate_fn(cann_names, cann_exes, cann_srcs)?
+            body_cc.emit_store_name("__annotate__")
+        }
+        if cls_cell >= 0 {
+            discard body_cc.emit(OP_LOAD_CLOSURE, 0, cls_cell)
+        } else {
+            let c_none = body_cc.add_const(runtime.VAL_NONE)
+            discard body_cc.emit(OP_LOAD_CONST, 0, c_none)
+        }
+        discard body_cc.emit(OP_RETURN_VALUE, 0, 0)
+        let body_co = body_cc.finalize_code()?
+        if body_cc.freevars.len() > 0 && !self.is_module {
+            var fi = 0
+            while fi < body_cc.freevars.len() {
+                let cs = self.resolve_closure_slot_m11(body_cc.freevars[fi])?
+                discard self.emit(OP_LOAD_CLOSURE, 0, cs)
+                fi += 1
+            }
+            discard self.emit(OP_BUILD_TUPLE, 0, body_cc.freevars.len())
+            let ci_co = self.add_const(runtime.py_int_val(body_co))
+            discard self.emit(OP_LOAD_CONST, 0, ci_co)
+            discard self.emit(OP_MAKE_FUNCTION, 0, 2)
+        } else {
+            let ci_co = self.add_const(runtime.py_int_val(body_co))
+            discard self.emit(OP_LOAD_CONST, 0, ci_co)
+        }
+        let ci_nm = self.add_const(runtime.py_str_new(s.name))
+        discard self.emit(OP_LOAD_CONST, 0, ci_nm)
+        let (n_base_slots, base_flag) = self.emit_class_bases_m10(s.targets)?
+        var ki = 0
+        while ki < s.kw_names.len() {
+            let ks = runtime.py_str_new(s.kw_names[ki])
+            runtime.obj_set_immortal(runtime.val_as_ptr(ks))
+            let ci_k = self.add_const(ks)
+            discard self.emit(OP_LOAD_CONST, 0, ci_k)
+            self.compile_expr(s.kw_vals[ki])?
+            ki += 1
+        }
+        discard self.emit(OP_BUILD_CLASS, s.kw_names.len() | base_flag, n_base_slots)
+        if s.names.len() > 0 {
+            self.emit_type_params_tuple(s.names)
+            discard self.emit(OP_SET_TYPE_PARAMS, 0, 0)
+        }
+        di = s.decorators.len() - 1
+        while di >= 0 {
+            discard self.emit(OP_CALL, 0, 1)
+            di -= 1
+        }
+        self.emit_store_name(s.name)
+        Ok(0)
+    }
+
+    fn compile_importfrom_stmt(inout self, s front.Stmt) Result[Int, Text] {
+        if s.name == "__future__" {
+            var fi = 0
+            while fi < s.names.len() {
+                let fnm = s.names[fi]
+                if fnm == "division" { self.future_flags = self.future_flags | 0x20000 }
+                else if fnm == "absolute_import" { self.future_flags = self.future_flags | 0x40000 }
+                else if fnm == "with_statement" { self.future_flags = self.future_flags | 0x80000 }
+                else if fnm == "print_function" { self.future_flags = self.future_flags | 0x100000 }
+                else if fnm == "unicode_literals" { self.future_flags = self.future_flags | 0x200000 }
+                else if fnm == "barry_as_FLUFL" { self.future_flags = self.future_flags | 0x400000 }
+                else if fnm == "generator_stop" { self.future_flags = self.future_flags | 0x800000 }
+                else if fnm == "annotations" { self.future_flags = self.future_flags | 0x1000000 }
+                fi += 1
+            }
+        }
+        let mi = self.add_name(s.name)
+        discard self.emit(OP_IMPORT_NAME, 1, mi)
+        var i = 0
+        while i < s.names.len() {
+            let sym = s.names[i]
+            if sym == "*" {
+                if !self.is_module { return Err("SyntaxError: import * only allowed at module level") }
+                let si = self.add_name("*")
+                discard self.emit(OP_IMPORT_FROM, 0, si)
+                discard self.emit(OP_POP_TOP, 0, 0)
+            } else {
+                let si = self.add_name(sym)
+                discard self.emit(OP_IMPORT_FROM, 0, si)
+                self.emit_store_name(s.aliases[i])
+            }
+            i += 1
+        }
+        discard self.emit(OP_POP_TOP, 0, 0)
+        Ok(0)
+    }
+
+    fn compile_with_stmt(inout self, s front.Stmt) Result[Int, Text] {
+        if s.op == 1 { return self.compile_async_with(s) }
+        self.compile_expr(s.a)?
+        self.set_pos_expr_id(s.a); discard self.emit(OP_SETUP_WITH, 0, 0)
+        if s.b >= 0 {
+            discard self.emit_store_target(s.b)?
+        } else if !s.name.is_empty() {
+            self.emit_store_name(s.name)
+        } else {
+            discard self.emit(OP_POP_TOP, 0, 0)
+        }
+        let try_pc = self.emit(OP_SETUP_TRY, 0, 0)
+        self.finals.push(FinallyCtx { body = [], has_try = true, kind = 1 })
+        discard self.compile_stmts(s.body)?
+        discard self.finals.pop()
+        self.set_pos_expr_id(s.a); discard self.emit(OP_POP_TRY, 0, 0)
+        discard self.emit(OP_END_WITH, 0, 0)
+        let j_done = self.emit(OP_JUMP, 0, 0)
+        self.patch_jump(try_pc, self.ins.len())
+        discard self.emit(OP_END_WITH, 0, 1)
+        let j_sup = self.emit(OP_POP_JUMP_IF_TRUE, 0, 0)
+        discard self.emit(OP_RAISE_VARARGS, 0, 0)
+        self.patch_jump(j_sup, self.ins.len())
+        discard self.emit(OP_CLEAR_EXC, 0, 0)
+        self.patch_jump(j_done, self.ins.len())
+        Ok(0)
+    }
+}

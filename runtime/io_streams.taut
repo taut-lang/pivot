@@ -1,0 +1,633 @@
+// runtime/io_streams.taut — Pure-Taut StringIO/BytesIO, Thread Sync Primitives & Future Pool Methods
+//
+// Extracted from `runtime/stdlib_io_rng.taut` to keep I/O stream buffers, Event/Barrier sync,
+// and ThreadPoolExecutor/Future lifecycle cleanly modularized with canonical `@ffi.repr(C)` layouts.
+
+import std.os.fs
+import std.sync
+import std.text
+import std.time as stime
+
+// =========================================================================
+// StringIO / BytesIO Allocation & Disk Flush
+// =========================================================================
+fn py_stringio_new(init Text) Int {
+    let n = clamp_nonneg_len(init.len())
+    let cap = if n > 64 { n * 2 } else { 64 }
+    let buf = mem_alloc(cap)
+    var i = 0
+    while i < n {
+        write_u8(buf, i, init.byte_at(i))
+        i += 1
+    }
+    let obj = obj_alloc(KIND_STRINGIO, SIO_OBJ_SIZE)
+    write_i64(obj, SIO_OFF_BUF, buf)
+    write_i64(obj, SIO_OFF_LEN, n)
+    write_i64(obj, SIO_OFF_CAP, cap)
+    write_i64(obj, SIO_OFF_POS, 0)
+    write_i64(obj, SIO_OFF_NAME, 0)
+    write_i64(obj, SIO_OFF_FLAGS, 0)
+    write_i64(obj, SIO_OFF_OS_FD, -1)
+    write_i64(obj, SIO_OFF_ENCODING, 0)
+    write_i64(obj, SIO_OFF_ERRORS, 0)
+    write_i64(obj, SIO_OFF_PENDING_ERR, 0)
+    val_ptr(obj.as(MutPtr[CVoid]))
+}
+
+fn py_bytesio_new(src_ptr Ptr[UInt8], n_in Int) Int {
+    let n = clamp_nonneg_len(n_in)
+    let cap = if n > 64 { n * 2 } else { 64 }
+    let buf = mem_alloc(cap)
+    let src_addr = src_ptr.as(Int)
+    if n > 0 && src_addr != 0 { mem_copy(buf, src_addr, n) }
+    let obj = obj_alloc(KIND_BYTESIO, BIO_OBJ_SIZE)
+    write_i64(obj, OFF_OB_SIZE, n)
+    write_i64(obj, BIO_OFF_BUF, buf)
+    write_i64(obj, BIO_OFF_CAP, cap)
+    write_i64(obj, BIO_OFF_POS, 0)
+    write_i64(obj, BIO_OFF_NAME, 0)
+    write_i64(obj, BIO_OFF_FLAGS, 0)
+    write_i64(obj, BIO_OFF_OS_FD, -1)
+    val_ptr(obj.as(MutPtr[CVoid]))
+}
+
+pub fn py_io_set_disk_path(io_v Int, path_v Int, writable Bool) {
+    if !val_is_ptr(io_v) { return }
+    let p = val_as_ptr(io_v)
+    let old = read_i64(p, SIO_OFF_NAME)
+    if path_v != 0 { py_incref(path_v) }
+    write_i64(p, SIO_OFF_NAME, path_v)
+    if old != 0 { py_decref(old) }
+    if writable { write_i64(p, SIO_OFF_FLAGS, read_i64(p, SIO_OFF_FLAGS) | 1) }
+}
+
+fn py_io_flush_disk(p Int, is_bytes Bool) {
+    let fl = read_i64(p, SIO_OFF_FLAGS)
+    if (fl & 1) == 0 || (fl & 8) != 0 { return }
+    let nm = read_i64(p, SIO_OFF_NAME)
+    if nm == 0 || !val_is_ptr(nm) || obj_kind(val_as_ptr(nm)) != KIND_STR { return }
+    let path_s = py_str_to_text(nm)
+    if path_s.is_empty() || !fs.exists(path_s) { return }
+    if is_bytes {
+        let n = read_i64(p, OFF_OB_SIZE)
+        let buf = read_i64(p, BIO_OFF_BUF)
+        var bs = Bytes.new(0)
+        var i = 0
+        while i < n {
+            let b = read_u8(buf, i)
+            bs.push(b.as(UInt8))
+            i += 1
+        }
+        discard fs.write_bytes(path_s, bs)
+    } else {
+        let sv = py_str_from_bytes_raw(read_i64(p, SIO_OFF_BUF).as(Ptr[UInt8]), read_i64(p, SIO_OFF_LEN))
+        py_flush_text_encoded(path_s, py_str_to_text(sv), read_i64(p, SIO_OFF_ENCODING), read_i64(p, SIO_OFF_ERRORS))
+        py_decref(sv)
+    }
+}
+
+fn io_buf_write(p Int, buf_off Int, len_off Int, cap_off Int, pos_off Int, src_ptr Ptr[UInt8], n_in Int) Int {
+    let n = clamp_nonneg_len(n_in)
+    let pos = read_len(p, pos_off)
+    let cur_len = read_len(p, len_off)
+    let end_pos = pos + n
+    var cap = read_len(p, cap_off)
+    var buf = read_i64(p, buf_off)
+    if end_pos > cap {
+        var nc = if cap < 64 { 64 } else { cap * 2 }
+        while nc < end_pos {
+            if nc <= 0 || nc >= 134217728 {
+                nc = end_pos
+                break
+            }
+            nc = nc * 2
+        }
+        buf = RawBufPtr.from_raw(buf).realloc(nc).addr()
+        if nc > cap && nc <= 268435456 { mem_zero(addr_add(buf, cap), nc - cap) }
+        write_i64(p, buf_off, buf)
+        write_i64(p, cap_off, nc)
+    }
+    let src_addr = src_ptr.as(Int)
+    if n > 0 && src_addr != 0 { mem_copy(addr_add(buf, pos), src_addr, n) }
+    write_i64(p, pos_off, end_pos)
+    if end_pos > cur_len { write_i64(p, len_off, end_pos) }
+    n
+}
+
+// =========================================================================
+// StringIO / BytesIO Attribute Lookup & Method Execution
+// =========================================================================
+fn lookup_sio_attr(obj_val Int, p Int, attr Text) Option[Int] {
+    if attr == "name" {
+        let nm = read_i64(p, SIO_OFF_NAME)
+        if nm != 0 {
+            py_incref(nm)
+            return Some(nm)
+        }
+        return Some(VAL_NONE)
+    }
+    if attr == "closed" { return Some(val_bool((read_i64(p, SIO_OFF_FLAGS) & 4) != 0)) }
+    if attr == "encoding" { return Some(py_sio_codec_attr(p, SIO_OFF_ENCODING, "utf-8")) }
+    if attr == "errors" { return Some(py_sio_codec_attr(p, SIO_OFF_ERRORS, "strict")) }
+    if attr == "newlines" { return Some(py_nl_mask_to_val((read_i64(p, SIO_OFF_FLAGS) >> 9) & 7)) }
+    if attr == "mode" { return Some(py_str_new(py_io_mode_text(read_i64(p, SIO_OFF_FLAGS), false))) }
+    if attr == "buffer" && read_i64(p, SIO_OFF_OS_FD) >= 0 {
+        let fd = read_i64(p, SIO_OFF_OS_FD)
+        return Some(py_io_open_os_fd(fd, true, (read_i64(p, SIO_OFF_FLAGS) & 1) != 0, false))
+    }
+    if attr == "__reduce__" || attr == "__reduce_ex__" {
+        return Some(py_op_callable_new(OPCALL_OBJ_REDUCE, obj_val, 0, attr))
+    }
+    if attr.match("readable" | "writable" | "seekable") {
+        return Some(py_builtin_new(S_M10_THR_TRUE, attr, 0))
+    }
+    if attr == "isatty" { return Some(py_builtin_new(M_IO_ISATTY, attr, obj_val)) }
+    if attr == "fileno" { return Some(py_builtin_new(M_IO_FILENO, attr, obj_val)) }
+    let mid = match attr {
+        "write" => Some(MethodId.from(M_SIO_WRITE))
+        "writelines" => Some(MethodId.from(M_IO_WRITELINES))
+        "read" => Some(MethodId.from(M_SIO_READ))
+        "readline" => Some(MethodId.from(M_SIO_READLINE))
+        "readlines" => Some(MethodId.from(M_BIO_READLINES))
+        "getvalue" => Some(MethodId.from(M_SIO_GETVALUE))
+        "seek" => Some(MethodId.from(M_SIO_SEEK))
+        "tell" => Some(MethodId.from(M_SIO_TELL))
+        "truncate" => Some(MethodId.from(M_SIO_TRUNCATE))
+        "close" => Some(MethodId.from(M_SIO_CLOSE))
+        "flush" => Some(MethodId.from(M_IO_FLUSH))
+        "__enter__" => Some(MethodId.from(M_SIO_ENTER))
+        "__exit__" => Some(MethodId.from(M_SIO_EXIT))
+        "__iter__" => Some(MethodId.from(M_IO_ITER_SELF))
+        "__next__" => Some(MethodId.from(M_IO_NEXT_SELF))
+        _ => None
+    }
+    bind_opt_method(mid, attr, obj_val)
+}
+
+fn lookup_bio_attr(obj_val Int, p Int, attr Text) Option[Int] {
+    if attr == "raw" && read_i64(p, BIO_OFF_OS_FD) >= 0 {
+        py_incref(obj_val)
+        return Some(obj_val)
+    }
+    if attr == "_blksize" && read_i64(p, BIO_OFF_OS_FD) >= 0 { return Some(py_int_val(4096)) }
+    if attr == "name" {
+        let nm = read_i64(p, BIO_OFF_NAME)
+        if nm != 0 {
+            py_incref(nm)
+            return Some(nm)
+        }
+        return Some(VAL_NONE)
+    }
+    if attr == "closed" { return Some(val_bool((read_i64(p, BIO_OFF_FLAGS) & 4) != 0)) }
+    if attr == "mode" { return Some(py_str_new(py_io_mode_text(read_i64(p, BIO_OFF_FLAGS), true))) }
+    if attr == "__reduce__" || attr == "__reduce_ex__" {
+        return Some(py_op_callable_new(OPCALL_OBJ_REDUCE, obj_val, 0, attr))
+    }
+    if attr.match("readable" | "writable" | "seekable") {
+        return Some(py_builtin_new(S_M10_THR_TRUE, attr, 0))
+    }
+    if attr == "isatty" { return Some(py_builtin_new(M_IO_ISATTY, attr, obj_val)) }
+    if attr == "fileno" { return Some(py_builtin_new(M_IO_FILENO, attr, obj_val)) }
+    let mid = match attr {
+        "write" => Some(MethodId.from(M_BIO_WRITE))
+        "writelines" => Some(MethodId.from(M_IO_WRITELINES))
+        "read" => Some(MethodId.from(M_BIO_READ))
+        "read1" => Some(MethodId.from(M_BIO_READ1))
+        "readinto" => Some(MethodId.from(M_BIO_READINTO))
+        "readline" => Some(MethodId.from(M_BIO_READLINE))
+        "readlines" => Some(MethodId.from(M_BIO_READLINES))
+        "truncate" => Some(MethodId.from(M_BIO_TRUNCATE))
+        "getvalue" => Some(MethodId.from(M_BIO_GETVALUE))
+        "getbuffer" => Some(MethodId.from(M_BIO_GETBUFFER))
+        "seek" => Some(MethodId.from(M_BIO_SEEK))
+        "tell" => Some(MethodId.from(M_BIO_TELL))
+        "close" => Some(MethodId.from(M_BIO_CLOSE))
+        "flush" => Some(MethodId.from(M_IO_FLUSH))
+        "__enter__" => Some(MethodId.from(M_SIO_ENTER))
+        "__exit__" => Some(MethodId.from(M_SIO_EXIT))
+        "__iter__" => Some(MethodId.from(M_IO_ITER_SELF))
+        "__next__" => Some(MethodId.from(M_IO_NEXT_SELF))
+        _ => None
+    }
+    bind_opt_method(mid, attr, obj_val)
+}
+
+fn py_sio_read_univ_nl(p Int, req Int, stop_on_nl Bool) Int {
+    let cur_len = read_len(p, SIO_OFF_LEN)
+    let pos = read_len(p, SIO_OFF_POS)
+    let buf = read_i64(p, SIO_OFF_BUF)
+    if req == 0 || pos >= cur_len { return py_str_new("") }
+    var fl = read_i64(p, SIO_OFF_FLAGS)
+    var tb = text.TextBuilder.new()
+    var i = pos
+    var chars = 0
+    while i < cur_len && (req < 0 || chars < req) {
+        let b = read_u8(buf, i)
+        if b == 13 {
+            if i + 1 < cur_len && read_u8(buf, i + 1) == 10 {
+                fl = fl | 2048
+                tb.push_byte(10)
+                i += 2
+            } else {
+                fl = fl | 512
+                tb.push_byte(10)
+                i += 1
+            }
+            chars += 1
+            if stop_on_nl { break }
+        } else if b == 10 {
+            fl = fl | 1024
+            tb.push_byte(10)
+            i += 1
+            chars += 1
+            if stop_on_nl { break }
+        } else {
+            let step = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+            let lim = if i + step <= cur_len { i + step } else { cur_len }
+            while i < lim {
+                tb.push_byte(read_u8(buf, i))
+                i += 1
+            }
+            chars += 1
+        }
+    }
+    write_i64(p, SIO_OFF_FLAGS, fl)
+    write_i64(p, SIO_OFF_POS, i)
+    py_str_new(tb.finish())
+}
+
+fn call_sio_method(mid Int, self_val Int, args List[Int]) Result[Int, Text] {
+    let p = val_as_ptr(self_val)
+    if mid == M_SIO_WRITE {
+        if args.len() < 1 { return Err("TypeError: write() expects 1 argument") }
+        let sv = args[0]
+        if !val_is_ptr(sv) || obj_kind(val_as_ptr(sv)) != KIND_STR {
+            return Err(f"TypeError: string argument expected, got '{py_type_name(sv)}'")
+        }
+        let sp = val_as_ptr(sv)
+        let n = read_i64(sp, OFF_OB_SIZE)
+        let dp = read_i64(sp, STR_OFF_DATA)
+        if (read_i64(p, SIO_OFF_FLAGS) & 8) != 0 { return py_io_fd_write(p, dp, n) }
+        let wr = io_buf_write(p, SIO_OFF_BUF, SIO_OFF_LEN, SIO_OFF_CAP, SIO_OFF_POS, dp.as(Ptr[UInt8]), n)
+        py_io_flush_disk(p, false)
+        return Ok(py_int_val(wr))
+    }
+    if mid == M_SIO_READ {
+        let req = if args.len() >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
+        if (read_i64(p, SIO_OFF_FLAGS) & 8) != 0 { return py_io_fd_read(p, req, false) }
+        if (read_i64(p, SIO_OFF_FLAGS) & 256) != 0 { return Ok(py_sio_read_univ_nl(p, req, false)) }
+        let cur_len = read_len(p, SIO_OFF_LEN)
+        let pos = read_len(p, SIO_OFF_POS)
+        let buf = read_i64(p, SIO_OFF_BUF)
+        var end_pos = cur_len
+        if req == 0 {
+            end_pos = pos
+        } else if req > 0 {
+            end_pos = pos
+            var chars = 0
+            while end_pos < cur_len && chars < req {
+                let b = read_u8(buf, end_pos)
+                let step = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+                end_pos = if end_pos + step <= cur_len { end_pos + step } else { cur_len }
+                chars += 1
+            }
+        }
+        let take = if end_pos > pos { end_pos - pos } else { 0 }
+        let out = py_str_from_bytes_raw(addr_add(buf, pos).as(Ptr[UInt8]), take)
+        write_i64(p, SIO_OFF_POS, pos + take)
+        return Ok(out)
+    }
+    if mid == M_SIO_READLINE {
+        if (read_i64(p, SIO_OFF_FLAGS) & 8) != 0 { return py_io_fd_readline(p, false) }
+        let cur_len = read_len(p, SIO_OFF_LEN)
+        let pos = read_len(p, SIO_OFF_POS)
+        if pos >= cur_len { py_sio_check_pending_err(p)? }
+        if (read_i64(p, SIO_OFF_FLAGS) & 256) != 0 {
+            let lim = if args.len() >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
+            return Ok(py_sio_read_univ_nl(p, lim, true))
+        }
+        let buf = read_i64(p, SIO_OFF_BUF)
+        var end = pos
+        while end < cur_len {
+            let b = read_u8(buf, end)
+            end += 1
+            if b == 10 { break }
+        }
+        let take = if end > pos && end >= 0 { end - pos } else { 0 }
+        let out = py_str_from_bytes_raw(addr_add(buf, pos).as(Ptr[UInt8]), take)
+        write_i64(p, SIO_OFF_POS, end)
+        return Ok(out)
+    }
+    if mid == M_SIO_GETVALUE {
+        return Ok(py_str_from_bytes_raw(read_i64(p, SIO_OFF_BUF).as(Ptr[UInt8]), read_i64(p, SIO_OFF_LEN)))
+    }
+    if mid == M_SIO_SEEK { return py_io_seek_any(p, false, args) }
+    if mid == M_SIO_TELL { return py_io_tell_any(p) }
+    if mid == M_SIO_TRUNCATE { return py_io_truncate_any(p, false, args) }
+    if mid == M_SIO_CLOSE {
+        py_io_flush_disk(p, false)
+        write_i64(p, SIO_OFF_FLAGS, read_i64(p, SIO_OFF_FLAGS) | 4)
+        if read_i64(p, SIO_OFF_OS_FD) >= 0 { py_io_fd_close(p) }
+        return Ok(VAL_NONE)
+    }
+    if mid == M_SIO_ENTER {
+        if (read_i64(p, SIO_OFF_FLAGS) & 4) != 0 {
+            return Err("ValueError: I/O operation on closed file.")
+        }
+        py_incref(self_val)
+        return Ok(self_val)
+    }
+    if mid == M_SIO_EXIT {
+        py_io_flush_disk(p, obj_kind(p) == KIND_BYTESIO)
+        write_i64(p, SIO_OFF_FLAGS, read_i64(p, SIO_OFF_FLAGS) | 4)
+        if read_i64(p, SIO_OFF_OS_FD) >= 0 { py_io_fd_close(p) }
+        return Ok(VAL_NONE)
+    }
+    Err(f"RuntimeError: unknown StringIO method id {mid}")
+}
+
+fn call_bio_method(mid Int, self_val Int, args List[Int]) Result[Int, Text] {
+    let p = val_as_ptr(self_val)
+    if mid != M_BIO_CLOSE && (read_i64(p, BIO_OFF_FLAGS) & 4) != 0 {
+        return Err("ValueError: I/O operation on closed file.")
+    }
+    if mid == M_BIO_WRITE {
+        if args.len() < 1 { return Err("TypeError: write() expects 1 argument") }
+        let (ok, dp, blen, _, _) = py_get_buffer_info(args[0])
+        if ok {
+            if (read_i64(p, BIO_OFF_FLAGS) & 8) != 0 { return py_io_fd_write(p, dp, blen) }
+            let wr = io_buf_write(p, BIO_OFF_BUF, OFF_OB_SIZE, BIO_OFF_CAP, BIO_OFF_POS, dp.as(Ptr[UInt8]), blen)
+            py_io_flush_disk(p, true)
+            return Ok(py_int_val(wr))
+        }
+        return Err("TypeError: a bytes-like object is required")
+    }
+    if mid == M_BIO_READ {
+        if py_io_is_write_only(read_i64(p, BIO_OFF_FLAGS)) { return Err("OSError: not readable") }
+        let req = if args.len() >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
+        if (read_i64(p, BIO_OFF_FLAGS) & 8) != 0 { return py_io_fd_read(p, req, true) }
+        let cur_len = read_len(p, OFF_OB_SIZE)
+        let pos = read_len(p, BIO_OFF_POS)
+        let avail = if cur_len > pos { cur_len - pos } else { 0 }
+        let take = if req < 0 || req > avail { avail } else { req }
+        let out = py_bytes_new_raw(addr_add(read_i64(p, BIO_OFF_BUF), pos).as(Ptr[UInt8]), take)
+        write_i64(p, BIO_OFF_POS, pos + take)
+        return Ok(out)
+    }
+    if mid == M_BIO_READLINE { return py_bio_readline_impl(p, args) }
+    if mid == M_BIO_READLINES { return py_io_readlines_impl(self_val, obj_kind(p) == KIND_BYTESIO) }
+    if mid == M_BIO_TRUNCATE { return py_io_truncate_any(p, true, args) }
+    if mid == M_BIO_GETVALUE {
+        return Ok(py_bytes_new_raw(read_i64(p, BIO_OFF_BUF).as(Ptr[UInt8]), read_i64(p, OFF_OB_SIZE)))
+    }
+    if mid == M_BIO_GETBUFFER { return py_memview_new(self_val) }
+    if mid == M_BIO_SEEK { return py_io_seek_any(p, true, args) }
+    if mid == M_BIO_TELL { return py_io_tell_any(p) }
+    if mid == M_BIO_CLOSE {
+        py_io_flush_disk(p, true)
+        write_i64(p, BIO_OFF_FLAGS, read_i64(p, BIO_OFF_FLAGS) | 4)
+        if read_i64(p, BIO_OFF_OS_FD) >= 0 { py_io_fd_close(p) }
+        return Ok(VAL_NONE)
+    }
+    Err(f"RuntimeError: unknown BytesIO method id {mid}")
+}
+
+// =========================================================================
+// Thread Sync Primitives (Event / Barrier) & Future / ThreadPoolExecutor
+// =========================================================================
+fn py_future_trampoline(fut_ptr ObjPtr) Int {
+    let fn_v = fut_ptr.read_i64(FUTURE_OFF_FN)
+    let tup = fut_ptr.read_i64(FUTURE_OFF_ARGS)
+    let kwd = fut_ptr.read_i64(FUTURE_OFF_KW)
+    if !thread_register_qsbr_only() {
+        let ev = py_exc_new(EXC_RUNTIME_ERROR, "failed to allocate QSBR thread slot")
+        fut_ptr.write_i64(FUTURE_OFF_RESULT, ev)
+        fut_ptr.atomic_store64(FUTURE_OFF_STATE, 2)
+        py_decref(fn_v)
+        py_decref(tup)
+        if kwd != 0 { py_decref(kwd) }
+        discard atomic_add64(rt_ctrl(), CTRL_ACTIVE_THREADS, -1)
+        fut_ptr.decref()
+        return 1
+    }
+    let hook_u = fut_ptr.read_i64(FUTURE_OFF_VM_HOOK).wrapping_as(USize)
+    if hook_u != 0usize {
+        let rv = NativeFnPtr.from(hook_u).call3(fn_v, tup, kwd)
+        if exc_occurred() {
+            let ev = exc_get()
+            py_incref(ev)
+            fut_ptr.write_i64(FUTURE_OFF_RESULT, ev)
+            exc_clear()
+            fut_ptr.atomic_store64(FUTURE_OFF_STATE, 2)
+        } else {
+            fut_ptr.write_i64(FUTURE_OFF_RESULT, rv)
+            fut_ptr.atomic_store64(FUTURE_OFF_STATE, 1)
+        }
+    } else {
+        fut_ptr.atomic_store64(FUTURE_OFF_STATE, 1)
+    }
+    py_decref(fn_v)
+    py_decref(tup)
+    if kwd != 0 { py_decref(kwd) }
+    thread_exit_qsbr()
+    fut_ptr.decref()
+    0
+}
+
+fn spawn_future_for_call(fn_v Int, pos List[Int], kw_names List[Text], kw_vals List[Int]) Int {
+    let tup = py_tuple_new(pos.len())
+    var i = 0
+    while i < pos.len() {
+        py_tuple_set_init(tup, i, pos[i])
+        i += 1
+    }
+    let kwd = if kw_names.len() > 0 {
+        let d = py_dict_new()
+        var ki = 0
+        while ki < kw_names.len() && ki < kw_vals.len() {
+            py_dict_set_str(d, kw_names[ki], kw_vals[ki])
+            ki += 1
+        }
+        d
+    } else { 0 }
+
+    let fut_ptr = obj_alloc(KIND_FUTURE, FUTURE_OBJ_SIZE)
+    write_i64(fut_ptr, FUTURE_OFF_TH, 0)
+    write_i64(fut_ptr, FUTURE_OFF_RESULT, VAL_NONE)
+    write_i64(fut_ptr, FUTURE_OFF_STATE, 0)
+    write_i64(fut_ptr, FUTURE_OFF_FN, fn_v)
+    write_i64(fut_ptr, FUTURE_OFF_ARGS, tup)
+    write_i64(fut_ptr, FUTURE_OFF_KW, kwd)
+    let hook = read_i64(rt_ctrl(), CTRL_VM_CALL_HOOK)
+    write_i64(fut_ptr, FUTURE_OFF_VM_HOOK, hook)
+    py_incref_ptr(fut_ptr) // worker thread ref
+    py_incref(fn_v)
+
+    // Mark multi-threaded BEFORE spawning OS thread so zero spawn-to-register race window exists!
+    let parent_ctrl = rt_ctrl()
+    discard atomic_add64(parent_ctrl, CTRL_ACTIVE_THREADS, 1)
+    let th_h = os_thread_spawn(c_fn_ptr(py_future_trampoline).as(Int), fut_ptr)
+    if th_h == 0 {
+        discard atomic_add64(parent_ctrl, CTRL_ACTIVE_THREADS, -1)
+        let ev = py_exc_new(EXC_RUNTIME_ERROR, "can't start new thread")
+        write_i64(fut_ptr, FUTURE_OFF_RESULT, ev)
+        atomic_store64(fut_ptr, FUTURE_OFF_STATE, 2)
+        py_decref(fn_v)
+        py_decref(tup)
+        if kwd != 0 { py_decref(kwd) }
+        py_decref_ptr(fut_ptr)
+    }
+    write_i64(fut_ptr, FUTURE_OFF_TH, py_int_val(th_h))
+    val_ptr(fut_ptr.as(MutPtr[CVoid]))
+}
+
+fn call_sync_obj_method(mid Int, self_val Int, args List[Int]) Result[Int, Text] {
+    if mid == M_EVT_IS_SET { return Ok(val_bool(atomic_load64(val_as_ptr(self_val), EVENT_OFF_FLAG) != 0)) }
+    if mid == M_EVT_SET {
+        atomic_store64(val_as_ptr(self_val), EVENT_OFF_FLAG, 1)
+        return Ok(VAL_NONE)
+    }
+    if mid == M_EVT_CLEAR {
+        atomic_store64(val_as_ptr(self_val), EVENT_OFF_FLAG, 0)
+        return Ok(VAL_NONE)
+    }
+    if mid == M_EVT_WAIT {
+        let p = val_as_ptr(self_val)
+        let has_to = args.len() >= 1 && args[0] != VAL_NONE
+        let start_ns = if has_to { stime.monotonic_ns() } else { 0 }
+        let wait_ns = if has_to {
+            let secs = py_as_float(args[0])
+            if !(secs > 0.0) { 0 }
+            else if secs >= 3153600000.0 { 3153600000000000000 }
+            else { (secs * 1000000000.0).trunc_as_int() ?? 3153600000000000000 }
+        } else { 0 }
+        while atomic_load64(p, EVENT_OFF_FLAG) == 0 {
+            if has_to && wrapping { stime.monotonic_ns() - start_ns } >= wait_ns { return Ok(VAL_FALSE) }
+            sync.sleep_ms(1)
+        }
+        return Ok(VAL_TRUE)
+    }
+    if mid == M_BAR_WAIT {
+        let p = val_as_ptr(self_val)
+        if !atomic_cas32(p, BARRIER_OFF_MU, 0, 1) { spinlock_wait_slow(p, BARRIER_OFF_MU) }
+        let gen = read_i64(p, BARRIER_OFF_GEN)
+        let parties = read_i64(p, BARRIER_OFF_PARTIES)
+        let idx = read_len(p, BARRIER_OFF_WAITING)
+        let next_cnt = idx + 1
+        if next_cnt >= parties {
+            write_i64(p, BARRIER_OFF_WAITING, 0)
+            atomic_store64(p, BARRIER_OFF_GEN, wrapping { gen + 1 })
+            atomic_store32(p, BARRIER_OFF_MU, 0)
+            return Ok(py_int_val(idx))
+        }
+        write_i64(p, BARRIER_OFF_WAITING, next_cnt)
+        atomic_store32(p, BARRIER_OFF_MU, 0)
+        while atomic_load64(p, BARRIER_OFF_GEN) == gen {
+            sync.sleep_ms(0)
+        }
+        return Ok(py_int_val(idx))
+    }
+    if mid == M_BAR_RESET {
+        let p = val_as_ptr(self_val)
+        if !atomic_cas32(p, BARRIER_OFF_MU, 0, 1) { spinlock_wait_slow(p, BARRIER_OFF_MU) }
+        write_i64(p, BARRIER_OFF_WAITING, 0)
+        atomic_store64(p, BARRIER_OFF_GEN, wrapping { read_i64(p, BARRIER_OFF_GEN) + 1 })
+        atomic_store32(p, BARRIER_OFF_MU, 0)
+        return Ok(VAL_NONE)
+    }
+    if mid == M_FUT_DONE {
+        return Ok(val_bool(atomic_load64(val_as_ptr(self_val), FUTURE_OFF_STATE) != 0))
+    }
+    if mid == M_FUT_RESULT {
+        let p = val_as_ptr(self_val)
+        let hv = read_i64(p, FUTURE_OFF_TH)
+        if hv != 0 {
+            let h = py_as_int(hv)
+            if h != 0 {
+                write_i64(p, FUTURE_OFF_TH, 0)
+                os_thread_join(h)
+            }
+        }
+        while atomic_load64(p, FUTURE_OFF_STATE) == 0 { sync.sleep_ms(0) }
+        let st = atomic_load64(p, FUTURE_OFF_STATE)
+        let rv = read_i64(p, FUTURE_OFF_RESULT)
+        if st == 2 { return Err(py_exc_format(rv)) }
+        py_incref(rv)
+        return Ok(rv)
+    }
+    Err(f"RuntimeError: unknown sync method id {mid}")
+}
+
+fn call_future_pool_method(
+    mid Int,
+    self_val Int,
+    args List[Int],
+    kw_names List[Text],
+    kw_vals List[Int]
+) Result[Int, Text] {
+    if mid == M_POOL_SUBMIT {
+        if args.len() < 1 { return Err("TypeError: submit() expects callable") }
+        var pos List[Int] = []
+        var i = 1
+        while i < args.len() {
+            pos.push(args[i])
+            i += 1
+        }
+        let fut = spawn_future_for_call(args[0], pos, kw_names, kw_vals)
+        py_list_append(read_i64(val_as_ptr(self_val), POOL_OFF_FUTURES), fut)
+        return Ok(fut)
+    }
+    if mid == M_POOL_MAP {
+        if args.len() < 2 { return Err("TypeError: executor.map() expects fn and iterable") }
+        let fn_v = args[0]
+        let it = py_iter_new(args[1])?
+        var futs List[Int] = []
+        while true {
+            match py_iter_next_builtin(it) {
+                Some(v) => {
+                    let f = spawn_future_for_call(fn_v, [v], [], [])
+                    py_decref(v)
+                    futs.push(f)
+                }
+                None => { break }
+            }
+        }
+        py_decref(it)
+        let out = py_list_new(futs.len())
+        var i = 0
+        while i < futs.len() {
+            let r = call_sync_obj_method(M_FUT_RESULT, futs[i], [])?
+            py_list_append(out, r)
+            py_decref(r)
+            py_decref(futs[i])
+            i += 1
+        }
+        return Ok(out)
+    }
+    if mid == M_POOL_SHUTDOWN || mid == M_POOL_EXIT {
+        let fl = read_i64(val_as_ptr(self_val), POOL_OFF_FUTURES)
+        let n = py_list_len(fl)
+        var i = 0
+        while i < n {
+            let fut = py_list_get(fl, i)?
+            let fp = val_as_ptr(fut)
+            let hv = read_i64(fp, FUTURE_OFF_TH)
+            if hv != 0 {
+                let h = py_as_int(hv)
+                if h != 0 {
+                    write_i64(fp, FUTURE_OFF_TH, 0)
+                    os_thread_join(h)
+                }
+            }
+            py_decref(fut)
+            i += 1
+        }
+        py_list_clear(fl)
+        return Ok(if mid == M_POOL_EXIT { VAL_FALSE } else { VAL_NONE })
+    }
+    if mid == M_POOL_ENTER {
+        py_incref(self_val)
+        return Ok(self_val)
+    }
+    Err(f"RuntimeError: unknown future/pool method id {mid}")
+}

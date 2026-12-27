@@ -1,0 +1,707 @@
+// jit/py_osr_meta.taut — OSR Loop Variable Discovery, Type Refinement & Invocation Helpers
+//
+// Decomposes `compile_osr_loop` and `invoke_osr_meta` into cohesive `<= 150 LOC` stages using
+// canonical `@ffi.repr(C)` layout offsets (`jit/jit_layouts.taut` and `runtime/obj_layouts.taut`).
+
+import pivot.compiler
+import pivot.runtime
+
+record OsrVarTable {
+    v_is_g           List[Int]
+    v_idx            List[Int]
+    v_jty            List[Int]
+    v_meta           List[Int]
+    v_mod            List[Int]
+    v_store_cnt      List[Int]
+    v_sample_val     List[Int]
+    is_bb_start      List[Bool]
+    has_global_reads Bool
+    has_builtin_reads Bool
+}
+
+fn osr_discover_loop_vars(
+    ins_ptr runtime.InsBufPtr,
+    names_ptr runtime.NamesBufPtr,
+    names_len Int,
+    hdr_pc Int,
+    end_pc Int,
+    loop_kind Int,
+    gdict Int,
+    lbuf Int,
+    nlocals Int,
+) Result[OsrVarTable, Text] {
+    var v_is_g List[Int] = []
+    var v_idx List[Int] = []
+    var v_jty List[Int] = []
+    var v_meta List[Int] = []
+    var v_mod List[Int] = []
+    var v_store_cnt List[Int] = []
+    var v_sample_val List[Int] = []
+    var is_bb_start = List.filled(end_pc - hdr_pc + 1, false)
+    is_bb_start[0] = true
+    var has_global_reads = false
+    var has_builtin_reads = false
+    var pc = hdr_pc
+    while pc < end_pc {
+        let raw = ins_ptr.read_instr(pc)
+        let op = compiler.decode_op(raw)
+        let arg = compiler.decode_arg(raw)
+        if op == compiler.OP_LOAD_FAST || op == compiler.OP_STORE_FAST {
+            if arg < 0 || arg >= nlocals { return Err("bad local in OSR") }
+            let vi = find_osr_var(v_is_g, v_idx, 0, arg)
+            if vi < 0 {
+                if v_idx.len() >= 32 { return Err("too many vars in OSR") }
+                let rv = runtime.read_i64(lbuf, arg * 8)
+                var jt = JTY_UNKNOWN
+                var mt = 0
+                var mod_bits = if op == compiler.OP_STORE_FAST { 1 } else { 0 }
+                if rv == runtime.VAL_UNBOUND {
+                    if !osr_local_def_before_use(ins_ptr, hdr_pc, end_pc, arg) {
+                        return Err("unbound local in OSR")
+                    }
+                    mod_bits = 3
+                } else {
+                    let (jt0, mt0) = osr_classify_val(rv)
+                    if jt0 == JTY_UNKNOWN { return Err("untyped local in OSR") }
+                    jt = jt0; mt = mt0
+                }
+                v_is_g.push(0); v_idx.push(arg); v_jty.push(jt); v_meta.push(mt)
+                v_mod.push(mod_bits); v_store_cnt.push(if op == compiler.OP_STORE_FAST { 1 } else { 0 })
+                v_sample_val.push(rv)
+            } else if op == compiler.OP_STORE_FAST && vi < v_mod.len() && vi < v_store_cnt.len() {
+                v_mod[vi] = v_mod[vi] | 1
+                v_store_cnt[vi] = v_store_cnt[vi] + 1
+            }
+        } else if op == compiler.OP_LOAD_GLOBAL || op == compiler.OP_STORE_GLOBAL {
+            if arg < 0 || arg >= names_len { return Err("bad global in OSR") }
+            let (gr, br) = osr_discover_global_var(
+                ins_ptr, names_ptr, hdr_pc, end_pc, gdict, op, arg,
+                v_is_g, v_idx, v_jty, v_meta, v_mod, v_store_cnt, v_sample_val,
+            )?
+            if gr { has_global_reads = true }
+            if br { has_builtin_reads = true }
+        } else if op.match(compiler.OP_JUMP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE
+            | compiler.OP_JUMP_IF_FALSE_POP | compiler.OP_JUMP_IF_TRUE_POP
+            | compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST) {
+            if arg < hdr_pc || arg > end_pc { return Err("jump escapes OSR loop") }
+            is_bb_start[arg - hdr_pc] = true
+            if pc + 1 <= end_pc
+                && !(pc == hdr_pc
+                && (op == compiler.OP_FOR_ITER_RANGE || op == compiler.OP_FOR_ITER_LIST
+                    || (op == compiler.OP_FOR_ITER && loop_kind == OSR_LOOP_ENUM_LIST))) {
+                is_bb_start[pc + 1 - hdr_pc] = true
+            }
+        } else if op.match(compiler.OP_RETURN_VALUE | compiler.OP_YIELD_VALUE | compiler.OP_RAISE_VARARGS
+            | compiler.OP_SETUP_TRY | compiler.OP_SETUP_WITH | compiler.OP_CALL_EX) {
+            return Err("unsupported control op in OSR loop")
+        }
+        pc += 1
+    }
+    osr_upgrade_int_lists(ins_ptr, hdr_pc, end_pc, v_idx.len(), v_is_g, v_idx, v_sample_val, v_jty)
+    Ok(OsrVarTable {
+            v_is_g = v_is_g,
+            v_idx = v_idx,
+            v_jty = v_jty,
+            v_meta = v_meta,
+            v_mod = v_mod,
+            v_store_cnt = v_store_cnt,
+            v_sample_val = v_sample_val,
+            is_bb_start = is_bb_start,
+            has_global_reads = has_global_reads,
+            has_builtin_reads = has_builtin_reads,
+    })
+}
+
+fn osr_discover_global_var(
+    ins_ptr runtime.InsBufPtr,
+    names_ptr runtime.NamesBufPtr,
+    hdr_pc Int,
+    end_pc Int,
+    gdict Int,
+    op Int,
+    arg Int,
+    inout v_is_g List[Int],
+    inout v_idx List[Int],
+    inout v_jty List[Int],
+    inout v_meta List[Int],
+    inout v_mod List[Int],
+    inout v_store_cnt List[Int],
+    inout v_sample_val List[Int],
+) Result[(Bool, Bool), Text] {
+    let gn = runtime.py_str_to_text(names_ptr.read_name(arg))
+    let is_bi = osr_is_builtin_global(gn) && gdict_builtin_is_authentic(gdict, gn)
+    let gr = op == compiler.OP_LOAD_GLOBAL
+    let br = gr && is_bi
+    if op == compiler.OP_STORE_GLOBAL || !is_bi {
+        let rv = match runtime.py_dict_get_opt(gdict, names_ptr.read_name(arg)) {
+            Some(v) => {
+                let r = v
+                runtime.py_decref(v)
+                r
+            }
+            None => runtime.VAL_UNBOUND
+        }
+        var is_cls_ctor = false
+        if op == compiler.OP_LOAD_GLOBAL && rv != runtime.VAL_UNBOUND && class_is_osr_alloc_eligible(rv) {
+            var written_g = false
+            var q = hdr_pc
+            while q < end_pc {
+                let qr = ins_ptr.read_instr(q)
+                if compiler.decode_op(qr) == compiler.OP_STORE_GLOBAL && compiler.decode_arg(qr) == arg {
+                    written_g = true
+                    break
+                }
+                q += 1
+            }
+            if !written_g { is_cls_ctor = true }
+        }
+        if !is_cls_ctor {
+            let vi = find_osr_var(v_is_g, v_idx, 1, arg)
+            if vi < 0 {
+                if v_idx.len() >= 32 { return Err("too many vars in OSR") }
+                if rv == runtime.VAL_UNBOUND { return Err("unbound global in OSR") }
+                let (jt, mt) = osr_classify_val(rv)
+                if jt == JTY_UNKNOWN { return Err("untyped global in OSR") }
+                v_is_g.push(1); v_idx.push(arg); v_jty.push(jt); v_meta.push(mt)
+                v_mod.push(if op == compiler.OP_STORE_GLOBAL { 1 } else { 0 })
+                v_store_cnt.push(if op == compiler.OP_STORE_GLOBAL { 1 } else { 0 })
+                v_sample_val.push(rv)
+            } else if op == compiler.OP_STORE_GLOBAL && vi < v_mod.len() && vi < v_store_cnt.len() {
+                v_mod[vi] = 1
+                v_store_cnt[vi] = v_store_cnt[vi] + 1
+            }
+        }
+    }
+    Ok((gr, br))
+}
+
+fn osr_classify_loop_iter_vars(
+    ins_ptr runtime.InsBufPtr,
+    hdr_pc Int,
+    end_pc Int,
+    loop_kind Int,
+    iter_val Int,
+    v_is_g List[Int],
+    v_idx List[Int],
+    inout v_jty List[Int],
+    inout v_meta List[Int],
+    inout v_mod List[Int],
+) Result[(Int, Int, Int, Int, Int), Text] {
+    var list_iter_elem_jty = JTY_PYVAL
+    var list_iter_elem_meta = 0
+    var list_target_vi = -1
+    var enum_idx_vi = -1
+    var precheck_flags = 0
+    if loop_kind == OSR_LOOP_RANGE && hdr_pc + 1 < end_pc {
+        let st_raw = ins_ptr.read_instr(hdr_pc + 1)
+        let st_op = compiler.decode_op(st_raw)
+        let st_arg = compiler.decode_arg(st_raw)
+        if st_op == compiler.OP_STORE_FAST || st_op == compiler.OP_STORE_GLOBAL {
+            let vi = find_osr_var(v_is_g, v_idx, if st_op == compiler.OP_STORE_GLOBAL { 1 } else { 0 }, st_arg)
+            if vi >= 0 && vi < v_jty.len() && v_jty[vi] == JTY_INT { list_target_vi = vi }
+        }
+    }
+    if loop_kind == OSR_LOOP_LIST || loop_kind == OSR_LOOP_ENUM_LIST {
+        let tgt = if loop_kind == OSR_LOOP_ENUM_LIST {
+            let inner = runtime.read_i64(runtime.val_as_ptr(iter_val), runtime.ITER_OFF_TARGET)
+            runtime.read_i64(runtime.val_as_ptr(inner), runtime.ITER_OFF_TARGET)
+        } else {
+            runtime.read_i64(runtime.val_as_ptr(iter_val), runtime.ITER_OFF_TARGET)
+        }
+        let tp = runtime.val_as_ptr(tgt)
+        if runtime.read_i64(tp, runtime.OFF_OB_SIZE) <= 0 { return Err("empty list in OSR") }
+        let first = runtime.read_i64(runtime.read_i64(tp, runtime.LIST_OFF_ITEMS), 0)
+        if runtime.val_is_float(first) { list_iter_elem_jty = JTY_FLOAT }
+        else if runtime.val_is_small_int(first) && !runtime.val_is_bool(first) {
+            list_iter_elem_jty = JTY_INT
+            precheck_flags = precheck_flags | OSR_PRE_LIST_ALL_INT
+        } else if runtime.val_is_ptr(first) && runtime.obj_kind(runtime.val_as_ptr(first)) == runtime.KIND_INSTANCE {
+            let d = class_shape_from_list(tgt)
+            if d != 0 {
+                list_iter_elem_jty = JTY_INST
+                list_iter_elem_meta = d
+            }
+        }
+        if loop_kind == OSR_LOOP_ENUM_LIST {
+            if hdr_pc + 3 >= end_pc { return Err("short enumerate loop in OSR") }
+            let unp = ins_ptr.read_instr(hdr_pc + 1)
+            if compiler.decode_op(unp) != compiler.OP_UNPACK_SEQ || compiler.decode_arg(unp) != 2 {
+                return Err("enumerate loop missing UNPACK_SEQ 2 in OSR")
+            }
+            let st0 = ins_ptr.read_instr(hdr_pc + 2)
+            let st0_op = compiler.decode_op(st0)
+            if st0_op == compiler.OP_STORE_FAST || st0_op == compiler.OP_STORE_GLOBAL {
+                let vi0 = find_osr_var(
+                    v_is_g, v_idx, if st0_op == compiler.OP_STORE_GLOBAL { 1 } else { 0 }, compiler.decode_arg(st0),
+                )
+                if vi0 >= 0 && vi0 < v_jty.len() && vi0 < v_mod.len() {
+                    v_jty[vi0] = JTY_INT; v_mod[vi0] = v_mod[vi0] | 2; enum_idx_vi = vi0
+                }
+            }
+            let st1 = ins_ptr.read_instr(hdr_pc + 3)
+            let st1_op = compiler.decode_op(st1)
+            if st1_op == compiler.OP_STORE_FAST || st1_op == compiler.OP_STORE_GLOBAL {
+                let vi1 = find_osr_var(
+                    v_is_g, v_idx, if st1_op == compiler.OP_STORE_GLOBAL { 1 } else { 0 }, compiler.decode_arg(st1),
+                )
+                if vi1 >= 0 && vi1 < v_jty.len() && vi1 < v_meta.len() && vi1 < v_mod.len() {
+                    v_jty[vi1] = list_iter_elem_jty; v_meta[vi1] = list_iter_elem_meta
+                    v_mod[vi1] = v_mod[vi1] | 2; list_target_vi = vi1
+                }
+            }
+        } else if hdr_pc + 1 < end_pc {
+            let st_raw = ins_ptr.read_instr(hdr_pc + 1)
+            let st_op = compiler.decode_op(st_raw)
+            let st_arg = compiler.decode_arg(st_raw)
+            if st_op == compiler.OP_STORE_FAST || st_op == compiler.OP_STORE_GLOBAL {
+                let vi = find_osr_var(v_is_g, v_idx, if st_op == compiler.OP_STORE_GLOBAL { 1 } else { 0 }, st_arg)
+                if vi >= 0 && vi < v_jty.len() && vi < v_meta.len() {
+                    v_jty[vi] = list_iter_elem_jty; v_meta[vi] = list_iter_elem_meta; list_target_vi = vi
+                }
+            }
+        }
+    }
+    Ok((list_iter_elem_jty, list_iter_elem_meta, list_target_vi, enum_idx_vi, precheck_flags))
+}
+
+fn osr_refine_var_types(
+    ins_ptr runtime.InsBufPtr,
+    consts_ptr runtime.ConstsBufPtr,
+    consts_len Int,
+    hdr_pc Int,
+    end_pc Int,
+    loop_kind Int,
+    list_iter_elem_jty Int,
+    v_is_g List[Int],
+    v_idx List[Int],
+    inout v_jty List[Int],
+) Result[Int, Text] {
+    var pass = 0
+    while pass < 3 {
+        var ts List[Int] = []
+        var pc = hdr_pc
+        while pc < end_pc {
+            let raw = ins_ptr.read_instr(pc)
+            let raw_op = compiler.decode_op(raw)
+            let arg = compiler.decode_arg(raw)
+            let op = if raw_op == compiler.OP_INPLACE_OP { inplace_bin_to_op(arg) } else { raw_op }
+            if op == compiler.OP_LOAD_CONST && arg >= 0 && arg < consts_len {
+                ts.push(jit_classify_const_jty(consts_ptr.read_const(arg)))
+            } else if op == compiler.OP_LOAD_FAST || op == compiler.OP_LOAD_GLOBAL {
+                let vi = find_osr_var(v_is_g, v_idx, if op == compiler.OP_LOAD_GLOBAL { 1 } else { 0 }, arg)
+                ts.push(if vi >= 0 && vi < v_jty.len() { v_jty[vi] } else { JTY_INT })
+            } else if op == compiler.OP_STORE_FAST || op == compiler.OP_STORE_GLOBAL {
+                let vt = ts.pop() ?? JTY_INT
+                let vi = find_osr_var(v_is_g, v_idx, if op == compiler.OP_STORE_GLOBAL { 1 } else { 0 }, arg)
+                if vi >= 0 && vi < v_jty.len() {
+                    if v_jty[vi] == JTY_UNKNOWN && vt != JTY_UNKNOWN { v_jty[vi] = vt }
+                    else if vt == JTY_FLOAT && v_jty[vi] == JTY_INT { v_jty[vi] = JTY_FLOAT }
+                }
+            } else if op == compiler.OP_DUP_TOP {
+                if ts.len() > 0 { ts.push(ts[ts.len() - 1]) }
+            } else if op == compiler.OP_DUP_TOP_TWO {
+                if ts.len() >= 2 {
+                    ts.push(ts[ts.len() - 2])
+                    ts.push(ts[ts.len() - 1])
+                }
+            } else if op == compiler.OP_ROT_TWO {
+                if ts.len() >= 2 {
+                    let t1 = ts.pop() ?? JTY_INT; let t0 = ts.pop() ?? JTY_INT
+                    ts.push(t1); ts.push(t0)
+                }
+            } else if op == compiler.OP_ROT_THREE {
+                if ts.len() >= 3 {
+                    let t1 = ts.pop() ?? JTY_INT; let t2 = ts.pop() ?? JTY_INT; let t3 = ts.pop() ?? JTY_INT
+                    ts.push(t1); ts.push(t3); ts.push(t2)
+                }
+            } else if op == compiler.OP_BIN_DIV {
+                discard ts.pop(); discard ts.pop(); ts.push(JTY_FLOAT)
+            } else if op.match(compiler.OP_BIN_ADD | compiler.OP_BIN_SUB | compiler.OP_BIN_MUL | compiler.OP_ADD_INT
+                | compiler.OP_ADD_FLOAT | compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT | compiler.OP_MUL_INT
+                | compiler.OP_MUL_FLOAT) {
+                let tb = ts.pop() ?? JTY_INT; let ta = ts.pop() ?? JTY_INT
+                ts.push(if ta == JTY_FLOAT || tb == JTY_FLOAT { JTY_FLOAT } else { JTY_INT })
+            } else if op == compiler.OP_BIN_FLOORDIV || op == compiler.OP_BIN_MOD {
+                discard ts.pop(); discard ts.pop(); ts.push(JTY_INT)
+            } else if op.match(compiler.OP_CMP | compiler.OP_LT_INT | compiler.OP_LT_FLOAT) {
+                discard ts.pop(); discard ts.pop(); ts.push(JTY_BOOL)
+            } else if op == compiler.OP_UNARY_NOT {
+                discard ts.pop(); ts.push(JTY_BOOL)
+            } else if op == compiler.OP_LOAD_SUBSCR {
+                discard ts.pop()
+                let tc = ts.pop() ?? JTY_UNKNOWN
+                if tc.match(JTY_LIST_F64 | JTY_ARR_F64 | JTY_ARR_F32) { ts.push(JTY_FLOAT) }
+                else if tc == JTY_LIST_ANY { ts.push(JTY_PYVAL) }
+                else { ts.push(JTY_INT) }
+            } else if op == compiler.OP_STORE_SUBSCR {
+                discard ts.pop(); discard ts.pop(); discard ts.pop()
+            } else if op == compiler.OP_FOR_ITER_RANGE {
+                ts.push(JTY_INT)
+            } else if op == compiler.OP_FOR_ITER_LIST {
+                ts.push(list_iter_elem_jty)
+            } else if op == compiler.OP_FOR_ITER && loop_kind == OSR_LOOP_ENUM_LIST && pc == hdr_pc {
+                ts.push(list_iter_elem_jty); ts.push(JTY_INT); pc += 2; continue
+            } else if op.match(compiler.OP_POP_TOP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE
+                | compiler.OP_JUMP_IF_FALSE_POP | compiler.OP_JUMP_IF_TRUE_POP) {
+                discard ts.pop()
+            }
+            pc += 1
+        }
+        pass += 1
+    }
+    var chk_u = 0
+    while chk_u < v_jty.len() {
+        if v_jty[chk_u] == JTY_UNKNOWN { return Err("unresolved unbound local type in OSR") }
+        chk_u += 1
+    }
+    Ok(0)
+}
+
+fn osr_alloc_meta(
+    entry_addr Int,
+    loop_kind Int,
+    end_pc Int,
+    needs_st Int,
+    nv Int,
+    gdict Int,
+    has_global_reads Bool,
+    has_builtin_reads Bool,
+    list_target_vi Int,
+    precheck_flags Int,
+    list_iter_elem_jty Int,
+    list_iter_elem_meta Int,
+    has_math_dep Int,
+    mver0 Int,
+    v_is_g List[Int],
+    v_idx List[Int],
+    v_jty List[Int],
+    v_mod List[Int],
+    v_meta List[Int],
+) Int {
+    var has_global_writes = false
+    var vi = 0
+    while vi < nv {
+        if v_is_g[vi] != 0 && (v_mod[vi] & 1) != 0 && v_jty[vi] != JTY_LIST_F64 && v_jty[vi] != JTY_LIST_I64 {
+            has_global_writes = true
+        }
+        vi += 1
+    }
+    let meta = runtime.mem_alloc(OSR_META_HDR_SIZE + nv * OSR_VAR_DESC_STRIDE)
+    runtime.write_i64(meta, OSR_META_OFF_ENTRY, entry_addr)
+    runtime.write_i64(meta, OSR_META_OFF_LOOP_KIND, loop_kind)
+    runtime.write_i64(meta, OSR_META_OFF_END_PC, end_pc)
+    runtime.write_i64(meta, OSR_META_OFF_NEEDS_ST, needs_st)
+    runtime.write_i64(meta, OSR_META_OFF_NV, nv)
+    runtime.write_i64(meta, OSR_META_OFF_GDICT, if has_global_reads { gdict } else { 0 })
+    runtime.write_i64(
+        meta,
+        OSR_META_OFF_GVER,
+        if has_global_reads && !has_global_writes { runtime.py_dict_ver(gdict) } else { -1 }
+    )
+    runtime.write_i64(
+        meta,
+        OSR_META_OFF_BVER,
+        if has_builtin_reads { runtime.py_dict_ver(runtime.init_builtins_dict()) } else { -1 }
+    )
+    runtime.write_i64(meta, OSR_META_OFF_CVER, runtime.atomic_load64(runtime.rt_ctrl(), runtime.CTRL_CLASS_VER))
+    runtime.write_i64(meta, OSR_META_OFF_LIST_TGT_VI, list_target_vi)
+    runtime.write_i64(meta, OSR_META_OFF_PRECHECK, precheck_flags)
+    runtime.write_i64(
+        meta,
+        OSR_META_OFF_ELEM_META,
+        if list_iter_elem_jty == JTY_INST { list_iter_elem_meta } else { 0 }
+    )
+    runtime.write_i64(meta, OSR_META_OFF_HAS_MATH, has_math_dep)
+    runtime.write_i64(meta, OSR_META_OFF_MVER, if has_math_dep != 0 { mver0 } else { 0 })
+    vi = 0
+    while vi < nv {
+        let off = OSR_META_HDR_SIZE + vi * OSR_VAR_DESC_STRIDE
+        runtime.write_i64(meta, off + OSR_VAR_OFF_IS_GLOBAL, v_is_g[vi])
+        runtime.write_i64(meta, off + OSR_VAR_OFF_IDX, v_idx[vi])
+        runtime.write_i64(meta, off + OSR_VAR_OFF_JTY, v_jty[vi])
+        runtime.write_i64(meta, off + OSR_VAR_OFF_MOD, v_mod[vi])
+        runtime.write_i64(meta, off + OSR_VAR_OFF_VMETA, v_meta[vi])
+        vi += 1
+    }
+    meta
+}
+
+fn osr_init_loop_env(
+    env_buf Int,
+    loop_kind Int,
+    iter_val Int,
+    precheck_flags Int,
+    list_iter_elem_meta Int,
+    ctrl Int,
+) (Bool, Int, Int, Int, Int) {
+    var init_cur = 0
+    var list_items_ptr = 0
+    var list_len = 0
+    var enum_inner_ip = 0
+    if loop_kind == OSR_LOOP_RANGE {
+        let ip = runtime.val_as_ptr(iter_val)
+        let rng = runtime.read_i64(ip, runtime.ITER_OFF_TARGET)
+        let rp = runtime.val_as_ptr(rng)
+        init_cur = runtime.read_i64(ip, runtime.ITER_OFF_CUR)
+        let r_stop = runtime.read_i64(rp, runtime.RANGE_OFF_STOP)
+        let r_step = runtime.read_i64(ip, runtime.ITER_OFF_STEP_FLAG)
+        if (precheck_flags & OSR_PRE_RANGE_BOUNDED_DICT) != 0 {
+            if r_step <= 0 || r_step > 1000 || init_cur < 0 || r_stop < 0 || r_stop > 100000000 {
+                return (false, 0, 0, 0, 0)
+            }
+        }
+        runtime.write_i64(env_buf, OSR_ENV_OFF_CUR, init_cur)
+        runtime.write_i64(env_buf, OSR_ENV_OFF_STOP_OR_LEN, r_stop)
+        runtime.write_i64(env_buf, OSR_ENV_OFF_STEP_ENUM, r_step)
+        return (true, init_cur, 0, 0, 0)
+    }
+    if loop_kind == OSR_LOOP_LIST || loop_kind == OSR_LOOP_ENUM_LIST {
+        let outer_ip = runtime.val_as_ptr(iter_val)
+        let ip = if loop_kind == OSR_LOOP_ENUM_LIST {
+            let inner = runtime.read_i64(outer_ip, runtime.ITER_OFF_TARGET)
+            enum_inner_ip = runtime.val_as_ptr(inner)
+            enum_inner_ip
+        } else { outer_ip }
+        let lst = runtime.read_i64(ip, runtime.ITER_OFF_TARGET)
+        let lp = runtime.val_as_ptr(lst)
+        init_cur = runtime.read_i64(ip, runtime.ITER_OFF_CUR)
+        list_len = runtime.read_i64(lp, runtime.OFF_OB_SIZE)
+        list_items_ptr = runtime.read_i64(lp, runtime.LIST_OFF_ITEMS)
+        let is_mt = runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) > 1
+        if (precheck_flags & OSR_PRE_LIST_ALL_STR) != 0 {
+            if list_len < 0 || list_len > 100000000 || is_mt || !runtime.py_list_verify_all_str_st(lp) {
+                return (false, 0, 0, 0, 0)
+            }
+        }
+        if (precheck_flags & OSR_PRE_LIST_ALL_INT32) != 0 {
+            if list_len < 0 || list_len > 100000000 || is_mt || !runtime.py_list_verify_all_int32_st(lp) {
+                return (false, 0, 0, 0, 0)
+            }
+        } else if (precheck_flags & OSR_PRE_LIST_ALL_INT) != 0 {
+            if list_len < 0 || list_len > 100000000 || is_mt || !runtime.py_list_verify_all_int_st(lp) {
+                return (false, 0, 0, 0, 0)
+            }
+        }
+        if list_iter_elem_meta != 0 {
+            if is_mt || !class_shape_validate_list(lst, list_iter_elem_meta) { return (false, 0, 0, 0, 0) }
+        }
+        runtime.write_i64(env_buf, OSR_ENV_OFF_CUR, init_cur)
+        runtime.write_i64(env_buf, OSR_ENV_OFF_STOP_OR_LEN, list_len)
+        runtime.write_i64(
+            env_buf,
+            OSR_ENV_OFF_STEP_ENUM,
+            if loop_kind == OSR_LOOP_ENUM_LIST { runtime.read_i64(outer_ip, runtime.ITER_OFF_CUR) } else { 1 }
+        )
+        runtime.write_i64(env_buf, OSR_ENV_OFF_LIST_ITEMS, list_items_ptr)
+    }
+    (true, init_cur, list_items_ptr, list_len, enum_inner_ip)
+}
+
+fn osr_pack_env_vars(
+    meta Int,
+    env_buf Int,
+    nv Int,
+    tail_base Int,
+    loop_kind Int,
+    list_target_vi Int,
+    precheck_flags Int,
+    gdict Int,
+    lbuf Int,
+    names_ptr runtime.NamesBufPtr,
+    single_th Bool,
+    inout mut_f64_list_ptrs List[Int],
+    inout mut_i64_list_ptrs List[Int],
+) Bool {
+    var vi = 0
+    while vi < nv {
+        let moff = OSR_META_HDR_SIZE + vi * OSR_VAR_DESC_STRIDE
+        let is_g = runtime.read_i64(meta, moff + OSR_VAR_OFF_IS_GLOBAL) != 0
+        let idx = runtime.read_i64(meta, moff + OSR_VAR_OFF_IDX)
+        let jt = runtime.read_i64(meta, moff + OSR_VAR_OFF_JTY)
+        let mod_raw = runtime.read_i64(meta, moff + OSR_VAR_OFF_MOD)
+        let is_mod_v = (mod_raw & 1) != 0
+        let allow_unb = (mod_raw & 2) != 0
+        let vmeta = runtime.read_i64(meta, moff + OSR_VAR_OFF_VMETA)
+        let rv = if is_g {
+            match runtime.py_dict_get_opt(gdict, names_ptr.read_name(idx)) {
+                Some(v) => {
+                    let r = v
+                    runtime.py_decref(v)
+                    r
+                }
+                None => runtime.VAL_UNBOUND
+            }
+        } else { runtime.read_i64(lbuf, idx * 8) }
+        runtime.write_i64(env_buf, tail_base + 24 + vi * 8, rv)
+        let eoff = OSR_ENV_HDR_SIZE + vi * OSR_ENV_VAR_STRIDE
+        var ok = true
+        if ((vi == list_target_vi && loop_kind.match(OSR_LOOP_LIST | OSR_LOOP_RANGE | OSR_LOOP_ENUM_LIST))
+            || allow_unb) && rv == runtime.VAL_UNBOUND {
+            runtime.write_i64(env_buf, eoff + OSR_ENV_VAR_OFF_VAL, 0)
+            runtime.write_i64(env_buf, eoff + OSR_ENV_VAR_OFF_META, vmeta)
+        } else if jt == JTY_INT {
+            ok = jit_val_fits_int_slot(rv)
+            if ok { runtime.write_i64(env_buf, eoff + OSR_ENV_VAR_OFF_VAL, runtime.py_as_int(rv)) }
+        } else if jt == JTY_BOOL {
+            ok = runtime.val_is_bool(rv)
+            if ok { runtime.write_i64(env_buf, eoff + OSR_ENV_VAR_OFF_VAL, if rv == runtime.VAL_TRUE { 1 } else { 0 }) }
+        } else if jt == JTY_FLOAT {
+            ok = jit_val_fits_float_slot(rv)
+            if ok { runtime.write_i64(env_buf, eoff + OSR_ENV_VAR_OFF_VAL, runtime.py_as_float(rv).to_bits()) }
+        } else if jt == JTY_DICT {
+            ok = runtime.val_is_ptr(rv) && runtime.obj_kind(runtime.val_as_ptr(rv)) == runtime.KIND_DICT
+            if ok && (precheck_flags & OSR_PRE_LIST_ALL_STR) != 0 {
+                ok = single_th && runtime.py_dict_verify_osr_safe_st(rv, true, 1000000000000)
+            } else if ok && (precheck_flags & OSR_PRE_RANGE_BOUNDED_DICT) != 0 {
+                ok = single_th && runtime.py_dict_verify_osr_safe_st(rv, false, 0)
+            }
+            if ok { runtime.write_i64(env_buf, eoff + OSR_ENV_VAR_OFF_VAL, rv) }
+        } else if jt == JTY_LIST_ANY {
+            ok = runtime.val_is_ptr(rv) && runtime.obj_kind(runtime.val_as_ptr(rv)) == runtime.KIND_LIST
+            if ok { runtime.write_i64(env_buf, eoff + OSR_ENV_VAR_OFF_VAL, rv) }
+        } else if jt == JTY_PYVAL {
+            ok = rv != runtime.VAL_UNBOUND
+            if ok { runtime.write_i64(env_buf, eoff + OSR_ENV_VAR_OFF_VAL, rv) }
+        } else if jt == JTY_INST {
+            ok = single_th && vmeta != 0 && class_shape_validate_inst(rv, vmeta)
+            if ok {
+                let p = runtime.val_as_ptr(rv)
+                let dp = runtime.val_as_ptr(runtime.read_i64(p, class_shape_dict_off(vmeta)))
+                runtime.write_i64(env_buf, eoff + OSR_ENV_VAR_OFF_VAL, runtime.read_i64(dp, runtime.DICT_OFF_ENTRIES))
+                runtime.write_i64(env_buf, eoff + OSR_ENV_VAR_OFF_META, vmeta)
+            }
+        } else if jt == JTY_LIST_INST {
+            ok = single_th && vmeta != 0 && class_shape_validate_list(rv, vmeta)
+            if ok {
+                let p = runtime.val_as_ptr(rv)
+                runtime.write_i64(env_buf, eoff + OSR_ENV_VAR_OFF_VAL, runtime.read_i64(p, runtime.LIST_OFF_ITEMS))
+                runtime.write_i64(env_buf, eoff + OSR_ENV_VAR_OFF_META, runtime.read_i64(p, runtime.OFF_OB_SIZE))
+            }
+        } else if (jt >= JTY_LIST_F64 && jt <= JTY_STRUCT_ARR) || jt == JTY_ARR_F32 {
+            ok = osr_pack_buf_var(
+                rv, jt, vmeta, is_mod_v, precheck_flags, single_th, env_buf, eoff, mut_f64_list_ptrs, mut_i64_list_ptrs
+            )
+        } else { ok = false }
+        if !ok { return false }
+        vi += 1
+    }
+    true
+}
+
+fn osr_pack_buf_var(
+    rv Int,
+    jt Int,
+    vmeta Int,
+    is_mod_v Bool,
+    precheck_flags Int,
+    single_th Bool,
+    env_buf Int,
+    eoff Int,
+    inout mut_f64_list_ptrs List[Int],
+    inout mut_i64_list_ptrs List[Int],
+) Bool {
+    if !runtime.val_is_ptr(rv) { return false }
+    let p = runtime.val_as_ptr(rv)
+    let k = runtime.obj_kind(p)
+    var ok = false
+    if jt == JTY_LIST_F64 {
+        ok = single_th && k == runtime.KIND_LIST && runtime.py_list_verify_all_float_st(p)
+        if ok && is_mod_v { mut_f64_list_ptrs.push(p) }
+    } else if jt == JTY_LIST_I64 {
+        ok = single_th && k == runtime.KIND_LIST
+            && (if (precheck_flags & OSR_PRE_LIST_ALL_INT32) != 0 {
+                runtime.py_list_verify_all_int32_st(p)
+            } else { runtime.py_list_verify_all_int_st(p) })
+        if ok && is_mod_v { mut_i64_list_ptrs.push(p) }
+    } else if jt == JTY_ARR_F64 {
+        ok = k == runtime.KIND_ARRAY && (runtime.read_i64(p, runtime.ARRAY_OFF_META) & 255) == 100
+    }
+    else if jt == JTY_ARR_F32 {
+        ok = k == runtime.KIND_ARRAY && (runtime.read_i64(p, runtime.ARRAY_OFF_META) & 255) == 102
+    }
+    else if jt == JTY_ARR_I64 {
+        ok = k == runtime.KIND_ARRAY && (runtime.read_i64(p, runtime.ARRAY_OFF_META) & 255) == 113
+    }
+    else if jt == JTY_BYTES {
+        ok = k.match(runtime.KIND_BYTES | runtime.KIND_BYTEARRAY)
+            || (k == runtime.KIND_MEMVIEW && memview_is_contig_u8_jit_safe(p))
+    } else if jt == JTY_BYTEARRAY { ok = k == runtime.KIND_BYTEARRAY }
+    else if jt == JTY_STRUCT_ARR {
+        ok = k == runtime.KIND_STRUCT_ARRAY && runtime.read_i64(p, runtime.SARR_OFF_TYPE) == vmeta
+    }
+    if ok {
+        runtime.write_i64(env_buf, eoff + OSR_ENV_VAR_OFF_VAL, runtime.read_i64(p, runtime.LIST_OFF_ITEMS))
+        runtime.write_i64(env_buf, eoff + OSR_ENV_VAR_OFF_META, runtime.read_i64(p, runtime.OFF_OB_SIZE))
+    }
+    ok
+}
+
+fn osr_writeback_vars(
+    meta Int,
+    env_buf Int,
+    nv Int,
+    loop_kind Int,
+    list_target_vi Int,
+    init_cur Int,
+    fin_cur Int,
+    written_mask Int,
+    list_len Int,
+    list_items_ptr Int,
+    gdict Int,
+    lbuf Int,
+    names_ptr runtime.NamesBufPtr,
+) {
+    var wb_has = List.filled(nv, false)
+    var wb_vals = List.filled(nv, runtime.VAL_NONE)
+    var vi = 0
+    while vi < nv {
+        let moff = OSR_META_HDR_SIZE + vi * OSR_VAR_DESC_STRIDE
+        let jt = runtime.read_i64(meta, moff + OSR_VAR_OFF_JTY)
+        let mod_raw = runtime.read_i64(meta, moff + OSR_VAR_OFF_MOD)
+        let is_mod = (mod_raw & 1) != 0
+        let was_written = vi >= 62 || (mod_raw & 2) == 0 || (written_mask & (1 << vi)) != 0
+        let eoff = OSR_ENV_HDR_SIZE + vi * OSR_ENV_VAR_STRIDE
+        if is_mod && was_written && jt.match(JTY_INT | JTY_FLOAT | JTY_BOOL)
+            && !(vi == list_target_vi && loop_kind == OSR_LOOP_RANGE && fin_cur == init_cur) {
+            let raw_out = runtime.read_i64(env_buf, eoff + OSR_ENV_VAR_OFF_VAL)
+            wb_vals[vi] = if jt == JTY_FLOAT {
+                runtime.val_float(Float.from_bits(raw_out))
+            } else if jt == JTY_BOOL {
+                runtime.val_bool(raw_out != 0)
+            } else {
+                runtime.py_int_val(raw_out)
+            }
+            wb_has[vi] = true
+        } else if is_mod && jt == JTY_PYVAL {
+            let pv = runtime.read_i64(env_buf, eoff + OSR_ENV_VAR_OFF_VAL)
+            runtime.py_incref(pv)
+            wb_vals[vi] = pv
+            wb_has[vi] = true
+        } else if is_mod && jt == JTY_INST && vi == list_target_vi
+            && loop_kind == OSR_LOOP_LIST && fin_cur > init_cur && fin_cur <= list_len && list_items_ptr != 0 {
+            let pv = runtime.read_i64(list_items_ptr, (fin_cur - 1) * 8)
+            runtime.py_incref(pv)
+            wb_vals[vi] = pv
+            wb_has[vi] = true
+        }
+        vi += 1
+    }
+    vi = 0
+    while vi < nv {
+        if wb_has[vi] {
+            let moff = OSR_META_HDR_SIZE + vi * OSR_VAR_DESC_STRIDE
+            let is_g = runtime.read_i64(meta, moff + OSR_VAR_OFF_IS_GLOBAL) != 0
+            let idx = runtime.read_i64(meta, moff + OSR_VAR_OFF_IDX)
+            let py_out = wb_vals[vi]
+            if is_g {
+                runtime.py_dict_set(gdict, names_ptr.read_name(idx), py_out)
+                runtime.py_decref(py_out)
+            } else {
+                let old = runtime.read_i64(lbuf, idx * 8)
+                runtime.write_i64(lbuf, idx * 8, py_out)
+                if old != runtime.VAL_UNBOUND { runtime.py_decref(old) }
+            }
+        }
+        vi += 1
+    }
+}

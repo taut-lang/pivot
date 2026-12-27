@@ -1,0 +1,245 @@
+// runtime/thread_local.taut — `_thread._local` Per-Thread Attribute Storage
+//
+// Extracted from `runtime/attr_ops.taut` to keep thread-local storage cleanly modularized
+// under `S060` (`<= 150 LOC/fn`) with canonical `@ffi.repr(C)` layout constants.
+
+fn tloc_get_thread_dict(self_val Int, run_init Bool) Result[Int, Text] {
+    let p = val_as_ptr(self_val)
+    let tid_k = py_int_val(current_tid())
+    // Hold `py_lock(p)` ONLY to read/initialize the slot dict pointer `sd` (0 dict ops or decrefs under lock).
+    py_lock(p)
+    var sd = read_i64(p, INST_OFF_SLOTS_DICT)
+    if sd == 0 {
+        sd = py_dict_new()
+        write_i64(p, INST_OFF_SLOTS_DICT, sd)
+    }
+    py_incref(sd)
+    py_unlock(p)
+    let tmap = match py_dict_get_str(sd, "_tloc_map") {
+        Some(m) => m
+        None => {
+            let nm = py_dict_new()
+            py_dict_set_str(sd, "_tloc_map", nm)
+            nm
+        }
+    }
+    py_decref(sd)
+    var created = false
+    let td = match py_dict_get_opt(tmap, tid_k) {
+        Some(d) => d
+        None => {
+            let nd = py_dict_new()
+            py_dict_set(tmap, tid_k, nd)
+            created = true
+            nd
+        }
+    }
+    py_decref(tmap)
+    if created && run_init {
+        let cls = read_i64(p, INST_OFF_CLASS)
+        match py_class_lookup(cls, "__init__") {
+            Some(ifn) => {
+                var iargs List[Int] = [self_val]
+                match py_inst_slot_get(p, "_tloc_args") {
+                    Some(at) => {
+                        let an = py_tuple_len(at)
+                        var ai = 0
+                        while ai < an {
+                            iargs.push(py_tuple_get_borrowed(at, ai))
+                            ai += 1
+                        }
+                        let ikw = py_inst_slot_get(p, "_tloc_kw") ?? 0
+                        let r = py_call_reentrant_exc(ifn, iargs, ikw)
+                        if ikw != 0 { py_decref(ikw) }
+                        py_decref(at); py_decref(ifn)
+                        match r {
+                            Ok(rv) => { py_decref(rv) }
+                            Err(ev) => {
+                                py_decref(td)
+                                let msg = py_exc_format(ev)
+                                exc_set(ev)
+                                return Err(msg)
+                            }
+                        }
+                    }
+                    None => { py_decref(ifn) }
+                }
+            }
+            None => {}
+        }
+    }
+    Ok(td)
+}
+
+fn tloc_call_new(self_val Int, args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    let cls = if self_val != 0 && val_is_ptr(self_val) && obj_kind(val_as_ptr(self_val)) == KIND_CLASS {
+        self_val
+    } else if args.len() >= 1 {
+        args[0]
+    } else {
+        return Err("TypeError: _local.__new__() missing cls")
+    }
+    let arg_off = if self_val != 0 && val_is_ptr(self_val)
+        && obj_kind(val_as_ptr(self_val)) == KIND_CLASS { 0 } else { 1 }
+    let n_extra = args.len() - arg_off
+    if n_extra > 0 || kw_names.len() > 0 {
+        match py_class_lookup(cls, "__init__") {
+            Some(ifn) => { py_decref(ifn) }
+            None => { return Err("TypeError: Initialization arguments are not supported") }
+        }
+    }
+    let inst = py_instance_new(cls)
+    let ip = val_as_ptr(inst)
+    let at = py_tuple_new(if n_extra > 0 { n_extra } else { 0 })
+    var ai = 0
+    while ai < n_extra {
+        py_tuple_set_init(at, ai, args[arg_off + ai])
+        ai += 1
+    }
+    py_inst_slot_set(ip, "_tloc_args", at); py_decref(at)
+    let kd = py_dict_new()
+    var ki = 0
+    while ki < kw_names.len() && ki < kw_vals.len() {
+        py_dict_set_str(kd, kw_names[ki], kw_vals[ki])
+        ki += 1
+    }
+    py_inst_slot_set(ip, "_tloc_kw", kd); py_decref(kd)
+    let tm = py_dict_new()
+    py_inst_slot_set(ip, "_tloc_map", tm); py_decref(tm)
+    let td = tloc_get_thread_dict(inst, false)?
+    py_decref(td)
+    Ok(inst)
+}
+
+fn tloc_call_getattr(self_val Int, cls Int, args List[Int]) Result[Int, Text] {
+    if args.len() < 1 { return Err("TypeError: __getattribute__() expects 1 argument") }
+    let name = py_str_to_text(args[0])
+    if name == "__class__" {
+        py_incref(cls)
+        return Ok(cls)
+    }
+    let td = tloc_get_thread_dict(self_val, true)?
+    if name == "__dict__" { return Ok(td) }
+    match py_class_lookup(cls, name) {
+        Some(cv) => {
+            if val_is_ptr(cv) && obj_kind(val_as_ptr(cv)) == KIND_PROPERTY {
+                let fget = read_i64(val_as_ptr(cv), PROP_OFF_FGET)
+                py_decref(cv); py_decref(td)
+                if fget != VAL_NONE {
+                    match py_call_reentrant_exc(fget, [self_val], 0) {
+                        Ok(rv) => { return Ok(rv) }
+                        Err(ev) => {
+                            let m = py_exc_format(ev)
+                            exc_set(ev)
+                            return Err(m)
+                        }
+                    }
+                }
+                return Err(f"AttributeError: unreadable attribute '{name}'")
+            }
+            py_decref(cv)
+        }
+        None => {}
+    }
+    match py_dict_get_str(td, name) {
+        Some(v) => {
+            py_decref(td)
+            return Ok(v)
+        }
+        None => { py_decref(td) }
+    }
+    match py_class_lookup(cls, name) {
+        Some(cv) => {
+            if val_is_ptr(cv) {
+                let cp = val_as_ptr(cv)
+                let ck = obj_kind(cp)
+                if ck == KIND_FUNC {
+                    let bm = py_bound_method_new(cv, self_val)
+                    py_decref(cv)
+                    return Ok(bm)
+                }
+                if ck == KIND_BUILTIN && read_i64(cp, BUILTIN_OFF_SELF) == 0 {
+                    let bid = read_i64(cp, BUILTIN_OFF_ID)
+                    let bn = py_str_to_text(read_i64(cp, BUILTIN_OFF_NAME))
+                    py_decref(cv); return Ok(py_builtin_new(bid, bn, self_val))
+                }
+                if ck == KIND_CLASSMETHOD {
+                    let bm = py_bound_method_new(read_i64(cp, METHOD_WRAP_OFF_FUNC), cls); py_decref(cv); return Ok(bm)
+                }
+                if ck == KIND_STATICMETHOD {
+                    let fn_v = read_i64(cp, METHOD_WRAP_OFF_FUNC); py_incref(fn_v); py_decref(cv); return Ok(fn_v)
+                }
+            }
+            return Ok(cv)
+        }
+        None => {}
+    }
+    Err(f"AttributeError: '{py_type_name(self_val)}' object has no attribute '{name}'")
+}
+
+pub fn call_thread_local_method(
+    mid Int,
+    self_val Int,
+    args List[Int],
+    kw_names List[Text],
+    kw_vals List[Int],
+) Result[Int, Text] {
+    if mid == M10_TLOC_NEW { return tloc_call_new(self_val, args, kw_names, kw_vals) }
+    if !val_is_ptr(self_val) || obj_kind(val_as_ptr(self_val)) != KIND_INSTANCE {
+        return Err("TypeError: expected _thread._local object")
+    }
+    let cls = read_i64(val_as_ptr(self_val), INST_OFF_CLASS)
+    if mid == M10_TLOC_GETATTR { return tloc_call_getattr(self_val, cls, args) }
+    if mid == M10_TLOC_SETATTR {
+        if args.len() < 2 { return Err("TypeError: __setattr__() expects 2 arguments") }
+        let name = py_str_to_text(args[0])
+        if name == "__dict__" {
+            return Err(f"AttributeError: '{py_type_name(self_val)}' object attribute '__dict__' is read-only")
+        }
+        let td = tloc_get_thread_dict(self_val, true)?
+        match py_class_lookup(cls, name) {
+            Some(cv) => {
+                if val_is_ptr(cv) && obj_kind(val_as_ptr(cv)) == KIND_PROPERTY {
+                    let fset = read_i64(val_as_ptr(cv), PROP_OFF_FSET)
+                    py_decref(cv); py_decref(td)
+                    if fset == VAL_NONE { return Err(f"AttributeError: property '{name}' has no setter") }
+                    match py_call_reentrant_exc(fset, [self_val, args[1]], 0) {
+                        Ok(rv) => {
+                            py_decref(rv)
+                            return Ok(VAL_NONE)
+                        }
+                        Err(ev) => {
+                            let m = py_exc_format(ev)
+                            exc_set(ev)
+                            return Err(m)
+                        }
+                    }
+                }
+                py_decref(cv)
+            }
+            None => {}
+        }
+        py_dict_set_str(td, name, args[1])
+        py_decref(td)
+        return Ok(VAL_NONE)
+    }
+    if mid == M10_TLOC_DELATTR {
+        if args.len() < 1 { return Err("TypeError: __delattr__() expects 1 argument") }
+        let name = py_str_to_text(args[0])
+        if name == "__dict__" {
+            return Err(f"AttributeError: '{py_type_name(self_val)}' object attribute '__dict__' is read-only")
+        }
+        let td = tloc_get_thread_dict(self_val, true)?
+        let kv = py_str_new(name)
+        let dr = py_dict_del(td, kv)
+        py_decref(kv); py_decref(td)
+        match dr {
+            Some(old) => {
+                py_decref(old)
+                return Ok(VAL_NONE)
+            }
+            None => { return Err(f"AttributeError: '{py_type_name(self_val)}' object has no attribute '{name}'") }
+        }
+    }
+    Err("RuntimeError: unknown _thread._local method")
+}

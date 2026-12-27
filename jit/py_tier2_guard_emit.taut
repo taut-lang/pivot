@@ -1,0 +1,183 @@
+// jit/py_tier2_guard_emit.taut — Entry-Hoisted Precheck Guard KBC IR Emitter
+//
+// Emits deduplicated `bb0` dimension and container-length guards from `Tier2PrecheckPlan`
+// before any observable mutation occurs (`P0-05`).
+
+import pivot.abi
+import taut_kit.kova_kbc.{
+    K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_SGE, K_ICMP_SGT, K_ICMP_SLE, K_ICMP_ULT, K_OP_ADD, K_OP_AND, K_OP_ICMP,
+    K_OP_MUL, K_OP_OR, K_OP_SUB, K_TY_I1, K_TY_I64, MK_A0_A1_VID,
+}
+
+fn load_pre_dim_vid(
+    inout fb KbcBuilder,
+    d PreDim,
+    local_slots List[Int],
+    local_len_slots List[Int],
+) Int {
+    if d.kind == PD_CONST { return fb.const_i64(d.idx) }
+    if d.kind == PD_PARAM && d.idx >= 0 && d.idx < local_slots.len() {
+        return fb.load_ty(local_slots[d.idx], K_TY_I64, 8)
+    }
+    if d.kind == PD_LEN && d.idx >= 0 && d.idx < local_len_slots.len() && local_len_slots[d.idx] >= 0 {
+        return fb.load_ty(local_len_slots[d.idx], K_TY_I64, 8)
+    }
+    fb.const_i64(-1)
+}
+
+fn emit_dim_plus_off(inout fb KbcBuilder, d_vid Int, off Int) Int {
+    if off == 0 { return d_vid }
+    let ov = fb.const_i64(off)
+    fb.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, d_vid, ov, MK_A0_A1_VID)
+}
+
+impl Tier2PrecheckPlan {
+    /// Emit all deduplicated entry guards in `bb0` BEFORE jumping to `pc_to_bb[0]` (zero committed mutations!).
+    pub fn emit_entry_guards(
+        self,
+        inout fb KbcBuilder,
+        env_vid Int,
+        local_slots List[Int],
+        local_len_slots List[Int],
+    ) {
+        if env_vid < 0 { return }
+        let c0 = fb.const_i64(0)
+        // 1. Guard every referenced symbolic dimension into `[min_val, max_val]` (prevents ALL i64 overflow!).
+        for _, req in self.dim_reqs {
+            let dv = load_pre_dim_vid(fb, req.dim, local_slots, local_len_slots)
+            let span = req.max_val - req.min_val + 1
+            if span <= 0 {
+                let fail_c = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, c0, c0, MK_A0_A1_VID)
+                fb.emit_deopt_bail(env_vid, fail_c)
+            } else if req.min_val == 0 {
+                let lim = fb.const_i64(span)
+                let ok = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, dv, lim, MK_A0_A1_VID)
+                fb.emit_deopt_bail(env_vid, ok)
+            } else {
+                let mv = fb.const_i64(req.min_val)
+                let sh = fb.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, dv, mv, MK_A0_A1_VID)
+                let lim = fb.const_i64(span)
+                let ok = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, sh, lim, MK_A0_A1_VID)
+                fb.emit_deopt_bail(env_vid, ok)
+            }
+        }
+        // 2. Guard every container length obligation (every dim is now proven in `[0, 2^30]`, so `d1 * d2 <= 2^60`!).
+        for _, g in self.len_guards {
+            if g.cont_slot < 0 || g.cont_slot >= local_len_slots.len() || local_len_slots[g.cont_slot] < 0 {
+                let fail_c = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, c0, c0, MK_A0_A1_VID)
+                fb.emit_deopt_bail(env_vid, fail_c)
+                continue
+            }
+            let clen = fb.load_ty(local_len_slots[g.cont_slot], K_TY_I64, 8)
+            match g.kind {
+                PreLenGuardKind.Const => {
+                    let kv = fb.const_i64(g.lo_c)
+                    let ok = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, clen, kv, MK_A0_A1_VID)
+                    fb.emit_deopt_bail(env_vid, ok)
+                }
+                PreLenGuardKind.DimOff => {
+                    let dv = load_pre_dim_vid(fb, g.d1, local_slots, local_len_slots)
+                    let idx_v = emit_dim_plus_off(fb, dv, g.off1)
+                    let ok_lo = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, idx_v, c0, MK_A0_A1_VID)
+                    let ok_hi = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, clen, idx_v, MK_A0_A1_VID)
+                    let ok = fb.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_lo, ok_hi, MK_A0_A1_VID)
+                    fb.emit_deopt_bail(env_vid, ok)
+                }
+                PreLenGuardKind.DimProdOff => {
+                    let v1 = load_pre_dim_vid(fb, g.d1, local_slots, local_len_slots)
+                    let v2 = load_pre_dim_vid(fb, g.d2, local_slots, local_len_slots)
+                    let prod = fb.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, v1, v2, MK_A0_A1_VID)
+                    let idx_v = emit_dim_plus_off(fb, prod, g.off1)
+                    let ok_lo = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, idx_v, c0, MK_A0_A1_VID)
+                    let ok_hi = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, clen, idx_v, MK_A0_A1_VID)
+                    let ok = fb.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_lo, ok_hi, MK_A0_A1_VID)
+                    fb.emit_deopt_bail(env_vid, ok)
+                }
+                PreLenGuardKind.Interval => {
+                    // `abi_jit_interval_bounds_safe(lo_c, d1, off1, clen)`: empty OR `(lo_c >= 0 && d1 + off1 <= clen)`!
+                    if g.d1.kind == PD_CONST && g.d1.idx >= 0 && g.d1.idx <= PRE_DIM_MAX
+                        && g.lo_c >= -PRE_OFF_MAX && g.lo_c <= PRE_OFF_MAX
+                        && g.off1 >= -PRE_OFF_MAX && g.off1 <= PRE_OFF_MAX {
+                        if abi.abi_jit_interval_bounds_safe(g.lo_c, g.d1.idx, g.off1, PRE_DIM_MAX) == 0 {
+                            let fail_c = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, c0, c0, MK_A0_A1_VID)
+                            fb.emit_deopt_bail(env_vid, fail_c)
+                            continue
+                        }
+                    }
+                    let dv = load_pre_dim_vid(fb, g.d1, local_slots, local_len_slots)
+                    let hi_v = emit_dim_plus_off(fb, dv, g.off1)
+                    let lo_v = fb.const_i64(g.lo_c)
+                    let empty = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, lo_v, hi_v, MK_A0_A1_VID)
+                    if g.lo_c < 0 {
+                        fb.emit_deopt_bail(env_vid, empty)
+                    } else {
+                        let ok_hi = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, hi_v, clen, MK_A0_A1_VID)
+                        let ok = fb.emit(K_OP_OR, K_FLAG_NONE, K_TY_I1, 0, empty, ok_hi, MK_A0_A1_VID)
+                        fb.emit_deopt_bail(env_vid, ok)
+                    }
+                }
+                PreLenGuardKind.Affine2dInt => {
+                    // `abi_jit_affine2d_interval_safe(r_lo, r_hi, c_lo, c_hi, stride, r_hi * stride, clen)`!
+                    let r_raw = load_pre_dim_vid(fb, g.d1, local_slots, local_len_slots)
+                    let s = load_pre_dim_vid(fb, g.d2, local_slots, local_len_slots)
+                    let c_raw = load_pre_dim_vid(fb, g.d3, local_slots, local_len_slots)
+                    let r_hi = emit_dim_plus_off(fb, r_raw, g.off1)
+                    let c_hi = emit_dim_plus_off(fb, c_raw, g.c_off)
+                    let r_lo_v = fb.const_i64(g.lo_c)
+                    let c_lo_v = fb.const_i64(g.c_lo)
+                    let r_emp = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, r_lo_v, r_hi, MK_A0_A1_VID)
+                    let c_emp = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, c_lo_v, c_hi, MK_A0_A1_VID)
+                    let empty = fb.emit(K_OP_OR, K_FLAG_NONE, K_TY_I1, 0, r_emp, c_emp, MK_A0_A1_VID)
+                    if g.lo_c < 0 || g.c_lo < 0 {
+                        fb.emit_deopt_bail(env_vid, empty)
+                    } else {
+                        let dims_in_bounds = g.d1.kind == PD_CONST && g.d2.kind == PD_CONST && g.d3.kind == PD_CONST
+                            && g.d1.idx >= 0 && g.d1.idx <= PRE_DIM_MAX && g.d2.idx >= 0 && g.d2.idx <= PRE_DIM_MAX
+                            && g.d3.idx >= 0 && g.d3.idx <= PRE_DIM_MAX && g.lo_c >= -PRE_OFF_MAX && g.lo_c <= PRE_OFF_MAX
+                            && g.off1 >= -PRE_OFF_MAX && g.off1 <= PRE_OFF_MAX
+                            && g.c_lo >= -PRE_OFF_MAX && g.c_lo <= PRE_OFF_MAX && g.c_off >= -PRE_OFF_MAX
+                            && g.c_off <= PRE_OFF_MAX
+                        if dims_in_bounds {
+                            let rhi_c = g.d1.idx + g.off1; let chi_c = g.d3.idx + g.c_off
+                            let sp_c = if rhi_c > 0 { rhi_c * g.d2.idx } else { 0 }
+                            if rhi_c >= -PRE_OFF_MAX && rhi_c <= 1074790400 && chi_c >= -PRE_OFF_MAX
+                                && chi_c <= 1074790400
+                                && sp_c >= 0 && sp_c <= 2305843009213693952 {
+                                let ok_const = if g.lo_c == 0 && g.off1 == 0 && g.c_lo == 0 && g.c_off == 0
+                                    && sp_c <= 1152921504606846976 {
+                                    abi.abi_jit_affine2d_bounds_safe(
+                                        g.d1.idx,
+                                        g.d3.idx,
+                                        g.d2.idx,
+                                        sp_c,
+                                        1152921504606846976
+                                    )
+                                } else {
+                                    abi.abi_jit_affine2d_interval_safe(
+                                        g.lo_c,
+                                        rhi_c,
+                                        g.c_lo,
+                                        chi_c,
+                                        g.d2.idx,
+                                        sp_c,
+                                        2305843009213693952
+                                    )
+                                }
+                                if ok_const == 0 {
+                                    fb.emit_deopt_bail(env_vid, empty)
+                                    continue
+                                }
+                            }
+                        }
+                        let span = fb.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, r_hi, s, MK_A0_A1_VID)
+                        let ok_cs = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, c_hi, s, MK_A0_A1_VID)
+                        let ok_p = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLE, span, clen, MK_A0_A1_VID)
+                        let ne_ok = fb.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, ok_cs, ok_p, MK_A0_A1_VID)
+                        let ok = fb.emit(K_OP_OR, K_FLAG_NONE, K_TY_I1, 0, empty, ne_ok, MK_A0_A1_VID)
+                        fb.emit_deopt_bail(env_vid, ok)
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,741 @@
+// vm/subscr_ops.taut — Membership (`in`), Subscript Load/Store & Slicing Operations
+
+import pivot.abi
+import pivot.front
+import pivot.runtime
+
+fn vm_contains_bytes(p Int, item Int) Result[Bool, Text] {
+    let cn = runtime.read_len(p, runtime.OFF_OB_SIZE)
+    let cdp = runtime.read_i64(p, runtime.BYTES_OFF_DATA)
+    if runtime.py_is_int(item) {
+        let bv = runtime.py_as_int(item)
+        if bv < 0 || bv > 255 { return Err("ValueError: byte must be in range(0, 256)") }
+        var i = 0
+        while i < cn {
+            if runtime.read_u8(cdp, i) == bv { return Ok(true) }
+            i += 1
+        }
+        return Ok(false)
+    }
+    if runtime.val_is_ptr(item) {
+        let ip = runtime.val_as_ptr(item)
+        let ik = runtime.obj_kind(ip)
+        if ik.match(runtime.KIND_BYTES | runtime.KIND_BYTEARRAY | runtime.KIND_MEMVIEW) {
+            let in_len = runtime.read_len(ip, runtime.OFF_OB_SIZE)
+            if in_len == 0 { return Ok(true) }
+            if in_len > cn { return Ok(false) }
+            let idp = runtime.read_i64(ip, runtime.BYTES_OFF_DATA)
+            var i = 0
+            while i + in_len <= cn {
+                var j = 0
+                var ok = true
+                while j < in_len {
+                    if runtime.read_u8(cdp, i + j) != runtime.read_u8(idp, j) {
+                        ok = false
+                        break
+                    }
+                    j += 1
+                }
+                if ok { return Ok(true) }
+                i += 1
+            }
+            return Ok(false)
+        }
+    }
+    Err(f"TypeError: a bytes-like object is required, not '{runtime.py_type_name(item)}'")
+}
+
+fn vm_contains_iter_scan(container Int, item Int) Result[Bool, Text] {
+    let it = runtime.py_iter_new(container)?
+    var found = false
+    while true {
+        match runtime.py_iter_next_fallible(it) {
+            Ok(Some(v)) => {
+                let eq = v == item || runtime.py_val_eq(v, item)
+                if runtime.exc_occurred() {
+                    runtime.py_decref(v)
+                    runtime.py_decref(it)
+                    return Err(runtime.py_exc_format(runtime.exc_get()))
+                }
+                runtime.py_decref(v)
+                if eq {
+                    found = true
+                    break
+                }
+            }
+            Ok(None) => { break }
+            Err(e) => {
+                runtime.py_decref(it)
+                return Err(e)
+            }
+        }
+    }
+    runtime.py_decref(it)
+    Ok(found)
+}
+
+fn vm_contains_inst(container Int, item Int) Option[Result[Bool, Text]] {
+    match runtime.py_flag_enum_info(container) {
+        Some((cb, vb)) => {
+            match runtime.py_flag_enum_info(item) {
+                Some((ca, va)) => {
+                    if ca == cb { return Some(Ok((va & vb) == va)) }
+                }
+                None => {}
+            }
+        }
+        None => {}
+    }
+    match runtime.py_lookup_special_method(container, "__contains__") {
+        Some(m) => {
+            if m == runtime.VAL_NONE {
+                return Some(Err(f"TypeError: '{runtime.py_type_name(container)}' object is not a container"))
+            }
+            match vm_call_value(m, [item], [], []) {
+                Ok(rv) => {
+                    runtime.py_decref(m)
+                    let ok = runtime.py_val_truthy(rv)
+                    runtime.py_decref(rv)
+                    return Some(Ok(ok))
+                }
+                Err(e) => {
+                    runtime.py_decref(m)
+                    return Some(Err(e))
+                }
+            }
+        }
+        None => {}
+    }
+    match vm_contains_iter_scan(container, item) {
+        Ok(b) => Some(Ok(b))
+        Err(e) => {
+            if !e.ends_with("object is not iterable") { return Some(Err(e)) }
+            None
+        }
+    }
+}
+
+pub fn vm_contains(item Int, container Int) Result[Bool, Text] {
+    if !runtime.val_is_ptr(container) {
+        return Err(f"TypeError: argument of type '{runtime.py_type_name(container)}' is not a container or iterable")
+    }
+    let p = runtime.val_as_ptr(container)
+    let k = runtime.obj_kind(p)
+    if k.match(runtime.KIND_DICT | runtime.KIND_SET | runtime.KIND_FROZENSET) {
+        if !runtime.py_is_hashable(item) {
+            let tn = runtime.py_type_name(item)
+            if k == runtime.KIND_DICT {
+                return Err(f"TypeError: cannot use '{tn}' as a dict key (unhashable type: '{tn}')")
+            }
+            return Err(f"TypeError: unhashable type: '{tn}'")
+        }
+        let tgt = if k == runtime.KIND_DICT
+            && (runtime.read_i64(p, runtime.OFF_OB_META) & runtime.DICT_META_PROXY_WRAP) != 0 {
+            let s = runtime.read_i64(p, runtime.DICT_OFF_SHAPE)
+            if s != 0 && runtime.val_is_ptr(s)
+                && runtime.obj_kind(runtime.val_as_ptr(s)) == runtime.KIND_DICT { s } else { container }
+        } else { container }
+        let found = runtime.py_dict_contains(tgt, item)
+        if runtime.exc_occurred() { return Err(runtime.py_exc_format(runtime.exc_get())) }
+        return Ok(found)
+    }
+    if k == runtime.KIND_COUNTER || k == runtime.KIND_ORDERED_DICT {
+        let found = runtime.py_dict_contains(runtime.read_i64(p, runtime.COUNTER_OFF_DICT), item)
+        if runtime.exc_occurred() { return Err(runtime.py_exc_format(runtime.exc_get())) }
+        return Ok(found)
+    }
+    if k == runtime.KIND_DEFAULTDICT {
+        let found = runtime.py_dict_contains(runtime.read_i64(p, runtime.DDICT_OFF_DICT), item)
+        if runtime.exc_occurred() { return Err(runtime.py_exc_format(runtime.exc_get())) }
+        return Ok(found)
+    }
+    if k == runtime.KIND_DEQUE {
+        let lst = runtime.py_deque_to_list(container)
+        let r = vm_contains(item, lst)
+        runtime.py_decref(lst)
+        return r
+    }
+    if k == runtime.KIND_CLASS {
+        let meta = runtime.read_i64(p, runtime.CLASS_OFF_METACLASS)
+        if meta != 0 && runtime.val_is_ptr(meta) && runtime.obj_kind(runtime.val_as_ptr(meta)) == runtime.KIND_CLASS {
+            match runtime.py_class_lookup(meta, "__contains__") {
+                Some(m) => {
+                    let rv = vm_call_value(m, [container, item], [], [])?
+                    runtime.py_decref(m)
+                    let ok = runtime.py_val_truthy(rv)
+                    runtime.py_decref(rv)
+                    return Ok(ok)
+                }
+                None => {}
+            }
+        }
+    }
+    if k == runtime.KIND_INSTANCE {
+        match vm_contains_inst(container, item) {
+            Some(r) => { return r }
+            None => {}
+        }
+    }
+    if k == runtime.KIND_STR {
+        if !runtime.val_is_ptr(item) || runtime.obj_kind(runtime.val_as_ptr(item)) != runtime.KIND_STR {
+            return Err(f"TypeError: 'in <string>' requires string as left operand, not {runtime.py_type_name(item)}")
+        }
+        return Ok(runtime.py_str_to_text(container).contains(runtime.py_str_to_text(item)))
+    }
+    if k == runtime.KIND_BYTES || k == runtime.KIND_BYTEARRAY {
+        return vm_contains_bytes(p, item)
+    }
+    if k == runtime.KIND_LIST || k == runtime.KIND_TUPLE {
+        match runtime.py_dict_view_contains(container, item) {
+            Some(r) => { return r }
+            None => {}
+        }
+        var i = 0
+        while i < runtime.read_i64(p, runtime.OFF_OB_SIZE) {
+            let elem = runtime.read_i64(runtime.read_i64(p, runtime.LIST_OFF_ITEMS), i * 8)
+            if elem == item { return Ok(true) }
+            let eq = if (runtime.val_is_ptr(elem) && runtime.obj_kind(runtime.val_as_ptr(elem)) == runtime.KIND_INSTANCE)
+                || (runtime.val_is_ptr(item) && runtime.obj_kind(runtime.val_as_ptr(item)) == runtime.KIND_INSTANCE) {
+                let cv = vm_compare(front.CMP_EQ, elem, item)?
+                let b = runtime.py_val_truthy(cv)
+                runtime.py_decref(cv)
+                b
+            } else {
+                runtime.py_val_eq(elem, item)
+            }
+            if eq { return Ok(true) }
+            i += 1
+        }
+        return Ok(false)
+    }
+    if k == runtime.KIND_RANGE {
+        if !runtime.py_is_int(item) || runtime.read_i64(p, runtime.RANGE_OFF_MP_START) != 0
+            || runtime.py_is_bigint_mp(item) {
+            return runtime.py_range_contains_fallible(container, item)
+        }
+        let x = runtime.py_as_int(item)
+        let st = runtime.read_i64(p, runtime.RANGE_OFF_START)
+        let sp = runtime.read_i64(p, runtime.RANGE_OFF_STOP)
+        let step = runtime.read_i64(p, runtime.RANGE_OFF_STEP)
+        if step > 0 { return Ok(x >= st && x < sp && ((x - st) % step) == 0) }
+        if step < 0 { return Ok(x <= st && x > sp && ((st - x) % (-step)) == 0) }
+        return Ok(false)
+    }
+    match vm_contains_iter_scan(container, item) {
+        Ok(b) => Ok(b)
+        Err(_) => Err(f"TypeError: argument of type '{runtime.py_type_name(container)}' is not a container or iterable")
+    }
+}
+
+pub fn vm_compare(cop Int, a Int, b Int) Result[Int, Text] {
+    vm_compare_rich(cop, a, b)
+}
+
+fn vm_load_slice(obj Int, p Int, k Int, sp Int) Option[Result[Int, Text]] {
+    if k == runtime.KIND_RANGE {
+        return Some(runtime.py_range_slice_full(obj, sp))
+    }
+    if !k.match(
+        runtime.KIND_LIST | runtime.KIND_TUPLE | runtime.KIND_STR | runtime.KIND_MEMVIEW
+        | runtime.KIND_ARRAY | runtime.KIND_BYTES | runtime.KIND_BYTEARRAY
+    ) {
+        return None
+    }
+    let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
+    let (lo, hi, step) = match runtime.py_slice_adjust(sp, n) {
+        Ok(t) => t
+        Err(e) => { return Some(Err(e)) }
+    }
+    if k == runtime.KIND_LIST {
+        let out = runtime.py_list_new(8)
+        var i = lo
+        while (step > 0 && i < hi) || (step < 0 && i > hi) {
+            match runtime.py_list_get(obj, i) {
+                Ok(it) => {
+                    runtime.py_list_append(out, it)
+                    runtime.py_decref(it)
+                }
+                Err(e) => {
+                    runtime.py_decref(out)
+                    return Some(Err(e))
+                }
+            }
+            i += step
+        }
+        return Some(Ok(out))
+    }
+    if k == runtime.KIND_TUPLE {
+        var tmp List[Int] = []
+        var i = lo
+        while (step > 0 && i < hi) || (step < 0 && i > hi) {
+            tmp.push(runtime.py_tuple_get_borrowed(obj, i))
+            i += step
+        }
+        let out = runtime.py_tuple_new(tmp.len())
+        var j = 0
+        while j < tmp.len() {
+            runtime.py_tuple_set_init(out, j, tmp[j])
+            j += 1
+        }
+        return Some(Ok(out))
+    }
+    if k == runtime.KIND_STR {
+        let (slo, shi, sst) = match runtime.py_slice_adjust(sp, runtime.py_str_char_len(p)) {
+            Ok(t) => t
+            Err(e) => { return Some(Err(e)) }
+        }
+        return Some(Ok(runtime.py_str_char_slice_adj(p, slo, shi, sst)))
+    }
+    if k == runtime.KIND_MEMVIEW {
+        if (runtime.read_i64(p, runtime.MEMVIEW_OFF_FLAGS) & (runtime.MV_FLAG_RELEASED | runtime.MV_FLAG_RELEASING)) != 0 {
+            return Some(Err("ValueError: operation forbidden on released memoryview object"))
+        }
+        if step == 1 { return Some(Ok(runtime.py_memview_subslice(obj, lo, hi))) }
+        return Some(Ok(runtime.py_memview_subslice_strided(obj, lo, hi, step)))
+    }
+    if k == runtime.KIND_ARRAY {
+        let tc = runtime.read_i64(p, runtime.ARRAY_OFF_META) & 255
+        let out = runtime.py_array_new(tc, 8)
+        var i = lo
+        while (step > 0 && i < hi) || (step < 0 && i > hi) {
+            let elem = runtime.py_array_get(obj, i)
+            runtime.py_array_append(out, elem)
+            runtime.py_decref(elem)
+            i += step
+        }
+        return Some(Ok(out))
+    }
+    let dp = runtime.read_i64(p, runtime.BYTES_OFF_DATA)
+    let ba = runtime.py_bytearray_new(0)
+    var i = lo
+    while (step > 0 && i < hi) || (step < 0 && i > hi) {
+        runtime.py_bytearray_append(ba, runtime.read_u8(dp, i))
+        i += step
+    }
+    if k == runtime.KIND_BYTES {
+        let bp = runtime.val_as_ptr(ba)
+        let res = runtime.py_bytes_new_raw(
+            runtime.read_i64(bp, runtime.BYTEARRAY_OFF_DATA).as(Ptr[UInt8]),
+            runtime.read_i64(bp, runtime.OFF_OB_SIZE),
+        )
+        runtime.py_decref(ba)
+        return Some(Ok(res))
+    }
+    Some(Ok(ba))
+}
+
+fn vm_load_subscr_class(obj Int, p Int, idx Int) Result[Int, Text] {
+    let meta = runtime.read_i64(p, runtime.CLASS_OFF_METACLASS)
+    if meta != 0 && runtime.val_is_ptr(meta) && runtime.obj_kind(runtime.val_as_ptr(meta)) == runtime.KIND_CLASS {
+        match runtime.py_class_lookup(meta, "__getitem__") {
+            Some(gm) => {
+                let r = vm_call_value(gm, [obj, idx], [], [])
+                runtime.py_decref(gm)
+                return r
+            }
+            None => {}
+        }
+    }
+    match runtime.py_dict_get_str(runtime.read_i64(p, runtime.CLASS_OFF_DICT), "_member_map_") {
+        Some(mm) => {
+            let r = runtime.py_dict_get_opt(mm, idx)
+            runtime.py_decref(mm)
+            match r {
+                Some(v) => { return Ok(v) }
+                None => { return runtime.py_raise_keyerror(idx) }
+            }
+        }
+        None => {}
+    }
+    match runtime.py_getattr_opt(obj, "__class_getitem__") {
+        Some(m) => {
+            if m == runtime.VAL_NONE {
+                let cn = runtime.py_str_to_text(runtime.read_i64(p, runtime.CLASS_OFF_NAME))
+                return Err(f"TypeError: type '{cn}' is not subscriptable")
+            }
+            let r = vm_call_value(m, [idx], [], [])
+            runtime.py_decref(m)
+            return r
+        }
+        None => {}
+    }
+    Ok(runtime.py_make_generic_subscript(obj, idx))
+}
+
+fn vm_load_subscr_inst(obj Int, p Int, idx Int) Option[Result[Int, Text]] {
+    match runtime.py_lookup_special_method(obj, "__getitem__") {
+        Some(m) => {
+            let r = vm_call_value(m, [idx], [], [])
+            runtime.py_decref(m)
+            return Some(r)
+        }
+        None => {}
+    }
+    match runtime.py_inst_dict_backing(obj) {
+        Some(bd) => {
+            let r = runtime.py_dict_get_opt(bd, idx)
+            runtime.py_decref(bd)
+            match r {
+                Some(v) => { return Some(Ok(v)) }
+                None => {
+                    let cls = runtime.read_i64(runtime.val_as_ptr(obj), runtime.INST_OFF_CLASS)
+                    match runtime.py_class_lookup(cls, "__missing__") {
+                        Some(mm) => {
+                            let mr = vm_call_value(mm, [obj, idx], [], [])
+                            runtime.py_decref(mm)
+                            return Some(mr)
+                        }
+                        None => {}
+                    }
+                    return Some(runtime.py_raise_keyerror(idx))
+                }
+            }
+        }
+        None => {}
+    }
+    match runtime.py_dict_get_str(runtime.read_i64(p, runtime.INST_OFF_DICT), "__tuple_val__") {
+        Some(tv) => {
+            let r = vm_load_subscr(tv, idx)
+            runtime.py_decref(tv)
+            return Some(r)
+        }
+        None => {}
+    }
+    match runtime.py_inst_list_backing(obj) {
+        Some(bl) => {
+            let r = vm_load_subscr(bl, idx)
+            runtime.py_decref(bl)
+            return Some(r)
+        }
+        None => {}
+    }
+    None
+}
+
+fn vm_load_subscr_indexed_seq(obj Int, p Int, k Int, idx Int) Result[Int, Text] {
+    let (idx_iv, _) = match runtime.py_number_index_pair(idx) {
+        Ok(pr) => pr
+        Err(e) => {
+            if e.ends_with("object cannot be interpreted as an integer") {
+                let seq_nm = if k == runtime.KIND_LIST { "list" }
+                else if k == runtime.KIND_TUPLE { "tuple" }
+                else if k == runtime.KIND_STR { "string" }
+                else if k == runtime.KIND_BYTES { "byte" }
+                else if k == runtime.KIND_BYTEARRAY { "bytearray" }
+                else if k == runtime.KIND_RANGE { "range" }
+                else if k == runtime.KIND_ARRAY { "array" }
+                else { "memoryview" }
+                return Err(f"TypeError: {seq_nm} indices must be integers or slices, not {runtime.py_type_name(idx)}")
+            }
+            return Err(e)
+        }
+    }
+    if k == runtime.KIND_RANGE {
+        let r = runtime.py_range_getitem_mp(obj, idx_iv)
+        runtime.py_decref(idx_iv)
+        return r
+    }
+    let raw_idx = if runtime.py_is_bigint_mp(idx_iv) { -2147483648 } else { runtime.py_as_int(idx_iv) }
+    runtime.py_decref(idx_iv)
+    if k == runtime.KIND_LIST { return runtime.py_list_get(obj, raw_idx) }
+    if k == runtime.KIND_TUPLE { return runtime.py_tuple_get(obj, raw_idx) }
+    if k == runtime.KIND_STR { return runtime.py_str_char_at_ptr(p, raw_idx) }
+    if k == runtime.KIND_MEMVIEW {
+        let fl = runtime.read_i64(p, runtime.MEMVIEW_OFF_FLAGS)
+        if (fl & 2) != 0 { return Err("ValueError: operation forbidden on released memoryview object") }
+        let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
+        let ii = if raw_idx < 0 { n + raw_idx } else { raw_idx }
+        if ii < 0 || ii >= n { return Err("IndexError: index out of range") }
+        let st = if (fl & 4) != 0 { fl >> 32 } else { 1 }
+        return Ok(runtime.py_int_val(runtime.read_u8(runtime.addr_add(runtime.read_i64(p, runtime.MEMVIEW_OFF_DATA), ii * st), 0)))
+    }
+    if k.match(runtime.KIND_BYTES | runtime.KIND_BYTEARRAY) {
+        let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
+        let ii = if raw_idx < 0 { n + raw_idx } else { raw_idx }
+        if ii < 0 || ii >= n { return Err("IndexError: index out of range") }
+        return Ok(runtime.py_int_val(runtime.read_u8(runtime.read_i64(p, runtime.BYTES_OFF_DATA), ii)))
+    }
+    let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
+    let ii = if raw_idx < 0 { n + raw_idx } else { raw_idx }
+    if ii < 0 || ii >= n { return Err("IndexError: array index out of range") }
+    Ok(runtime.py_array_get(obj, ii))
+}
+
+pub fn vm_load_subscr(obj Int, idx Int) Result[Int, Text] {
+    if !runtime.val_is_ptr(obj) {
+        return Err(f"TypeError: '{runtime.py_type_name(obj)}' object is not subscriptable")
+    }
+    let p = runtime.val_as_ptr(obj)
+    let k = runtime.obj_kind(p)
+    if k == runtime.KIND_DICT {
+        if !runtime.py_is_hashable(idx) {
+            let tn = runtime.py_type_name(idx)
+            return Err(f"TypeError: cannot use '{tn}' as a dict key (unhashable type: '{tn}')")
+        }
+        let tgt = if (runtime.read_i64(p, runtime.OFF_OB_META) & runtime.DICT_META_PROXY_WRAP) != 0 {
+            let s = runtime.read_i64(p, runtime.DICT_OFF_SHAPE)
+            if s != 0 && runtime.val_is_ptr(s)
+                && runtime.obj_kind(runtime.val_as_ptr(s)) == runtime.KIND_DICT { s } else { obj }
+        } else { obj }
+        match runtime.py_dict_get_opt(tgt, idx) {
+            Some(v) => { return Ok(v) }
+            None => {
+                if runtime.exc_occurred() { return Err(runtime.py_exc_format(runtime.exc_get())) }
+                return runtime.py_raise_keyerror(idx)
+            }
+        }
+    }
+    if k == runtime.KIND_ORDERED_DICT {
+        match runtime.py_dict_get_opt(runtime.read_i64(p, runtime.ODICT_OFF_DICT), idx) {
+            Some(v) => { return Ok(v) }
+            None => {
+                if runtime.exc_occurred() { return Err(runtime.py_exc_format(runtime.exc_get())) }
+                return runtime.py_raise_keyerror(idx)
+            }
+        }
+    }
+    if k == runtime.KIND_COUNTER {
+        let d = runtime.read_i64(p, runtime.COUNTER_OFF_DICT)
+        match runtime.py_dict_get_opt(d, idx) {
+            Some(v) => { return Ok(v) }
+            None => {
+                if runtime.exc_occurred() { return Err(runtime.py_exc_format(runtime.exc_get())) }
+                return Ok(runtime.py_int_val(0))
+            }
+        }
+    }
+    if k == runtime.KIND_DEFAULTDICT { return runtime.py_defaultdict_getitem(obj, idx) }
+    if k == runtime.KIND_DEQUE { return runtime.py_deque_get(obj, runtime.py_as_int(idx)) }
+    if runtime.val_is_ptr(idx) && runtime.obj_kind(runtime.val_as_ptr(idx)) == runtime.KIND_SLICE {
+        match vm_load_slice(obj, p, k, runtime.val_as_ptr(idx)) {
+            Some(r) => { return r }
+            None => {}
+        }
+    }
+    if k.match(
+        runtime.KIND_LIST | runtime.KIND_TUPLE | runtime.KIND_STR | runtime.KIND_BYTES
+        | runtime.KIND_BYTEARRAY | runtime.KIND_MEMVIEW | runtime.KIND_ARRAY | runtime.KIND_RANGE
+    ) {
+        return vm_load_subscr_indexed_seq(obj, p, k, idx)
+    }
+    if k == runtime.KIND_STRUCT_ARRAY {
+        let raw_idx = runtime.py_try_index(idx) ?? runtime.py_as_int(idx)
+        return runtime.py_struct_array_get(obj, raw_idx)
+    }
+    if k == runtime.KIND_MATCH {
+        return runtime.call_m1_method(runtime.M_RE_M_GROUP, obj, [idx], [], [])
+    }
+    if k == runtime.KIND_CLASS { return vm_load_subscr_class(obj, p, idx) }
+    if k == runtime.KIND_TYPE_ALIAS || k == runtime.KIND_GENERIC_ALIAS {
+        return Ok(runtime.py_make_generic_subscript(obj, idx))
+    }
+    if k == runtime.KIND_BUILTIN {
+        let bid = runtime.read_i64(p, runtime.BUILTIN_OFF_ID)
+        if bid >= runtime.B_EXC_BASE && bid < 100
+            && bid != runtime.B_EXC_BASE + runtime.EXC_EXCEPTION_GROUP
+            && bid != runtime.B_EXC_BASE + runtime.EXC_BASE_EXC_GROUP {
+            let bnm = runtime.py_str_to_text(runtime.read_i64(p, runtime.BUILTIN_OFF_NAME))
+            return Err(f"TypeError: type '{bnm}' is not subscriptable")
+        }
+        if runtime.py_builtin_is_type(bid) || runtime.py_is_typing_special_form(bid) {
+            return Ok(runtime.py_make_generic_subscript(obj, idx))
+        }
+    }
+    if k == runtime.KIND_INSTANCE {
+        match vm_load_subscr_inst(obj, p, idx) {
+            Some(r) => { return r }
+            None => {}
+        }
+    }
+    Err(f"TypeError: '{runtime.py_type_name(obj)}' object is not subscriptable")
+}
+
+fn vm_store_subscr_ba_slice(p Int, sp Int, val Int) Result[Int, Text] {
+    let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
+    let (lo, hi, step) = runtime.py_slice_adjust(sp, n)?
+    if !runtime.val_is_ptr(val) {
+        return Err("TypeError: can assign only bytes, buffers, or iterables of ints in range(0, 256)")
+    }
+    let vp = runtime.val_as_ptr(val)
+    let vk = runtime.obj_kind(vp)
+    var src_bs List[Int] = []
+    if vk.match(runtime.KIND_BYTES | runtime.KIND_BYTEARRAY | runtime.KIND_MEMVIEW) {
+        let vn = runtime.read_i64(vp, runtime.OFF_OB_SIZE)
+        let vdp = runtime.read_i64(vp, runtime.BYTES_OFF_DATA)
+        var vi = 0
+        while vi < vn {
+            src_bs.push(runtime.read_u8(vdp, vi))
+            vi += 1
+        }
+    } else {
+        let it = runtime.py_iter_new(val)?
+        while true {
+            match vm_iter_next(it) {
+                Ok(Some(bv)) => {
+                    let bi = runtime.py_as_int(bv)
+                    runtime.py_decref(bv)
+                    if abi.abi_byte_in_range(bi) == 0 {
+                        runtime.py_decref(it)
+                        return Err("ValueError: byte must be in range(0, 256)")
+                    }
+                    src_bs.push(bi)
+                }
+                Ok(None) => { break }
+                Err(e) => {
+                    runtime.py_decref(it)
+                    return Err(e)
+                }
+            }
+        }
+        runtime.py_decref(it)
+    }
+    let sn = src_bs.len()
+    if step == 1 {
+        let rlo = if lo < 0 { 0 } else if lo > n { n } else { lo }
+        let rhi = if hi < rlo { rlo } else if hi > n { n } else { hi }
+        let new_n = n - (rhi - rlo) + sn
+        let old_buf = runtime.read_i64(p, runtime.BYTEARRAY_OFF_DATA)
+        let new_cap = if new_n + 16 > 16 { new_n + 16 } else { 16 }
+        let nb = runtime.mem_alloc(new_cap)
+        var i = 0
+        while i < rlo {
+            runtime.write_u8(nb, i, runtime.read_u8(old_buf, i))
+            i += 1
+        }
+        var si = 0
+        while si < sn {
+            runtime.write_u8(nb, rlo + si, src_bs[si])
+            si += 1
+        }
+        var ti = rhi
+        while ti < n {
+            runtime.write_u8(nb, rlo + sn + (ti - rhi), runtime.read_u8(old_buf, ti))
+            ti += 1
+        }
+        runtime.write_i64(p, runtime.BYTEARRAY_OFF_DATA, nb)
+        runtime.write_i64(p, runtime.BYTEARRAY_OFF_CAP, new_cap)
+        runtime.write_i64(p, runtime.OFF_OB_SIZE, new_n)
+        if old_buf != 0 { runtime.mem_free(old_buf.as(MutPtr[CVoid])) }
+        return Ok(runtime.VAL_NONE)
+    }
+    var slen = 0
+    if step > 0 && lo < hi { slen = (hi - lo + step - 1) / step }
+    else if step < 0 && lo > hi { slen = (lo - hi + (-step) - 1) / (-step) }
+    if sn != slen {
+        return Err(f"ValueError: attempt to assign bytes of size {sn} to extended slice of size {slen}")
+    }
+    let dp = runtime.read_i64(p, runtime.BYTEARRAY_OFF_DATA)
+    var idx_cur = lo
+    var si = 0
+    while si < sn {
+        runtime.write_u8(dp, idx_cur, src_bs[si])
+        idx_cur += step
+        si += 1
+    }
+    Ok(runtime.VAL_NONE)
+}
+
+pub fn vm_store_subscr(val Int, obj Int, idx Int) Result[Int, Text] {
+    if !runtime.val_is_ptr(obj) {
+        return Err(f"TypeError: '{runtime.py_type_name(obj)}' object does not support item assignment")
+    }
+    let p = runtime.val_as_ptr(obj)
+    let k = runtime.obj_kind(p)
+    if k == runtime.KIND_LIST {
+        if runtime.val_is_ptr(idx) && runtime.obj_kind(runtime.val_as_ptr(idx)) == runtime.KIND_SLICE {
+            return vm_list_set_slice(obj, idx, val)
+        }
+        return runtime.py_list_set(obj, vm_list_index_int(idx)?, val)
+    }
+    if k == runtime.KIND_DICT {
+        if (runtime.read_i64(p, runtime.OFF_OB_META) & runtime.DICT_META_PROXY) != 0 {
+            return Err("TypeError: 'mappingproxy' object does not support item assignment")
+        }
+        if !runtime.py_is_hashable(idx) {
+            let tn = runtime.py_type_name(idx)
+            return Err(f"TypeError: cannot use '{tn}' as a dict key (unhashable type: '{tn}')")
+        }
+        let had_e = runtime.exc_occurred()
+        runtime.py_dict_set(obj, idx, val)
+        if !had_e && runtime.exc_occurred() { return Err(runtime.py_exc_format(runtime.exc_get())) }
+        return Ok(runtime.VAL_NONE)
+    }
+    if k == runtime.KIND_COUNTER || k == runtime.KIND_ORDERED_DICT {
+        runtime.py_dict_set(runtime.read_i64(p, runtime.COUNTER_OFF_DICT), idx, val)
+        return Ok(runtime.VAL_NONE)
+    }
+    if k == runtime.KIND_DEFAULTDICT {
+        runtime.py_dict_set(runtime.read_i64(p, runtime.DDICT_OFF_DICT), idx, val)
+        return Ok(runtime.VAL_NONE)
+    }
+    if k == runtime.KIND_DEQUE {
+        runtime.py_lock(p)
+        let sz = runtime.read_i64(p, runtime.OFF_OB_SIZE)
+        var ii = runtime.py_as_int(idx)
+        if ii < 0 { ii = sz + ii }
+        if ii < 0 || ii >= sz {
+            runtime.py_unlock(p)
+            return Err("IndexError: deque index out of range")
+        }
+        let raw_cap = runtime.read_i64(p, runtime.DEQUE_OFF_CAP)
+        let cap = if raw_cap > 0 { raw_cap } else { 1 }
+        let head = runtime.read_i64(p, runtime.DEQUE_OFF_HEAD)
+        let buf = runtime.read_i64(p, runtime.DEQUE_OFF_BUF)
+        let slot = (head + ii) % cap
+        let old = runtime.read_i64(buf, slot * 8)
+        runtime.py_incref(val)
+        runtime.write_i64(buf, slot * 8, val)
+        runtime.py_unlock(p)
+        runtime.py_decref(old)
+        return Ok(runtime.VAL_NONE)
+    }
+    if k == runtime.KIND_BYTEARRAY {
+        if runtime.val_is_ptr(idx) && runtime.obj_kind(runtime.val_as_ptr(idx)) == runtime.KIND_SLICE {
+            return vm_store_subscr_ba_slice(p, runtime.val_as_ptr(idx), val)
+        }
+        let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
+        let raw_i = runtime.py_as_int(idx)
+        let ii = if raw_i < 0 { n + raw_i } else { raw_i }
+        if ii < 0 || ii >= n { return Err("IndexError: bytearray index out of range") }
+        if runtime.py_is_bigint_mp(val) { return Err("ValueError: byte must be in range(0, 256)") }
+        let bv = runtime.py_as_int(val)
+        if abi.abi_byte_in_range(bv) == 0 { return Err("ValueError: byte must be in range(0, 256)") }
+        runtime.write_u8(runtime.read_i64(p, runtime.BYTEARRAY_OFF_DATA), ii, bv)
+        return Ok(runtime.VAL_NONE)
+    }
+    if k == runtime.KIND_MEMVIEW { return runtime.py_memview_setitem(obj, idx, val) }
+    if k == runtime.KIND_ARRAY {
+        if !runtime.py_array_set(obj, runtime.py_as_int(idx), val) {
+            return Err("IndexError: array assignment index out of range")
+        }
+        return Ok(runtime.VAL_NONE)
+    }
+    if k == runtime.KIND_STRUCT_ARRAY { return runtime.py_struct_array_set(obj, runtime.py_as_int(idx), val) }
+    if k == runtime.KIND_INSTANCE {
+        match runtime.py_lookup_special_method(obj, "__setitem__") {
+            Some(m) => {
+                let r = vm_call_value(m, [idx, val], [], [])
+                runtime.py_decref(m)
+                return r
+            }
+            None => {}
+        }
+        match runtime.py_inst_dict_backing(obj) {
+            Some(bd) => {
+                runtime.py_dict_set(bd, idx, val)
+                runtime.py_decref(bd)
+                return Ok(runtime.VAL_NONE)
+            }
+            None => {}
+        }
+        match runtime.py_inst_list_backing(obj) {
+            Some(bl) => {
+                let r = vm_store_subscr(val, bl, idx)
+                runtime.py_decref(bl)
+                return r
+            }
+            None => {}
+        }
+    }
+    Err(f"TypeError: '{runtime.py_type_name(obj)}' object does not support item assignment")
+}

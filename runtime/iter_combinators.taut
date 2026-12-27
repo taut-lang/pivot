@@ -1,0 +1,466 @@
+// runtime/iter_combinators.taut — Lazy Iterator Combinator Constructors & Stepping
+//
+// Extracted from `runtime/iter_ops.taut` to keep iterator combinators (`enumerate`, `zip`, `map`,
+// `filter`, `iter(callable, sentinel)`, `reversed(list)`, range & sequence iteration) cleanly
+// modularized under `S060` (`<= 150 LOC/fn`) with canonical `@ffi.repr(C)` layout constants.
+
+import pivot.abi
+
+pub fn py_iter_list_reversed_new(lst Int) Int {
+    let n = py_list_len(lst)
+    alloc_iter_obj(lst, n - 1, 9, 0, 0, true)
+}
+
+pub fn py_iter_enumerate_new(src Int, start Int) Result[Int, Text] {
+    let inner = py_iter_new(src)?
+    Ok(alloc_iter_obj(inner, start, 2, 0, 4, false))
+}
+
+pub fn py_iter_enumerate_new_val(src Int, start_v Int) Result[Int, Text] {
+    let inner = py_iter_new(src)?
+    let use_mp = py_is_bigint_mp(start_v) || py_as_int(start_v) > 35184372088832
+        || py_as_int(start_v) < -35184372088832
+    if use_mp {
+        py_incref(start_v)
+        return Ok(alloc_iter_obj(inner, 0, 2, start_v, 4, false))
+    }
+    Ok(alloc_iter_obj(inner, py_as_int(start_v), 2, 0, 4, false))
+}
+
+pub fn py_iter_zip_new(srcs List[Int], strict Bool) Result[Int, Text] {
+    let n = srcs.len()
+    var its List[Int] = []
+    var i = 0
+    while i < n {
+        match py_iter_new(srcs[i]) {
+            Ok(it) => { its.push(it) }
+            Err(e) => {
+                var j = 0
+                while j < its.len() {
+                    py_decref(its[j])
+                    j += 1
+                }
+                return Err(e)
+            }
+        }
+        i += 1
+    }
+    let tup = py_tuple_new(n)
+    i = 0
+    while i < n {
+        py_tuple_set_init(tup, i, its[i])
+        py_decref(its[i])
+        i += 1
+    }
+    Ok(alloc_iter_obj(tup, 0, 3, if strict { VAL_TRUE } else { 0 }, 0, false))
+}
+
+pub fn py_iter_map_new(fn_v Int, srcs List[Int]) Result[Int, Text] {
+    let n = srcs.len()
+    var its List[Int] = []
+    var i = 0
+    while i < n {
+        match py_iter_new(srcs[i]) {
+            Ok(it) => { its.push(it) }
+            Err(e) => {
+                var j = 0
+                while j < its.len() {
+                    py_decref(its[j])
+                    j += 1
+                }
+                return Err(e)
+            }
+        }
+        i += 1
+    }
+    let tup = py_tuple_new(n)
+    i = 0
+    while i < n {
+        py_tuple_set_init(tup, i, its[i])
+        py_decref(its[i])
+        i += 1
+    }
+    Ok(alloc_iter_obj(tup, 0, 4, fn_v, 0, false))
+}
+
+pub fn py_iter_filter_new(fn_v Int, src Int) Result[Int, Text] {
+    let inner = py_iter_new(src)?
+    let f = if fn_v == VAL_NONE { 0 } else { fn_v }
+    Ok(alloc_iter_obj(inner, 0, 5, f, 0, false))
+}
+
+pub fn py_iter_callable_new(fn_v Int, sentinel Int) Result[Int, Text] {
+    let ok = call_core_builtin(B_CALLABLE, [fn_v], [], [])? == VAL_TRUE
+    if !ok { return Err("TypeError: iter(v, w): v must be callable") }
+    Ok(alloc_iter_obj(fn_v, 0, 7, sentinel, 0, true))
+}
+
+fn iter_step_range(ip Int, tp0 Int) Result[Option[Int], Text] {
+    if read_i64(tp0, RANGE_OFF_MP_START) != 0 {
+        let cur_v = read_i64(ip, ITER_OFF_ORIG_DICT)
+        let stop_v = read_i64(tp0, RANGE_OFF_MP_STOP)
+        let step_v = read_i64(tp0, RANGE_OFF_MP_STEP)
+        let sc = py_bigint_cmp(step_v, py_int_val(0))
+        let cmp = py_bigint_cmp(cur_v, stop_v)
+        if (sc > 0 && cmp >= 0) || (sc < 0 && cmp <= 0) || sc == 0 {
+            iter_exhaust_release(ip)
+            return Ok(None)
+        }
+        let nxt_v = py_int_add_safe(cur_v, step_v)
+        write_i64(ip, ITER_OFF_ORIG_DICT, nxt_v)
+        return Ok(Some(cur_v))
+    }
+    let cur = read_i64(ip, ITER_OFF_CUR)
+    let stop = read_i64(tp0, RANGE_OFF_STOP)
+    let step = read_i64(ip, ITER_OFF_STEP_FLAG)
+    if (step > 0 && cur >= stop) || (step < 0 && cur <= stop) || step == 0 {
+        iter_exhaust_release(ip)
+        return Ok(None)
+    }
+    write_i64(ip, ITER_OFF_CUR, wrapping { cur + step })
+    Ok(Some(py_int_val(cur)))
+}
+
+fn iter_step_callable(ip Int) Result[Option[Int], Text] {
+    if read_i64(ip, ITER_OFF_CUR) != 0 { return Ok(None) }
+    let fn_v = read_i64(ip, ITER_OFF_TARGET)
+    let sent = read_i64(ip, ITER_OFF_ORIG_DICT)
+    py_incref(fn_v)
+    py_incref(sent)
+    let r = py_call_reentrant_exc(fn_v, [], 0)
+    py_decref(fn_v)
+    match r {
+        Ok(v) => {
+            if read_i64(ip, ITER_OFF_STEP_FLAG) == 8 || read_i64(ip, ITER_OFF_CUR) != 0 {
+                py_decref(v); py_decref(sent)
+                return Ok(None)
+            }
+            let eq = py_val_eq(v, sent)
+            py_decref(sent)
+            if eq {
+                py_decref(v)
+                write_i64(ip, ITER_OFF_CUR, 1)
+                iter_exhaust_release(ip)
+                return Ok(None)
+            }
+            Ok(Some(v))
+        }
+        Err(ev) => {
+            py_decref(sent)
+            if py_exc_matches_id(ev, EXC_STOP_ITER) {
+                py_decref(ev)
+                write_i64(ip, ITER_OFF_CUR, 1)
+                iter_exhaust_release(ip)
+                return Ok(None)
+            }
+            let msg = py_exc_format(ev)
+            exc_set(ev)
+            Err(msg)
+        }
+    }
+}
+
+fn iter_step_zip(ip Int) Result[Option[Int], Text] {
+    let it_tup = read_i64(ip, ITER_OFF_TARGET)
+    let n = py_tuple_len(it_tup)
+    if n == 0 { return Ok(None) }
+    let strict = read_i64(ip, ITER_OFF_ORIG_DICT) == VAL_TRUE
+    var elems List[Int] = []
+    var i = 0
+    while i < n {
+        let sub_it = py_tuple_get_borrowed(it_tup, i)
+        match py_iter_next_fallible(sub_it) {
+            Ok(Some(v)) => { elems.push(v) }
+            Ok(None) => {
+                var k = 0
+                while k < elems.len() {
+                    py_decref(elems[k])
+                    k += 1
+                }
+                if strict {
+                    if i > 0 {
+                        return Err(f"ValueError: zip() argument {i + 1} is shorter than argument 1")
+                    }
+                    var j = 1
+                    while j < n {
+                        let rem = py_iter_next_fallible(py_tuple_get_borrowed(it_tup, j))?
+                        match rem {
+                            Some(rv) => {
+                                py_decref(rv)
+                                return Err(f"ValueError: zip() argument {j + 1} is longer than argument 1")
+                            }
+                            None => {}
+                        }
+                        j += 1
+                    }
+                }
+                return Ok(None)
+            }
+            Err(e) => {
+                var k = 0
+                while k < elems.len() {
+                    py_decref(elems[k])
+                    k += 1
+                }
+                return Err(e)
+            }
+        }
+        i += 1
+    }
+    let tup = py_tuple_new(n)
+    i = 0
+    while i < n {
+        py_tuple_set_init(tup, i, elems[i])
+        py_decref(elems[i])
+        i += 1
+    }
+    Ok(Some(tup))
+}
+
+fn iter_step_map(ip Int) Result[Option[Int], Text] {
+    let it_tup = read_i64(ip, ITER_OFF_TARGET)
+    let fn_v = read_i64(ip, ITER_OFF_ORIG_DICT)
+    let n = py_tuple_len(it_tup)
+    if n == 0 { return Ok(None) }
+    var call_args List[Int] = []
+    var i = 0
+    while i < n {
+        let sub_it = py_tuple_get_borrowed(it_tup, i)
+        match py_iter_next_fallible(sub_it) {
+            Ok(Some(v)) => { call_args.push(v) }
+            Ok(None) => {
+                var k = 0
+                while k < call_args.len() {
+                    py_decref(call_args[k])
+                    k += 1
+                }
+                return Ok(None)
+            }
+            Err(e) => {
+                var k = 0
+                while k < call_args.len() {
+                    py_decref(call_args[k])
+                    k += 1
+                }
+                return Err(e)
+            }
+        }
+        i += 1
+    }
+    let r = py_call_reentrant_exc(fn_v, call_args, 0)
+    var k = 0
+    while k < call_args.len() {
+        py_decref(call_args[k])
+        k += 1
+    }
+    match r {
+        Ok(rv) => Ok(Some(rv))
+        Err(ev) => {
+            let msg = py_exc_format(ev)
+            exc_set(ev)
+            Err(msg)
+        }
+    }
+}
+
+fn iter_step_filter(ip Int) Result[Option[Int], Text] {
+    let inner = read_i64(ip, ITER_OFF_TARGET)
+    let fn_v = read_i64(ip, ITER_OFF_ORIG_DICT)
+    while true {
+        match py_iter_next_fallible(inner)? {
+            Some(v) => {
+                var keep = false
+                if fn_v == 0 {
+                    match py_val_truthy_fallible(v) {
+                        Ok(t) => { keep = t }
+                        Err(e) => {
+                            py_decref(v)
+                            return Err(e)
+                        }
+                    }
+                } else {
+                    match py_call_reentrant_exc(fn_v, [v], 0) {
+                        Ok(r) => {
+                            match py_val_truthy_fallible(r) {
+                                Ok(t) => {
+                                    keep = t
+                                    py_decref(r)
+                                }
+                                Err(e) => {
+                                    py_decref(r)
+                                    py_decref(v)
+                                    return Err(e)
+                                }
+                            }
+                        }
+                        Err(ev) => {
+                            let msg = py_exc_format(ev)
+                            exc_set(ev)
+                            py_decref(v)
+                            return Err(msg)
+                        }
+                    }
+                }
+                if keep { return Ok(Some(v)) }
+                py_decref(v)
+            }
+            None => { return Ok(None) }
+        }
+    }
+    Ok(None)
+}
+
+fn iter_step_seq_reversed(ip Int) Result[Option[Int], Text] {
+    let cur = read_i64(ip, ITER_OFF_CUR)
+    if cur < 0 {
+        iter_exhaust_release(ip)
+        return Ok(None)
+    }
+    let tgt = read_i64(ip, ITER_OFF_TARGET)
+    write_i64(ip, ITER_OFF_CUR, cur - 1)
+    match py_getattr_opt(tgt, "__getitem__") {
+        Some(gm) => {
+            let r = py_call_reentrant_exc(gm, [py_int_val(cur)], 0)
+            py_decref(gm)
+            match r {
+                Ok(v) => Ok(Some(v))
+                Err(ev) => {
+                    if py_exc_matches_id(ev, EXC_INDEX_ERROR) || py_exc_matches_id(ev, EXC_STOP_ITER) {
+                        py_decref(ev)
+                        iter_exhaust_release(ip)
+                        return Ok(None)
+                    }
+                    let msg = py_exc_format(ev)
+                    exc_set(ev)
+                    Err(msg)
+                }
+            }
+        }
+        None => {
+            iter_exhaust_release(ip)
+            Ok(None)
+        }
+    }
+}
+
+fn iter_step_sequence(ip Int) Result[Option[Int], Text] {
+    // P2-05: Detect structural mutation of originating dict/set/deque during iteration!
+    let orig_d = read_i64(ip, ITER_OFF_ORIG_DICT)
+    if orig_d != 0 && val_is_ptr(orig_d) {
+        let odp = val_as_ptr(orig_d)
+        let odk = obj_kind(odp)
+        let exp_ver = read_i64(ip, ITER_OFF_EXP_SHAPE)
+        if odk == KIND_DEQUE {
+            if abi.abi_iter_version_valid(exp_ver, read_i64(odp, DEQUE_OFF_MUT_VER)) == 0 {
+                let msg = "RuntimeError: deque mutated during iteration"
+                exc_set(py_exc_new(EXC_RUNTIME_ERROR, "deque mutated during iteration"))
+                return Err(msg)
+            }
+        } else if odk == KIND_DICT || odk == KIND_SET {
+            if abi.abi_iter_version_valid(exp_ver, atomic_load64(odp, DICT_OFF_SHAPE)) == 0 {
+                let tgt0 = read_i64(ip, ITER_OFF_TARGET)
+                let orig_n = if val_is_ptr(tgt0) && obj_kind(val_as_ptr(tgt0)) == KIND_LIST {
+                    read_len(val_as_ptr(tgt0), OFF_OB_SIZE)
+                } else { -1 }
+                let cur_n = read_len(odp, OFF_OB_SIZE)
+                let sfl = read_i64(ip, ITER_OFF_STEP_FLAG)
+                if odk == KIND_DICT && (sfl & 255) == 14 && orig_n >= 0 && cur_n == orig_n
+                    && (sfl >> 8) > read_len(odp, DICT_OFF_USED) {
+                    iter_exhaust_release(ip)
+                    return Ok(None)
+                }
+                let reason = if odk == KIND_DICT && orig_n >= 0 && cur_n == orig_n {
+                    "dictionary keys changed during iteration"
+                } else {
+                    let label = if odk == KIND_SET { "Set" } else { "dictionary" }
+                    f"{label} changed size during iteration"
+                }
+                exc_set(py_exc_new(EXC_RUNTIME_ERROR, reason))
+                return Err(f"RuntimeError: {reason}")
+            }
+        }
+    }
+    let tgt = read_i64(ip, ITER_OFF_TARGET)
+    let tp = val_as_ptr(tgt)
+    let tk = obj_kind(tp)
+    if tk == KIND_INSTANCE {
+        let idx = read_len(ip, ITER_OFF_CUR)
+        write_i64(ip, ITER_OFF_CUR, idx + 1)
+        match py_getattr_opt(tgt, "__getitem__") {
+            Some(gm) => {
+                let r = py_call_reentrant_exc(gm, [py_int_val(idx)], 0)
+                py_decref(gm)
+                match r {
+                    Ok(v) => { return Ok(Some(v)) }
+                    Err(ev) => {
+                        if py_exc_matches_id(ev, EXC_INDEX_ERROR) || py_exc_matches_id(ev, EXC_STOP_ITER) {
+                            py_decref(ev)
+                            iter_exhaust_release(ip)
+                            return Ok(None)
+                        }
+                        let msg = py_exc_format(ev)
+                        exc_set(ev)
+                        return Err(msg)
+                    }
+                }
+            }
+            None => {
+                iter_exhaust_release(ip)
+                return Ok(None)
+            }
+        }
+    }
+    if tk == KIND_LIST {
+        if atomic_load64(rt_ctrl(), CTRL_ACTIVE_THREADS) > 1 {
+            return Ok(py_list_iter_step_locked(tgt, ip))
+        }
+        let idx = read_len(ip, ITER_OFF_CUR)
+        let n = read_len(tp, OFF_OB_SIZE)
+        if idx >= n {
+            iter_exhaust_release(ip)
+            return Ok(None)
+        }
+        write_i64(ip, ITER_OFF_CUR, idx + 1)
+        let items = read_i64(tp, LIST_OFF_ITEMS)
+        let v = read_i64(items, idx * 8)
+        if orig_d != 0 && val_is_ptr(orig_d) && obj_kind(val_as_ptr(orig_d)) == KIND_DICT {
+            write_i64(items, idx * 8, VAL_NONE)
+        } else {
+            py_incref(v)
+        }
+        return Ok(Some(v))
+    }
+    let idx = read_len(ip, ITER_OFF_CUR)
+    let n = read_len(tp, OFF_OB_SIZE)
+    if idx >= n {
+        iter_exhaust_release(ip)
+        return Ok(None)
+    }
+    write_i64(ip, ITER_OFF_CUR, idx + 1)
+    if tk == KIND_TUPLE {
+        let v = read_i64(read_i64(tp, TUPLE_OFF_ITEMS), idx * 8)
+        py_incref(v)
+        return Ok(Some(v))
+    }
+    if tk == KIND_STR {
+        let dp = read_i64(tp, STR_OFF_DATA)
+        let b = read_u8(dp, idx)
+        var step = 1
+        if b >= 0xF0 && idx + 4 <= n { step = 4 }
+        else if b >= 0xE0 && idx + 3 <= n { step = 3 }
+        else if b >= 0xC0 && idx + 2 <= n { step = 2 }
+        write_i64(ip, ITER_OFF_CUR, idx + step)
+        return Ok(Some(py_str_from_bytes_raw(addr_add(dp, idx).as(Ptr[UInt8]), step)))
+    }
+    if tk.match(KIND_BYTES | KIND_BYTEARRAY | KIND_MEMVIEW) {
+        return Ok(Some(py_int_val(read_u8(read_i64(tp, BYTES_OFF_DATA), idx))))
+    }
+    if tk == KIND_ARRAY { return Ok(Some(py_array_get(tgt, idx))) }
+    if tk == KIND_STRUCT_ARRAY {
+        match py_struct_array_get(tgt, idx) {
+            Ok(v) => { return Ok(Some(v)) }
+            Err(_) => { return Ok(None) }
+        }
+    }
+    Ok(None)
+}
