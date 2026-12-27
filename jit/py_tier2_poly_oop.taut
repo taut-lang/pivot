@@ -8,6 +8,7 @@
 //   - Supports both normal call-entry (`call_mode == 3`) and mid-loop whole-function continuation OSR
 //     (`try_poly_oop_osr` on `while` backedges when `sp == 0 && try_sp == 0 && with_sp == 0`)!
 
+import pivot.abi
 import pivot.compiler
 import pivot.front
 import pivot.runtime
@@ -421,10 +422,13 @@ fn lower_poly_oop_fn(
     }
     var fb = KbcBuilder.new(fn_name, ptys, [K_TY_I64])
     let ctx_vid = fb.param_vid(0)
+    let ctrl_i64_0 = fb.oop_load_off(ctx_vid, OopJitCtxLayout.type.offset_of(ctrl_ptr))
+    let ctrl_p_0 = fb.emit_int_to_ptr(ctrl_i64_0)
     let scr = OopScratch {
         res_slot = fb.stack_slot8(),
         argv_slot = fb.stack_slot_bytes(POLY_FN_MAX_ARGC * 8, 8),
         status_slot = fb.stack_slot8(),
+        ctrl_p_vid = ctrl_p_0,
         incref_fn_idx = 0,
         decref_fn_idx = 1,
     }
@@ -542,20 +546,26 @@ fn lower_poly_oop_fn(
                     stk.push(oop_val_borrowed(fb.param_vid(1 + arg)))
                 } else {
                     let lv = fb.load_ty(local_slots[arg], K_TY_I64, 8)
-                    let is_unb = fb.oop_icmp_imm(K_ICMP_EQ, lv, runtime.VAL_UNBOUND)
-                    let unb_bb = fb.new_block()
-                    let ok_bb = fb.new_block()
-                    let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
-                    fb.emit_br(is_unb, unb_bb, ok_bb)
-                    fb.switch_to(unb_bb)
-                    let z0 = fb.const_i64(0)
-                    discard fb.emit_oop_call_slow_op(
-                        runtime.OopSlowOp.Err, runtime.OopErrKind.UnboundLocal.tag().as(Int), z0, z0, z0,
-                    )
-                    fb.emit_jmp(err_bb)
-                    fb.switch_to(ok_bb)
-                    fb.emit_oop_incref(ctx_vid, scr, lv)
-                    stk.push(oop_val_owned(lv))
+                    if is_osr || arg >= argc {
+                        let is_unb = fb.oop_icmp_imm(K_ICMP_EQ, lv, runtime.VAL_UNBOUND)
+                        let unb_bb = fb.new_block()
+                        let ok_bb = fb.new_block()
+                        let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                        fb.emit_br(is_unb, unb_bb, ok_bb)
+                        fb.switch_to(unb_bb)
+                        let z0 = fb.const_i64(0)
+                        discard fb.emit_oop_call_slow_op(
+                            runtime.OopSlowOp.Err, runtime.OopErrKind.UnboundLocal.tag().as(Int), z0, z0, z0,
+                        )
+                        fb.emit_jmp(err_bb)
+                        fb.switch_to(ok_bb)
+                    }
+                    if abi.abi_oop_borrow_local_rc_safe(0, 1, 1) == 1 {
+                        stk.push(oop_val_borrow_local(lv, arg))
+                    } else {
+                        fb.emit_oop_incref(ctx_vid, scr, lv)
+                        stk.push(oop_val_owned(lv))
+                    }
                 }
             }
             compiler.OP_STORE_FAST => {
@@ -563,6 +573,17 @@ fn lower_poly_oop_fn(
                     return Err("bad store_fast in OOP JIT")
                 }
                 let v = pop_ov(stk)
+                var bi = 0
+                while bi < stk.len() {
+                    if !stk[bi].owned && stk[bi].borrow_local == arg {
+                        fb.emit_oop_incref(ctx_vid, scr, stk[bi].vid)
+                        var up = stk[bi]
+                        up.owned = true
+                        up.borrow_local = -1
+                        stk[bi] = up
+                    }
+                    bi += 1
+                }
                 let owned_v = fb.emit_oop_ensure_owned(ctx_vid, scr, v)
                 let old_v = fb.load_ty(local_slots[arg], K_TY_I64, 8)
                 fb.store_ty(local_slots[arg], owned_v, 8)
@@ -1136,88 +1157,6 @@ pub fn compile_poly_oop_jit(root_co Int, gdict Int, osr_hdr_pc Int) Result[Int, 
     runtime.write_i64(jmeta, OopJitMetaLayout.type.offset_of(root_co), root_co)
     runtime.write_i64(jmeta, OopJitMetaLayout.type.offset_of(n_cluster_fns), cluster_cos.len())
     Ok(jmeta)
-}
-
-fn fill_oop_ctx(ctx_buf Int, gdict Int, ctrl Int) {
-    runtime.write_i64(ctx_buf, OopJitCtxLayout.type.offset_of(cur_tid), runtime.current_tid())
-    runtime.write_i64(ctx_buf, OopJitCtxLayout.type.offset_of(ctrl_ptr), ctrl)
-    runtime.write_i64(ctx_buf, OopJitCtxLayout.type.offset_of(gdict), gdict)
-    runtime.write_i64(ctx_buf, OopJitCtxLayout.type.offset_of(bdict), runtime.init_builtins_dict())
-    runtime.write_i64(ctx_buf, OopJitCtxLayout.type.offset_of(rec_depth), 0)
-    let rlim = runtime.read_i64(ctrl, runtime.PivotCtrlBlock.type.offset_of(recursion_limit))
-    runtime.write_i64(ctx_buf, OopJitCtxLayout.type.offset_of(rec_limit), if rlim > 0 { rlim } else { 1000 })
-}
-
-/// Invoke compiled Polymorphic OOP Tier-2 function (`call_mode == 3`) from `try_call_jit_raw`.
-pub fn invoke_poly_oop_jit_raw(
-    jmeta Int,
-    gdict Int,
-    args_ptr runtime.ArgsBufPtr,
-    nargs Int,
-) Result[(Bool, Int), Text] {
-    let ctrl = runtime.rt_ctrl()
-    if runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) > 1 { return Ok((false, 0)) }
-    if gdict != runtime.read_i64(jmeta, OopJitMetaLayout.type.offset_of(exp_gdict)) { return Ok((false, 0)) }
-    let entry = runtime.read_i64(jmeta, OopJitMetaLayout.type.offset_of(entry_addr))
-    let argc = runtime.read_i64(jmeta, OopJitMetaLayout.type.offset_of(argc))
-    if nargs != argc || argc < 0 || argc > POLY_FN_MAX_ARGC { return Ok((false, 0)) }
-
-    discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_CALLS, 1)
-    let ctx_buf = runtime.mem_alloc(OopJitCtxLayout.type.size)
-    fill_oop_ctx(ctx_buf, gdict, ctrl)
-    let rv = if argc == 0 {
-        unsafe { c_call_ptr(entry, ctx_buf) }
-    } else if argc == 1 {
-        unsafe { c_call_ptr(entry, ctx_buf, args_ptr.read_arg(0)) }
-    } else if argc == 2 {
-        unsafe { c_call_ptr(entry, ctx_buf, args_ptr.read_arg(0), args_ptr.read_arg(1)) }
-    } else if argc == 3 {
-        unsafe { c_call_ptr(entry, ctx_buf, args_ptr.read_arg(0), args_ptr.read_arg(1), args_ptr.read_arg(2)) }
-    } else if argc == 4 {
-        unsafe {
-            c_call_ptr(
-                entry, ctx_buf, args_ptr.read_arg(0), args_ptr.read_arg(1), args_ptr.read_arg(2), args_ptr.read_arg(3),
-            )
-        }
-    } else {
-        runtime.mem_free(ctx_buf.as(MutPtr[CVoid]))
-        return Ok((false, 0))
-    }
-    runtime.mem_free(ctx_buf.as(MutPtr[CVoid]))
-    if rv == runtime.VAL_UNBOUND {
-        return Err(if runtime.exc_occurred() { runtime.py_exc_format(runtime.exc_get()) } else { "RuntimeError" })
-    }
-    Ok((true, rv))
-}
-
-/// Invoke compiled Polymorphic OOP Tier-2 function (`call_mode == 3`) from `try_call_jit`.
-pub fn invoke_poly_oop_jit(jmeta Int, gdict Int, args List[Int]) Result[(Bool, Int), Text] {
-    let ctrl = runtime.rt_ctrl()
-    if runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) > 1 { return Ok((false, 0)) }
-    if gdict != runtime.read_i64(jmeta, OopJitMetaLayout.type.offset_of(exp_gdict)) { return Ok((false, 0)) }
-    let entry = runtime.read_i64(jmeta, OopJitMetaLayout.type.offset_of(entry_addr))
-    let argc = runtime.read_i64(jmeta, OopJitMetaLayout.type.offset_of(argc))
-    if args.len() != argc || argc < 0 || argc > 4 { return Ok((false, 0)) }
-
-    discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_CALLS, 1)
-    let ctx_buf = runtime.mem_alloc(OopJitCtxLayout.type.size)
-    fill_oop_ctx(ctx_buf, gdict, ctrl)
-    let rv = if argc == 0 {
-        unsafe { c_call_ptr(entry, ctx_buf) }
-    } else if argc == 1 {
-        unsafe { c_call_ptr(entry, ctx_buf, args[0]) }
-    } else if argc == 2 {
-        unsafe { c_call_ptr(entry, ctx_buf, args[0], args[1]) }
-    } else if argc == 3 {
-        unsafe { c_call_ptr(entry, ctx_buf, args[0], args[1], args[2]) }
-    } else {
-        unsafe { c_call_ptr(entry, ctx_buf, args[0], args[1], args[2], args[3]) }
-    }
-    runtime.mem_free(ctx_buf.as(MutPtr[CVoid]))
-    if rv == runtime.VAL_UNBOUND {
-        return Err(if runtime.exc_occurred() { runtime.py_exc_format(runtime.exc_get()) } else { "RuntimeError" })
-    }
-    Ok((true, rv))
 }
 
 /// Mid-loop whole-function continuation OSR entry invoked from `vm/vm.taut` on hot `while` backedges

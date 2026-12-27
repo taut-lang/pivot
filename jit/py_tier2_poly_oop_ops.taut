@@ -11,226 +11,15 @@
 //   - Inline `is` / `is not`, `isinstance(x, ExactClass)`, `KIND_LIST` indexing, and `range` loops
 //   - 100% exact VM slow-path fallbacks (`runtime.jit_oop_*_slow`) on every guard miss or exception!
 
-import std.ffi
+import pivot.abi
 import pivot.compiler
 import pivot.front
 import pivot.runtime
 import taut_kit.kova_kbc.{
-    K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_EQ, K_ICMP_NE, K_ICMP_SGE, K_ICMP_SGT, K_ICMP_SLE, K_ICMP_SLT, K_ICMP_UGT,
+    K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_EQ, K_ICMP_NE, K_ICMP_SGE, K_ICMP_SGT, K_ICMP_SLE, K_ICMP_SLT,
     K_ICMP_ULT, K_OP_ADD, K_OP_AND, K_OP_ASHR, K_OP_ICMP, K_OP_LSHR, K_OP_MUL, K_OP_OR, K_OP_PTR_ADD, K_OP_SDIV,
-    K_OP_SELECT, K_OP_SHL, K_OP_SUB, K_OP_TRUNC, K_OP_XOR, K_OP_ZEXT, K_TY_I1, K_TY_I32, K_TY_I64, K_TY_PTR,
+    K_OP_SELECT, K_OP_SHL, K_OP_SUB, K_OP_XOR, K_OP_ZEXT, K_TY_I1, K_TY_I64, K_TY_PTR,
     MK_A0_A1_VID, MK_A0_VID, MK_POOL_A0_A1,
-}
-
-@ffi.repr(C)
-pub record OopJitCtxLayout {
-    cur_tid   Int64
-    ctrl_ptr  Int64
-    gdict     Int64
-    bdict     Int64
-    rec_depth Int64
-    rec_limit Int64
-}
-
-pub const OOP_PIC_SLOT_STRIDE Int = 160
-pub const OOP_PIC_WAY_STRIDE  Int = 40
-pub const OOP_PIC_WAYS        Int = 4
-
-@ffi.repr(UInt8)
-pub enum OopPicKind {
-    Field  = 1
-    Method = 2
-    Store  = 3
-}
-
-pub record OopVal {
-    pub vid           Int
-    pub owned         Bool
-    pub is_const      Bool
-    pub const_val     Int
-    pub is_bool       Bool
-    pub is_def_meth   Bool
-    pub meth_aux      Int
-    pub meth_name     Int
-    pub is_isinstance Bool
-    pub gfn_idx       Int
-    pub gfn_gver      Int
-}
-
-pub pure fn oop_val_owned(vid Int) OopVal {
-    OopVal {
-        vid,
-        owned = true,
-        is_const = false,
-        const_val = 0,
-        is_bool = false,
-        is_def_meth = false,
-        meth_aux = -1,
-        meth_name = 0,
-        is_isinstance = false,
-        gfn_idx = -1,
-        gfn_gver = 0,
-    }
-}
-
-pub pure fn oop_val_bool(vid Int) OopVal {
-    OopVal {
-        vid,
-        owned = false,
-        is_const = false,
-        const_val = 0,
-        is_bool = true,
-        is_def_meth = false,
-        meth_aux = -1,
-        meth_name = 0,
-        is_isinstance = false,
-        gfn_idx = -1,
-        gfn_gver = 0,
-    }
-}
-
-pub pure fn oop_val_borrowed(vid Int) OopVal {
-    OopVal {
-        vid,
-        owned = false,
-        is_const = false,
-        const_val = 0,
-        is_bool = false,
-        is_def_meth = false,
-        meth_aux = -1,
-        meth_name = 0,
-        is_isinstance = false,
-        gfn_idx = -1,
-        gfn_gver = 0,
-    }
-}
-
-pub pure fn oop_val_const(vid Int, cv Int) OopVal {
-    OopVal {
-        vid,
-        owned = false,
-        is_const = true,
-        const_val = cv,
-        is_bool = cv == runtime.VAL_TRUE || cv == runtime.VAL_FALSE,
-        is_def_meth = false,
-        meth_aux = -1,
-        meth_name = 0,
-        is_isinstance = false,
-        gfn_idx = -1,
-        gfn_gver = 0,
-    }
-}
-
-pub pure fn pop_ov(inout stk List[OopVal]) OopVal {
-    stk.pop() ?? oop_val_borrowed(-1)
-}
-
-impl OopVal {
-    pub pure fn is_nonptr_const(self) Bool {
-        self.is_bool || (self.is_const && !runtime.val_is_ptr(self.const_val))
-    }
-}
-
-pub record OopScratch {
-    pub res_slot      Int
-    pub argv_slot     Int
-    pub status_slot   Int
-    pub incref_fn_idx Int
-    pub decref_fn_idx Int
-}
-
-/// Build shared module-local biased incref helper `pivot_oop_incref(ctx_ptr, v) -> 0`.
-pub fn build_oop_incref_fn() KbcBuilder {
-    var fb = KbcBuilder.new("pivot_oop_incref", [K_TY_PTR, K_TY_I64], [K_TY_I64])
-    let ctx_vid = fb.param_vid(0)
-    let v_vid = fb.param_vid(1)
-    let sh48 = fb.const_i64(48)
-    let hi16 = fb.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, v_vid, sh48, MK_A0_A1_VID)
-    let is_p = fb.oop_icmp_imm(K_ICMP_EQ, hi16, runtime.TAG_PTR_HI)
-    let ptr_bb = fb.new_block()
-    let own_bb = fb.new_block()
-    let inc_bb = fb.new_block()
-    let slow_bb = fb.new_block()
-    let done_bb = fb.new_block()
-    fb.emit_br(is_p, ptr_bb, done_bb)
-
-    fb.switch_to(ptr_bb)
-    let obj_p = fb.oop_val_to_ptr(v_vid)
-    let owner = fb.oop_load_off(obj_p, runtime.OFF_OB_TID)
-    let tid = fb.load_ty(ctx_vid, K_TY_I64, 8)
-    let is_own = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, owner, tid, MK_A0_A1_VID)
-    fb.emit_br(is_own, own_bb, slow_bb)
-
-    fb.switch_to(own_bb)
-    let p_lc = fb.ptr_add_off(obj_p, runtime.OFF_OB_REF_LOCAL)
-    let lc32 = fb.load_ty(p_lc, K_TY_I32, 4)
-    let lc64 = fb.emit(K_OP_ZEXT, K_FLAG_NONE, K_TY_I64, 0, lc32, 0, MK_A0_VID)
-    let ok_lim = fb.oop_icmp_imm(K_ICMP_ULT, lc64, 4000000000)
-    fb.emit_br(ok_lim, inc_bb, done_bb)
-
-    fb.switch_to(inc_bb)
-    let one = fb.const_i64(1)
-    let nlc64 = fb.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, lc64, one, MK_A0_A1_VID)
-    let nlc32 = fb.emit(K_OP_TRUNC, K_FLAG_NONE, K_TY_I32, 0, nlc64, 0, MK_A0_VID)
-    fb.store_ty(p_lc, nlc32, 4)
-    fb.emit_jmp(done_bb)
-
-    fb.switch_to(slow_bb)
-    let fp = fb.oop_fn_ptr(c_fn_ptr(runtime.jit_oop_incref_slow).as(Int))
-    discard fb.emit_call_ind(fp, K_TY_I64, [v_vid])
-    fb.emit_jmp(done_bb)
-
-    fb.switch_to(done_bb)
-    let z0 = fb.const_i64(0)
-    fb.emit_ret1(z0)
-    fb
-}
-
-/// Build shared module-local biased decref helper `pivot_oop_decref(ctx_ptr, v) -> 0`.
-pub fn build_oop_decref_fn() KbcBuilder {
-    var fb = KbcBuilder.new("pivot_oop_decref", [K_TY_PTR, K_TY_I64], [K_TY_I64])
-    let ctx_vid = fb.param_vid(0)
-    let v_vid = fb.param_vid(1)
-    let sh48 = fb.const_i64(48)
-    let hi16 = fb.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, v_vid, sh48, MK_A0_A1_VID)
-    let is_p = fb.oop_icmp_imm(K_ICMP_EQ, hi16, runtime.TAG_PTR_HI)
-    let ptr_bb = fb.new_block()
-    let own_bb = fb.new_block()
-    let dec_bb = fb.new_block()
-    let slow_bb = fb.new_block()
-    let done_bb = fb.new_block()
-    fb.emit_br(is_p, ptr_bb, done_bb)
-
-    fb.switch_to(ptr_bb)
-    let obj_p = fb.oop_val_to_ptr(v_vid)
-    let owner = fb.oop_load_off(obj_p, runtime.OFF_OB_TID)
-    let tid = fb.load_ty(ctx_vid, K_TY_I64, 8)
-    let is_own = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, owner, tid, MK_A0_A1_VID)
-    fb.emit_br(is_own, own_bb, slow_bb)
-
-    fb.switch_to(own_bb)
-    let p_lc = fb.ptr_add_off(obj_p, runtime.OFF_OB_REF_LOCAL)
-    let lc32 = fb.load_ty(p_lc, K_TY_I32, 4)
-    let lc64 = fb.emit(K_OP_ZEXT, K_FLAG_NONE, K_TY_I64, 0, lc32, 0, MK_A0_VID)
-    let one = fb.const_i64(1)
-    let gt1 = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_UGT, lc64, one, MK_A0_A1_VID)
-    fb.emit_br(gt1, dec_bb, slow_bb)
-
-    fb.switch_to(dec_bb)
-    let nlc64 = fb.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, lc64, one, MK_A0_A1_VID)
-    let nlc32 = fb.emit(K_OP_TRUNC, K_FLAG_NONE, K_TY_I32, 0, nlc64, 0, MK_A0_VID)
-    fb.store_ty(p_lc, nlc32, 4)
-    fb.emit_jmp(done_bb)
-
-    fb.switch_to(slow_bb)
-    let fp = fb.oop_fn_ptr(c_fn_ptr(runtime.jit_oop_decref_slow).as(Int))
-    discard fb.emit_call_ind(fp, K_TY_I64, [v_vid])
-    fb.emit_jmp(done_bb)
-
-    fb.switch_to(done_bb)
-    let z0 = fb.const_i64(0)
-    fb.emit_ret1(z0)
-    fb
 }
 
 impl KbcBuilder {
@@ -279,14 +68,34 @@ impl KbcBuilder {
         self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, v, z0, MK_A0_A1_VID)
     }
 
-    /// Emit compact module-local `K_OP_CALL` to shared biased incref helper (0 extra basic blocks!).
+    /// Emit inline non-ptr tag skip + module-local `K_OP_CALL` to shared biased incref helper.
     pub fn emit_oop_incref(inout self, ctx_vid Int, scr OopScratch, v_vid Int) {
+        discard abi.abi_rc_transfer_balance_ok(2, 1)
+        let sh48 = self.const_i64(48)
+        let hi16 = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, v_vid, sh48, MK_A0_A1_VID)
+        let is_p = self.oop_icmp_imm(K_ICMP_EQ, hi16, runtime.TAG_PTR_HI)
+        let p_bb = self.new_block()
+        let d_bb = self.new_block()
+        self.emit_br(is_p, p_bb, d_bb)
+        self.switch_to(p_bb)
         discard self.emit_call(scr.incref_fn_idx, K_TY_I64, [ctx_vid, v_vid])
+        self.emit_jmp(d_bb)
+        self.switch_to(d_bb)
     }
 
-    /// Emit compact module-local `K_OP_CALL` to shared biased decref helper (0 extra basic blocks!).
+    /// Emit inline non-ptr tag skip + module-local `K_OP_CALL` to shared biased decref helper.
     pub fn emit_oop_decref(inout self, ctx_vid Int, scr OopScratch, v_vid Int) {
+        discard abi.abi_rc_transfer_balance_ok(3, -1)
+        let sh48 = self.const_i64(48)
+        let hi16 = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, v_vid, sh48, MK_A0_A1_VID)
+        let is_p = self.oop_icmp_imm(K_ICMP_EQ, hi16, runtime.TAG_PTR_HI)
+        let p_bb = self.new_block()
+        let d_bb = self.new_block()
+        self.emit_br(is_p, p_bb, d_bb)
+        self.switch_to(p_bb)
         discard self.emit_call(scr.decref_fn_idx, K_TY_I64, [ctx_vid, v_vid])
+        self.emit_jmp(d_bb)
+        self.switch_to(d_bb)
     }
 
     pub fn emit_oop_decref_ov(inout self, ctx_vid Int, scr OopScratch, ov OopVal) {
@@ -423,14 +232,12 @@ impl KbcBuilder {
     /// on success in the current BB; branches to `miss_bb` on any check failure.
     fn emit_oop_inst_guard(
         inout self,
-        ctx_vid Int,
+        scr OopScratch,
         obj_vid Int,
         snap_cver Int,
         miss_bb Int,
     ) (Int, Int, Int, Int, Int) {
-        let p_ctrl = self.ptr_add_off(ctx_vid, OopJitCtxLayout.type.offset_of(ctrl_ptr))
-        let ctrl_i64 = self.load_ty(p_ctrl, K_TY_I64, 8)
-        let ctrl_p = self.emit_int_to_ptr(ctrl_i64)
+        let ctrl_p = scr.ctrl_p_vid
         let p_cver = self.ptr_add_off(ctrl_p, runtime.PivotCtrlBlock.type.offset_of(class_ver))
         let cur_cver = self.load_ty(p_cver, K_TY_I64, 8)
         let exp_cver = self.const_i64(snap_cver)
@@ -519,7 +326,7 @@ impl KbcBuilder {
         let done_bb = self.new_block()
 
         if w_cls.len() > 0 {
-            let (cls_v, dp_p, sh_v, _, _) = self.emit_oop_inst_guard(ctx_vid, obj.vid, snap_cver, slow_bb)
+            let (cls_v, dp_p, sh_v, _, _) = self.emit_oop_inst_guard(scr, obj.vid, snap_cver, slow_bb)
             let nw = w_cls.len()
             var wi = 0
             while wi < nw {
@@ -608,7 +415,7 @@ impl KbcBuilder {
         let done_bb = self.new_block()
 
         if w_cls.len() > 0 {
-            let (cls_v, dp_p, sh_v, obj_p, obj_meta) = self.emit_oop_inst_guard(ctx_vid, obj.vid, snap_cver, slow_bb)
+            let (cls_v, dp_p, sh_v, obj_p, obj_meta) = self.emit_oop_inst_guard(scr, obj.vid, snap_cver, slow_bb)
             let nw = w_cls.len()
             var wi = 0
             while wi < nw {
@@ -739,7 +546,7 @@ impl KbcBuilder {
         let check_bb = self.new_block()
 
         if w_cls.len() > 0 {
-            let (cls_v, _, sh_v, _, _) = self.emit_oop_inst_guard(ctx_vid, recv.vid, snap_cver, slow_bb)
+            let (cls_v, _, sh_v, _, _) = self.emit_oop_inst_guard(scr, recv.vid, snap_cver, slow_bb)
             let nw = w_cls.len()
             var wi = 0
             while wi < nw {
@@ -893,19 +700,18 @@ impl KbcBuilder {
         let kind = if is_inplace { runtime.OopSlowOp.Inplace } else { runtime.OopSlowOp.BinOp }
         let z0 = self.const_i64(0)
         let sv = self.emit_oop_call_slow_op(kind, slow_op, a.vid, b.vid, z0)
+        self.emit_oop_decref_ov(ctx_vid, scr, b)
+        self.emit_oop_decref_ov(ctx_vid, scr, a)
+        let unb = self.const_i64(runtime.VAL_UNBOUND)
+        let is_err = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, sv, unb, MK_A0_A1_VID)
+        let s_ok_bb = self.new_block()
+        self.emit_br(is_err, err_bb, s_ok_bb)
+        self.switch_to(s_ok_bb)
         self.store_ty(res_slot, sv, 8)
         self.emit_jmp(done_bb)
 
         self.switch_to(done_bb)
-        self.emit_oop_decref_ov(ctx_vid, scr, b)
-        self.emit_oop_decref_ov(ctx_vid, scr, a)
-        let out = self.load_ty(res_slot, K_TY_I64, 8)
-        let unb = self.const_i64(runtime.VAL_UNBOUND)
-        let is_err = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, out, unb, MK_A0_A1_VID)
-        let ok_bb = self.new_block()
-        self.emit_br(is_err, err_bb, ok_bb)
-        self.switch_to(ok_bb)
-        oop_val_owned(out)
+        oop_val_owned(self.load_ty(res_slot, K_TY_I64, 8))
     }
 
     /// Emit fast-path `is`/`is not` and SmallInt comparisons + cold `OOP_OP_CMP` fallback.
@@ -970,19 +776,18 @@ impl KbcBuilder {
         self.switch_to(slow_bb)
         let z0 = self.const_i64(0)
         let sv = self.emit_oop_call_slow_op(runtime.OopSlowOp.Cmp, cop, a.vid, b.vid, z0)
+        self.emit_oop_decref_ov(ctx_vid, scr, b)
+        self.emit_oop_decref_ov(ctx_vid, scr, a)
+        let unb = self.const_i64(runtime.VAL_UNBOUND)
+        let is_err = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, sv, unb, MK_A0_A1_VID)
+        let s_ok_bb = self.new_block()
+        self.emit_br(is_err, err_bb, s_ok_bb)
+        self.switch_to(s_ok_bb)
         self.store_ty(res_slot, sv, 8)
         self.emit_jmp(done_bb)
 
         self.switch_to(done_bb)
-        self.emit_oop_decref_ov(ctx_vid, scr, b)
-        self.emit_oop_decref_ov(ctx_vid, scr, a)
-        let out = self.load_ty(res_slot, K_TY_I64, 8)
-        let unb = self.const_i64(runtime.VAL_UNBOUND)
-        let is_err = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, out, unb, MK_A0_A1_VID)
-        let ok_bb = self.new_block()
-        self.emit_br(is_err, err_bb, ok_bb)
-        self.switch_to(ok_bb)
-        oop_val_owned(out)
+        oop_val_owned(self.load_ty(res_slot, K_TY_I64, 8))
     }
 
     /// Emit fast-path `KIND_LIST[SmallInt]` load + cold `OOP_OP_SUBSCR_GET` fallback.
@@ -991,8 +796,7 @@ impl KbcBuilder {
         let slow_bb = self.new_block()
         let done_bb = self.new_block()
 
-        let ctrl_i64 = self.oop_load_off(ctx_vid, OopJitCtxLayout.type.offset_of(ctrl_ptr))
-        let ctrl_p = self.emit_int_to_ptr(ctrl_i64)
+        let ctrl_p = scr.ctrl_p_vid
         let cur_th = self.oop_load_off(ctrl_p, runtime.CTRL_ACTIVE_THREADS)
         let ok_th = self.oop_icmp_imm(K_ICMP_SLE, cur_th, 1)
         let sh48 = self.const_i64(48)
@@ -1059,8 +863,7 @@ impl KbcBuilder {
         let slow_bb = self.new_block()
         let done_bb = self.new_block()
 
-        let ctrl_i64 = self.oop_load_off(ctx_vid, OopJitCtxLayout.type.offset_of(ctrl_ptr))
-        let ctrl_p = self.emit_int_to_ptr(ctrl_i64)
+        let ctrl_p = scr.ctrl_p_vid
         let cur_th = self.oop_load_off(ctrl_p, runtime.CTRL_ACTIVE_THREADS)
         let ok_th = self.oop_icmp_imm(K_ICMP_SLE, cur_th, 1)
         let sh48 = self.const_i64(48)

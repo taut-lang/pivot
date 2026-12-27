@@ -1,0 +1,251 @@
+// abi/osr_jit_spec.taut — Formally Verified OSR & Tier-2 JIT Guard, Deopt Rollback,
+// Integer Overflow, Bounds-Check Elision, Unboxed Float-List Store & Borrowed-RC ABI Kernels
+//
+// Zero external imports, zero top-level numeric `const`s (cold-verify discipline).
+// Verified directly under unified D-08 (`taut check --audit-specs --require-unique-or-spec abi/core.taut`),
+// Lean 4.36.0 direct export (`tools/verify_lean4`), `--strict-wired` (`verify/attr_pins.txt`),
+// and Marmot-style source token-hash pins (`verify/pins.txt`).
+
+import std.verify
+
+// =========================================================================
+// 1. OSR Frame-State Preservation & Writeback Discipline
+// =========================================================================
+
+/// Exact OSR loop exit writeback classifier for frame-state preservation across
+/// dict/list/float/int OSR loops:
+///   - `0 = Skip`: unmodified variable (`is_mod == 0`), OR allow-unbound variable never written
+///     during the loop (`allow_unb == 1 && was_written == 0`), OR zero-trip range/list target
+///     (`is_iter_target == 1 && fin_cur == init_cur`, preserving pre-loop binding!).
+///   - `1 = Commit`: variable MUST be materialized and committed back to the VM frame.
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/PivotMetatheory.lean#osrFrameWriteback_exact")
+pub pure fn abi_osr_frame_writeback_ok(
+    is_mod Int where 0 <= self && self <= 1,
+    allow_unb Int where 0 <= self && self <= 1,
+    was_written Int where 0 <= self && self <= 1,
+    is_iter_target Int where 0 <= self && self <= 1,
+    did_iterate Int where 0 <= self && self <= 1,
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_mod == 0) || result == 0
+    ensures !(allow_unb == 1 && was_written == 0) || result == 0
+    ensures !(is_iter_target == 1 && did_iterate == 0) || result == 0
+    ensures !(is_mod == 1 && (allow_unb == 0 || was_written == 1) && (is_iter_target == 0 || did_iterate == 1))
+    || result == 1
+{
+    if is_mod == 0 {
+        0
+    } else if allow_unb == 1 && was_written == 0 {
+        0
+    } else if is_iter_target == 1 && did_iterate == 0 {
+        0
+    } else {
+        1
+    }
+}
+
+// =========================================================================
+// 2. Type-Guard Deoptimization Rollback Fidelity (Zero Side-Effect Leak)
+// =========================================================================
+
+/// Authorizes a speculative type-guard rollback to the VM entry frame (`1`) ONLY when:
+///   - guard actually failed (`guard_passed == 0`)
+///   - ZERO heap/container mutations happened prior to the guard (`mutated_before == 0`)
+///   - ZERO observable I/O or external callbacks occurred (`io_before == 0`)
+///   - net reference-count delta is identically zero (`rc_delta == 0`).
+/// Any mutation, I/O, or RC imbalance before a failing guard fails closed (`0`), forbidding replay!
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/PivotMetatheory.lean#jitDeoptRollback_exact")
+pub pure fn abi_jit_deopt_rollback_sound(
+    guard_passed Int where 0 <= self && self <= 1,
+    mutated_before Int where 0 <= self && self <= 1,
+    io_before Int where 0 <= self && self <= 1,
+    rc_delta Int where -1024 <= self && self <= 1024,
+) Int
+    ensures result == 0 || result == 1
+    ensures !(guard_passed == 1) || result == 0
+    ensures !(mutated_before == 1 || io_before == 1 || rc_delta != 0) || result == 0
+    ensures !(guard_passed == 0 && mutated_before == 0 && io_before == 0 && rc_delta == 0) || result == 1
+{
+    if guard_passed == 0 && mutated_before == 0 && io_before == 0 && rc_delta == 0 { 1 } else { 0 }
+}
+
+// =========================================================================
+// 3. Integer Overflow Deopt to Arbitrary-Precision `PyInt`
+// =========================================================================
+
+/// Classifies integer arithmetic / SmallInt48 boxing outcome across exact 64-bit & 48-bit limits:
+///   - `0 = StayUnboxedI64`: fits in signed `i64` (`fits_i64 == 1`) and does not require SmallInt48 boxing
+///   - `1 = BoxSmallInt48`: fits in signed `i64` (`fits_i64 == 1`), requires boxing (`need_box48 == 1`),
+///     and lies within `[-2^47, 2^47 - 1]` (`fits_small48 == 1`)
+///   - `2 = DeoptToPyIntBig`: signed `i64` overflow (`fits_i64 == 0`, e.g. `i64::MAX + 1`, `-i64::MIN`)
+///     OR boxing exceeds 48-bit SmallInt (`need_box48 == 1 && fits_small48 == 0`) -> MUST deopt/box to `PyInt`!
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/PivotMetatheory.lean#jitIntOverflowDeopt_exact")
+pub pure fn abi_jit_int_overflow_deopt_plan(
+    fits_i64 Int where 0 <= self && self <= 1,
+    need_box48 Int where 0 <= self && self <= 1,
+    fits_small48 Int where 0 <= self && self <= 1,
+) Int
+    ensures result >= 0 && result <= 2
+    ensures !(fits_i64 == 0) || result == 2
+    ensures !(fits_i64 == 1 && need_box48 == 1 && fits_small48 == 0) || result == 2
+    ensures !(fits_i64 == 1 && need_box48 == 1 && fits_small48 == 1) || result == 1
+    ensures !(fits_i64 == 1 && need_box48 == 0) || result == 0
+{
+    if fits_i64 == 0 {
+        2
+    } else if need_box48 == 1 {
+        if fits_small48 == 1 { 1 } else { 2 }
+    } else {
+        0
+    }
+}
+
+/// Exact signed 64-bit addition overflow check against `INT64_MAX` / `INT64_MIN` for bounded inputs:
+/// returns `1` iff `a + b` stays strictly within `[-9223372036854775808, 9223372036854775807]`, else `0`.
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/PivotMetatheory.lean#jitI64AddNoOverflow_exact")
+pub pure fn abi_jit_i64_add_no_overflow(
+    a Int where -9223372036854775807 <= self && self <= 9223372036854775807,
+    b Int where -9223372036854775807 <= self && self <= 9223372036854775807,
+) Int
+    ensures result == 0 || result == 1
+    ensures !(b > 0 && a > 9223372036854775807 - b) || result == 0
+    ensures !(b < 0 && a < -9223372036854775807 - 1 - b) || result == 0
+    ensures !(b > 0 && a <= 9223372036854775807 - b) || result == 1
+    ensures !(b < 0 && a >= -9223372036854775807 - 1 - b) || result == 1
+    ensures !(b == 0) || result == 1
+{
+    if b > 0 {
+        if a <= 9223372036854775807 - b { 1 } else { 0 }
+    } else if b < 0 {
+        if a >= -9223372036854775807 - 1 - b { 1 } else { 0 }
+    } else {
+        1
+    }
+}
+
+// =========================================================================
+// 4. `range(len(xs))` Bounds-Check Elision & Negative-Control Guard
+// =========================================================================
+
+/// Authorizes bounds-check elision on `for i in range(cur, stop, step)` accessing `xs[i]` (`1`)
+/// ONLY when ALL 5 conditions hold:
+///   1. `cur >= 0` (rejects negative index wrap!)
+///   2. `step >= 1 && step <= 536870912` (positive bounded step, rejecting negative/zero/overflow step!)
+///   3. `stop >= 0 && stop <= list_len` (rejects out-of-bounds upper limit!)
+///   4. `stop <= 536870912` (proves `cur + step` never overflows `i64::MAX`!)
+///   5. `len_mutated == 0` (rejects `.append()`/`.pop()`/`.clear()` length mutation inside loop!).
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/PivotMetatheory.lean#osrRangeLenBce_elem_safe")
+pub pure fn abi_osr_range_len_bce_ok(
+    cur Int where -1048576 <= self && self <= 1073741824,
+    stop Int where -1048576 <= self && self <= 1073741824,
+    step Int where -1048576 <= self && self <= 1073741824,
+    list_len Int where 0 <= self && self <= 1073741824,
+    len_mutated Int where 0 <= self && self <= 1,
+) Int
+    ensures result == 0 || result == 1
+    ensures !(cur < 0 || step <= 0 || step > 536870912 || stop < 0 || stop > list_len || stop > 536870912
+    || len_mutated == 1) || result == 0
+ensures !(cur >= 0 && step >= 1 && step <= 536870912 && stop >= 0 && stop <= list_len && stop <= 536870912
+    && len_mutated == 0) || result == 1
+{
+    if cur >= 0 && step >= 1 && step <= 536870912 && stop >= 0 && stop <= list_len
+        && stop <= 536870912 && len_mutated == 0 {
+        1
+    } else {
+        0
+    }
+}
+
+// =========================================================================
+// 5. Unboxed `JTY_LIST_F64` Store, Python `min`/`max` & Borrowed-Local OOP RC
+// =========================================================================
+
+/// Soundness gate for unboxed `list[float]` direct element store (`items[i] = canon_f64_bits`):
+/// authorizes zero-RC, zero-deopt unboxed store (`1`) iff:
+///   - `all_float_verified == 1` (`LIST_META_ALL_FLOAT` verified in `bb0`: no heap pointer overwritten!)
+///   - `nan_canonicalized == 1` (`NaN` canonicalized to `0x7FF8... < TAG_SPECIAL_HI = 0xFFF8`, preserving float tag!)
+///   - `in_bounds == 1` (`0 <= idx < list_len`)
+///   - `single_thread == 1` (single active thread confinement).
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/PivotMetatheory.lean#osrFloatListStoreSafe_exact")
+pub pure fn abi_osr_float_list_store_safe(
+    all_float_verified Int where 0 <= self && self <= 1,
+    nan_canonicalized Int where 0 <= self && self <= 1,
+    in_bounds Int where 0 <= self && self <= 1,
+    single_thread Int where 0 <= self && self <= 1,
+) Int
+    ensures result == 0 || result == 1
+    ensures !(all_float_verified == 1 && nan_canonicalized == 1 && in_bounds == 1 && single_thread == 1) || result == 1
+    ensures !(all_float_verified == 0 || nan_canonicalized == 0 || in_bounds == 0 || single_thread == 0) || result == 0
+{
+    if all_float_verified == 1 && nan_canonicalized == 1 && in_bounds == 1 && single_thread == 1 { 1 } else { 0 }
+}
+
+/// Exact CPython 3.14 2-arg `min(a, b)` / `max(a, b)` float selection rule:
+///   - `is_min == 1`: selects `b` (`1`) iff `FCMP_OLT(b, a)` (`b_lt_a == 1`), else selects `a` (`0`)
+///   - `is_min == 0` (`max`): selects `b` (`1`) iff `FCMP_OGT(b, a)` (`b_gt_a == 1`), else selects `a` (`0`)
+/// Preserves exact CPython NaN left-bias (`min(nan, x) = nan`, `min(x, nan) = x`) and `-0.0`/`+0.0` order!
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/PivotMetatheory.lean#jitPyMinMaxSelect_exact")
+pub pure fn abi_jit_py_minmax_select_rhs(
+    is_min Int where 0 <= self && self <= 1,
+    b_lt_a Int where 0 <= self && self <= 1,
+    b_gt_a Int where 0 <= self && self <= 1,
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_min == 1) || result == b_lt_a
+    ensures !(is_min == 0) || result == b_gt_a
+{
+    if is_min == 1 { b_lt_a } else { b_gt_a }
+}
+
+/// Soundness gate for Polymorphic OOP Tier-2 borrowed-local RC elimination:
+/// allows `OP_LOAD_FAST x` to push a borrowed reference (`owned = false`, 0 `incref`) iff:
+///   - `ncells == 0` (no closure cell aliasing of stack locals)
+///   - `materialized_before_store == 1` (any `OP_STORE_FAST x` upgrades live borrows of `x` BEFORE decref)
+///   - `materialized_on_escape == 1` (BB spills, returns, attr/subscr stores upgrade borrows cleanly).
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/PivotMetatheory.lean#oopBorrowLocalRc_exact")
+pub pure fn abi_oop_borrow_local_rc_safe(
+    ncells Int where 0 <= self && self <= 65536,
+    materialized_before_store Int where 0 <= self && self <= 1,
+    materialized_on_escape Int where 0 <= self && self <= 1,
+) Int
+    ensures result == 0 || result == 1
+    ensures !(ncells == 0 && materialized_before_store == 1 && materialized_on_escape == 1) || result == 1
+    ensures !(ncells != 0 || materialized_before_store == 0 || materialized_on_escape == 0) || result == 0
+{
+    if ncells == 0 && materialized_before_store == 1 && materialized_on_escape == 1 { 1 } else { 0 }
+}
+
+/// Soundness gate for `JTY_INST` instance argument/return marshaling in OSR method calls:
+/// authorizes passing an unboxed `JTY_INST` value to a compiled method helper iff
+/// `shape_desc_ok == 1 && has_pyval == 1 && shape_matches == 1 && single_thread == 1`.
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/PivotMetatheory.lean#osrInstMethodArg_exact")
+pub pure fn abi_osr_inst_method_arg_safe(
+    shape_desc_ok Int where 0 <= self && self <= 1,
+    has_pyval Int where 0 <= self && self <= 1,
+    shape_matches Int where 0 <= self && self <= 1,
+    single_thread Int where 0 <= self && self <= 1,
+) Int
+    ensures result == 0 || result == 1
+    ensures !(shape_desc_ok == 1 && has_pyval == 1 && shape_matches == 1 && single_thread == 1) || result == 1
+    ensures !(shape_desc_ok == 0 || has_pyval == 0 || shape_matches == 0 || single_thread == 0) || result == 0
+{
+    if shape_desc_ok == 1 && has_pyval == 1 && shape_matches == 1 && single_thread == 1 { 1 } else { 0 }
+}

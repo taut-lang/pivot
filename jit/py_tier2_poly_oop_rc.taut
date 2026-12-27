@@ -1,0 +1,327 @@
+// jit/py_tier2_poly_oop_rc.taut — Polymorphic OOP Tier-2 Value Model, Biased-RC Helpers & Invokers
+//
+// Cohesive domain module extracted from `py_tier2_poly_oop*.taut` to keep every JIT file well below
+// the 1,300 LOC yellow line (`S062`) while preserving 100% zero-deopt biased RC & invocation parity.
+
+import std.ffi
+import pivot.runtime
+import taut_kit.kova_kbc.{
+    K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_EQ, K_ICMP_UGT, K_ICMP_ULT, K_OP_ADD, K_OP_ICMP, K_OP_LSHR, K_OP_SUB, K_OP_TRUNC,
+    K_OP_ZEXT, K_TY_I1, K_TY_I32, K_TY_I64, K_TY_PTR, MK_A0_A1_VID, MK_A0_VID,
+}
+
+@ffi.repr(C)
+pub record OopJitCtxLayout {
+    cur_tid   Int64
+    ctrl_ptr  Int64
+    gdict     Int64
+    bdict     Int64
+    rec_depth Int64
+    rec_limit Int64
+}
+
+pub const OOP_PIC_SLOT_STRIDE Int = 160
+pub const OOP_PIC_WAY_STRIDE  Int = 40
+pub const OOP_PIC_WAYS        Int = 4
+
+@ffi.repr(UInt8)
+pub enum OopPicKind {
+    Field  = 1
+    Method = 2
+    Store  = 3
+}
+
+pub record OopVal {
+    pub vid           Int
+    pub owned         Bool
+    pub is_const      Bool
+    pub const_val     Int
+    pub is_bool       Bool
+    pub is_def_meth   Bool
+    pub meth_aux      Int
+    pub meth_name     Int
+    pub is_isinstance Bool
+    pub gfn_idx       Int
+    pub gfn_gver      Int
+    pub borrow_local  Int
+}
+
+pub pure fn oop_val_owned(vid Int) OopVal {
+    OopVal {
+        vid,
+        owned = true,
+        is_const = false,
+        const_val = 0,
+        is_bool = false,
+        is_def_meth = false,
+        meth_aux = -1,
+        meth_name = 0,
+        is_isinstance = false,
+        gfn_idx = -1,
+        gfn_gver = 0,
+        borrow_local = -1,
+    }
+}
+
+pub pure fn oop_val_bool(vid Int) OopVal {
+    OopVal {
+        vid,
+        owned = false,
+        is_const = false,
+        const_val = 0,
+        is_bool = true,
+        is_def_meth = false,
+        meth_aux = -1,
+        meth_name = 0,
+        is_isinstance = false,
+        gfn_idx = -1,
+        gfn_gver = 0,
+        borrow_local = -1,
+    }
+}
+
+pub pure fn oop_val_borrowed(vid Int) OopVal {
+    OopVal {
+        vid,
+        owned = false,
+        is_const = false,
+        const_val = 0,
+        is_bool = false,
+        is_def_meth = false,
+        meth_aux = -1,
+        meth_name = 0,
+        is_isinstance = false,
+        gfn_idx = -1,
+        gfn_gver = 0,
+        borrow_local = -1,
+    }
+}
+
+pub pure fn oop_val_borrow_local(vid Int, slot Int) OopVal {
+    OopVal {
+        vid,
+        owned = false,
+        is_const = false,
+        const_val = 0,
+        is_bool = false,
+        is_def_meth = false,
+        meth_aux = -1,
+        meth_name = 0,
+        is_isinstance = false,
+        gfn_idx = -1,
+        gfn_gver = 0,
+        borrow_local = slot,
+    }
+}
+
+pub pure fn oop_val_const(vid Int, cv Int) OopVal {
+    OopVal {
+        vid,
+        owned = false,
+        is_const = true,
+        const_val = cv,
+        is_bool = cv == runtime.VAL_TRUE || cv == runtime.VAL_FALSE,
+        is_def_meth = false,
+        meth_aux = -1,
+        meth_name = 0,
+        is_isinstance = false,
+        gfn_idx = -1,
+        gfn_gver = 0,
+        borrow_local = -1,
+    }
+}
+
+pub pure fn pop_ov(inout stk List[OopVal]) OopVal {
+    stk.pop() ?? oop_val_borrowed(-1)
+}
+
+impl OopVal {
+    pub pure fn is_nonptr_const(self) Bool {
+        self.is_bool || (self.is_const && !runtime.val_is_ptr(self.const_val))
+    }
+}
+
+pub record OopScratch {
+    pub res_slot      Int
+    pub argv_slot     Int
+    pub status_slot   Int
+    pub ctrl_p_vid    Int
+    pub incref_fn_idx Int
+    pub decref_fn_idx Int
+}
+
+/// Build shared module-local biased incref helper `pivot_oop_incref(ctx_ptr, v) -> 0`.
+pub fn build_oop_incref_fn() KbcBuilder {
+    var fb = KbcBuilder.new("pivot_oop_incref", [K_TY_PTR, K_TY_I64], [K_TY_I64])
+    let ctx_vid = fb.param_vid(0)
+    let v_vid = fb.param_vid(1)
+    let sh48 = fb.const_i64(48)
+    let hi16 = fb.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, v_vid, sh48, MK_A0_A1_VID)
+    let is_p = fb.oop_icmp_imm(K_ICMP_EQ, hi16, runtime.TAG_PTR_HI)
+    let ptr_bb = fb.new_block()
+    let own_bb = fb.new_block()
+    let inc_bb = fb.new_block()
+    let slow_bb = fb.new_block()
+    let done_bb = fb.new_block()
+    fb.emit_br(is_p, ptr_bb, done_bb)
+
+    fb.switch_to(ptr_bb)
+    let obj_p = fb.oop_val_to_ptr(v_vid)
+    let owner = fb.oop_load_off(obj_p, runtime.OFF_OB_TID)
+    let tid = fb.load_ty(ctx_vid, K_TY_I64, 8)
+    let is_own = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, owner, tid, MK_A0_A1_VID)
+    fb.emit_br(is_own, own_bb, slow_bb)
+
+    fb.switch_to(own_bb)
+    let p_lc = fb.ptr_add_off(obj_p, runtime.OFF_OB_REF_LOCAL)
+    let lc32 = fb.load_ty(p_lc, K_TY_I32, 4)
+    let lc64 = fb.emit(K_OP_ZEXT, K_FLAG_NONE, K_TY_I64, 0, lc32, 0, MK_A0_VID)
+    let ok_lim = fb.oop_icmp_imm(K_ICMP_ULT, lc64, 4000000000)
+    fb.emit_br(ok_lim, inc_bb, done_bb)
+
+    fb.switch_to(inc_bb)
+    let one = fb.const_i64(1)
+    let nlc64 = fb.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, lc64, one, MK_A0_A1_VID)
+    let nlc32 = fb.emit(K_OP_TRUNC, K_FLAG_NONE, K_TY_I32, 0, nlc64, 0, MK_A0_VID)
+    fb.store_ty(p_lc, nlc32, 4)
+    fb.emit_jmp(done_bb)
+
+    fb.switch_to(slow_bb)
+    let fp = fb.oop_fn_ptr(c_fn_ptr(runtime.jit_oop_incref_slow).as(Int))
+    discard fb.emit_call_ind(fp, K_TY_I64, [v_vid])
+    fb.emit_jmp(done_bb)
+
+    fb.switch_to(done_bb)
+    let z0 = fb.const_i64(0)
+    fb.emit_ret1(z0)
+    fb
+}
+
+/// Build shared module-local biased decref helper `pivot_oop_decref(ctx_ptr, v) -> 0`.
+pub fn build_oop_decref_fn() KbcBuilder {
+    var fb = KbcBuilder.new("pivot_oop_decref", [K_TY_PTR, K_TY_I64], [K_TY_I64])
+    let ctx_vid = fb.param_vid(0)
+    let v_vid = fb.param_vid(1)
+    let sh48 = fb.const_i64(48)
+    let hi16 = fb.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, v_vid, sh48, MK_A0_A1_VID)
+    let is_p = fb.oop_icmp_imm(K_ICMP_EQ, hi16, runtime.TAG_PTR_HI)
+    let ptr_bb = fb.new_block()
+    let own_bb = fb.new_block()
+    let dec_bb = fb.new_block()
+    let slow_bb = fb.new_block()
+    let done_bb = fb.new_block()
+    fb.emit_br(is_p, ptr_bb, done_bb)
+
+    fb.switch_to(ptr_bb)
+    let obj_p = fb.oop_val_to_ptr(v_vid)
+    let owner = fb.oop_load_off(obj_p, runtime.OFF_OB_TID)
+    let tid = fb.load_ty(ctx_vid, K_TY_I64, 8)
+    let is_own = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, owner, tid, MK_A0_A1_VID)
+    fb.emit_br(is_own, own_bb, slow_bb)
+
+    fb.switch_to(own_bb)
+    let p_lc = fb.ptr_add_off(obj_p, runtime.OFF_OB_REF_LOCAL)
+    let lc32 = fb.load_ty(p_lc, K_TY_I32, 4)
+    let lc64 = fb.emit(K_OP_ZEXT, K_FLAG_NONE, K_TY_I64, 0, lc32, 0, MK_A0_VID)
+    let one = fb.const_i64(1)
+    let gt1 = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_UGT, lc64, one, MK_A0_A1_VID)
+    fb.emit_br(gt1, dec_bb, slow_bb)
+
+    fb.switch_to(dec_bb)
+    let nlc64 = fb.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, lc64, one, MK_A0_A1_VID)
+    let nlc32 = fb.emit(K_OP_TRUNC, K_FLAG_NONE, K_TY_I32, 0, nlc64, 0, MK_A0_VID)
+    fb.store_ty(p_lc, nlc32, 4)
+    fb.emit_jmp(done_bb)
+
+    fb.switch_to(slow_bb)
+    let fp = fb.oop_fn_ptr(c_fn_ptr(runtime.jit_oop_decref_slow).as(Int))
+    discard fb.emit_call_ind(fp, K_TY_I64, [v_vid])
+    fb.emit_jmp(done_bb)
+
+    fb.switch_to(done_bb)
+    let z0 = fb.const_i64(0)
+    fb.emit_ret1(z0)
+    fb
+}
+
+pub fn fill_oop_ctx(ctx_buf Int, gdict Int, ctrl Int) {
+    runtime.write_i64(ctx_buf, OopJitCtxLayout.type.offset_of(cur_tid), runtime.current_tid())
+    runtime.write_i64(ctx_buf, OopJitCtxLayout.type.offset_of(ctrl_ptr), ctrl)
+    runtime.write_i64(ctx_buf, OopJitCtxLayout.type.offset_of(gdict), gdict)
+    runtime.write_i64(ctx_buf, OopJitCtxLayout.type.offset_of(bdict), runtime.init_builtins_dict())
+    runtime.write_i64(ctx_buf, OopJitCtxLayout.type.offset_of(rec_depth), 0)
+    let rlim = runtime.read_i64(ctrl, runtime.PivotCtrlBlock.type.offset_of(recursion_limit))
+    runtime.write_i64(ctx_buf, OopJitCtxLayout.type.offset_of(rec_limit), if rlim > 0 { rlim } else { 1000 })
+}
+
+/// Invoke compiled Polymorphic OOP Tier-2 function (`call_mode == 3`) from `try_call_jit_raw`.
+pub fn invoke_poly_oop_jit_raw(
+    jmeta Int,
+    gdict Int,
+    args_ptr runtime.ArgsBufPtr,
+    nargs Int,
+) Result[(Bool, Int), Text] {
+    let ctrl = runtime.rt_ctrl()
+    if runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) > 1 { return Ok((false, 0)) }
+    if gdict != runtime.read_i64(jmeta, OopJitMetaLayout.type.offset_of(exp_gdict)) { return Ok((false, 0)) }
+    let entry = runtime.read_i64(jmeta, OopJitMetaLayout.type.offset_of(entry_addr))
+    let argc = runtime.read_i64(jmeta, OopJitMetaLayout.type.offset_of(argc))
+    if nargs != argc || argc < 0 || argc > POLY_FN_MAX_ARGC { return Ok((false, 0)) }
+
+    discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_CALLS, 1)
+    let ctx_buf = runtime.mem_alloc(OopJitCtxLayout.type.size)
+    fill_oop_ctx(ctx_buf, gdict, ctrl)
+    let rv = if argc == 0 {
+        unsafe { c_call_ptr(entry, ctx_buf) }
+    } else if argc == 1 {
+        unsafe { c_call_ptr(entry, ctx_buf, args_ptr.read_arg(0)) }
+    } else if argc == 2 {
+        unsafe { c_call_ptr(entry, ctx_buf, args_ptr.read_arg(0), args_ptr.read_arg(1)) }
+    } else if argc == 3 {
+        unsafe { c_call_ptr(entry, ctx_buf, args_ptr.read_arg(0), args_ptr.read_arg(1), args_ptr.read_arg(2)) }
+    } else if argc == 4 {
+        unsafe {
+            c_call_ptr(
+                entry, ctx_buf, args_ptr.read_arg(0), args_ptr.read_arg(1), args_ptr.read_arg(2), args_ptr.read_arg(3),
+            )
+        }
+    } else {
+        runtime.mem_free(ctx_buf.as(MutPtr[CVoid]))
+        return Ok((false, 0))
+    }
+    runtime.mem_free(ctx_buf.as(MutPtr[CVoid]))
+    if rv == runtime.VAL_UNBOUND {
+        return Err(if runtime.exc_occurred() { runtime.py_exc_format(runtime.exc_get()) } else { "RuntimeError" })
+    }
+    Ok((true, rv))
+}
+
+/// Invoke compiled Polymorphic OOP Tier-2 function (`call_mode == 3`) from `try_call_jit`.
+pub fn invoke_poly_oop_jit(jmeta Int, gdict Int, args List[Int]) Result[(Bool, Int), Text] {
+    let ctrl = runtime.rt_ctrl()
+    if runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) > 1 { return Ok((false, 0)) }
+    if gdict != runtime.read_i64(jmeta, OopJitMetaLayout.type.offset_of(exp_gdict)) { return Ok((false, 0)) }
+    let entry = runtime.read_i64(jmeta, OopJitMetaLayout.type.offset_of(entry_addr))
+    let argc = runtime.read_i64(jmeta, OopJitMetaLayout.type.offset_of(argc))
+    if args.len() != argc || argc < 0 || argc > 4 { return Ok((false, 0)) }
+
+    discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_CALLS, 1)
+    let ctx_buf = runtime.mem_alloc(OopJitCtxLayout.type.size)
+    fill_oop_ctx(ctx_buf, gdict, ctrl)
+    let rv = if argc == 0 {
+        unsafe { c_call_ptr(entry, ctx_buf) }
+    } else if argc == 1 {
+        unsafe { c_call_ptr(entry, ctx_buf, args[0]) }
+    } else if argc == 2 {
+        unsafe { c_call_ptr(entry, ctx_buf, args[0], args[1]) }
+    } else if argc == 3 {
+        unsafe { c_call_ptr(entry, ctx_buf, args[0], args[1], args[2]) }
+    } else {
+        unsafe { c_call_ptr(entry, ctx_buf, args[0], args[1], args[2], args[3]) }
+    }
+    runtime.mem_free(ctx_buf.as(MutPtr[CVoid]))
+    if rv == runtime.VAL_UNBOUND {
+        return Err(if runtime.exc_occurred() { runtime.py_exc_format(runtime.exc_get()) } else { "RuntimeError" })
+    }
+    Ok((true, rv))
+}

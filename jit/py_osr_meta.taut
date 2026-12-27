@@ -3,6 +3,7 @@
 // Decomposes `compile_osr_loop` and `invoke_osr_meta` into cohesive `<= 150 LOC` stages using
 // canonical `@ffi.repr(C)` layout offsets (`jit/jit_layouts.taut` and `runtime/obj_layouts.taut`).
 
+import pivot.abi
 import pivot.compiler
 import pivot.runtime
 
@@ -138,7 +139,7 @@ fn osr_discover_global_var(
     let is_bi = osr_is_builtin_global(gn) && gdict_builtin_is_authentic(gdict, gn)
     let is_math_mod = op == compiler.OP_LOAD_GLOBAL && gn == "math" && gdict_is_math_module(gdict)
     let is_math_fn = op == compiler.OP_LOAD_GLOBAL
-        && gn.match("sqrt" | "fabs" | "floor" | "ceil" | "trunc" | "fma")
+        && gn.match("sqrt" | "fabs" | "floor" | "ceil" | "trunc" | "fma" | "sin" | "cos" | "tan" | "exp" | "log")
         && gdict_is_math_fn(gdict, gn)
     let gr = op == compiler.OP_LOAD_GLOBAL
     let br = gr && is_bi
@@ -311,9 +312,13 @@ fn osr_refine_step_op(
             ts.push(v_jty[vi])
         } else if op == compiler.OP_LOAD_GLOBAL && arg >= 0 && arg < names_len {
             let gn = runtime.py_str_to_text(names_ptr.read_name(arg))
-            if gn.match("float" | "sqrt" | "fabs" | "fma") { ts.push(JTY_FLOAT) }
-            else if gn.match("abs" | "min" | "max") { ts.push(-2) }
-            else { ts.push(JTY_INT) }
+            if gn.match("float" | "sqrt" | "fabs" | "fma" | "sin" | "cos" | "tan" | "exp" | "log") {
+                ts.push(JTY_FLOAT)
+            } else if gn.match("abs" | "min" | "max") {
+                ts.push(-2)
+            } else {
+                ts.push(JTY_INT)
+            }
         } else {
             ts.push(JTY_INT)
         }
@@ -323,7 +328,11 @@ fn osr_refine_step_op(
         discard ts.pop()
         if arg >= 0 && arg < names_len {
             let an = runtime.py_str_to_text(names_ptr.read_name(arg))
-            ts.push(if an.match("sqrt" | "fabs" | "fma") { JTY_FLOAT } else { JTY_INT })
+            ts.push(if an.match("sqrt" | "fabs" | "fma" | "sin" | "cos" | "tan" | "exp" | "log") {
+                    JTY_FLOAT
+                } else {
+                    JTY_INT
+            })
         } else {
             ts.push(JTY_INT)
         }
@@ -411,11 +420,22 @@ fn osr_refine_step_op(
         ts.push(JTY_BOOL)
         return 0
     }
+    if op == compiler.OP_UNARY_NEG || op == compiler.OP_UNARY_POS {
+        let ta = ts.pop() ?? JTY_INT
+        ts.push(if ta == JTY_FLOAT { JTY_FLOAT } else { JTY_INT })
+        return 0
+    }
+    if op == compiler.OP_UNARY_INVERT {
+        discard ts.pop()
+        ts.push(JTY_INT)
+        return 0
+    }
     if op == compiler.OP_LOAD_SUBSCR {
         discard ts.pop()
         let tc = ts.pop() ?? JTY_UNKNOWN
         let nop = if pc + 1 < end_pc { compiler.decode_op(ins_ptr.read_instr(pc + 1)) } else { compiler.OP_NOP }
         if tc.match(JTY_LIST_F64 | JTY_ARR_F64 | JTY_ARR_F32) { ts.push(JTY_FLOAT) }
+        else if tc == JTY_LIST_INST { ts.push(JTY_INST) }
         else if tc.match(JTY_LIST_ANY | JTY_PYVAL) { ts.push(JTY_PYVAL) }
         else if tc.match(JTY_DICT | JTY_DEFAULTDICT)
             && nop.match(compiler.OP_GET_ITER | compiler.OP_LOAD_SUBSCR | compiler.OP_STORE_SUBSCR) {
@@ -519,6 +539,7 @@ fn osr_alloc_meta(
     list_iter_elem_meta Int,
     has_math_dep Int,
     mver0 Int,
+    osr_deps List[JitSpecDep],
     v_is_g List[Int],
     v_idx List[Int],
     v_jty List[Int],
@@ -562,8 +583,11 @@ fn osr_alloc_meta(
         OsrMetaHdrLayout.type.offset_of(list_iter_elem_meta),
         if list_iter_elem_jty == JTY_INST { list_iter_elem_meta } else { 0 }
     )
+    let (deps_buf, dep_count) = serialize_jit_deps(osr_deps)
     runtime.write_i64(meta, OsrMetaHdrLayout.type.offset_of(has_math_dep), has_math_dep)
     runtime.write_i64(meta, OsrMetaHdrLayout.type.offset_of(exp_mver), if has_math_dep != 0 { mver0 } else { 0 })
+    runtime.write_i64(meta, OsrMetaHdrLayout.type.offset_of(deps_buf), deps_buf)
+    runtime.write_i64(meta, OsrMetaHdrLayout.type.offset_of(dep_count), dep_count)
     vi = 0
     while vi < nv {
         let off = OsrMetaHdrLayout.type.size + vi * OsrVarDescLayout.type.size
@@ -862,10 +886,19 @@ fn osr_writeback_vars(
         let jt = runtime.read_i64(meta, moff + OsrVarDescLayout.type.offset_of(jty))
         let mod_raw = runtime.read_i64(meta, moff + OsrVarDescLayout.type.offset_of(mod_flag))
         let is_mod = (mod_raw & 1) != 0
+        let allow_unb_i = if (mod_raw & 2) != 0 { 1 } else { 0 }
         let was_written = vi >= 62 || (mod_raw & 2) == 0 || (written_mask & (1 << vi)) != 0
+        let is_tgt_i = if vi == list_target_vi && loop_kind.match(OSR_LOOP_RANGE | OSR_LOOP_LIST) { 1 } else { 0 }
+        let did_iter_i = if fin_cur != init_cur { 1 } else { 0 }
+        let do_wb = abi.abi_osr_frame_writeback_ok(
+            if is_mod { 1 } else { 0 },
+            allow_unb_i,
+            if was_written { 1 } else { 0 },
+            is_tgt_i,
+            did_iter_i,
+        ) == 1
         let eoff = OsrEnvHdrLayout.type.size + vi * OsrEnvVarLayout.type.size
-        if is_mod && was_written && jt.match(JTY_INT | JTY_FLOAT | JTY_BOOL)
-            && !(vi == list_target_vi && loop_kind == OSR_LOOP_RANGE && fin_cur == init_cur) {
+        if do_wb && jt.match(JTY_INT | JTY_FLOAT | JTY_BOOL) {
             let raw_out = runtime.read_i64(env_buf, eoff + OsrEnvVarLayout.type.offset_of(val))
             let out_v = if jt == JTY_FLOAT {
                 runtime.val_float(Float.from_bits(raw_out))
@@ -876,18 +909,24 @@ fn osr_writeback_vars(
             }
             runtime.write_i64(env_buf, wb_off + vi * 8, out_v)
             wb_mask = wb_mask | (1u64 << vi.wrapping_as(UInt64))
-        } else if is_mod && was_written && jt == JTY_PYVAL
-            && !(vi == list_target_vi && fin_cur == init_cur) {
+        } else if do_wb && jt == JTY_PYVAL {
             let pv = runtime.read_i64(env_buf, eoff + OsrEnvVarLayout.type.offset_of(val))
             runtime.py_incref(pv)
             runtime.write_i64(env_buf, wb_off + vi * 8, pv)
             wb_mask = wb_mask | (1u64 << vi.wrapping_as(UInt64))
-        } else if is_mod && jt == JTY_INST && vi == list_target_vi
+        } else if do_wb && jt == JTY_INST && vi == list_target_vi
             && loop_kind == OSR_LOOP_LIST && fin_cur > init_cur && fin_cur <= list_len && list_items_ptr != 0 {
             let pv = runtime.read_i64(list_items_ptr, (fin_cur - 1) * 8)
             runtime.py_incref(pv)
             runtime.write_i64(env_buf, wb_off + vi * 8, pv)
             wb_mask = wb_mask | (1u64 << vi.wrapping_as(UInt64))
+        } else if do_wb && jt == JTY_INST && vi != list_target_vi {
+            let pv = runtime.read_i64(env_buf, eoff + OsrEnvVarLayout.type.offset_of(val))
+            if pv != 0 && runtime.val_is_ptr(pv) {
+                runtime.py_incref(pv)
+                runtime.write_i64(env_buf, wb_off + vi * 8, pv)
+                wb_mask = wb_mask | (1u64 << vi.wrapping_as(UInt64))
+            }
         }
         vi += 1
     }
