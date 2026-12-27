@@ -30,6 +30,230 @@ pure fn is_osr_contig_buf_jty(jt Int) Bool {
 ///      `while v * v < lim`, including nested `while` loops!) where every counter update is monotonic
 ///      (`v += const_pos` / `v += pos_step` / `v = a * a`), every subscript uses a `< lim`-guarded
 ///      counter with `lim <= len(c)`, `lim <= 2^29`, and every `bytearray` store writes a const in `0..=255`.
+fn osr_pre_mut_range_step(
+    op Int,
+    arg Int,
+    iv_vi Int,
+    nv Int,
+    consts_ptr runtime.ConstsBufPtr,
+    consts_len Int,
+    v_is_g List[Int],
+    v_idx List[Int],
+    v_jty List[Int],
+    inout cont_used List[Bool],
+    inout stk_k List[Int],
+    inout stk_v List[Int],
+) Bool {
+    if nv < 0 || v_jty.len() < nv || cont_used.len() < nv { return false }
+    if op == compiler.OP_FOR_ITER_RANGE {
+        stk_k.push(1)
+        stk_v.push(iv_vi)
+        return true
+    }
+    if op == compiler.OP_LOAD_CONST && arg >= 0 && arg < consts_len {
+        let cv = consts_ptr.read_const(arg)
+        let ok_b = runtime.py_is_int(cv) && !runtime.val_is_bool(cv) && !runtime.py_is_bigint_mp(cv)
+            && abi.abi_byte_in_range(runtime.py_as_int(cv)) == 1
+        stk_k.push(if ok_b { 3 } else { 0 }); stk_v.push(0)
+        return true
+    }
+    if op == compiler.OP_LOAD_FAST || op == compiler.OP_LOAD_GLOBAL {
+        let vi = find_osr_var(v_is_g, v_idx, if op == compiler.OP_LOAD_GLOBAL { 1 } else { 0 }, arg)
+        if vi == iv_vi {
+            stk_k.push(1)
+            stk_v.push(vi)
+        }
+        else if vi >= 0 && vi < nv && (is_osr_contig_buf_jty(v_jty[vi]) || v_jty[vi] == JTY_LIST_ANY) {
+            stk_k.push(2); stk_v.push(vi)
+        } else {
+            stk_k.push(0); stk_v.push(vi)
+        }
+        return true
+    }
+    if op == compiler.OP_CALL {
+        var ci = 0
+        while ci < arg {
+            discard stk_k.pop()
+            discard stk_v.pop()
+            ci += 1
+        }
+        discard stk_k.pop(); discard stk_v.pop()
+        stk_k.push(0); stk_v.push(0)
+        return true
+    }
+    if op == compiler.OP_STORE_FAST || op == compiler.OP_STORE_GLOBAL {
+        discard stk_k.pop(); discard stk_v.pop(); return true
+    }
+    if op == compiler.OP_LOAD_SUBSCR {
+        let ik = stk_k.pop() ?? 0; discard stk_v.pop()
+        let ck = stk_k.pop() ?? 0; let cv = stk_v.pop() ?? -1
+        if ck != 2 || ik != 1 || cv < 0 || cv >= nv { return false }
+        cont_used[cv] = true
+        let is_b = v_jty[cv] == JTY_BYTES || v_jty[cv] == JTY_BYTEARRAY
+        stk_k.push(if is_b { 3 } else { 0 }); stk_v.push(0)
+        return true
+    }
+    if op == compiler.OP_STORE_SUBSCR {
+        let ik = stk_k.pop() ?? 0; discard stk_v.pop()
+        let ck = stk_k.pop() ?? 0; let cv = stk_v.pop() ?? -1
+        let vk = stk_k.pop() ?? 0; discard stk_v.pop()
+        if ck != 2 || ik != 1 || cv < 0 || cv >= nv { return false }
+        if v_jty[cv] == JTY_BYTEARRAY && vk != 3 { return false }
+        cont_used[cv] = true
+        return true
+    }
+    if op.match(
+        compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT | compiler.OP_BIN_SUB
+        | compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT | compiler.OP_BIN_MUL | compiler.OP_MUL_INT
+        | compiler.OP_MUL_FLOAT | compiler.OP_CMP | compiler.OP_LT_INT | compiler.OP_LT_FLOAT
+    ) {
+        discard stk_k.pop(); discard stk_v.pop()
+        discard stk_k.pop(); discard stk_v.pop()
+        stk_k.push(0); stk_v.push(0)
+        return true
+    }
+    if op.match(compiler.OP_POP_TOP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE) {
+        discard stk_k.pop(); discard stk_v.pop(); return true
+    }
+    op == compiler.OP_JUMP || op == compiler.OP_NOP
+}
+
+fn osr_pre_mut_while_step(
+    op Int,
+    arg Int,
+    pc Int,
+    nv Int,
+    consts_ptr runtime.ConstsBufPtr,
+    consts_len Int,
+    v_is_g List[Int],
+    v_idx List[Int],
+    v_jty List[Int],
+    v_mod List[Int],
+    is_counter List[Bool],
+    hdr_var List[Int],
+    hdr_start List[Int],
+    hdr_end List[Int],
+    inout cont_used List[Bool],
+    inout must_pos List[Bool],
+    inout sk List[Int],
+    inout sv List[Int],
+) Bool {
+    if nv < 0 || v_jty.len() < nv || v_mod.len() < nv || is_counter.len() < nv
+        || cont_used.len() < nv || must_pos.len() < nv {
+        return false
+    }
+    if op == compiler.OP_LOAD_CONST && arg >= 0 && arg < consts_len {
+        let cv = consts_ptr.read_const(arg)
+        if !runtime.py_is_int(cv) || runtime.val_is_bool(cv) || runtime.py_is_bigint_mp(cv) { return false }
+        let iv = runtime.py_as_int(cv)
+        if abi.abi_byte_in_range(iv) == 1 {
+            sk.push(3)
+            sv.push(iv)
+            return true
+        }
+        if iv > 0 && iv <= 1024 {
+            sk.push(4)
+            sv.push(iv)
+            return true
+        }
+        return false
+    }
+    if op == compiler.OP_LOAD_FAST || op == compiler.OP_LOAD_GLOBAL {
+        let vi = find_osr_var(v_is_g, v_idx, if op == compiler.OP_LOAD_GLOBAL { 1 } else { 0 }, arg)
+        if vi < 0 || vi >= nv { return false }
+        if is_osr_contig_buf_jty(v_jty[vi]) {
+            sk.push(2)
+            sv.push(vi)
+            return true
+        }
+        if v_jty[vi] == JTY_INT {
+            sk.push(1)
+            sv.push(vi)
+            return true
+        }
+        return false
+    }
+    if op == compiler.OP_BIN_ADD || op == compiler.OP_ADD_INT {
+        let kb = sk.pop() ?? 0; let vb = sv.pop() ?? -1
+        let ka = sk.pop() ?? 0; let va = sv.pop() ?? -1
+        if ka != 1 || va < 0 || va >= nv || !is_counter[va] { return false }
+        if (kb == 3 || kb == 4) && vb > 0 && vb <= 1024 {
+            sk.push(5)
+            sv.push(va)
+            return true
+        }
+        if kb == 1 && vb >= 0 && vb < nv && (v_mod[vb] == 0 || is_counter[vb]) {
+            must_pos[vb] = true
+            sk.push(5); sv.push(va)
+            return true
+        }
+        return false
+    }
+    if op == compiler.OP_BIN_MUL || op == compiler.OP_MUL_INT {
+        let kb = sk.pop() ?? 0; let vb = sv.pop() ?? -1
+        let ka = sk.pop() ?? 0; let va = sv.pop() ?? -1
+        if ka == 1 && kb == 1 && va == vb && va >= 0 && va < nv && is_counter[va] {
+            sk.push(6); sv.push(va)
+            return true
+        }
+        return false
+    }
+    if op == compiler.OP_STORE_FAST || op == compiler.OP_STORE_GLOBAL {
+        let k = sk.pop() ?? 0; let v = sv.pop() ?? -1
+        let dst = find_osr_var(v_is_g, v_idx, if op == compiler.OP_STORE_GLOBAL { 1 } else { 0 }, arg)
+        if dst < 0 || dst >= nv || v_jty[dst] != JTY_INT || !is_counter[dst] { return false }
+        return (k == 5 && v == dst) || k == 6 || (k == 1 && v >= 0 && v < nv && is_counter[v])
+    }
+    if op == compiler.OP_LOAD_SUBSCR {
+        let ik = sk.pop() ?? 0; let iv = sv.pop() ?? -1
+        let ck = sk.pop() ?? 0; let cv = sv.pop() ?? -1
+        if ck != 2 || ik != 1 || cv < 0 || cv >= nv || iv < 0 || iv >= nv { return false }
+        var dom = false
+        var hi = 0
+        while hi < hdr_var.len() && hi < hdr_start.len() && hi < hdr_end.len() {
+            if hdr_var[hi] == iv && pc >= hdr_start[hi] && pc < hdr_end[hi] {
+                dom = true
+                break
+            }
+            hi += 1
+        }
+        if !dom { return false }
+        cont_used[cv] = true
+        let is_b = v_jty[cv] == JTY_BYTES || v_jty[cv] == JTY_BYTEARRAY
+        sk.push(if is_b { 3 } else { 0 }); sv.push(0)
+        return true
+    }
+    if op == compiler.OP_STORE_SUBSCR {
+        let ik = sk.pop() ?? 0; let iv = sv.pop() ?? -1
+        let ck = sk.pop() ?? 0; let cv = sv.pop() ?? -1
+        let vk = sk.pop() ?? 0; discard sv.pop()
+        if ck != 2 || ik != 1 || cv < 0 || cv >= nv || iv < 0 || iv >= nv { return false }
+        var dom = false
+        var hi = 0
+        while hi < hdr_var.len() && hi < hdr_start.len() && hi < hdr_end.len() {
+            if hdr_var[hi] == iv && pc >= hdr_start[hi] && pc < hdr_end[hi] {
+                dom = true
+                break
+            }
+            hi += 1
+        }
+        if !dom { return false }
+        if v_jty[cv] == JTY_BYTEARRAY && vk != 3 { return false }
+        cont_used[cv] = true
+        return true
+    }
+    if op == compiler.OP_LT_INT || (op == compiler.OP_CMP && arg == front.FrontCmpOpId.CmpLt.tag()) {
+        discard sk.pop(); discard sv.pop()
+        discard sk.pop(); discard sv.pop()
+        sk.push(0); sv.push(0)
+        return true
+    }
+    if op.match(compiler.OP_POP_TOP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE) {
+        discard sk.pop(); discard sv.pop(); return true
+    }
+    op == compiler.OP_JUMP || op == compiler.OP_NOP
+}
+
 fn emit_osr_pre_mutation_guards(
     ins_ptr runtime.InsBufPtr,
     consts_ptr runtime.ConstsBufPtr,
@@ -89,56 +313,9 @@ fn emit_osr_pre_mutation_guards(
             let raw_op = compiler.decode_op(raw)
             let arg = compiler.decode_arg(raw)
             let op = if raw_op == compiler.OP_INPLACE_OP { inplace_bin_to_op(arg) } else { raw_op }
-            if op == compiler.OP_FOR_ITER_RANGE {
-                stk_k.push(1); stk_v.push(iv_vi)
-            } else if op == compiler.OP_LOAD_CONST && arg >= 0 && arg < consts_len {
-                let cv = consts_ptr.read_const(arg)
-                let ok_b = runtime.py_is_int(cv) && !runtime.val_is_bool(cv) && !runtime.py_is_bigint_mp(cv)
-                    && abi.abi_byte_in_range(runtime.py_as_int(cv)) == 1
-                stk_k.push(if ok_b { 3 } else { 0 }); stk_v.push(0)
-            } else if op == compiler.OP_LOAD_FAST || op == compiler.OP_LOAD_GLOBAL {
-                let vi = find_osr_var(v_is_g, v_idx, if op == compiler.OP_LOAD_GLOBAL { 1 } else { 0 }, arg)
-                if vi == iv_vi {
-                    stk_k.push(1); stk_v.push(vi)
-                } else if vi >= 0 && vi < nv && (is_osr_contig_buf_jty(v_jty[vi]) || v_jty[vi] == JTY_LIST_ANY) {
-                    stk_k.push(2); stk_v.push(vi)
-                } else {
-                    stk_k.push(0); stk_v.push(vi)
-                }
-            } else if op == compiler.OP_CALL {
-                var ci = 0
-                while ci < arg {
-                    discard stk_k.pop(); discard stk_v.pop()
-                    ci += 1
-                }
-                discard stk_k.pop(); discard stk_v.pop()
-                stk_k.push(0); stk_v.push(0)
-            } else if op == compiler.OP_STORE_FAST || op == compiler.OP_STORE_GLOBAL {
-                discard stk_k.pop(); discard stk_v.pop()
-            } else if op == compiler.OP_LOAD_SUBSCR {
-                let ik = stk_k.pop() ?? 0; discard stk_v.pop()
-                let ck = stk_k.pop() ?? 0; let cv = stk_v.pop() ?? -1
-                if ck != 2 || ik != 1 || cv < 0 || cv >= nv { return false }
-                cont_used[cv] = true
-                let is_b = v_jty[cv] == JTY_BYTES || v_jty[cv] == JTY_BYTEARRAY
-                stk_k.push(if is_b { 3 } else { 0 }); stk_v.push(0)
-            } else if op == compiler.OP_STORE_SUBSCR {
-                let ik = stk_k.pop() ?? 0; discard stk_v.pop()
-                let ck = stk_k.pop() ?? 0; let cv = stk_v.pop() ?? -1
-                let vk = stk_k.pop() ?? 0; discard stk_v.pop()
-                if ck != 2 || ik != 1 || cv < 0 || cv >= nv { return false }
-                if v_jty[cv] == JTY_BYTEARRAY && vk != 3 { return false }
-                cont_used[cv] = true
-            } else if op.match(compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT | compiler.OP_BIN_SUB
-                | compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT | compiler.OP_BIN_MUL | compiler.OP_MUL_INT
-                | compiler.OP_MUL_FLOAT | compiler.OP_CMP | compiler.OP_LT_INT | compiler.OP_LT_FLOAT) {
-                discard stk_k.pop(); discard stk_v.pop()
-                discard stk_k.pop(); discard stk_v.pop()
-                stk_k.push(0); stk_v.push(0)
-            } else if op.match(compiler.OP_POP_TOP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE) {
-                discard stk_k.pop(); discard stk_v.pop()
-            } else if op == compiler.OP_JUMP || op == compiler.OP_NOP {
-            } else {
+            if !osr_pre_mut_range_step(
+                op, arg, iv_vi, nv, consts_ptr, consts_len, v_is_g, v_idx, v_jty, cont_used, stk_k, stk_v,
+            ) {
                 return false
             }
             pc += 1
@@ -212,7 +389,7 @@ fn emit_osr_pre_mutation_guards(
                     let op2 = compiler.decode_op(r2)
                     let op3 = compiler.decode_op(r3)
                     let is_lt = op2 == compiler.OP_LT_INT
-                        || (op2 == compiler.OP_CMP && compiler.decode_arg(r2) == front.CMP_LT)
+                        || (op2 == compiler.OP_CMP && compiler.decode_arg(r2) == front.FrontCmpOpId.CmpLt.tag())
                     if (op1 == compiler.OP_LOAD_FAST || op1 == compiler.OP_LOAD_GLOBAL) && is_lt
                         && op3 == compiler.OP_POP_JUMP_IF_FALSE {
                         let lv = find_osr_var(
@@ -244,7 +421,7 @@ fn emit_osr_pre_mutation_guards(
                     let op4 = compiler.decode_op(r4)
                     let op5 = compiler.decode_op(r5)
                     let is_lt = op4 == compiler.OP_LT_INT
-                        || (op4 == compiler.OP_CMP && compiler.decode_arg(r4) == front.CMP_LT)
+                        || (op4 == compiler.OP_CMP && compiler.decode_arg(r4) == front.FrontCmpOpId.CmpLt.tag())
                     if r1 == r0 && (op2 == compiler.OP_BIN_MUL || op2 == compiler.OP_MUL_INT)
                         && (op3 == compiler.OP_LOAD_FAST || op3 == compiler.OP_LOAD_GLOBAL) && is_lt
                         && op5 == compiler.OP_POP_JUMP_IF_FALSE {
@@ -282,95 +459,26 @@ fn emit_osr_pre_mutation_guards(
         let raw_op = compiler.decode_op(raw)
         let arg = compiler.decode_arg(raw)
         let op = if raw_op == compiler.OP_INPLACE_OP { inplace_bin_to_op(arg) } else { raw_op }
-        if op == compiler.OP_LOAD_CONST && arg >= 0 && arg < consts_len {
-            let cv = consts_ptr.read_const(arg)
-            if !runtime.py_is_int(cv) || runtime.val_is_bool(cv) || runtime.py_is_bigint_mp(cv) { return false }
-            let iv = runtime.py_as_int(cv)
-            if abi.abi_byte_in_range(iv) == 1 {
-                sk.push(3); sv.push(iv)
-            } else if iv > 0 && iv <= 1024 {
-                sk.push(4); sv.push(iv)
-            } else {
-                return false
-            }
-        } else if op == compiler.OP_LOAD_FAST || op == compiler.OP_LOAD_GLOBAL {
-            let vi = find_osr_var(v_is_g, v_idx, if op == compiler.OP_LOAD_GLOBAL { 1 } else { 0 }, arg)
-            if vi < 0 || vi >= nv { return false }
-            if is_osr_contig_buf_jty(v_jty[vi]) {
-                sk.push(2); sv.push(vi)
-            } else if v_jty[vi] == JTY_INT {
-                sk.push(1); sv.push(vi)
-            } else {
-                return false
-            }
-        } else if op == compiler.OP_BIN_ADD || op == compiler.OP_ADD_INT {
-            let kb = sk.pop() ?? 0; let vb = sv.pop() ?? -1
-            let ka = sk.pop() ?? 0; let va = sv.pop() ?? -1
-            if ka != 1 || va < 0 || va >= nv || !is_counter[va] { return false }
-            if (kb == 3 || kb == 4) && vb > 0 && vb <= 1024 {
-                sk.push(5); sv.push(va)
-            } else if kb == 1 && vb >= 0 && vb < nv && (v_mod[vb] == 0 || is_counter[vb]) {
-                must_pos[vb] = true
-                sk.push(5); sv.push(va)
-            } else {
-                return false
-            }
-        } else if op == compiler.OP_BIN_MUL || op == compiler.OP_MUL_INT {
-            let kb = sk.pop() ?? 0; let vb = sv.pop() ?? -1
-            let ka = sk.pop() ?? 0; let va = sv.pop() ?? -1
-            if ka == 1 && kb == 1 && va == vb && va >= 0 && va < nv && is_counter[va] {
-                sk.push(6); sv.push(va)
-            } else {
-                return false
-            }
-        } else if op == compiler.OP_STORE_FAST || op == compiler.OP_STORE_GLOBAL {
-            let k = sk.pop() ?? 0; let v = sv.pop() ?? -1
-            let dst = find_osr_var(v_is_g, v_idx, if op == compiler.OP_STORE_GLOBAL { 1 } else { 0 }, arg)
-            if dst < 0 || dst >= nv || v_jty[dst] != JTY_INT || !is_counter[dst] { return false }
-            let ok_st = (k == 5 && v == dst) || k == 6 || (k == 1 && v >= 0 && v < nv && is_counter[v])
-            if !ok_st { return false }
-        } else if op == compiler.OP_LOAD_SUBSCR {
-            let ik = sk.pop() ?? 0; let iv = sv.pop() ?? -1
-            let ck = sk.pop() ?? 0; let cv = sv.pop() ?? -1
-            if ck != 2 || ik != 1 || cv < 0 || cv >= nv || iv < 0 || iv >= nv { return false }
-            var dom = false
-            var hi = 0
-            while hi < hdr_var.len() {
-                if hdr_var[hi] == iv && pc >= hdr_start[hi] && pc < hdr_end[hi] {
-                    dom = true
-                    break
-                }
-                hi += 1
-            }
-            if !dom { return false }
-            cont_used[cv] = true
-            let is_b = v_jty[cv] == JTY_BYTES || v_jty[cv] == JTY_BYTEARRAY
-            sk.push(if is_b { 3 } else { 0 }); sv.push(0)
-        } else if op == compiler.OP_STORE_SUBSCR {
-            let ik = sk.pop() ?? 0; let iv = sv.pop() ?? -1
-            let ck = sk.pop() ?? 0; let cv = sv.pop() ?? -1
-            let vk = sk.pop() ?? 0; discard sv.pop()
-            if ck != 2 || ik != 1 || cv < 0 || cv >= nv || iv < 0 || iv >= nv { return false }
-            var dom = false
-            var hi = 0
-            while hi < hdr_var.len() {
-                if hdr_var[hi] == iv && pc >= hdr_start[hi] && pc < hdr_end[hi] {
-                    dom = true
-                    break
-                }
-                hi += 1
-            }
-            if !dom { return false }
-            if v_jty[cv] == JTY_BYTEARRAY && vk != 3 { return false }
-            cont_used[cv] = true
-        } else if op == compiler.OP_LT_INT || (op == compiler.OP_CMP && arg == front.CMP_LT) {
-            discard sk.pop(); discard sv.pop()
-            discard sk.pop(); discard sv.pop()
-            sk.push(0); sv.push(0)
-        } else if op.match(compiler.OP_POP_TOP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE) {
-            discard sk.pop(); discard sv.pop()
-        } else if op == compiler.OP_JUMP || op == compiler.OP_NOP {
-        } else {
+        if !osr_pre_mut_while_step(
+            op,
+            arg,
+            pc,
+            nv,
+            consts_ptr,
+            consts_len,
+            v_is_g,
+            v_idx,
+            v_jty,
+            v_mod,
+            is_counter,
+            hdr_var,
+            hdr_start,
+            hdr_end,
+            cont_used,
+            must_pos,
+            sk,
+            sv,
+        ) {
             return false
         }
         pc += 1
