@@ -3,14 +3,34 @@
 // Keeps every opcode domain (`<= 150 LOC` per function, zero raw magic byte offsets) cleanly
 // separated by responsibility while `vm/vm.taut` owns the `@deny(wildcard_match)` dispatch loop.
 
+import std.ffi
+import pivot.abi
 import pivot.compiler
 import pivot.jit
 import pivot.runtime
+
+@ffi.repr(C)
+record VmOsrSlotLayout {
+    hdr_plus1 Int64
+    backedges Int64
+    tier      Int64
+    deopt_cnt Int64
+}
+
+const VM_OSR_SLOTS        Int = 32
+const VM_OSR_SLOT_STRIDE  Int = VmOsrSlotLayout.type.size
+const VM_OSR_OFF_HDR1     Int = VmOsrSlotLayout.type.offset_of(hdr_plus1)
+const VM_OSR_OFF_BACK     Int = VmOsrSlotLayout.type.offset_of(backedges)
+const VM_OSR_OFF_TIER     Int = VmOsrSlotLayout.type.offset_of(tier)
+const VM_OSR_OFF_DEOPTS   Int = VmOsrSlotLayout.type.offset_of(deopt_cnt)
+const VM_OSR_MAX_DEOPTS   Int = 4
 
 record VmOsrState {
     last_hdr  Int
     backedges Int
     tier      Int
+    deopt_cnt Int
+    hdr_tbl   runtime.RawBufPtr
 }
 
 record VmFrameCtx {
@@ -57,6 +77,75 @@ record VmExecState {
     osr        VmOsrState
 }
 
+fn vm_osr_tbl_save(
+    tbl_in runtime.RawBufPtr,
+    hdr Int,
+    backedges Int,
+    tier Int,
+    deopt_cnt Int,
+) runtime.RawBufPtr {
+    if hdr < 0 { return tbl_in }
+    var tbl = tbl_in
+    if tbl.is_null() {
+        let raw = runtime.vm_pool_alloc_stk256()
+        runtime.mem_zero(raw, VM_OSR_SLOTS * VM_OSR_SLOT_STRIDE)
+        tbl = runtime.RawBufPtr.from_raw(raw)
+    }
+    let save_tier = if tier == 2 && deopt_cnt > 0 { 1 } else { tier }
+    let key1 = hdr + 1
+    var s = hdr & (VM_OSR_SLOTS - 1)
+    var probes = 0
+    while probes < VM_OSR_SLOTS {
+        let off = s * VM_OSR_SLOT_STRIDE
+        let cur_k = runtime.read_i64(tbl.addr(), off + VM_OSR_OFF_HDR1)
+        if cur_k == 0 || cur_k == key1 {
+            runtime.write_i64(tbl.addr(), off + VM_OSR_OFF_HDR1, key1)
+            runtime.write_i64(tbl.addr(), off + VM_OSR_OFF_BACK, backedges)
+            runtime.write_i64(tbl.addr(), off + VM_OSR_OFF_TIER, save_tier)
+            runtime.write_i64(tbl.addr(), off + VM_OSR_OFF_DEOPTS, deopt_cnt)
+            return tbl
+        }
+        s = (s + 1) & (VM_OSR_SLOTS - 1)
+        probes += 1
+    }
+    tbl
+}
+
+fn vm_osr_tbl_load(tbl runtime.RawBufPtr, hdr Int) (Int, Int, Int) {
+    if tbl.is_null() || hdr < 0 { return (0, 0, 0) }
+    let key1 = hdr + 1
+    var s = hdr & (VM_OSR_SLOTS - 1)
+    var probes = 0
+    while probes < VM_OSR_SLOTS {
+        let off = s * VM_OSR_SLOT_STRIDE
+        let cur_k = runtime.read_i64(tbl.addr(), off + VM_OSR_OFF_HDR1)
+        if cur_k == key1 {
+            return (
+                runtime.read_i64(tbl.addr(), off + VM_OSR_OFF_BACK),
+                runtime.read_i64(tbl.addr(), off + VM_OSR_OFF_TIER),
+                runtime.read_i64(tbl.addr(), off + VM_OSR_OFF_DEOPTS),
+            )
+        }
+        if cur_k == 0 { return (0, 0, 0) }
+        s = (s + 1) & (VM_OSR_SLOTS - 1)
+        probes += 1
+    }
+    (0, 0, 0)
+}
+
+fn vm_loop_has_nested_for(ins_ptr runtime.InsBufPtr, hdr Int, exit_pc Int) Bool {
+    let lim = if exit_pc - hdr > 48 { hdr + 48 } else { exit_pc }
+    var p = hdr + 1
+    while p < lim {
+        let op = compiler.decode_op(ins_ptr.read_instr(p))
+        if op.match(compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_LIST | compiler.OP_FOR_ITER_RANGE) {
+            return true
+        }
+        p += 1
+    }
+    false
+}
+
 fn vm_osr_try_promote(
     osr VmOsrState,
     ctx VmFrameCtx,
@@ -69,17 +158,29 @@ fn vm_osr_try_promote(
     var last_hdr = osr.last_hdr
     var backedges = osr.backedges
     var tier = osr.tier
+    var deopt_cnt = osr.deopt_cnt
+    var hdr_tbl = osr.hdr_tbl
     if hdr != last_hdr {
+        hdr_tbl = vm_osr_tbl_save(hdr_tbl, last_hdr, backedges, tier, deopt_cnt)
+        let loaded = vm_osr_tbl_load(hdr_tbl, hdr)
         last_hdr = hdr
-        backedges = 0
-        tier = 0
+        backedges = loaded.0
+        tier = loaded.1
+        deopt_cnt = loaded.2
     }
-    let osr_ready = tier < 2
-        && (vm_osr_should_promote(tier, backedges + 1)
-        || (tier == 0 && jit.osr_is_compiled(ctx.co.addr(), hdr, ctx.ctrl.addr())))
+    if tier >= 2 {
+        return (false, 0, VmOsrState { last_hdr, backedges, tier, deopt_cnt, hdr_tbl })
+    }
+    let nested_outer_ready = ((loop_kind == jit.OSR_LOOP_LIST && backedges == 0)
+        || (loop_kind == jit.OSR_LOOP_ENUM_LIST && backedges == 1))
+        && exit_pc > hdr + 2 && exit_pc <= ctx.ins_len
+        && vm_loop_has_nested_for(ctx.ins_ptr, hdr, exit_pc)
+    let osr_ready = tier == 1
+        || nested_outer_ready
+        || vm_osr_should_promote(0, backedges + 1)
+        || (backedges == 0 && jit.osr_is_compiled(ctx.co.addr(), hdr, ctx.ctrl.addr()))
     if osr_ready {
         backedges += 1
-        tier = 2
         let (ok, new_pc) = jit.try_osr_loop(
             ctx.co.addr(),
             hdr,
@@ -91,10 +192,19 @@ fn vm_osr_try_promote(
             iter_val,
             ctx.ctrl.addr()
         )
-        return (ok, new_pc, VmOsrState { last_hdr = last_hdr, backedges = backedges, tier = tier })
+        let is_comp = if ok || jit.osr_is_compiled(ctx.co.addr(), hdr, ctx.ctrl.addr()) { 1 } else { 0 }
+        let ntier = if loop_kind == jit.OSR_LOOP_WHILE && !ok && is_comp == 0 {
+            2
+        } else {
+            let ct = if tier >= 0 && tier <= 3 { tier } else { 0 }
+            let dc = if deopt_cnt >= 0 && deopt_cnt <= 1024 { deopt_cnt } else { 1024 }
+            abi.abi_osr_header_next_tier(ct, if ok { 1 } else { 0 }, is_comp, dc, VM_OSR_MAX_DEOPTS)
+        }
+        let ndc = if !ok && is_comp == 1 && deopt_cnt < 1024 { deopt_cnt + 1 } else { deopt_cnt }
+        return (ok, new_pc, VmOsrState { last_hdr, backedges, tier = ntier, deopt_cnt = ndc, hdr_tbl })
     }
-    if tier < 2 { backedges += 1 }
-    (false, 0, VmOsrState { last_hdr = last_hdr, backedges = backedges, tier = tier })
+    backedges += 1
+    (false, 0, VmOsrState { last_hdr, backedges, tier, deopt_cnt, hdr_tbl })
 }
 
 fn vm_exec_for_iter_range(arg Int, ctx VmFrameCtx, st_in VmExecState) VmExecState {
@@ -214,7 +324,8 @@ fn vm_exec_for_iter_generic(arg Int, ctx VmFrameCtx, st_in VmExecState) VmExecSt
             let (handled, nst) = vm_try_for_iter_enum_list(it, ip, arg, ctx, st)
             if handled { return nst }
             st = nst
-        } else if iorig == 0 {
+        }
+        if iorig == 0 {
             let tgt = runtime.read_i64(ip, runtime.ITER_OFF_TARGET)
             if runtime.val_is_ptr(tgt) {
                 let tk = runtime.obj_kind(runtime.val_as_ptr(tgt))
@@ -318,7 +429,13 @@ fn vm_exec_jump_op(arg Int, ctx VmFrameCtx, st_in VmExecState) VmExecState {
             let (oop_ok, oop_rv) = jit.try_poly_oop_osr(
                 ctx.co.addr(), arg, ctx.gdict.val(), ctx.lbuf.addr(), ctx.nlocals, ctx.ctrl.addr()
             )
-            st.osr = VmOsrState { last_hdr = st.osr.last_hdr, backedges = nback, tier = ntier }
+            st.osr = VmOsrState {
+                last_hdr = st.osr.last_hdr,
+                backedges = nback,
+                tier = ntier,
+                deopt_cnt = st.osr.deopt_cnt,
+                hdr_tbl = st.osr.hdr_tbl,
+            }
             if oop_ok {
                 if oop_rv == runtime.VAL_UNBOUND { st.has_err = true }
                 else {
@@ -330,7 +447,13 @@ fn vm_exec_jump_op(arg Int, ctx VmFrameCtx, st_in VmExecState) VmExecState {
             st.pc = arg
             return st
         }
-        st.osr = VmOsrState { last_hdr = st.osr.last_hdr, backedges = nback, tier = ntier }
+        st.osr = VmOsrState {
+            last_hdr = st.osr.last_hdr,
+            backedges = nback,
+            tier = ntier,
+            deopt_cnt = st.osr.deopt_cnt,
+            hdr_tbl = st.osr.hdr_tbl,
+        }
     }
     st.pc = arg
     st

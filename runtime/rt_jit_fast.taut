@@ -2,6 +2,7 @@
 // and Safe Cold Fallbacks for Tier-2 / OSR Native Code.
 
 import std.ffi
+import pivot.abi
 
 pub const LIST_META_ALL_INT32 Int = 0x20000000 // bit 29: every element is non-bool SmallInt in [-2^30, 2^30]
 pub const LIST_META_ALL_INT   Int = 0x40000000 // bit 30: every element is non-bool SmallInt
@@ -168,5 +169,182 @@ pub fn py_list_set_i64_oob_st(lst Int, idx Int, val Int, err_ptr Int) Int {
     write_i64(items, ii * 8, pv)
     list_bump_ver(p)
     if val_is_ptr(old) { py_decref_tid(old, current_tid()) }
+    0
+}
+
+/// Pure callback-free single-threaded lookup for `KIND_DICT` and `KIND_DEFAULTDICT` backing dicts.
+/// Fast-paths `KIND_STR` and non-bool `SmallInt` keys with zero locks, zero refcount churn, and
+/// zero Python callbacks. Returns `VAL_UNBOUND` on miss, non-dict, or non-callback-free collision.
+pub fn py_dict_get_pure_borrowed_st(d Int, key Int) Int {
+    if !val_is_ptr(d) { return VAL_UNBOUND }
+    var p = val_as_ptr(d)
+    let dk = obj_kind(p)
+    if dk == KIND_DEFAULTDICT {
+        let bd = read_i64(p, DDICT_OFF_DICT)
+        if !val_is_ptr(bd) { return VAL_UNBOUND }
+        p = val_as_ptr(bd)
+        if obj_kind(p) != KIND_DICT { return VAL_UNBOUND }
+    } else if dk != KIND_DICT {
+        return VAL_UNBOUND
+    }
+    let bkts = read_i64(p, DICT_OFF_BUCKETS)
+    let bcap_raw = read_len(p, DICT_OFF_BCAP)
+    let bcap = if bcap_raw < 1 { 1 } else { bcap_raw }
+    let ents = read_i64(p, DICT_OFF_ENTRIES)
+    let mask = bcap - 1
+    if val_is_ptr(key) && obj_kind(val_as_ptr(key)) == KIND_STR {
+        let kp = val_as_ptr(key)
+        let h = py_str_hash(kp)
+        var slot = clamp_nonneg_len(h & mask)
+        var probes = 0
+        while probes < bcap && slot >= 0 && slot < bcap {
+            let eidx = read_i64(bkts, slot * 8)
+            if eidx == -1 { return VAL_UNBOUND }
+            if eidx >= 0 && eidx < 134217728 {
+                let eoff = eidx * DICT_ENTRY_STRIDE
+                if read_i64(ents, eoff + DICT_ENT_OFF_HASH) == h {
+                    let ek = read_i64(ents, eoff + DICT_ENT_OFF_KEY)
+                    if ek == key { return read_i64(ents, eoff + DICT_ENT_OFF_VAL) }
+                    if val_is_ptr(ek) && obj_kind(val_as_ptr(ek)) == KIND_STR {
+                        if py_str_eq_ptr(val_as_ptr(ek), kp) {
+                            return read_i64(ents, eoff + DICT_ENT_OFF_VAL)
+                        }
+                    } else if !dict_key_is_callback_free(ek) {
+                        return VAL_UNBOUND
+                    }
+                }
+            }
+            slot = clamp_nonneg_len(wrapping { slot + 1 } & mask)
+            probes += 1
+        }
+        return VAL_UNBOUND
+    }
+    if val_is_small_int(key) && !val_is_bool(key) {
+        let h = dict_hash_small_int(val_as_small_int(key))
+        var slot = clamp_nonneg_len(h & mask)
+        var probes = 0
+        while probes < bcap && slot >= 0 && slot < bcap {
+            let eidx = read_i64(bkts, slot * 8)
+            if eidx == -1 { return VAL_UNBOUND }
+            if eidx >= 0 && eidx < 134217728 {
+                let eoff = eidx * DICT_ENTRY_STRIDE
+                if read_i64(ents, eoff + DICT_ENT_OFF_HASH) == h {
+                    let ek = read_i64(ents, eoff + DICT_ENT_OFF_KEY)
+                    if ek == key { return read_i64(ents, eoff + DICT_ENT_OFF_VAL) }
+                    if !val_is_small_int(ek) && !(val_is_ptr(ek) && obj_kind(val_as_ptr(ek)) == KIND_STR) {
+                        return VAL_UNBOUND
+                    }
+                }
+            }
+            slot = clamp_nonneg_len(wrapping { slot + 1 } & mask)
+            probes += 1
+        }
+    }
+    VAL_UNBOUND
+}
+
+@ffi.repr(C)
+pub record OsrNestedPreArgsLayout {
+    outer_cur Int64
+    outer_len Int64
+    mapping   Int64
+    n_dst     Int64
+    max_out   Int64
+}
+
+pub const OSR_NPRE_SIZE      Int = OsrNestedPreArgsLayout.type.size
+pub const OSR_NPRE_OFF_CUR   Int = OsrNestedPreArgsLayout.type.offset_of(outer_cur)
+pub const OSR_NPRE_OFF_LEN   Int = OsrNestedPreArgsLayout.type.offset_of(outer_len)
+pub const OSR_NPRE_OFF_MAP   Int = OsrNestedPreArgsLayout.type.offset_of(mapping)
+pub const OSR_NPRE_OFF_NDST  Int = OsrNestedPreArgsLayout.type.offset_of(n_dst)
+pub const OSR_NPRE_OFF_MAX   Int = OsrNestedPreArgsLayout.type.offset_of(max_out)
+
+/// Pure `bb0` entry precheck for nested `for k in outer_list: for x in (mapping[k] | k): ...`
+/// loops mutating `JTY_LIST_I64` destination buffer(s) in `dst_dps_buf[0..n_dst]`.
+/// Uses 4 register arguments (`outer_items`, `args_buf`, `dst_dps_buf`, `out_list_ptrs`) for
+/// ARM64 / x86_64 SysV / Windows x64 ABI parity.
+/// Verifies every inner list exists, is exact `KIND_LIST`, is non-aliasing with all `dst_dps`,
+/// satisfies O(1)-cached `LIST_META_ALL_INT32`, and has bounded total inner iterations.
+/// Optionally caches resolved `sub_p` pointers into `out_list_ptrs[0..max_out]` to avoid re-probing.
+pub fn py_osr_precheck_nested_int_lists_st(
+    outer_items Int,
+    args_buf Int,
+    dst_dps_buf Int,
+    out_list_ptrs Int,
+) Int {
+    let outer_cur = read_i64(args_buf, OSR_NPRE_OFF_CUR)
+    let outer_len = read_i64(args_buf, OSR_NPRE_OFF_LEN)
+    let mapping = read_i64(args_buf, OSR_NPRE_OFF_MAP)
+    let n_dst = read_i64(args_buf, OSR_NPRE_OFF_NDST)
+    let max_out = read_i64(args_buf, OSR_NPRE_OFF_MAX)
+    if outer_cur < 0 || outer_len < outer_cur || n_dst < 0 || n_dst > 8 { return 0 }
+    let outer_rem = outer_len - outer_cur
+    if outer_rem > 16384 { return 0 }
+    var di = 0
+    while di < n_dst {
+        if read_i64(dst_dps_buf, di * 8) == outer_items { return 0 }
+        di += 1
+    }
+    var total_inner = 0
+    var i = outer_cur
+    while i < outer_len {
+        let elem = read_i64(outer_items, i * 8)
+        let sub_v = if mapping != 0 { py_dict_get_pure_borrowed_st(mapping, elem) } else { elem }
+        if sub_v == VAL_UNBOUND || !val_is_ptr(sub_v) { return 0 }
+        let sub_p = val_as_ptr(sub_v)
+        if obj_kind(sub_p) != KIND_LIST { return 0 }
+        let sub_dp = read_i64(sub_p, LIST_OFF_ITEMS)
+        di = 0
+        while di < n_dst {
+            if read_i64(dst_dps_buf, di * 8) == sub_dp { return 0 }
+            di += 1
+        }
+        if !py_list_verify_all_int32_st(sub_p) { return 0 }
+        let slen = read_len(sub_p, OFF_OB_SIZE)
+        if slen > 16777216 - total_inner { return 0 }
+        total_inner += slen
+        let rel_i = i - outer_cur
+        if out_list_ptrs != 0 && rel_i >= 0 && rel_i < max_out {
+            write_i64(out_list_ptrs, rel_i * 8, sub_p)
+        }
+        i += 1
+    }
+    if total_inner < 0 || total_inner > 16777216 { return 0 }
+    abi.abi_osr_nested_int32_safe(outer_rem, total_inner, 1024, 1)
+}
+
+/// Cold fallback for `JTY_LIST_ANY` borrowed subscript load on negative or out-of-bounds indices.
+/// Raises exact `IndexError` and writes `1` to `err_ptr` when out of bounds.
+pub fn py_list_get_borrowed_oob_st(lst Int, idx Int, err_ptr Int) Int {
+    let p = val_as_ptr(lst)
+    let n = read_len(p, OFF_OB_SIZE)
+    let ii = if idx < 0 { if idx < -n { -1 } else { n + idx } } else { idx }
+    if ii < 0 || ii >= n {
+        discard py_exc_raise(EXC_INDEX_ERROR, "list index out of range")
+        write_i64(err_ptr, 0, 1)
+        return VAL_NONE
+    }
+    read_i64(read_i64(p, LIST_OFF_ITEMS), ii * 8)
+}
+
+/// Safe single-threaded `JTY_LIST_ANY` element store from a borrowed `PyVal` (`lst[idx] = val`).
+/// Handles negative indices, exact `IndexError` on OOB, alias-safe refcount order (`incref` before
+/// `decref`), and homogeneity metadata invalidation (`list_bump_ver_after_store`).
+pub fn py_list_set_borrowed_safe_st(lst Int, idx Int, val Int, err_ptr Int) Int {
+    let p = val_as_ptr(lst)
+    let n = read_len(p, OFF_OB_SIZE)
+    let ii = if idx < 0 { if idx < -n { -1 } else { n + idx } } else { idx }
+    if ii < 0 || ii >= n {
+        discard py_exc_raise(EXC_INDEX_ERROR, "list assignment index out of range")
+        write_i64(err_ptr, 0, 1)
+        return 0
+    }
+    let tid = current_tid()
+    if val_is_ptr(val) { py_incref_tid(val, tid) }
+    let items = read_i64(p, LIST_OFF_ITEMS)
+    let old = read_i64(items, ii * 8)
+    write_i64(items, ii * 8, val)
+    list_bump_ver_after_store(p, val)
+    if val_is_ptr(old) { py_decref_tid(old, tid) }
     0
 }

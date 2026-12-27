@@ -3816,6 +3816,100 @@ theorem intBitManip_edge_cases :
   decide
 
 -- =========================================================================
+-- 22.5. General Dict/List Container OSR Forward-Progress, Nested `list[int32]`
+--       SmallInt48 Overflow-Freedom & Per-Header Bounded-Deopt State Machine
+-- =========================================================================
+
+/-- Production mirror of `abi.abi_osr_step_advance`. -/
+def osrStepAdvance (pc stepInc endPc : Nat) : Nat :=
+  if stepInc ≥ 1 ∧ pc + stepInc ≤ endPc then 1 else 0
+
+/-- Every accepted OSR opcode lowering step strictly advances `pc` within `endPc`. -/
+theorem osrStepAdvance_strict_progress (pc stepInc endPc : Nat)
+    (h : osrStepAdvance pc stepInc endPc = 1) :
+    pc < pc + stepInc ∧ pc + stepInc ≤ endPc := by
+  unfold osrStepAdvance at h
+  split at h <;> omega
+
+/-- Negative control: zero-advance (`step_inc = 0`) is unconditionally rejected fail-closed. -/
+theorem osrStepAdvance_rejects_zero (pc endPc : Nat) :
+    osrStepAdvance pc 0 endPc = 0 := by
+  simp [osrStepAdvance]
+
+/-- Production mirror of `abi.abi_osr_nested_int32_safe`. -/
+def osrNestedInt32Safe (outerRem totalInner maxAbsDelta aliasFree : Nat) : Nat :=
+  if outerRem ≤ 16384 ∧ totalInner ≤ 16777216 ∧ maxAbsDelta ≤ 1024 ∧ aliasFree = 1 then 1 else 0
+
+/-- Nested `list[int32]` accumulation soundness: starting from any `|v0| ≤ 2^30` and applying
+    at most `k ≤ totalInner ≤ 2^24` steps with `|delta| ≤ maxAbsDelta ≤ 1024` keeps the result
+    strictly inside `SmallInt48 = [-2^47, 2^47 - 1]` (zero truncation, zero `Int64` overflow). -/
+theorem osrNestedInt32Safe_fits_smallint48
+    (outerRem totalInner maxAbsDelta aliasFree k : Nat)
+    (initVal delta : Int)
+    (hsafe : osrNestedInt32Safe outerRem totalInner maxAbsDelta aliasFree = 1)
+    (hk : k ≤ totalInner)
+    (hinitLo : -(1073741824 : Int) ≤ initVal)
+    (hinitHi : initVal ≤ (1073741824 : Int))
+    (hdLo : -(maxAbsDelta : Int) ≤ delta)
+    (hdHi : delta ≤ (maxAbsDelta : Int)) :
+    -(140737488355328 : Int) ≤ initVal + (k : Int) * delta ∧
+    initVal + (k : Int) * delta ≤ (140737488355327 : Int) := by
+  unfold osrNestedInt32Safe at hsafe
+  split at hsafe
+  · rename_i hcond
+    have hk_le : k ≤ 16777216 := Nat.le_trans hk hcond.2.1
+    have hd_lo : -(1024 : Int) ≤ delta := by omega
+    have hd_hi : delta ≤ (1024 : Int) := by omega
+    have hmul_hi : (k : Int) * delta ≤ (k : Int) * 1024 :=
+      Int.mul_le_mul_of_nonneg_left hd_hi (Int.natCast_nonneg k)
+    have hmul_lo : (k : Int) * (-(1024 : Int)) ≤ (k : Int) * delta :=
+      Int.mul_le_mul_of_nonneg_left hd_lo (Int.natCast_nonneg k)
+    have hk_int : (k : Int) ≤ 16777216 := Int.ofNat_le.mpr hk_le
+    omega
+  · cases hsafe
+
+/-- Negative control: aliasing (`aliasFree = 0`) or excessive inner work (`> 2^24`) is rejected. -/
+theorem osrNestedInt32Safe_rejects_alias_or_overflow
+    (outerRem totalInner maxAbsDelta : Nat) :
+    (osrNestedInt32Safe outerRem totalInner maxAbsDelta 0 = 0) ∧
+    (osrNestedInt32Safe outerRem 16777217 maxAbsDelta 1 = 0) := by
+  simp [osrNestedInt32Safe]
+
+/-- Production mirror of `abi.abi_osr_header_next_tier`. -/
+def osrHeaderNextTier (curTier execOk isCompiled deoptCnt maxDeopts : Nat) : Nat :=
+  if curTier = 3 then 3
+  else if execOk = 1 then 1
+  else if isCompiled = 0 then 3
+  else if deoptCnt + 1 ≥ maxDeopts then 3
+  else 2
+
+/-- Per-header OSR state machine stays in `[0, 3]` and tier `3` (disabled) is absorbing. -/
+theorem osrHeaderNextTier_bounded_and_absorbing
+    (curTier execOk isCompiled deoptCnt maxDeopts : Nat) :
+    (osrHeaderNextTier curTier execOk isCompiled deoptCnt maxDeopts ≤ 3) ∧
+    (osrHeaderNextTier 3 execOk isCompiled deoptCnt maxDeopts = 3) := by
+  unfold osrHeaderNextTier
+  constructor
+  · split
+    · omega
+    · split
+      · omega
+      · split
+        · omega
+        · split <;> omega
+  · simp
+
+/-- Exhausting the per-header deopt budget permanently disables retries (`tier = 3`). -/
+theorem osrHeaderNextTier_exhausted_disables
+    (curTier deoptCnt maxDeopts : Nat)
+    (hexh : deoptCnt + 1 ≥ maxDeopts) :
+    osrHeaderNextTier curTier 0 1 deoptCnt maxDeopts = 3 := by
+  unfold osrHeaderNextTier
+  split
+  · rfl
+  · simp
+
+-- =========================================================================
 -- 23. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
 
@@ -4076,5 +4170,11 @@ theorem intBitManip_edge_cases :
 #print axioms intBitCount_absU64_exact
 #print axioms intBitLength_clz64_exact
 #print axioms intBitManip_edge_cases
+#print axioms osrStepAdvance_strict_progress
+#print axioms osrStepAdvance_rejects_zero
+#print axioms osrNestedInt32Safe_fits_smallint48
+#print axioms osrNestedInt32Safe_rejects_alias_or_overflow
+#print axioms osrHeaderNextTier_bounded_and_absorbing
+#print axioms osrHeaderNextTier_exhausted_disables
 
 end PivotMetatheory

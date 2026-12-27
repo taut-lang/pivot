@@ -9,9 +9,9 @@ import pivot.front
 import pivot.runtime
 import taut_kit.kova_kbc.{
     K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_EQ, K_ICMP_NE, K_ICMP_SGT, K_ICMP_SLT, K_ICMP_ULT, K_INTRIN_FCEIL,
-    K_INTRIN_FFLOOR, K_INTRIN_FTRUNC, K_OP_ADD, K_OP_ASHR, K_OP_BITCAST, K_OP_FPTOSI, K_OP_FTRUNC, K_OP_ICMP,
-    K_OP_LSHR, K_OP_MUL, K_OP_OR, K_OP_PTR_ADD, K_OP_SELECT, K_OP_SHL, K_OP_SUB, K_OP_TRUNC, K_OP_XOR, K_TY_F32,
-    K_TY_F64, K_TY_I1, K_TY_I64, K_TY_I8, K_TY_PTR, MK_A0_A1_VID, MK_A0_VID, MK_POOL_A0_A1,
+    K_INTRIN_FFLOOR, K_INTRIN_FTRUNC, K_OP_ADD, K_OP_AND, K_OP_ASHR, K_OP_BITCAST, K_OP_FPTOSI, K_OP_FTRUNC,
+    K_OP_ICMP, K_OP_LSHR, K_OP_MUL, K_OP_OR, K_OP_PTR_ADD, K_OP_SELECT, K_OP_SHL, K_OP_SUB, K_OP_TRUNC,
+    K_OP_XOR, K_TY_F32, K_TY_F64, K_TY_I1, K_TY_I64, K_TY_I8, K_TY_PTR, MK_A0_A1_VID, MK_A0_VID, MK_POOL_A0_A1,
 }
 
 fn osr_emit_list_elem(
@@ -295,6 +295,11 @@ fn osr_step_store_subscr(
             dp, lv, lst_pv, idx.vid, val.vid, cs == int_ctx.bce_vi,
             int_ctx.hi_or_slot, int_ctx.err_slot, int_ctx.py_exc_exit_bb,
         )
+        return Ok(1)
+    }
+    if cont.jty == JTY_LIST_ANY && idx.jty == JTY_INT && val.jty == JTY_PYVAL && int_ctx.list_any_safe {
+        let lst_val = fb.load_ty(v_slots[cont.aux_a], K_TY_I64, 8)
+        fb.emit_osr_list_any_store_safe(lst_val, idx.vid, val.vid, int_ctx.err_slot, int_ctx.py_exc_exit_bb)
         return Ok(1)
     }
     if cont.jty == JTY_LIST_ANY && val.special == 46 && osr_safe_bce && idx.jty == JTY_INT {
@@ -683,9 +688,16 @@ fn osr_step_cmp_op(
     if stk.len() < 2 { return Err("stack underflow in OSR cmp") }
     let b = pop_jv(stk); let a = pop_jv(stk)
     let cop = if op == compiler.OP_CMP { arg } else { front.CMP_LT }
-    if (cop == front.CMP_IN || cop == front.CMP_NOT_IN) && b.special == 10 && b.jty == JTY_DICT
-        && b.aux_a >= 0 && b.aux_a < nv {
-        let d_val = fb.load_ty(v_slots[b.aux_a], K_TY_I64, 8)
+    if (cop == front.CMP_IN || cop == front.CMP_NOT_IN) && b.special == 10
+        && (b.jty == JTY_DICT || b.jty == JTY_DEFAULTDICT) && b.aux_a >= 0 && b.aux_a < nv {
+        let raw_d = fb.load_ty(v_slots[b.aux_a], K_TY_I64, 8)
+        let d_val = if b.jty == JTY_DEFAULTDICT {
+            let lo_mask = fb.const_i64(281474976710655)
+            let daddr = fb.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, raw_d, lo_mask, MK_A0_A1_VID)
+            let dp = fb.emit_int_to_ptr(daddr)
+            let dp_dict = fb.ptr_add_off(dp, runtime.DDICT_OFF_DICT)
+            fb.load_ty(dp_dict, K_TY_I64, 8)
+        } else { raw_d }
         let k_val = fb.emit_to_pyval_for_key(a, env_vid)?
         let fp_c = fb.const_i64(fn_dict_has_addr.addr())
         let fp = fb.emit_int_to_ptr(fp_c)
@@ -761,6 +773,8 @@ fn osr_step_stack_or_const(
         } else if runtime.py_is_int(cv) && !runtime.py_is_bigint_mp(cv) {
             let iv = runtime.py_as_int(cv)
             stk.push(mk_jv_ci(fb.const_i64(iv), iv))
+        } else if runtime.val_is_ptr(cv) && runtime.obj_kind(runtime.val_as_ptr(cv)) == runtime.KIND_STR {
+            stk.push(mk_jv(fb.const_i64(cv), JTY_PYVAL))
         } else {
             return Err("unsupported or BigInt const in OSR")
         }
@@ -814,6 +828,7 @@ fn osr_step_op(
     loop_kind Int,
     osr_safe_bce Bool,
     int_ctx OsrIntCtx,
+    nested_ctx OsrNestedCtx,
     cur_slot Int,
     stop_slot Int,
     step_slot Int,
@@ -854,10 +869,19 @@ fn osr_step_op(
     }
     match op {
         compiler.OP_NOP => { Ok(1) }
-        compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_LIST => osr_step_for_iter(
-            op, pc, hdr_pc, loop_kind, env_vid, cur_slot, stop_slot, step_slot, dp_slot,
-            exit_bb, list_iter_elem_jty, list_iter_elem_meta, fb, stk,
+        compiler.OP_GET_ITER => osr_step_nested_get_iter(
+            pc, nv, env_vid, nested_ctx, v_slots, v_len_slots, fb, stk,
         )
+        compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_LIST => {
+            if pc != hdr_pc && nested_ctx.spec.valid && pc == nested_ctx.spec.inner_hdr_pc {
+                osr_step_nested_for_iter(pc, hdr_pc, env_vid, nested_ctx, pc_to_bb, fb, stk)
+            } else {
+                osr_step_for_iter(
+                    op, pc, hdr_pc, loop_kind, env_vid, cur_slot, stop_slot, step_slot, dp_slot,
+                    exit_bb, list_iter_elem_jty, list_iter_elem_meta, fb, stk,
+                )
+            }
+        }
         compiler.OP_LOAD_CONST | compiler.OP_POP_TOP | compiler.OP_DUP_TOP | compiler.OP_DUP_TOP_TWO
             | compiler.OP_ROT_TWO | compiler.OP_ROT_THREE | compiler.OP_UNARY_NOT => osr_step_stack_or_const(
             op, arg, consts_ptr, consts_len, fb, stk,
@@ -906,9 +930,24 @@ fn osr_step_op(
         compiler.OP_CALL_METHOD => osr_step_call_method(
             arg, aux, names_ptr, names_len, nv, env_vid, fn_dict_get_addr, fn_list_app_i64_addr, v_slots, fb, stk,
         )
-        compiler.OP_LOAD_SUBSCR => osr_step_load_subscr(
-            nv, env_vid, osr_safe_bce, int_ctx, fn_dict_get_addr, v_slots, v_len_slots, fb, stk,
-        )
+        compiler.OP_LOAD_SUBSCR => {
+            var next_op = compiler.OP_NOP
+            var next_is_pyval_store = false
+            if pc + 1 < end_pc {
+                let nr = ins_ptr.read_instr(pc + 1)
+                next_op = compiler.decode_op(nr)
+                if next_op == compiler.OP_STORE_FAST || next_op == compiler.OP_STORE_GLOBAL {
+                    let nvi = find_osr_var(
+                        v_is_g, v_idx, if next_op == compiler.OP_STORE_GLOBAL { 1 } else { 0 }, compiler.decode_arg(nr),
+                    )
+                    if nvi >= 0 && nvi < nv && v_jty[nvi] == JTY_PYVAL { next_is_pyval_store = true }
+                }
+            }
+            osr_step_load_subscr(
+                pc, next_op, next_is_pyval_store, nv, env_vid, cur_slot, osr_safe_bce, int_ctx, nested_ctx,
+                v_slots, v_len_slots, fb, stk,
+            )
+        }
         compiler.OP_STORE_SUBSCR => osr_step_store_subscr(
             nv, env_vid, loop_kind, osr_safe_bce, int_ctx, fn_dict_set_i64_addr, fn_dict_set_int_inf_addr,
             v_slots, v_len_slots, precheck_flags, fb, stk,

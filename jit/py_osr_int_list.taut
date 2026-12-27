@@ -6,6 +6,7 @@
 //   - Dynamic `JTY_LIST_I64` loads/stores with inline fast paths, P0-07 SmallInt48 guards, and
 //     exact cold fallbacks (`py_list_{get,set}_i64_oob_st`) for negative indices / OOB `IndexError`.
 
+import pivot.abi
 import pivot.compiler
 import pivot.front
 import pivot.runtime
@@ -16,14 +17,15 @@ pub const OSR_PRE_LIST_ALL_INT   Int = 4
 pub const OSR_PRE_LIST_ALL_INT32 Int = 8
 
 pub record OsrIntCtx {
-    pub int_safe          Bool
-    pub bce_vi            Int
-    pub hi_or_slot        Int
-    pub err_slot          Int
-    pub py_exc_exit_bb    Int
-    pub written_mask_slot Int
+    pub int_safe           Bool
+    pub list_any_safe      Bool
+    pub bce_vi             Int
+    pub hi_or_slot         Int
+    pub err_slot           Int
+    pub py_exc_exit_bb     Int
+    pub written_mask_slot  Int
     pub v_list_pyval_slots List[Int]
-    pub merge_slots       List[Int]
+    pub merge_slots        List[Int]
 }
 
 const OSR_INT_INVAR_LIM Int = 268435456 // 2^28
@@ -223,6 +225,7 @@ pub fn emit_osr_int_list_pre_guards(
     list_iter_elem_jty Int,
     list_target_vi Int,
     enum_idx_vi Int,
+    nested_spec OsrNestedSpec,
     v_is_g List[Int],
     v_idx List[Int],
     v_jty List[Int],
@@ -231,17 +234,25 @@ pub fn emit_osr_int_list_pre_guards(
     v_len_slots List[Int],
     inout precheck_flags Int,
     inout fb KbcBuilder,
-) (Bool, Int) {
-    if !loop_kind.match(OSR_LOOP_LIST | OSR_LOOP_ENUM_LIST | OSR_LOOP_RANGE) { return (false, -1) }
+) (Bool, Int, OsrNestedCtx) {
+    if !loop_kind.match(OSR_LOOP_LIST | OSR_LOOP_ENUM_LIST | OSR_LOOP_RANGE) {
+        return (false, -1, OsrNestedCtx.none())
+    }
     if nv <= 0 || v_jty.len() < nv || v_mod.len() < nv || v_slots.len() < nv || v_len_slots.len() < nv {
-        return (false, -1)
+        return (false, -1, OsrNestedCtx.none())
+    }
+    if nested_spec.valid {
+        let nested_ok = (loop_kind == OSR_LOOP_LIST || loop_kind == OSR_LOOP_ENUM_LIST)
+            && nested_spec.inner_elem_jty == JTY_INT
+            && (nested_spec.lookup_pc >= 0 || nested_spec.direct_outer_seq)
+        if !nested_ok { return (false, -1, OsrNestedCtx.none()) }
     }
 
     // Check whether this loop mutates at least one `JTY_LIST_I64` and find all mutated list vars.
     var mut_i64_list = List.filled(nv, false)
     var has_mut_i64_list = false
-    var only_iter_idx_on_single_list = loop_kind == OSR_LOOP_LIST && list_iter_elem_jty == JTY_INT
-        && list_target_vi >= 0
+    var only_iter_idx_on_single_list = !nested_spec.valid && loop_kind == OSR_LOOP_LIST
+        && list_iter_elem_jty == JTY_INT && list_target_vi >= 0
     var single_bce_vi = -1
 
     // Collect `while v >= 0` regions so monotone downward counters (`v -= pos_const`) stay bounded!
@@ -296,6 +307,7 @@ pub fn emit_osr_int_list_pre_guards(
         if v_jty[vi] == JTY_INT && v_mod[vi] == 0 { v_bnd[vi] = 1 }
         if vi == list_target_vi && v_jty[vi] == JTY_INT { v_bnd[vi] = 1 }
         if vi == enum_idx_vi && v_jty[vi] == JTY_INT { v_bnd[vi] = 1 }
+        if nested_spec.valid && vi == nested_spec.inner_target_vi && v_jty[vi] == JTY_INT { v_bnd[vi] = 1 }
         vi += 1
     }
 
@@ -312,8 +324,14 @@ pub fn emit_osr_int_list_pre_guards(
             let op = if raw_op == compiler.OP_INPLACE_OP { inplace_bin_to_op(arg) } else { raw_op }
             if op == compiler.OP_FOR_ITER_RANGE {
                 sk.push(1); sv.push(-1); sconst.push(false)
+            } else if op == compiler.OP_GET_ITER && nested_spec.valid && pc == nested_spec.gi_pc {
+                discard sk.pop(); discard sv.pop(); discard sconst.pop()
             } else if op == compiler.OP_FOR_ITER_LIST {
-                sk.push(if list_iter_elem_jty == JTY_INT { 1 } else { 0 }); sv.push(-1); sconst.push(false)
+                let is_inner = nested_spec.valid && pc == nested_spec.inner_hdr_pc
+                sk.push(if is_inner || list_iter_elem_jty == JTY_INT { 1 } else { 0 })
+                sv.push(-1); sconst.push(false)
+            } else if op == compiler.OP_FOR_ITER && nested_spec.valid && pc == nested_spec.inner_hdr_pc {
+                sk.push(1); sv.push(-1); sconst.push(false)
             } else if op == compiler.OP_FOR_ITER && loop_kind == OSR_LOOP_ENUM_LIST && pc == hdr_pc {
                 sk.push(if list_iter_elem_jty == JTY_INT { 1 } else { 0 }); sv.push(-1); sconst.push(false)
                 sk.push(1); sv.push(-1); sconst.push(false)
@@ -389,14 +407,17 @@ pub fn emit_osr_int_list_pre_guards(
             } else if op == compiler.OP_LOAD_SUBSCR {
                 let ik = sk.pop() ?? 0; let iv = sv.pop() ?? -1; discard sconst.pop()
                 let ck = sk.pop() ?? 0; let cv = sv.pop() ?? -1; discard sconst.pop()
-                if ck == 10 && cv >= 0 && cv < nv {
+                if nested_spec.valid && pc == nested_spec.lookup_pc {
+                    only_iter_idx_on_single_list = false
+                    sk.push(0); sv.push(-1); sconst.push(false)
+                } else if ck == 10 && cv >= 0 && cv < nv {
                     if iv != list_target_vi { only_iter_idx_on_single_list = false }
                     else if single_bce_vi < 0 { single_bce_vi = cv }
                     else if single_bce_vi != cv { only_iter_idx_on_single_list = false }
                     sk.push(2); sv.push(-1); sconst.push(false)
                 } else {
                     only_iter_idx_on_single_list = false
-                    if pass == 3 { return (false, -1) }
+                    if pass == 3 { return (false, -1, OsrNestedCtx.none()) }
                     sk.push(0); sv.push(-1); sconst.push(false)
                 }
                 discard ik
@@ -405,7 +426,7 @@ pub fn emit_osr_int_list_pre_guards(
                 let ck = sk.pop() ?? 0; let cv = sv.pop() ?? -1; discard sconst.pop()
                 let vk = sk.pop() ?? 0; discard sv.pop(); discard sconst.pop()
                 if ck != 10 || cv < 0 || cv >= nv || vk == 0 {
-                    if pass == 3 { return (false, -1) }
+                    if pass == 3 { return (false, -1, OsrNestedCtx.none()) }
                 } else {
                     mut_i64_list[cv] = true
                     has_mut_i64_list = true
@@ -446,7 +467,7 @@ pub fn emit_osr_int_list_pre_guards(
                         }
                     }
                 }
-                if pass == 3 && res_k == 0 { return (false, -1) }
+                if pass == 3 && res_k == 0 { return (false, -1, OsrNestedCtx.none()) }
                 sk.push(res_k); sv.push(-1); sconst.push(false)
             } else if op == compiler.OP_BIN_MUL || op == compiler.OP_MUL_INT {
                 let kb = sk.pop() ?? 0; let vb = sv.pop() ?? -1; let cb = sconst.pop() ?? false
@@ -454,7 +475,7 @@ pub fn emit_osr_int_list_pre_guards(
                 var res_k = 0
                 if ka == 1 && cb && vb >= -1024 && vb <= 1024 { res_k = 1 }
                 else if kb == 1 && ca && va >= -1024 && va <= 1024 { res_k = 1 }
-                if pass == 3 && res_k == 0 { return (false, -1) }
+                if pass == 3 && res_k == 0 { return (false, -1, OsrNestedCtx.none()) }
                 sk.push(res_k); sv.push(-1); sconst.push(false)
             } else if op.match(compiler.OP_CMP | compiler.OP_LT_INT) {
                 discard sk.pop(); discard sv.pop(); discard sconst.pop()
@@ -465,17 +486,20 @@ pub fn emit_osr_int_list_pre_guards(
                 discard sk.pop(); discard sv.pop(); discard sconst.pop()
             } else if op == compiler.OP_JUMP || op == compiler.OP_NOP {
             } else {
-                if pass == 3 { return (false, -1) }
+                if pass == 3 { return (false, -1, OsrNestedCtx.none()) }
             }
             pc += 1
         }
         pass += 1
     }
 
-    if !has_mut_i64_list { return (false, -1) }
+    if !has_mut_i64_list { return (false, -1, OsrNestedCtx.none()) }
 
     // Emit pre-mutation entry guards in `bb0` BEFORE any store!
-    precheck_flags = precheck_flags | OSR_PRE_LIST_ALL_INT | OSR_PRE_LIST_ALL_INT32
+    precheck_flags = precheck_flags | OSR_PRE_VAR_LIST_ALL_INT32
+    if list_iter_elem_jty == JTY_INT {
+        precheck_flags = precheck_flags | OSR_PRE_LIST_ALL_INT | OSR_PRE_LIST_ALL_INT32
+    }
     let z0 = fb.const_i64(0)
     let len_lim = fb.const_i64(OSR_INT_LEN_LIM)
     let inv_lo = fb.const_i64(-OSR_INT_INVAR_LIM)
@@ -532,6 +556,16 @@ pub fn emit_osr_int_list_pre_guards(
         }
     }
 
+    if nested_spec.valid {
+        if abi.abi_osr_nested_int32_safe(OSR_NESTED_CACHE_MAX, OSR_INT_LEN_LIM, 1, 1) != 1 {
+            return (false, -1, OsrNestedCtx.none())
+        }
+        let nc = nested_spec.emit_precheck_bb0(
+            nv, env_vid, cur_slot, stop_slot, dp_slot, mut_i64_list, v_slots, fb,
+        )
+        return (true, -1, nc)
+    }
+
     // Pre-scan `dp[cur..stop]` in `bb0` for `counts[other_idx] += c` so inner loop has ZERO bounds checks!
     if only_iter_idx_on_single_list && single_bce_vi >= 0 && single_bce_vi < nv && v_len_slots[single_bce_vi] >= 0 {
         let iter_dp = fb.load_ty(dp_slot, K_TY_PTR, 8)
@@ -561,10 +595,10 @@ pub fn emit_osr_int_list_pre_guards(
         fb.store_ty(scan_k, nxt_k, 8)
         fb.emit_jmp(scan_hdr)
         fb.switch_to(scan_done)
-        return (true, single_bce_vi)
+        return (true, single_bce_vi, OsrNestedCtx.none())
     }
 
-    (true, -1)
+    (true, -1, OsrNestedCtx.none())
 }
 
 impl KbcBuilder {
