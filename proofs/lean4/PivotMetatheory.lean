@@ -3533,6 +3533,289 @@ theorem byteStoreRangeGuard_exact (v : Int) :
   omega
 
 -- =========================================================================
+-- 22b. A-11 OPT-01 (Hardware FP Intrinsics) & OPT-02 (Bitmanip Intrinsics)
+-- =========================================================================
+
+/-- Production-mirror of `abi/jit_loop.taut::abi_jit_fp_exc_classify`. -/
+def jitFpExcClassify (deoptFlag excCode : Nat) : Nat :=
+  if deoptFlag ≠ 0 then 1
+  else if excCode == 0 then 0
+  else 1 + excCode
+
+theorem jitFpExcClassify_exact (deoptFlag excCode : Nat)
+    (hd : deoptFlag ≤ 1) (he : excCode ≤ 6) :
+    (deoptFlag ≠ 0 → jitFpExcClassify deoptFlag excCode = 1) ∧
+    (deoptFlag = 0 → excCode = 0 → jitFpExcClassify deoptFlag excCode = 0) ∧
+    (deoptFlag = 0 → excCode > 0 → jitFpExcClassify deoptFlag excCode = 1 + excCode) ∧
+    jitFpExcClassify deoptFlag excCode ≤ 7 := by
+  unfold jitFpExcClassify
+  by_cases h1 : deoptFlag = 0
+  · subst h1
+    by_cases h2 : excCode = 0
+    · subst h2; simp
+    · simp [h2]; omega
+  · simp [h1]
+
+/-- Production-mirror of `abi/jit_loop.taut::abi_jit_sqrt_domain_safe`. -/
+def jitSqrtDomainSafe (isNeg isNan : Nat) : Nat :=
+  if isNeg == 1 && isNan == 0 then 0 else 1
+
+theorem jitSqrtDomainSafe_exact (isNeg isNan : Nat)
+    (_hn : isNeg ≤ 1) (_ha : isNan ≤ 1) :
+    (isNeg = 1 ∧ isNan = 0 → jitSqrtDomainSafe isNeg isNan = 0) ∧
+    (isNeg = 0 ∨ isNan = 1 → jitSqrtDomainSafe isNeg isNan = 1) := by
+  unfold jitSqrtDomainSafe
+  by_cases h1 : isNeg = 1 <;> by_cases h2 : isNan = 0 <;> simp [h1, h2] <;> omega
+
+/-- Abstract IEEE-754 binary64 value classification for guarded `FSQRT` domain safety. -/
+inductive IeeeSqrtClass where
+  | negInf
+  | negFin
+  | negZero
+  | posZero
+  | posFin
+  | posInf
+  | nan
+  deriving DecidableEq
+
+/-- Exact IEEE-754 ordered less-than-zero predicate (`FCMP_OLT x 0.0`).
+    Crucially, `FCMP_OLT (-0.0) 0.0 = false` and `FCMP_OLT NaN 0.0 = false`. -/
+def ieeeOltZero : IeeeSqrtClass → Bool
+  | .negInf  => true
+  | .negFin  => true
+  | .negZero => false
+  | .posZero => false
+  | .posFin  => false
+  | .posInf  => false
+  | .nan     => false
+
+theorem jitSqrtOltZero_matches_domain (v : IeeeSqrtClass) :
+    jitSqrtDomainSafe (if ieeeOltZero v then 1 else 0) (if v == .nan then 1 else 0) = 1 ↔
+      (v = .negZero ∨ v = .posZero ∨ v = .posFin ∨ v = .posInf ∨ v = .nan) := by
+  cases v <;> decide
+
+/-- Production-mirror of `abi/jit_loop.taut::abi_jit_round_int_route`. -/
+def jitRoundIntRoute (inI64 isNan isInf : Nat) : Nat :=
+  if isNan == 1 then 1
+  else if isInf == 1 then 2
+  else if inI64 == 1 then 0
+  else 3
+
+theorem jitRoundIntRoute_exact (inI64 isNan isInf : Nat)
+    (_hr : inI64 ≤ 1) (_hn : isNan ≤ 1) (_hi : isInf ≤ 1) :
+    (isNan = 1 → jitRoundIntRoute inI64 isNan isInf = 1) ∧
+    (isNan = 0 → isInf = 1 → jitRoundIntRoute inI64 isNan isInf = 2) ∧
+    (isNan = 0 → isInf = 0 → inI64 = 1 → jitRoundIntRoute inI64 isNan isInf = 0) ∧
+    (isNan = 0 → isInf = 0 → inI64 = 0 → jitRoundIntRoute inI64 isNan isInf = 3) := by
+  unfold jitRoundIntRoute
+  by_cases h1 : isNan = 1 <;> by_cases h2 : isInf = 1 <;> by_cases h3 : inI64 = 1 <;>
+    simp [h1, h2, h3] <;> omega
+
+theorem jitRoundIntRoute_never_fptosi_on_nan_or_inf (inI64 isNan isInf : Nat)
+    (hbad : isNan = 1 ∨ isInf = 1) :
+    jitRoundIntRoute inI64 isNan isInf ≠ 0 := by
+  unfold jitRoundIntRoute
+  rcases hbad with rfl | rfl <;> simp
+  split <;> omega
+
+/-- Production-mirror of `abi/jit_loop.taut::abi_jit_fma_hw_allowed` (`DEF-295`). -/
+def jitFmaHwAllowed (targetIsAarch64 kovaSingleRoundFma : Nat) : Nat :=
+  if targetIsAarch64 == 1 || kovaSingleRoundFma == 1 then 1 else 0
+
+theorem jitFmaHwAllowed_single_round_only (targetIsAarch64 kovaSingleRoundFma : Nat)
+    (_ha : targetIsAarch64 ≤ 1) (_hk : kovaSingleRoundFma ≤ 1) :
+    (targetIsAarch64 = 0 ∧ kovaSingleRoundFma = 0 → jitFmaHwAllowed targetIsAarch64 kovaSingleRoundFma = 0) ∧
+    (targetIsAarch64 = 1 ∨ kovaSingleRoundFma = 1 → jitFmaHwAllowed targetIsAarch64 kovaSingleRoundFma = 1) := by
+  unfold jitFmaHwAllowed
+  by_cases h1 : targetIsAarch64 = 1 <;> by_cases h2 : kovaSingleRoundFma = 1 <;>
+    simp [h1, h2] <;> omega
+
+/-- Exact integer witnesses of the `DEF-295` single-rounding FMA identities:
+    1. `(1 + 2^-12)^2 - (1 + 2^-11) = 2^-24 ≠ 0` (scaled by `2^24`: `4097^2 - (2^24 + 2^13) = 1`)
+    2. `(1 + 2^-27)*(1 - 2^-27) - 1 = -2^-54 ≠ 0` (binary64: double-rounding gives `0`, single-rounding gives `-2^-54`). -/
+theorem jitFmaSingleRound_def295_witness :
+    ((4096 + 1 : Int) * (4096 + 1) - (16777216 + 8192) = 1) ∧
+    ((134217728 + 1 : Int) * (134217728 - 1) - 18014398509481984 = -1) := by
+  decide
+
+/-- Production-mirror of `abi/jit_loop.taut::abi_jit_bit_length_from_clz`. -/
+def jitBitLengthFromClz (clz64 : Nat) : Nat :=
+  64 - clz64
+
+theorem jitBitLengthFromClz_exact (clz64 : Nat) (h : clz64 ≤ 64) :
+    jitBitLengthFromClz clz64 ≤ 64 ∧ jitBitLengthFromClz clz64 + clz64 = 64 := by
+  unfold jitBitLengthFromClz
+  omega
+
+/-- Branchless 64-bit two's-complement magnitude `|x|` emitted by `emit_abs_u64_i64`
+    for `int.bit_count()` (`K_INTRIN_POPCNT`) and `int.bit_length()` (`64 - K_INTRIN_CLZ`). -/
+def absU64 (x : BitVec 64) : BitVec 64 :=
+  let mask := x.sshiftRight 63
+  (x ^^^ mask) - mask
+
+private theorem sshiftRight63_of_msb_false (x : BitVec 64) (h : x.msb = false) :
+    x.sshiftRight 63 = 0#64 := by
+  apply BitVec.eq_of_getElem_eq
+  intro i hi
+  rw [BitVec.getElem_sshiftRight]
+  by_cases hi0 : i = 0
+  · subst hi0
+    simp [BitVec.msb_eq_getLsbD_last] at h ⊢
+    exact h
+  · have hnot : ¬ (63 + i < 64) := by omega
+    simp [hnot, h]
+
+private theorem sshiftRight63_of_msb_true (x : BitVec 64) (h : x.msb = true) :
+    x.sshiftRight 63 = BitVec.allOnes 64 := by
+  apply BitVec.eq_of_getElem_eq
+  intro i hi
+  rw [BitVec.getElem_sshiftRight, BitVec.getElem_allOnes]
+  by_cases hi0 : i = 0
+  · subst hi0
+    simp [BitVec.msb_eq_getLsbD_last] at h ⊢
+    exact h
+  · have hnot : ¬ (63 + i < 64) := by omega
+    simp [hnot, h]
+
+private theorem xor_allOnes_sub_allOnes (x : BitVec 64) :
+    (x ^^^ BitVec.allOnes 64) - BitVec.allOnes 64 = -x := by
+  have h1 : x ^^^ BitVec.allOnes 64 = ~~~x := by
+    apply BitVec.eq_of_getElem_eq
+    intro i hi
+    simp only [BitVec.getElem_xor, BitVec.getElem_not, BitVec.getElem_allOnes, Bool.xor_true]
+  rw [h1]
+  have h2 : BitVec.allOnes 64 = (-1#64 : BitVec 64) := by decide
+  rw [h2]
+  have h3 : ~~~x - (-1#64 : BitVec 64) = ~~~x + 1#64 := by
+    rw [BitVec.sub_eq_add_neg, BitVec.neg_neg]
+  rw [h3]
+  exact (BitVec.neg_eq_not_add x).symm
+
+/-- Core `OPT-02` Soundness Theorem:
+    For ALL `2^64` signed 64-bit integers `x : BitVec 64` (including `0`, negative ints, AND `INT64_MIN = -2^63`),
+    the branchless 3-op sequence `(x ^ (x >>s 63)) -w (x >>s 63)` produces exact unsigned magnitude `x.toInt.natAbs`. -/
+theorem intAbsU64_eq_natAbs (x : BitVec 64) :
+    (absU64 x).toNat = x.toInt.natAbs := by
+  unfold absU64
+  cases hmsb : x.msb with
+  | false =>
+    rw [sshiftRight63_of_msb_false x hmsb]
+    have hx0 : (x ^^^ 0#64) - 0#64 = x := by simp
+    rw [hx0]
+    rw [BitVec.toInt_eq_msb_cond]
+    simp [hmsb]
+  | true =>
+    rw [sshiftRight63_of_msb_true x hmsb, xor_allOnes_sub_allOnes x]
+    rw [BitVec.toInt_eq_msb_cond]
+    simp only [hmsb, ↓reduceIte]
+    have hlt : x.toNat < 2 ^ 64 := x.isLt
+    have hge : 2 ^ 63 ≤ x.toNat := by
+      have hmsb2 := BitVec.msb_eq_decide x
+      rw [hmsb] at hmsb2
+      simpa using hmsb2
+    have hpos : 0 < x.toNat := by omega
+    rw [BitVec.toNat_neg]
+    have hmod : (2 ^ 64 - x.toNat) % 2 ^ 64 = 2 ^ 64 - x.toNat := Nat.mod_eq_of_lt (by omega)
+    rw [hmod]
+    omega
+
+/-- Exact binary popcount (`int.bit_count()` specification on natural magnitudes). -/
+def popcountNat : Nat → Nat
+  | 0 => 0
+  | n + 1 => ((n + 1) % 2) + popcountNat ((n + 1) / 2)
+
+/-- Exact binary bit length (`int.bit_length()` specification on natural magnitudes). -/
+def natBitLength : Nat → Nat
+  | 0 => 0
+  | n + 1 => 1 + natBitLength ((n + 1) / 2)
+
+theorem natBitLength_le_of_lt_pow2 : ∀ (k n : Nat), n < 2 ^ k → natBitLength n ≤ k
+  | 0, n, h => by
+    have : n = 0 := by simpa using h
+    subst this; simp [natBitLength]
+  | k + 1, 0, _ => by simp [natBitLength]
+  | k + 1, n + 1, h => by
+    simp only [natBitLength]
+    have hdiv : (n + 1) / 2 < 2 ^ k := by
+      have hpow : 2 ^ (k + 1) = 2 * 2 ^ k := by rw [Nat.pow_succ, Nat.mul_comm]
+      omega
+    have ih := natBitLength_le_of_lt_pow2 k ((n + 1) / 2) hdiv
+    omega
+
+/-- Hardware 64-bit `CLZ` (`K_INTRIN_CLZ`) model: `64 - natBitLength n` (equals `64` at `0`, `0` at `2^63`). -/
+def clz64 (x : BitVec 64) : Nat :=
+  64 - natBitLength x.toNat
+
+/-- `OPT-02` `int.bit_count()` Soundness Theorem across ALL `2^64` `Int64` values (incl. negatives & `INT64_MIN`). -/
+theorem intBitCount_absU64_exact (x : BitVec 64) :
+    popcountNat (absU64 x).toNat = popcountNat x.toInt.natAbs := by
+  rw [intAbsU64_eq_natAbs]
+
+/-- `OPT-02` `int.bit_length()` Soundness Theorem across ALL `2^64` `Int64` values (incl. `0`, negatives & `INT64_MIN`). -/
+theorem intBitLength_clz64_exact (x : BitVec 64) :
+    jitBitLengthFromClz (clz64 (absU64 x)) = natBitLength x.toInt.natAbs := by
+  unfold jitBitLengthFromClz clz64
+  have hle : natBitLength (absU64 x).toNat ≤ 64 := natBitLength_le_of_lt_pow2 64 (absU64 x).toNat (absU64 x).isLt
+  rw [intAbsU64_eq_natAbs] at hle ⊢
+  omega
+
+private def popcountFuel : Nat → Nat → Nat
+  | 0, _ => 0
+  | k + 1, n => (n % 2) + popcountFuel k (n / 2)
+
+private def bitLengthFuel : Nat → Nat → Nat
+  | 0, _ => 0
+  | k + 1, n => if n = 0 then 0 else 1 + bitLengthFuel k (n / 2)
+
+private theorem popcountFuel_zero (k : Nat) : popcountFuel k 0 = 0 := by
+  induction k with
+  | zero => rfl
+  | succ k ih => simp [popcountFuel, ih]
+
+private theorem popcountFuel_eq_popcountNat : ∀ (k n : Nat), n < 2 ^ k → popcountFuel k n = popcountNat n
+  | 0, n, h => by
+    have : n = 0 := by simpa using h
+    subst this; simp [popcountFuel, popcountNat]
+  | k + 1, 0, _ => by simp [popcountFuel, popcountFuel_zero, popcountNat]
+  | k + 1, n + 1, h => by
+    simp only [popcountFuel, popcountNat]
+    have hdiv : (n + 1) / 2 < 2 ^ k := by
+      have hpow : 2 ^ (k + 1) = 2 * 2 ^ k := by rw [Nat.pow_succ, Nat.mul_comm]
+      omega
+    rw [popcountFuel_eq_popcountNat k ((n + 1) / 2) hdiv]
+
+private theorem bitLengthFuel_eq_natBitLength : ∀ (k n : Nat), n < 2 ^ k → bitLengthFuel k n = natBitLength n
+  | 0, n, h => by
+    have : n = 0 := by simpa using h
+    subst this; simp [bitLengthFuel, natBitLength]
+  | k + 1, 0, _ => by simp [bitLengthFuel, natBitLength]
+  | k + 1, n + 1, h => by
+    simp only [bitLengthFuel, natBitLength, Nat.succ_ne_zero, ↓reduceIte]
+    have hdiv : (n + 1) / 2 < 2 ^ k := by
+      have hpow : 2 ^ (k + 1) = 2 * 2 ^ k := by rw [Nat.pow_succ, Nat.mul_comm]
+      omega
+    rw [bitLengthFuel_eq_natBitLength k ((n + 1) / 2) hdiv]
+
+private theorem popcountNat_bv64 (x : BitVec 64) : popcountNat x.toNat = popcountFuel 64 x.toNat :=
+  (popcountFuel_eq_popcountNat 64 x.toNat x.isLt).symm
+
+private theorem natBitLength_bv64 (x : BitVec 64) : natBitLength x.toNat = bitLengthFuel 64 x.toNat :=
+  (bitLengthFuel_eq_natBitLength 64 x.toNat x.isLt).symm
+
+/-- Concrete edge-case parity witnesses (`0`, `-5`, `INT64_MIN = -2^63`, `INT64_MAX = 2^63 - 1`). -/
+theorem intBitManip_edge_cases :
+    (popcountNat (absU64 (0#64)).toNat = 0) ∧
+    (jitBitLengthFromClz (clz64 (absU64 (0#64))) = 0) ∧
+    (popcountNat (absU64 (-5#64)).toNat = 2) ∧
+    (jitBitLengthFromClz (clz64 (absU64 (-5#64))) = 3) ∧
+    (popcountNat (absU64 (BitVec.intMin 64)).toNat = 1) ∧
+    (jitBitLengthFromClz (clz64 (absU64 (BitVec.intMin 64))) = 64) ∧
+    (popcountNat (absU64 (BitVec.intMax 64)).toNat = 63) ∧
+    (jitBitLengthFromClz (clz64 (absU64 (BitVec.intMax 64))) = 63) := by
+  simp only [clz64, jitBitLengthFromClz, popcountNat_bv64, natBitLength_bv64]
+  decide
+
+-- =========================================================================
 -- 23. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
 
@@ -3780,5 +4063,18 @@ theorem byteStoreRangeGuard_exact (v : Int) :
 #print axioms rtColorEdgeAllowed_transitive_noninterference
 #print axioms osrWhileMonotone_bounds_and_no_overflow
 #print axioms byteStoreRangeGuard_exact
+#print axioms jitFpExcClassify_exact
+#print axioms jitSqrtDomainSafe_exact
+#print axioms jitSqrtOltZero_matches_domain
+#print axioms jitRoundIntRoute_exact
+#print axioms jitRoundIntRoute_never_fptosi_on_nan_or_inf
+#print axioms jitFmaHwAllowed_single_round_only
+#print axioms jitFmaSingleRound_def295_witness
+#print axioms jitBitLengthFromClz_exact
+#print axioms intAbsU64_eq_natAbs
+#print axioms natBitLength_le_of_lt_pow2
+#print axioms intBitCount_absU64_exact
+#print axioms intBitLength_clz64_exact
+#print axioms intBitManip_edge_cases
 
 end PivotMetatheory
