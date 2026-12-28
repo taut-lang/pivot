@@ -1,0 +1,272 @@
+// tools/check_pins/lock_cfg.taut — Universal A-08/A-09 Lock-Held Non-Reentrancy CFG Auditor
+//
+// Extracted from `tools/check_pins/rt_coloring.taut` to keep every tool file well below 1,300 LOC.
+// Scans EVERY function in compiled KIR acquiring `py_lock` / `py_lock2` / `wr_lock` and verifies via
+// block-level CFG fixed-point analysis that NO call to `py_decref`, richcmp, hashing, exception
+// raising, re-entrant Python eval, or nested container mutation occurs while holding a spinlock.
+
+import std.collections
+
+pure fn is_spinlock_acquire_sym(nm Text) Bool {
+    nm.match("taut_fn_py_lock" | "taut_fn_py_lock2" | "taut_fn_wr_lock")
+}
+
+pure fn is_spinlock_release_sym(nm Text) Bool {
+    nm.match("taut_fn_py_unlock" | "taut_fn_py_unlock2" | "taut_fn_wr_unlock")
+}
+
+/// Calls forbidden while holding an object/weakref spinlock (re-entrant Python eval, `__del__` via
+/// `py_decref`, rich comparisons/hashing/equality, exception raising, or nested container mutation).
+pure fn is_forbidden_under_spinlock_sym(nm Text) Bool {
+    nm.match(
+        "taut_fn_py_decref" | "taut_fn_py_decref_ptr_tid" | "taut_fn_destroy_py_obj_safe"
+        | "taut_fn_py_obj_destroy" | "taut_fn_py_decref_slow" | "Py_DecRef"
+    )
+        || nm.match(
+        "taut_fn_py_val_cmp" | "taut_fn_py_richcmp" | "taut_fn_py_richcmp_depth"
+        | "taut_fn_py_richcmp_lt_bool" | "taut_fn_py_val_eq" | "taut_fn_py_eq"
+        | "taut_fn_py_hash" | "taut_fn_py_val_hash" | "taut_fn_py_str" | "taut_fn_py_repr"
+        | "taut_fn_py_getattr" | "taut_fn_py_getattr_opt" | "taut_fn_py_setattr"
+    )
+        || is_raise_sym(nm)
+        || is_reentrant_sym(nm)
+        || nm.match(
+        "taut_fn_py_iter_next_fallible" | "taut_fn_py_dict_set" | "taut_fn_py_dict_set_str"
+        | "taut_fn_py_dict_get_raw" | "taut_fn_py_dict_get_str" | "taut_fn_py_dict_del"
+        | "taut_fn_py_list_set" | "taut_fn_py_list_sort_full" | "PyObject_CallObject"
+        | "PyErr_SetString"
+    )
+}
+
+/// Formally justified exception to path-insensitive CFG lock tracking:
+/// `dict_find_slot_impl(p, key, h, is_locked)` conditionally unlocks `p` around `py_val_eq`/`py_decref`/
+/// `py_exc_raise_if_none` whenever `is_locked == true` and validates dict version/pointers on re-acquire
+/// (model-checked by `proofs/nogil_protocols.taut::m11_dict_reentrant_probe_safe`).
+pure fn is_allowlisted_unlock_around_eq(fn_name Text) Bool {
+    fn_name == "taut_fn_dict_find_slot_impl"
+}
+
+pure fn extract_kir_call_targets(ln Text) List[Text] {
+    var out List[Text] = []
+    if !ln.contains("call") || !ln.contains("@") { return out }
+    let n = ln.len()
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        if ln.byte_at(i).as(Int) == 64 {
+            var e = i + 1
+            while e < n && is_kir_ident_byte(ln.byte_at(e).as(Int))
+                invariant 0 <= e && e <= n
+            {
+                e += 1
+            }
+            if e > i + 1 && e < n && ln.byte_at(e).as(Int) == 40 {
+                out.push(ln[i + 1..e])
+            }
+            if e > i && e <= n {
+                i = e
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pure fn extract_kir_succ_blocks(ln Text) List[Text] {
+    var out List[Text] = []
+    if !ln.starts_with("jmp ") && !ln.starts_with("br ") && !ln.starts_with("switch ") {
+        return out
+    }
+    var i = 0
+    let n = ln.len()
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        if i < 1000000000 && n - i > 2 && ln.byte_at(i).as(Int) == 98 && ln.byte_at(i + 1).as(Int) == 98 {
+            let prev_ok = i == 0 || !is_kir_ident_byte(ln.byte_at(i - 1).as(Int))
+            if prev_ok {
+                var e = i + 2
+                while e < n && ln.byte_at(e).as(Int) >= 48 && ln.byte_at(e).as(Int) <= 57
+                    invariant 0 <= e && e <= n
+                {
+                    e += 1
+                }
+                if e > i + 2 && e < n && ln.byte_at(e).as(Int) == 40 {
+                    out.push(ln[i..e])
+                    i = if e <= n { e } else { n }
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+pure fn bounded_block_idx(v Int, limit Int) Int
+    requires limit >= 0
+    ensures result >= -1 && result < limit
+{
+    if v >= 0 && v < limit { v } else { -1 }
+}
+
+pure fn audit_single_fn_lock_cfg(
+    fn_name Text,
+    b_labels List[Text],
+    b_calls List[List[Text]],
+    b_succs List[List[Text]]
+) Result[Bool, Text] {
+    let nb = b_labels.len()
+    if nb == 0 || b_calls.len() < nb || b_succs.len() < nb { return Ok(true) }
+    var bmap = collections.Map[Text, Int].new()
+    var bi = 0
+    while bi < nb
+        invariant 0 <= bi && bi <= nb
+    {
+        bmap.set(b_labels[bi], bi)
+        bi += 1
+    }
+    var held_in = List.filled(nb, false)
+    var held_out = List.filled(nb, false)
+    var changed = true
+    var iters = 0
+    let max_iters = if nb <= 1000000 { nb + 16 } else { 1000016 }
+    while changed && iters < max_iters
+        invariant 0 <= iters && iters <= max_iters
+    {
+        changed = false
+        iters += 1
+        var b = 0
+        while b < nb && b < held_in.len() && b < held_out.len() && b < b_calls.len() && b < b_succs.len()
+            invariant 0 <= b && b <= nb
+        {
+            var h = held_in[b]
+            for _, c in b_calls[b] {
+                if is_spinlock_acquire_sym(c) { h = true } else if is_spinlock_release_sym(c) { h = false }
+            }
+            if h != held_out[b] {
+                held_out[b] = h
+                changed = true
+            }
+            if h {
+                let succs = b_succs[b]
+                var si_i = 0
+                while si_i < succs.len()
+                    invariant 0 <= si_i && si_i <= succs.len()
+                {
+                    let sn = succs[si_i]
+                    let raw_si = bmap.get(sn) ?? -1
+                    let idx = bounded_block_idx(raw_si, held_in.len())
+                    if idx >= 0 && idx < held_in.len() {
+                        if !held_in[idx] {
+                            held_in[idx] = true
+                            changed = true
+                        }
+                    }
+                    si_i += 1
+                }
+            }
+            b += 1
+        }
+    }
+    var b = 0
+    while b < nb && b < held_in.len() && b < b_calls.len() && b < b_labels.len()
+        invariant 0 <= b && b <= nb
+    {
+        var h = held_in[b]
+        for _, c in b_calls[b] {
+            if is_spinlock_acquire_sym(c) {
+                h = true
+            } else if is_spinlock_release_sym(c) {
+                h = false
+            } else if h && is_forbidden_under_spinlock_sym(c) {
+                return Err(
+                    f"E_RT_LOCK_REENTRANT: `{fn_name}` calls `{c}` in block `{b_labels[b]}` while holding a spinlock (unlock first!)"
+                )
+            }
+        }
+        b += 1
+    }
+    Ok(true)
+}
+
+/// Universal A-08 CFG Lock-Held Non-Reentrancy Audit: scans EVERY function in compiled KIR that
+/// acquires `py_lock` / `py_lock2` / `wr_lock` and verifies via block-level CFG fixed-point
+/// analysis that NO function calls `py_decref`, `py_val_cmp`, `py_hash`, `py_eq`, `exc_set`,
+/// re-entrant Python eval, or nested dict/list mutation while holding a spinlock.
+pure fn audit_universal_lock_held_nonreentrancy(kir_text Text) Result[Int, Text] {
+    var audited = 0
+    var cur_fn = ""
+    var has_lock_acq = false
+    var b_labels List[Text] = []
+    var b_calls List[List[Text]] = []
+    var b_succs List[List[Text]] = []
+    var cur_blk = -1
+
+    for _, raw_ln in kir_text.split("\n") {
+        let rlen = raw_ln.len()
+        if raw_ln.starts_with("fn @") && rlen >= 4 {
+            var e = 4
+            while e < rlen && is_kir_ident_byte(raw_ln.byte_at(e).as(Int))
+                invariant 4 <= e && e <= rlen
+            {
+                e += 1
+            }
+            cur_fn = if e > 4 { raw_ln[4..e] } else { "" }
+            has_lock_acq = false
+            b_labels = []
+            b_calls = []
+            b_succs = []
+            cur_blk = -1
+            continue
+        }
+        if raw_ln == "}" {
+            if !cur_fn.is_empty() && has_lock_acq {
+                if audited < 1000000 { audited += 1 }
+                if !is_allowlisted_unlock_around_eq(cur_fn) {
+                    discard audit_single_fn_lock_cfg(cur_fn, b_labels, b_calls, b_succs)?
+                }
+            }
+            cur_fn = ""
+            has_lock_acq = false
+            cur_blk = -1
+            continue
+        }
+        if cur_fn.is_empty() { continue }
+        let ln = raw_ln.trim()
+        let llen = ln.len()
+        if llen == 0 || ln.starts_with(";") { continue }
+        if ln.ends_with(":") && !ln.contains("=") {
+            var le = 0
+            while le < llen && ln.byte_at(le).as(Int) != 40 && ln.byte_at(le).as(Int) != 58
+                invariant 0 <= le && le <= llen
+            {
+                le += 1
+            }
+            cur_blk = b_labels.len()
+            b_labels.push(ln[0..le])
+            b_calls.push([])
+            b_succs.push([])
+            continue
+        }
+        if cur_blk < 0 { continue }
+        let calls = extract_kir_call_targets(ln)
+        if calls.len() > 0 && cur_blk < b_calls.len() {
+            var cs = b_calls[cur_blk]
+            for _, c in calls {
+                if is_spinlock_acquire_sym(c) { has_lock_acq = true }
+                cs.push(c)
+            }
+            b_calls[cur_blk] = cs
+        }
+        let succs = extract_kir_succ_blocks(ln)
+        if succs.len() > 0 && cur_blk < b_succs.len() {
+            var ss = b_succs[cur_blk]
+            for _, s in succs { ss.push(s) }
+            b_succs[cur_blk] = ss
+        }
+    }
+    Ok(audited)
+}

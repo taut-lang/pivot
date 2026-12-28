@@ -3,6 +3,7 @@
 // and Thread-Local Execution Frame Stack for `locals()`/`vars()`/`globals()` (P1-28).
 
 import std.ffi
+import std.sync
 import pivot.abi
 
 /// Per-OS-thread 80-byte QSBR / BRC / exception / VM-frame slot layout.
@@ -29,21 +30,7 @@ pub const TSLOT_OFF_EPOCH       Int = ThreadSlotLayout.type.offset_of(epoch)
 pub const TSLOT_OFF_BRC_HEAD    Int = ThreadSlotLayout.type.offset_of(brc_merge_head)
 pub const TSLOT_OFF_FRAME_HEAD  Int = ThreadSlotLayout.type.offset_of(frame_head)
 
-/// Thread-local VM execution frame linked-list node (`88` bytes).
-@ffi.repr(C)
-pub record VmFrameLayout {
-    prev_frame     Int64
-    co             Int64
-    lbuf           Int64
-    nlocals        Int64
-    gdict          Int64
-    cells_buf      Int64
-    cells_len      Int64
-    depth          Int64
-    saved_exc_head Int64
-    cur_pc         Int64
-    cached_fm      Int64
-}
+// `VmFrameLayout` is defined in `runtime/abi_layouts.taut`.
 
 fn brc_lock(ctrl RtCtrlPtr) {
     if !ctrl.atomic_cas32(PivotCtrlBlock.type.offset_of(rc_queue_lock), 0, 1) {
@@ -521,4 +508,202 @@ pub fn exc_restore_from_handled() {
     if ev != 0 {
         exc_set_c(ctrl.addr(), ev)
     }
+}
+
+pub fn vm_frame_clear_cached_local(node Int, co Int, slot Int) {
+    if node == 0 || co == 0 || slot < 0 { return }
+    let cached = read_i64(node, VmFrameLayout.type.offset_of(cached_fm))
+    if cached == 0 || !val_is_ptr(cached) { return }
+    let nvars = read_len(co, CodeObjHdrLayout.type.offset_of(nlocals))
+    if slot >= nvars { return }
+    let vptr = read_i64(co, CodeObjHdrLayout.type.offset_of(vars_ptr))
+    if vptr == 0 { return }
+    let vname = read_i64(vptr, slot * 8)
+    match py_dict_get_str(py_module_dict(cached), "f_locals") {
+        Some(fl) => {
+            if val_is_ptr(fl) && obj_kind(val_as_ptr(fl)) == KIND_DICT {
+                match py_dict_del(fl, vname) { Some(old_v) => { py_decref(old_v) } None => {} }
+            }
+            py_decref(fl)
+        }
+        None => {}
+    }
+}
+
+pub fn vm_frame_clear_all_cached_locals(node Int) {
+    if node == 0 { return }
+    let cached = read_i64(node, VmFrameLayout.type.offset_of(cached_fm))
+    if cached == 0 || !val_is_ptr(cached) { return }
+    match py_dict_get_str(py_module_dict(cached), "f_locals") {
+        Some(fl) => {
+            if val_is_ptr(fl) && obj_kind(val_as_ptr(fl)) == KIND_DICT {
+                let ks = py_dict_keys_list(fl)
+                let kn = py_list_len(ks)
+                var i = 0
+                while i < kn {
+                    match py_dict_del(fl, py_list_get_fast(ks, i)) { Some(ov) => { py_decref(ov) } None => {} }
+                    i += 1
+                }
+                py_decref(ks)
+            }
+            py_decref(fl)
+        }
+        None => {}
+    }
+}
+
+// Threading: Real OS Thread (`KIND_THREAD`) & OS Lock / RLock (`KIND_LOCK`) — ZERO GIL!
+pub fn py_lock_obj_new() Int
+    ensures result < 0
+{
+    let obj = obj_alloc(KIND_LOCK, PyLockObjLayout.type.size)
+    write_u32(obj, PyLockObjLayout.type.offset_of(lock_word), 0)
+    write_i64(obj, PyLockObjLayout.type.offset_of(owner_tid), 0)
+    write_i64(obj, PyLockObjLayout.type.offset_of(rec_count), -1)
+    val_ptr(obj.as(MutPtr[CVoid]))
+}
+
+pub fn py_rlock_obj_new() Int
+    ensures result < 0
+{
+    let obj = obj_alloc(KIND_LOCK, PyLockObjLayout.type.size)
+    write_u32(obj, PyLockObjLayout.type.offset_of(lock_word), 0)
+    write_i64(obj, PyLockObjLayout.type.offset_of(owner_tid), 0)
+    write_i64(obj, PyLockObjLayout.type.offset_of(rec_count), 0)
+    val_ptr(obj.as(MutPtr[CVoid]))
+}
+
+pub fn py_lock_obj_acquire(lv Int, blocking Bool) Bool
+    ensures !blocking || result
+{
+    let p = val_as_ptr(lv)
+    let tid = current_tid()
+    let rec = read_i64(p, PyLockObjLayout.type.offset_of(rec_count))
+    if rec >= 0 && atomic_load64(p, PyLockObjLayout.type.offset_of(owner_tid)) == tid
+        && atomic_load32(p, PyLockObjLayout.type.offset_of(lock_word)) != 0 {
+        write_i64(p, PyLockObjLayout.type.offset_of(rec_count), if rec < 1073741823 { rec + 1 } else { rec })
+        return true
+    }
+    if !blocking {
+        if atomic_cas32(p, PyLockObjLayout.type.offset_of(lock_word), 0, 1) {
+            atomic_store64(p, PyLockObjLayout.type.offset_of(owner_tid), tid)
+            if rec >= 0 { write_i64(p, PyLockObjLayout.type.offset_of(rec_count), 1) }
+            return true
+        }
+        return false
+    }
+    var spins = 0
+    while !atomic_cas32(p, PyLockObjLayout.type.offset_of(lock_word), 0, 1)
+        invariant 0 <= spins && spins <= 128
+    {
+        if spins >= 128 {
+            sync.sleep_ms(0)
+            spins = 0
+        } else {
+            spins += 1
+        }
+    }
+    atomic_store64(p, PyLockObjLayout.type.offset_of(owner_tid), tid)
+    if rec >= 0 { write_i64(p, PyLockObjLayout.type.offset_of(rec_count), 1) }
+    true
+}
+
+pub fn py_lock_obj_release(lv Int) {
+    let p = val_as_ptr(lv)
+    let rec = read_i64(p, PyLockObjLayout.type.offset_of(rec_count))
+    if rec > 1 {
+        write_i64(p, PyLockObjLayout.type.offset_of(rec_count), rec - 1)
+        return
+    }
+    if rec >= 0 { write_i64(p, PyLockObjLayout.type.offset_of(rec_count), 0) }
+    atomic_store64(p, PyLockObjLayout.type.offset_of(owner_tid), 0)
+    atomic_store32(p, PyLockObjLayout.type.offset_of(lock_word), 0)
+}
+
+pub fn py_thread_obj_new(target Int, args_tup Int, kwargs_dict Int, name Text) Int
+    ensures result < 0
+{
+    let obj = obj_alloc(KIND_THREAD, PyThreadObjLayout.type.size)
+    py_incref(target)
+    py_incref(args_tup)
+    py_incref(kwargs_dict)
+    write_i64(obj, PyThreadObjLayout.type.offset_of(target), target)
+    write_i64(obj, PyThreadObjLayout.type.offset_of(args_val), args_tup)
+    write_i64(obj, PyThreadObjLayout.type.offset_of(kw_val), kwargs_dict)
+    write_i64(obj, PyThreadObjLayout.type.offset_of(os_handle), 0)
+    write_i64(obj, PyThreadObjLayout.type.offset_of(state), 0)
+    write_i64(obj, PyThreadObjLayout.type.offset_of(name_str), py_str_new(name))
+    write_i64(obj, PyThreadObjLayout.type.offset_of(vm_hook), 0)
+    val_ptr(obj.as(MutPtr[CVoid]))
+}
+
+fn py_thread_trampoline(tp Int) Int
+    ensures result == 0 || result == 1
+{
+    // P0-04 fail-closed: NEVER execute user bytecode without a registered QSBR slot!
+    if !thread_register_qsbr_only() {
+        atomic_store64(tp, PyThreadObjLayout.type.offset_of(state), 2)
+        py_decref_ptr(tp)
+        discard atomic_add64(rt_ctrl(), CTRL_ACTIVE_THREADS, -1)
+        return 1
+    }
+    let hook_u = read_i64(tp, PyThreadObjLayout.type.offset_of(vm_hook)).wrapping_as(USize)
+    let target = read_i64(tp, PyThreadObjLayout.type.offset_of(target))
+    let args_v = read_i64(tp, PyThreadObjLayout.type.offset_of(args_val))
+    let kwargs_v = read_i64(tp, PyThreadObjLayout.type.offset_of(kw_val))
+    if hook_u != 0usize {
+        let rv = NativeFnPtr.from(hook_u).call3(target, args_v, kwargs_v)
+        py_decref(rv)
+    }
+    // Release callable/args immediately so completed thread handles never retain cycles with `threading.Thread`.
+    write_i64(tp, PyThreadObjLayout.type.offset_of(target), 0)
+    write_i64(tp, PyThreadObjLayout.type.offset_of(args_val), 0)
+    write_i64(tp, PyThreadObjLayout.type.offset_of(kw_val), 0)
+    if target != 0 { py_decref(target) }
+    if args_v != 0 { py_decref(args_v) }
+    if kwargs_v != 0 { py_decref(kwargs_v) }
+    // Keep any pending exception in slot so `thread_exit_qsbr()` detaches and decrefs it while slot is Active!
+    atomic_store64(tp, PyThreadObjLayout.type.offset_of(state), 2)
+    py_decref_ptr(tp)
+    thread_exit_qsbr()
+    0
+}
+
+pub fn py_thread_start(tv Int) Result[Int, Text]
+    ensures match result {
+    Ok(v) => v == VAL_NONE
+    Err(_) => true
+}
+{
+    let tp = val_as_ptr(tv)
+    if read_i64(tp, PyThreadObjLayout.type.offset_of(state)) != 0 {
+        return Err("RuntimeError: threads can only be started once")
+    }
+    write_i64(tp, PyThreadObjLayout.type.offset_of(state), 1)
+    py_incref_ptr(tp)
+    let parent_ctrl = rt_ctrl()
+    let hook = read_i64(parent_ctrl, PivotCtrlBlock.type.offset_of(vm_call_hook))
+    write_i64(tp, PyThreadObjLayout.type.offset_of(vm_hook), hook)
+    // Mark multi-threaded BEFORE spawning OS thread (`os_thread_spawn` also records parent QSBR epoch)!
+    discard atomic_add64(parent_ctrl, CTRL_ACTIVE_THREADS, 1)
+    let th_h = os_thread_spawn(c_fn_ptr(py_thread_trampoline).as(Int), tp)
+    if th_h == 0 {
+        discard atomic_add64(parent_ctrl, CTRL_ACTIVE_THREADS, -1)
+        write_i64(tp, PyThreadObjLayout.type.offset_of(state), 0)
+        py_decref_ptr(tp)
+        return Err("RuntimeError: can't start new thread")
+    }
+    write_i64(tp, PyThreadObjLayout.type.offset_of(os_handle), th_h)
+    Ok(VAL_NONE)
+}
+
+pub fn py_thread_join(tv Int) {
+    let tp = val_as_ptr(tv)
+    let h = read_i64(tp, PyThreadObjLayout.type.offset_of(os_handle))
+    if h != 0 {
+        write_i64(tp, PyThreadObjLayout.type.offset_of(os_handle), 0)
+        os_thread_join(h)
+    }
+    // Reconcile any cross-thread biased-RC objects queued by joining worker (P0-03)!
+    brc_drain_current_thread()
 }

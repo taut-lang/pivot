@@ -85,226 +85,6 @@ record ReachEffects {
     indirect_chain      Text
 }
 
-pure fn is_spinlock_acquire_sym(nm Text) Bool {
-    nm.match("taut_fn_py_lock" | "taut_fn_py_lock2" | "taut_fn_wr_lock")
-}
-
-pure fn is_spinlock_release_sym(nm Text) Bool {
-    nm.match("taut_fn_py_unlock" | "taut_fn_py_unlock2" | "taut_fn_wr_unlock")
-}
-
-/// Calls forbidden while holding an object/weakref spinlock (re-entrant Python eval, `__del__` via
-/// `py_decref`, rich comparisons/hashing/equality, exception raising, or nested container mutation).
-pure fn is_forbidden_under_spinlock_sym(nm Text) Bool {
-    nm.match(
-        "taut_fn_py_decref" | "taut_fn_py_decref_ptr_tid" | "taut_fn_destroy_py_obj_safe"
-        | "taut_fn_py_obj_destroy" | "taut_fn_py_decref_slow" | "Py_DecRef"
-    )
-        || nm.match(
-        "taut_fn_py_val_cmp" | "taut_fn_py_richcmp" | "taut_fn_py_richcmp_depth"
-        | "taut_fn_py_richcmp_lt_bool" | "taut_fn_py_val_eq" | "taut_fn_py_eq"
-        | "taut_fn_py_hash" | "taut_fn_py_val_hash" | "taut_fn_py_str" | "taut_fn_py_repr"
-        | "taut_fn_py_getattr" | "taut_fn_py_getattr_opt" | "taut_fn_py_setattr"
-    )
-        || is_raise_sym(nm)
-        || is_reentrant_sym(nm)
-        || nm.match(
-        "taut_fn_py_iter_next_fallible" | "taut_fn_py_dict_set" | "taut_fn_py_dict_set_str"
-        | "taut_fn_py_dict_get_raw" | "taut_fn_py_dict_get_str" | "taut_fn_py_dict_del"
-        | "taut_fn_py_list_set" | "taut_fn_py_list_sort_full" | "PyObject_CallObject"
-        | "PyErr_SetString"
-    )
-}
-
-/// Formally justified exception to path-insensitive CFG lock tracking:
-/// `dict_find_slot_impl(p, key, h, is_locked)` conditionally unlocks `p` around `py_val_eq`/`py_decref`/
-/// `py_exc_raise_if_none` whenever `is_locked == true` and validates dict version/pointers on re-acquire
-/// (model-checked by `proofs/nogil_protocols.taut::m11_dict_reentrant_probe_safe`).
-pure fn is_allowlisted_unlock_around_eq(fn_name Text) Bool {
-    fn_name == "taut_fn_dict_find_slot_impl"
-}
-
-pure fn extract_kir_call_targets(ln Text) List[Text] {
-    var out List[Text] = []
-    if !ln.contains("call") || !ln.contains("@") { return out }
-    var i = 0
-    while i < ln.len() {
-        if ln.byte_at(i).as(Int) == 64 {
-            var e = i + 1
-            while e < ln.len() && is_kir_ident_byte(ln.byte_at(e).as(Int)) { e += 1 }
-            if e > i + 1 && e < ln.len() && ln.byte_at(e).as(Int) == 40 {
-                out.push(ln[i + 1..e])
-            }
-            i = e
-        } else {
-            i += 1
-        }
-    }
-    out
-}
-
-pure fn extract_kir_succ_blocks(ln Text) List[Text] {
-    var out List[Text] = []
-    if !ln.starts_with("jmp ") && !ln.starts_with("br ") && !ln.starts_with("switch ") {
-        return out
-    }
-    var i = 0
-    let n = ln.len()
-    while i < n {
-        if i + 2 < n && ln.byte_at(i).as(Int) == 98 && ln.byte_at(i + 1).as(Int) == 98 {
-            let prev_ok = i == 0 || !is_kir_ident_byte(ln.byte_at(i - 1).as(Int))
-            if prev_ok {
-                var e = i + 2
-                while e < n && ln.byte_at(e).as(Int) >= 48 && ln.byte_at(e).as(Int) <= 57 { e += 1 }
-                if e > i + 2 && e < n && ln.byte_at(e).as(Int) == 40 {
-                    out.push(ln[i..e])
-                    i = e
-                    continue
-                }
-            }
-        }
-        i += 1
-    }
-    out
-}
-
-pure fn audit_single_fn_lock_cfg(
-    fn_name Text,
-    b_labels List[Text],
-    b_calls List[List[Text]],
-    b_succs List[List[Text]]
-) Result[Bool, Text] {
-    let nb = len(b_labels)
-    if nb == 0 { return Ok(true) }
-    var bmap = collections.Map[Text, Int].new()
-    var bi = 0
-    while bi < nb {
-        bmap.set(b_labels[bi], bi)
-        bi += 1
-    }
-    var held_in = List.filled(nb, false)
-    var held_out = List.filled(nb, false)
-    var changed = true
-    var iters = 0
-    while changed && iters < nb + 16 {
-        changed = false
-        iters += 1
-        var b = 0
-        while b < nb {
-            var h = held_in[b]
-            for _, c in b_calls[b] {
-                if is_spinlock_acquire_sym(c) { h = true } else if is_spinlock_release_sym(c) { h = false }
-            }
-            if h != held_out[b] {
-                held_out[b] = h
-                changed = true
-            }
-            if h {
-                for _, sn in b_succs[b] {
-                    match bmap.get(sn) {
-                        Some(si) => {
-                            if !held_in[si] {
-                                held_in[si] = true
-                                changed = true
-                            }
-                        }
-                        None => {}
-                    }
-                }
-            }
-            b += 1
-        }
-    }
-    var b = 0
-    while b < nb {
-        var h = held_in[b]
-        for _, c in b_calls[b] {
-            if is_spinlock_acquire_sym(c) {
-                h = true
-            } else if is_spinlock_release_sym(c) {
-                h = false
-            } else if h && is_forbidden_under_spinlock_sym(c) {
-                return Err(
-                    f"E_RT_LOCK_REENTRANT: `{fn_name}` calls `{c}` in block `{b_labels[b]}` while holding a spinlock (unlock first!)"
-                )
-            }
-        }
-        b += 1
-    }
-    Ok(true)
-}
-
-/// Universal A-08 CFG Lock-Held Non-Reentrancy Audit: scans EVERY function in compiled KIR that
-/// acquires `py_lock` / `py_lock2` / `wr_lock` and verifies via block-level CFG fixed-point
-/// analysis that NO function calls `py_decref`, `py_val_cmp`, `py_hash`, `py_eq`, `exc_set`,
-/// re-entrant Python eval, or nested dict/list mutation while holding a spinlock.
-pub pure fn audit_universal_lock_held_nonreentrancy(kir_text Text) Result[Int, Text] {
-    var audited = 0
-    var cur_fn = ""
-    var has_lock_acq = false
-    var b_labels List[Text] = []
-    var b_calls List[List[Text]] = []
-    var b_succs List[List[Text]] = []
-    var cur_blk = -1
-
-    for _, raw_ln in kir_text.split("\n") {
-        if raw_ln.starts_with("fn @") {
-            var e = 4
-            while e < raw_ln.len() && is_kir_ident_byte(raw_ln.byte_at(e).as(Int)) { e += 1 }
-            cur_fn = if e > 4 { raw_ln[4..e] } else { "" }
-            has_lock_acq = false
-            b_labels = []
-            b_calls = []
-            b_succs = []
-            cur_blk = -1
-            continue
-        }
-        if raw_ln == "}" {
-            if !cur_fn.is_empty() && has_lock_acq {
-                audited += 1
-                if !is_allowlisted_unlock_around_eq(cur_fn) {
-                    discard audit_single_fn_lock_cfg(cur_fn, b_labels, b_calls, b_succs)?
-                }
-            }
-            cur_fn = ""
-            has_lock_acq = false
-            cur_blk = -1
-            continue
-        }
-        if cur_fn.is_empty() { continue }
-        let ln = raw_ln.trim()
-        if ln.is_empty() || ln.starts_with(";") { continue }
-        if ln.ends_with(":") && !ln.contains("=") {
-            var le = 0
-            while le < ln.len() && ln.byte_at(le).as(Int) != 40 && ln.byte_at(le).as(Int) != 58 {
-                le += 1
-            }
-            cur_blk = len(b_labels)
-            b_labels.push(ln[0..le])
-            b_calls.push([])
-            b_succs.push([])
-            continue
-        }
-        if cur_blk < 0 { continue }
-        let calls = extract_kir_call_targets(ln)
-        if len(calls) > 0 {
-            var cs = b_calls[cur_blk]
-            for _, c in calls {
-                if is_spinlock_acquire_sym(c) { has_lock_acq = true }
-                cs.push(c)
-            }
-            b_calls[cur_blk] = cs
-        }
-        let succs = extract_kir_succ_blocks(ln)
-        if len(succs) > 0 {
-            var ss = b_succs[cur_blk]
-            for _, s in succs { ss.push(s) }
-            b_succs[cur_blk] = ss
-        }
-    }
-    Ok(audited)
-}
-
 pure fn is_kir_ident_byte(b Int) Bool {
     (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b.match(95 | 46 | 36)
 }
@@ -362,14 +142,19 @@ pure fn format_chain(names List[Text], parent List[Int], leaf Int, tail_tag Text
     var rev List[Text] = []
     var cur = leaf
     var guard = 0
-    while cur >= 0 && cur < len(names) && guard < 64 {
+    while cur >= 0 && cur < names.len() && cur < parent.len() && guard < 64
+        invariant 0 <= guard && guard <= 64
+    {
         rev.push(names[cur])
         cur = parent[cur]
         guard += 1
     }
     var out = ""
-    var i = len(rev) - 1
-    while i >= 0 {
+    let nr = rev.len()
+    var i = nr - 1
+    while i >= 0 && i < nr
+        invariant -1 <= i && i < nr
+    {
         out = if out.is_empty() { rev[i] } else { f"{out} -> {rev[i]}" }
         i -= 1
     }
@@ -380,7 +165,7 @@ pure fn format_chain(names List[Text], parent List[Int], leaf Int, tail_tag Text
 }
 
 impl KirCallGraph {
-    pub pure fn parse(kir_text Text) Result[KirCallGraph, Text] {
+    pure fn parse(kir_text Text) Result[KirCallGraph, Text] {
         var fn_names List[Text] = []
         var fn_id = collections.Map[Text, Int].new()
         var raw_callees List[List[Text]] = []
@@ -390,14 +175,17 @@ impl KirCallGraph {
 
         var cur_idx = -1
         for _, raw_ln in kir_text.split("\n") {
-            if raw_ln.starts_with("fn @") {
+            let rlen = raw_ln.len()
+            if raw_ln.starts_with("fn @") && rlen >= 4 {
                 var e = 4
-                while e < raw_ln.len() && is_kir_ident_byte(raw_ln.byte_at(e).as(Int)) {
+                while e < rlen && is_kir_ident_byte(raw_ln.byte_at(e).as(Int))
+                    invariant 4 <= e && e <= rlen
+                {
                     e += 1
                 }
                 if e > 4 {
                     let nm = raw_ln[4..e]
-                    cur_idx = len(fn_names)
+                    cur_idx = fn_names.len()
                     fn_names.push(nm)
                     fn_id.set(nm, cur_idx)
                     raw_callees.push([])
@@ -411,12 +199,17 @@ impl KirCallGraph {
                 cur_idx = -1
                 continue
             }
-            if cur_idx < 0 { continue }
-            let ln = raw_ln.trim()
-            if ln.is_empty() || ln.starts_with(";") || ln.ends_with(":") {
+            if cur_idx < 0 || cur_idx >= inst_counts.len() || cur_idx >= has_indirect.len()
+                || cur_idx >= has_atomic.len() || cur_idx >= raw_callees.len() {
                 continue
             }
-            inst_counts[cur_idx] = inst_counts[cur_idx] + 1
+            let ln = raw_ln.trim()
+            let llen = ln.len()
+            if llen == 0 || ln.starts_with(";") || ln.ends_with(":") {
+                continue
+            }
+            let cur_ic = inst_counts[cur_idx]
+            if cur_ic < 100000000 { inst_counts[cur_idx] = cur_ic + 1 }
             if ln.contains("call_indirect") {
                 has_indirect[cur_idx] = true
             }
@@ -428,34 +221,42 @@ impl KirCallGraph {
             }
             if ln.contains("call") && ln.contains("@") {
                 var i = 0
-                while i < ln.len() {
+                while i < llen
+                    invariant 0 <= i && i <= llen
+                {
                     if ln.byte_at(i).as(Int) == 64 {
                         var e = i + 1
-                        while e < ln.len() && is_kir_ident_byte(ln.byte_at(e).as(Int)) {
+                        while e < llen && is_kir_ident_byte(ln.byte_at(e).as(Int))
+                            invariant 0 <= e && e <= llen
+                        {
                             e += 1
                         }
-                        if e > i + 1 && e < ln.len() && ln.byte_at(e).as(Int) == 40 {
+                        if e > i + 1 && e < llen && ln.byte_at(e).as(Int) == 40 {
                             let callee = ln[i + 1..e]
                             var cs = raw_callees[cur_idx]
                             cs.push(callee)
                             raw_callees[cur_idx] = cs
                         }
-                        i = e
-                    } else {
-                        i += 1
+                        if e > i && e <= llen {
+                            i = e
+                            continue
+                        }
                     }
+                    i += 1
                 }
             }
         }
 
-        let nf = len(fn_names)
+        let nf = fn_names.len()
         if nf == 0 {
             return Err("E_RT_COLORING: parsed 0 functions from KIR input")
         }
         var adj List[List[Int]] = []
         var ext_callees List[List[Text]] = []
         var u = 0
-        while u < nf {
+        while u < nf && u < raw_callees.len()
+            invariant 0 <= u && u <= nf
+        {
             var edges List[Int] = []
             var exts List[Text] = []
             for _, cname in raw_callees[u] {
@@ -482,7 +283,7 @@ impl KirCallGraph {
 
     pure fn fn_insts(self, sym Text) Option[Int] {
         match self.fn_id.get(sym) {
-            Some(id) => Some(self.inst_counts[id])
+            Some(id) => if id >= 0 && id < self.inst_counts.len() { Some(self.inst_counts[id]) } else { None }
             None => None
         }
     }
@@ -490,6 +291,7 @@ impl KirCallGraph {
     pure fn direct_calls_callee(self, sym Text, target Text) Bool {
         match self.fn_id.get(sym) {
             Some(id) => {
+                if id < 0 || id >= self.all_callees.len() { return false }
                 for _, c in self.all_callees[id] {
                     if c == target { return true }
                 }
@@ -501,8 +303,11 @@ impl KirCallGraph {
 
     pure fn count_fns_directly_calling(self, target Text) Int {
         var cnt = 0
+        let nf = self.fn_names.len()
         var u = 0
-        while u < len(self.fn_names) {
+        while u < nf && u < self.all_callees.len()
+            invariant 0 <= u && u <= nf
+        {
             var found = false
             for _, c in self.all_callees[u] {
                 if c == target {
@@ -510,18 +315,21 @@ impl KirCallGraph {
                     break
                 }
             }
-            if found { cnt += 1 }
+            if found && cnt < 1000000 { cnt += 1 }
             u += 1
         }
         cnt
     }
 
     pure fn reach_effects(self, root Int) ReachEffects {
-        let nf = len(self.fn_names)
+        let nf = self.fn_names.len()
         var visited = List.filled(nf, false)
         var parent = List.filled(nf, -1)
-        visited[root] = true
-        var q List[Int] = [root]
+        var q List[Int] = []
+        if root >= 0 && root < visited.len() {
+            visited[root] = true
+            q.push(root)
+        }
         var head = 0
 
         var eff = ReachEffects {
@@ -548,9 +356,15 @@ impl KirCallGraph {
             indirect_chain = "",
         }
 
-        while head < len(q) {
+        while head < q.len()
+            invariant 0 <= head
+        {
             let u = q[head]
             head += 1
+            if u < 0 || u >= self.fn_names.len() || u >= self.has_atomic.len() || u >= self.has_indirect.len()
+                || u >= self.ext_callees.len() || u >= self.adj.len() {
+                continue
+            }
             let nm = self.fn_names[u]
             if self.has_atomic[u] || is_atomic_sym(nm) { eff.reaches_atomic = true }
             if self.has_indirect[u] && !eff.reaches_indirect {
@@ -606,10 +420,12 @@ impl KirCallGraph {
                 }
             }
             for _, v in self.adj[u] {
-                if !visited[v] {
-                    visited[v] = true
-                    parent[v] = u
-                    q.push(v)
+                let idx = v
+                if idx < 0 || idx >= visited.len() || idx >= parent.len() { continue }
+                if !visited[idx] {
+                    visited[idx] = true
+                    parent[idx] = u
+                    q.push(idx)
                 }
             }
         }
@@ -806,7 +622,7 @@ pure fn audit_cold_bloat_gates(g KirCallGraph, is_opt Bool) Result[(Int, Int, In
     Ok((sleep_fns, getenv_fns, lock2_insts, dec_insts))
 }
 
-pub pure fn audit_pivot_5color_and_bloat(kir_text Text, is_opt Bool) Result[RtColorSummary, Text] {
+pure fn audit_pivot_5color_and_bloat(kir_text Text, is_opt Bool) Result[RtColorSummary, Text] {
     let g = KirCallGraph.parse(kir_text)?
 
     // Color 0: PureLeaf (0 alloc, 0 raise, 0 lock/atomic, 0 GC/SP, 0 reentrant, 0 weakref, 0 blocking)
@@ -1153,7 +969,7 @@ pub pure fn audit_pivot_5color_and_bloat(kir_text Text, is_opt Bool) Result[RtCo
 }
 
 /// Fail-closed negative controls proving every tier & cold-bloat gate rejects real mutated violations!
-pub pure fn run_rt_5color_self_test() Result[Bool, Text] {
+pure fn run_rt_5color_self_test() Result[Bool, Text] {
     // 1. Color 0 upper: PureLeaf calling `malloc` or `py_lock` MUST fail closed!
     let bad_c0 = "fn @taut_fn_val_hi16(i64) -> (i64) cc(c) {\nbb0(i64 %v0):\n  %p = call.ptr<as0> @malloc(%v0)\n  ret %v0\n}\n"
     let g0 = KirCallGraph.parse(bad_c0)?
