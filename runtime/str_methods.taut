@@ -1,0 +1,1190 @@
+// runtime/str_methods.taut — Semantic Builtin Method Handlers: str, list, dict, set, bytes/memoryview/array, Thread/Lock
+
+import std.sync
+import std.text
+import std.time as stime
+import pivot.abi
+
+fn lookup_memview_attr(obj_val Int, p Int, attr Text) Option[Int] {
+    if attr == "tobytes" { return Some(py_builtin_new(RuntimeMethodsId.MMvTobytes.tag(), attr, obj_val)) }
+    if attr == "tolist" { return Some(py_builtin_new(RuntimeMethodsId.MMvTolist.tag(), attr, obj_val)) }
+    if attr == "release" { return Some(py_builtin_new(RuntimeMethodsId.MMvRelease.tag(), attr, obj_val)) }
+    if attr == "cast" { return Some(py_builtin_new(RuntimeMethodsId.MMvCast.tag(), attr, obj_val)) }
+    if attr == "toreadonly" { return Some(py_builtin_new(RuntimeStdlibBufferId.MMvToreadonly.tag(), attr, obj_val)) }
+    if attr == "__buffer__" { return Some(py_builtin_new(RuntimeStdlibBufferId.MBufBuffer.tag(), attr, obj_val)) }
+    if attr == "__enter__" { return Some(py_builtin_new(RuntimeMethodsId.MMvEnter.tag(), attr, obj_val)) }
+    if attr == "__exit__" { return Some(py_builtin_new(RuntimeMethodsId.MMvExit.tag(), attr, obj_val)) }
+    if attr == "nbytes" { return Some(py_int_val(read_i64(p, OFF_OB_SIZE))) }
+    if attr == "readonly" { return Some(val_bool((read_i64(p, MEMVIEW_OFF_FLAGS) & 1) != 0)) }
+    if attr == "itemsize" {
+        let isz = (read_i64(p, MEMVIEW_OFF_FLAGS) >> 8) & 255
+        return Some(py_int_val(if isz > 0 { isz } else { 1 }))
+    }
+    if attr == "format" {
+        let fc = (read_i64(p, MEMVIEW_OFF_FLAGS) >> 16) & 255
+        var tb = text.TextBuilder.new()
+        tb.push_byte(if fc > 0 { fc } else { 66 })
+        return Some(py_str_new(tb.finish()))
+    }
+    if attr == "ndim" {
+        let st = read_i64(p, MEMVIEW_OFF_SHAPE)
+        if st != 0 && val_is_ptr(st) { return Some(py_int_val(py_tuple_len(st))) }
+        return Some(py_int_val(1))
+    }
+    if attr == "shape" {
+        let st = read_i64(p, MEMVIEW_OFF_SHAPE)
+        if st != 0 && val_is_ptr(st) {
+            py_incref(st)
+            return Some(st)
+        }
+        let isz = (read_i64(p, MEMVIEW_OFF_FLAGS) >> 8) & 255
+        let isz_safe = if isz > 0 { isz } else { 1 }
+        let t = py_tuple_new(1)
+        py_tuple_set_init(t, 0, py_int_val(read_i64(p, OFF_OB_SIZE) / isz_safe))
+        return Some(t)
+    }
+    if attr == "strides" {
+        let fl = read_i64(p, MEMVIEW_OFF_FLAGS)
+        let isz0 = (fl >> 8) & 255
+        let isz = if isz0 > 0 { isz0 } else { 1 }
+        let st = read_i64(p, MEMVIEW_OFF_SHAPE)
+        if st != 0 && val_is_ptr(st) {
+            let nd = py_tuple_len(st)
+            let out = py_tuple_new(nd)
+            var cur_s = isz
+            var di = nd - 1
+            while di >= 0 {
+                py_tuple_set_init(out, di, py_int_val(cur_s))
+                let dv = py_as_int(py_tuple_get_borrowed(st, di))
+                cur_s = wrapping { cur_s * dv }
+                di -= 1
+            }
+            return Some(out)
+        }
+        let stride = if (fl & 4) != 0 { fl >> 32 } else { isz }
+        let t = py_tuple_new(1)
+        py_tuple_set_init(t, 0, py_int_val(stride))
+        return Some(t)
+    }
+    if attr.match("c_contiguous" | "f_contiguous" | "contiguous") {
+        let fl = read_i64(p, MEMVIEW_OFF_FLAGS)
+        let isz0 = (fl >> 8) & 255
+        let isz = if isz0 >= 1 && isz0 <= 64 { isz0 } else { 1 }
+        let stride = if (fl & 4) != 0 { fl >> 32 } else { isz }
+        let raw_n = read_len(p, OFF_OB_SIZE) / isz
+        let n_c = if raw_n < 0 { 0 } else if raw_n > 1073741824 { 1073741824 } else { raw_n }
+        let st_c = if stride < -1073741824 { -1073741824 } else if stride > 1073741824 { 1073741824 } else { stride }
+        return Some(val_bool(abi.abi_memview_is_c_contiguous(isz, st_c, n_c) != 0))
+    }
+    if attr == "obj" {
+        let ov = read_i64(p, MEMVIEW_OFF_OWNER)
+        if ov == 0 { return Some(VAL_NONE) }
+        py_incref_ptr(ov)
+        return Some(val_ptr(ov.as(MutPtr[CVoid])))
+    }
+    if attr == "__dlpack__" { return Some(py_builtin_new(M_DLPACK_EXPORT, attr, obj_val)) }
+    if attr == "__dlpack_device__" { return Some(py_builtin_new(M_DLPACK_DEVICE, attr, obj_val)) }
+    if attr == "_data_ptr" { return Some(py_int_val(read_i64(p, MEMVIEW_OFF_DATA))) }
+    None
+}
+
+fn call_str_split_ws_fast(self_val Int) Int {
+    let p = val_as_ptr(self_val)
+    let n = read_len(p, OFF_OB_SIZE)
+    let dp = read_i64(p, PyStrLayout.type.offset_of(data_ptr))
+    let tid = current_tid()
+    let cap_est = if n > 96 { n / 5 } else { 16 }
+    let out = py_list_new_tid(cap_est, tid)
+    let out_p = val_as_ptr(out)
+    var out_items = read_i64(out_p, LIST_OFF_ITEMS)
+    var out_cap = read_len(out_p, PyListLayout.type.offset_of(cap))
+    var out_cnt = 0
+    let ic_slots = if n > 65536 { 8192 } else if n > 8192 { 2048 } else if n > 128 { 256 } else { 0 }
+    let ic_mask = ic_slots - 1
+    let ic = if ic_slots > 0 { mem_alloc(ic_slots * 16) } else { 0 }
+    var i = 0
+    while i >= 0 && i < n {
+        while i >= 0 && i < n {
+            let b = read_u8(dp, i)
+            if b <= 32 && (b == 32 || (b >= 9 && b <= 13)) { i += 1 } else { break }
+        }
+        if i < 0 || i >= n { break }
+        let st = i
+        var h UInt64 = 14695981039346656037u64
+        while i >= 0 && i < n {
+            let b = read_u8(dp, i)
+            if b <= 32 && (b == 32 || (b >= 9 && b <= 13)) { break }
+            h = (h ^ (b.as(UInt64))).wrapping_mul(1099511628211u64)
+            i += 1
+        }
+        let slen = if i >= st && i <= n { i - st } else { 0 }
+        let hr = (h & 0x7FFFFFFFFFFFFFFFu64).as(Int)
+        let hfin = if hr == 0 { 1 } else { hr }
+        var sv = 0
+        if ic != 0 && slen <= STR_INLINE_MAX_LEN {
+            let slot = hfin & ic_mask
+            if read_i64(ic, slot * 16) == hfin {
+                let cv = read_i64(ic, slot * 16 + 8)
+                let cp = val_as_ptr(cv)
+                if read_i64(cp, OFF_OB_SIZE) == slen {
+                    let cdp = read_i64(cp, PyStrLayout.type.offset_of(data_ptr))
+                    let sdp = addr_add(dp, st)
+                    var eq = true
+                    var bi = 0
+                    while bi < slen {
+                        if read_u8(cdp, bi) != read_u8(sdp, bi) {
+                            eq = false
+                            break
+                        }
+                        bi += 1
+                    }
+                    if eq {
+                        let cur_rc = read_u32(cp, OFF_OB_REF_LOCAL)
+                        if cur_rc < 2147483640 {
+                            write_u32(cp, OFF_OB_REF_LOCAL, cur_rc + 1)
+                        } else {
+                            py_incref_tid(cv, tid)
+                        }
+                        sv = cv
+                    }
+                }
+            }
+            if sv == 0 {
+                sv = py_str_from_bytes_hashed_tid(addr_add(dp, st).as(Ptr[UInt8]), slen, hfin, tid)
+                let prev = read_i64(ic, slot * 16 + 8)
+                if prev != 0 { py_decref_tid(prev, tid) }
+                let sp = val_as_ptr(sv)
+                write_u32(sp, OFF_OB_REF_LOCAL, read_u32(sp, OFF_OB_REF_LOCAL) + 1)
+                write_i64(ic, slot * 16, hfin)
+                write_i64(ic, slot * 16 + 8, sv)
+            }
+        } else {
+            sv = py_str_from_bytes_hashed_tid(addr_add(dp, st).as(Ptr[UInt8]), slen, hfin, tid)
+        }
+        if out_cnt >= out_cap {
+            let ncap = if out_cap < 8 { 8 } else { out_cap * 2 }
+            out_items = RawBufPtr.from_raw(out_items).realloc(ncap * 8).addr()
+            write_i64(out_p, LIST_OFF_ITEMS, out_items)
+            write_i64(out_p, PyListLayout.type.offset_of(cap), ncap)
+            out_cap = ncap
+        }
+        write_i64(out_items, out_cnt * 8, sv)
+        out_cnt += 1
+    }
+    write_i64(out_p, OFF_OB_SIZE, out_cnt)
+    list_bump_ver(out_p)
+    if ic != 0 {
+        var si = 0
+        while si < ic_slots {
+            let cv = read_i64(ic, si * 16 + 8)
+            if cv != 0 { py_decref_tid(cv, tid) }
+            si += 1
+        }
+        mem_free(ic.as(MutPtr[CVoid]))
+    }
+    py_list_mark_all_str_st(out_p)
+    out
+}
+
+fn call_str_replace_count(mid Int, self_val Int, s Text, args List[Int]) Result[Int, Text] {
+    if mid == RuntimeMethodsId.MStrReplace.tag() {
+        if args.len() < 2 { return Err("TypeError: str.replace() expects at least 2 arguments") }
+        let old_s = py_str_to_text(args[0])
+        let new_s = py_str_to_text(args[1])
+        let max_c = if args.len() >= 3 { py_as_int(args[2]) } else { -1 }
+        let m = clamp_nonneg_len(old_s.len())
+        let n = clamp_nonneg_len(s.len())
+        if m == 0 {
+            if max_c == 0 { return Ok(py_str_new(s)) }
+            var tb = text.TextBuilder.new()
+            var done = 0
+            var i = 0
+            while i >= 0 && i <= n {
+                if max_c < 0 || done < max_c {
+                    tb.push(new_s)
+                    if done >= 0 && done < 134217729 { done += 1 }
+                }
+                if i < n { tb.push_byte(s.byte_at(i)) }
+                i += 1
+            }
+            return Ok(py_str_new(tb.finish()))
+        }
+        var tb = text.TextBuilder.new()
+        var i = 0
+        var done = 0
+        while i >= 0 && i < n {
+            if (max_c < 0 || done < max_c) && i <= n - m && s[i..i + m] == old_s {
+                tb.push(new_s); i += m
+                if done >= 0 && done < 134217728 { done += 1 }
+            } else {
+                tb.push_byte(s.byte_at(i)); i += 1
+            }
+        }
+        return Ok(py_str_new(tb.finish()))
+    }
+    // M_STR_COUNT
+    if args.len() < 1 { return Err("TypeError: count expects 1 arg") }
+    let sub = py_str_to_text(args[0])
+    let sp = val_as_ptr(self_val)
+    let dp = read_i64(sp, PyStrLayout.type.offset_of(data_ptr))
+    let bn = read_len(sp, OFF_OB_SIZE)
+    let clen = py_str_char_len_raw(dp, bn)
+    var lo_c = if args.len() >= 2 && args[1] != VAL_NONE { py_as_int(args[1]) } else { 0 }
+    var hi_c = if args.len() >= 3 && args[2] != VAL_NONE { py_as_int(args[2]) } else { clen }
+    if lo_c < 0 { lo_c = if lo_c < -clen { 0 } else { clen + lo_c } }
+    if hi_c < 0 { hi_c = if hi_c < -clen { 0 } else { clen + hi_c } }
+    if lo_c > clen { lo_c = clen }
+    if hi_c > clen { hi_c = clen }
+    if hi_c < lo_c { return Ok(py_int_val(0)) }
+    let lo_b = if clen == bn { lo_c } else { py_str_char_to_byte_raw(dp, bn, lo_c) }
+    let hi_b = if clen == bn { hi_c } else { py_str_char_to_byte_raw(dp, bn, hi_c) }
+    let m = clamp_nonneg_len(sub.len())
+    if m == 0 { return Ok(py_int_val(hi_c - lo_c + 1)) }
+    var cnt = 0
+    var i = lo_b
+    while i >= lo_b && i + m <= hi_b {
+        if s[i..i + m] == sub {
+            if cnt >= 0 && cnt < 134217728 { cnt += 1 }
+            i += m
+        } else { i += 1 }
+    }
+    Ok(py_int_val(cnt))
+}
+
+fn call_str_method(mid Int, self_val Int, args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    if mid == RuntimeMethodsId.MStrSplit.tag() && kw_names.len() == 0
+        && (args.len() == 0 || (args.len() == 1 && args[0] == VAL_NONE)) {
+        return Ok(call_str_split_ws_fast(self_val))
+    }
+    let s = py_str_to_text(self_val)
+    if mid == RuntimeMethodsId.MStrSplit.tag() {
+        var has_sep = args.len() >= 1 && args[0] != VAL_NONE
+        var sep_v = if has_sep { args[0] } else { VAL_NONE }
+        var maxsp = if args.len() >= 2 { py_as_int(args[1]) } else { -1 }
+        var ki = 0
+        while ki < kw_names.len() && ki < kw_vals.len() {
+            if kw_names[ki] == "sep" && kw_vals[ki] != VAL_NONE {
+                has_sep = true
+                sep_v = kw_vals[ki]
+            }
+            if kw_names[ki] == "maxsplit" { maxsp = py_as_int(kw_vals[ki]) }
+            ki += 1
+        }
+        var sep = ""
+        if has_sep {
+            if !val_is_ptr(sep_v) || obj_kind(val_as_ptr(sep_v)) != KIND_STR {
+                return Err(f"TypeError: must be str or None, not {py_type_name(sep_v)}")
+            }
+            sep = py_str_to_text(sep_v)
+            if sep.is_empty() { return Err("ValueError: empty separator") }
+        }
+        let parts = py_str_split_full(s, has_sep, sep, maxsp, false)
+        let out = py_list_new(parts.len())
+        var i = 0
+        while i < parts.len() {
+            let sv = py_str_new(parts[i])
+            py_list_append(out, sv); py_decref(sv)
+            i += 1
+        }
+        return Ok(out)
+    }
+    if mid == RuntimeMethodsId.MStrJoin.tag() {
+        if args.len() < 1 { return Err("TypeError: str.join() takes exactly one argument") }
+        discard py_check_length_hint_propagates(args[0])?
+        let it = py_iter_new(args[0])?
+        var tb = text.TextBuilder.new()
+        var first = true
+        var idx = 0
+        while true {
+            match py_iter_next_fallible(it) {
+                Ok(Some(v)) => {
+                    match json_extract_str_val(v) {
+                        Some((sv, ow)) => {
+                            if !first { tb.push(s) }
+                            first = false
+                            tb.push(py_str_to_text(sv))
+                            if ow { py_decref(sv) }
+                            py_decref(v); idx += 1
+                        }
+                        None => {
+                            let tn = py_type_name(v)
+                            py_decref(v); py_decref(it)
+                            return Err(f"TypeError: sequence item {idx}: expected str instance, {tn} found")
+                        }
+                    }
+                }
+                Ok(None) => { break }
+                Err(e) => {
+                    py_decref(it); return Err(e)
+                }
+            }
+        }
+        py_decref(it)
+        return Ok(py_str_new(tb.finish()))
+    }
+    if RuntimeMethodsId.from_tag(mid).match(Some(RuntimeMethodsId.MStrStrip) | Some(RuntimeMethodsId.MStrLstrip) |
+        Some(RuntimeMethodsId.MStrRstrip)) {
+        let hc = args.len() >= 1 && args[0] != VAL_NONE
+        let ch = if hc { py_str_to_text(args[0]) } else { "" }
+        let stripped = py_str_strip_chars(
+            s,
+            ch,
+            hc,
+            mid != RuntimeMethodsId.MStrRstrip.tag(),
+            mid != RuntimeMethodsId.MStrLstrip.tag()
+        )
+        if stripped.len() == s.len() {
+            py_incref(self_val)
+            return Ok(self_val)
+        }
+        return Ok(py_str_new(stripped))
+    }
+    if mid == RuntimeMethodsId.MStrReplace.tag() || mid == RuntimeMethodsId.MStrCount.tag() {
+        return call_str_replace_count(mid, self_val, s, args)
+    }
+    if mid == RuntimeMethodsId.MStrFind.tag() {
+        if args.len() < 1 { return Err("TypeError: str.find() expects 1 argument") }
+        let sub = py_str_to_text(args[0])
+        let has_lo = args.len() >= 2 && args[1] != VAL_NONE
+        let lo = if has_lo { py_as_int(args[1]) } else { 0 }
+        let has_hi = args.len() >= 3 && args[2] != VAL_NONE
+        let hi = if has_hi { py_as_int(args[2]) } else { 0 }
+        return Ok(py_int_val(m10_find_sub_cp(s, sub, has_lo, lo, has_hi, hi, false)))
+    }
+    if mid == RuntimeMethodsId.MStrStartswith.tag() { return py_str_startswith_obj(self_val, args, false) }
+    if mid == RuntimeMethodsId.MStrEndswith.tag() { return py_str_startswith_obj(self_val, args, true) }
+    if mid == RuntimeMethodsId.MStrUpper.tag() { return Ok(py_str_new(str_to_case(s, true))) }
+    if mid == RuntimeMethodsId.MStrLower.tag() { return Ok(py_str_new(str_to_case(s, false))) }
+    if mid == RuntimeMethodsId.MStrEncode.tag() {
+        var enc = if args.len() >= 1 { py_str_to_text(args[0]) } else { "utf-8" }
+        var errs = if args.len() >= 2 { py_str_to_text(args[1]) } else { "strict" }
+        var ki = 0
+        while ki < kw_names.len() && ki < kw_vals.len() {
+            if kw_names[ki] == "encoding" { enc = py_str_to_text(kw_vals[ki]) }
+            if kw_names[ki] == "errors" { errs = py_str_to_text(kw_vals[ki]) }
+            ki += 1
+        }
+        return py_str_encode_codec(s, enc, errs)
+    }
+    if mid == RuntimeMethodsId.MStrIsdigit.tag() {
+        if s.is_empty() { return Ok(VAL_FALSE) }
+        var i = 0
+        while i < s.len() {
+            let b = s.byte_at(i)
+            if b < 48 || b > 57 { return Ok(VAL_FALSE) }
+            i += 1
+        }
+        return Ok(VAL_TRUE)
+    }
+    if mid == RuntimeMethodsId.MStrIsalpha.tag() {
+        if s.is_empty() { return Ok(VAL_FALSE) }
+        var i = 0
+        while i < s.len() {
+            let b = s.byte_at(i)
+            if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) { return Ok(VAL_FALSE) }
+            i += 1
+        }
+        return Ok(VAL_TRUE)
+    }
+    if mid == RuntimeMethodsId.MStrFormat.tag() { return py_str_format_full(s, args, kw_names, kw_vals, 0) }
+    Err(f"RuntimeError: unknown str method id {mid}")
+}
+
+fn py_list_extend_from_iter(self_val Int, src Int, clear_first Bool) Result[Int, Text] {
+    let it = py_iter_new(src)?
+    var tmp List[Int] = []
+    while true {
+        match py_iter_next_fallible(it) {
+            Ok(Some(v)) => { tmp.push(v) }
+            Ok(None) => { break }
+            Err(e) => {
+                var ci = 0
+                while ci < tmp.len() {
+                    py_decref(tmp[ci])
+                    ci += 1
+                }
+                py_decref(it)
+                return Err(e)
+            }
+        }
+    }
+    py_decref(it)
+    if clear_first { py_list_clear(self_val) }
+    var ti = 0
+    while ti < tmp.len() {
+        py_list_append(self_val, tmp[ti])
+        py_decref(tmp[ti])
+        ti += 1
+    }
+    Ok(VAL_NONE)
+}
+
+fn call_list_method(mid Int, self_in Int, args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    var self_val = self_in
+    var owns_backing = false
+    if val_is_ptr(self_in) && obj_kind(val_as_ptr(self_in)) == KIND_INSTANCE {
+        match py_inst_list_backing(self_in) {
+            Some(bl) => {
+                self_val = bl
+                owns_backing = true
+            }
+            None => {}
+        }
+    }
+    let res = call_list_method_raw(mid, self_val, args, kw_names, kw_vals)
+    if owns_backing { py_decref(self_val) }
+    res
+}
+
+fn call_list_method_raw(
+    mid Int,
+    self_val Int,
+    args List[Int],
+    kw_names List[Text],
+    kw_vals List[Int]
+) Result[Int, Text] {
+    if mid == RuntimeMethodsId.MListAppend.tag() {
+        if args.len() != 1 { return Err("TypeError: list.append() takes exactly one argument") }
+        py_list_append(self_val, args[0])
+        return Ok(VAL_NONE)
+    }
+    if mid == RuntimeMethodsId.MListExtend.tag() {
+        if args.len() != 1 { return Err("TypeError: list.extend() takes exactly one argument") }
+        discard py_check_length_hint_propagates(args[0])?
+        if args[0] == self_val {
+            let n0 = py_list_len(self_val)
+            var snap List[Int] = []
+            var si = 0
+            while si < n0 {
+                snap.push(py_list_get(self_val, si)?)
+                si += 1
+            }
+            si = 0
+            while si < snap.len() {
+                py_list_append(self_val, snap[si]); py_decref(snap[si])
+                si += 1
+            }
+            return Ok(VAL_NONE)
+        }
+        let it = py_iter_new(args[0])?
+        while true {
+            match py_iter_next_fallible(it) {
+                Ok(Some(v)) => {
+                    py_list_append(self_val, v); py_decref(v)
+                }
+                Ok(None) => { break }
+                Err(e) => {
+                    py_decref(it); return Err(e)
+                }
+            }
+        }
+        py_decref(it)
+        return Ok(VAL_NONE)
+    }
+    if mid == RuntimeMethodsId.MListPop.tag() {
+        if args.len() > 1 || kw_names.len() > 0 {
+            return Err(f"TypeError: pop expected at most 1 argument, got {args.len()}")
+        }
+        return if args.len() == 0 { py_list_pop(self_val, 0, false) } else { py_list_pop(self_val, py_as_int(args[0]), true) }
+    }
+    if mid == RuntimeMethodsId.MListInsert.tag() {
+        if args.len() != 2 { return Err("TypeError: list.insert() expects 2 arguments") }
+        py_list_insert(self_val, py_as_int(args[0]), args[1])
+        return Ok(VAL_NONE)
+    }
+    if mid == RuntimeMethodsId.MListRemove.tag() {
+        if args.len() != 1 { return Err("TypeError: list.remove() expects 1 argument") }
+        let n = py_list_len(self_val)
+        var i = 0
+        while i < n {
+            let it = py_list_get(self_val, i)?
+            let eq = py_val_eq(it, args[0])
+            py_decref(it)
+            if exc_occurred() { return Err(py_exc_format(exc_get())) }
+            if eq {
+                let popped = py_list_pop(self_val, i, true)?
+                py_decref(popped)
+                return Ok(VAL_NONE)
+            }
+            i += 1
+        }
+        return Err("ValueError: list.remove(x): x not in list")
+    }
+    if mid == RuntimeMethodsId.MListReverse.tag() {
+        if args.len() != 0 || kw_names.len() != 0 { return Err("TypeError: list.reverse() takes no arguments") }
+        py_list_reverse(self_val)
+        return Ok(VAL_NONE)
+    }
+    if mid == RuntimeMethodsId.MListSort.tag() {
+        if args.len() > 0 { return Err("TypeError: sort() takes no positional arguments") }
+        return py_list_sort_full(self_val, kw_names, kw_vals)
+    }
+    if mid == RuntimeMethodsId.MListCopy.tag() {
+        if args.len() != 0 || kw_names.len() != 0 { return Err("TypeError: list.copy() takes no arguments") }
+        return Ok(py_list_copy(self_val))
+    }
+    if mid == RuntimeMethodsId.MListClear.tag() {
+        if args.len() != 0 || kw_names.len() != 0 { return Err("TypeError: list.clear() takes no arguments") }
+        py_list_clear(self_val)
+        return Ok(VAL_NONE)
+    }
+    if mid == RuntimeMethodsId.MListIadd.tag() {
+        if args.len() != 1 || kw_names.len() != 0 { return Err("TypeError: list.__iadd__() expects 1 argument") }
+        discard py_list_extend_from_iter(self_val, args[0], false)?
+        py_incref(self_val)
+        return Ok(self_val)
+    }
+    if mid == RuntimeMethodsId.MListInit.tag() {
+        if kw_names.len() > 0 { return Err("TypeError: list() takes no keyword arguments") }
+        if args.len() > 1 { return Err(f"TypeError: list expected at most 1 argument, got {args.len()}") }
+        if args.len() == 0 {
+            py_list_clear(self_val)
+            return Ok(VAL_NONE)
+        }
+        return py_list_extend_from_iter(self_val, args[0], true)
+    }
+    if mid == RuntimeMethodsId.MListIndex.tag() {
+        if args.len() < 1 || args.len() > 3 { return Err("TypeError: list.index() takes 1 to 3 arguments") }
+        let n = py_list_len(self_val)
+        var lo = if args.len() >= 2 { py_as_int(args[1]) } else { 0 }
+        var hi = if args.len() >= 3 { py_as_int(args[2]) } else { n }
+        if lo < 0 {
+            lo = n + lo
+            if lo < 0 { lo = 0 }
+        }
+        if hi < 0 {
+            hi = n + hi
+            if hi < 0 { hi = 0 }
+        }
+        if hi > n { hi = n }
+        var i = lo
+        while i < hi && i < py_list_len(self_val) {
+            let it = py_list_get(self_val, i)?
+            let eq = it == args[0] || py_val_eq(it, args[0])
+            py_decref(it)
+            if exc_occurred() { return Err(py_exc_format(exc_get())) }
+            if eq { return Ok(py_int_val(i)) }
+            i += 1
+        }
+        return Err("ValueError: item not in list")
+    }
+    if mid == RuntimeMethodsId.MListCount.tag() {
+        if args.len() != 1 { return Err("TypeError: list.count() takes exactly one argument") }
+        let n = py_list_len(self_val)
+        var cnt = 0
+        var i = 0
+        while i < n {
+            let it = py_list_get(self_val, i)?
+            let eq = it == args[0] || py_val_eq(it, args[0])
+            py_decref(it)
+            if exc_occurred() { return Err(py_exc_format(exc_get())) }
+            if eq && cnt >= 0 && cnt < 134217728 { cnt += 1 }
+            i += 1
+        }
+        return Ok(py_int_val(cnt))
+    }
+    Err(f"RuntimeError: unknown list method id {mid}")
+}
+
+fn dict_setdefault_atomic(d Int, key Int, def_v Int) Result[Int, Text] {
+    if !py_is_hashable(key) {
+        let tn = py_type_name(key)
+        return Err(f"TypeError: cannot use '{tn}' as a dict key (unhashable type: '{tn}')")
+    }
+    let p = val_as_ptr(d)
+    let had_e = exc_occurred()
+    let h = py_val_hash(key)
+    if !had_e && exc_occurred() { return Err(py_exc_format(exc_get())) }
+    var tries = 0
+    while tries < 64 {
+        py_lock(p)
+        let used0 = read_len(p, DICT_OFF_USED)
+        let ecap0 = read_len(p, DICT_OFF_ECAP)
+        if used0 >= ecap0 {
+            let live = read_len(p, OFF_OB_SIZE)
+            let bcap = read_len(p, DICT_OFF_BCAP)
+            let next_bcap = if live * 2 >= bcap { bcap * 2 } else { bcap }
+            dict_rehash_locked(p, next_bcap)
+        }
+        let (slot_r, eidx) = dict_find_slot_impl(p, key, h, true)
+        if !had_e && exc_occurred() {
+            py_unlock(p)
+            return Err(py_exc_format(exc_get()))
+        }
+        if eidx == -2 || slot_r < 0 {
+            py_unlock(p)
+            tries += 1
+            continue
+        }
+        let ents = read_i64(p, DICT_OFF_ENTRIES)
+        if eidx >= 0 && eidx < 134217728 {
+            let ev = read_i64(ents, eidx * DICT_ENTRY_STRIDE + DICT_ENT_OFF_VAL)
+            py_incref(ev)
+            py_unlock(p)
+            return Ok(ev)
+        }
+        let used = read_len(p, DICT_OFF_USED)
+        if used >= read_len(p, DICT_OFF_ECAP) {
+            py_unlock(p)
+            tries += 1
+            continue
+        }
+        let bkts = read_i64(p, DICT_OFF_BUCKETS)
+        py_incref(key)
+        py_incref(def_v)
+        let uoff = used * DICT_ENTRY_STRIDE
+        write_i64(ents, uoff + DICT_ENT_OFF_HASH, h)
+        write_i64(ents, uoff + DICT_ENT_OFF_KEY, key)
+        write_i64(ents, uoff + DICT_ENT_OFF_VAL, def_v)
+        write_i64(bkts, slot_r * 8, used)
+        write_i64(p, DICT_OFF_USED, used + 1)
+        let cur_sz = read_len(p, OFF_OB_SIZE)
+        write_i64(p, OFF_OB_SIZE, cur_sz + 1)
+        atomic_store64(p, DICT_OFF_SHAPE, dict_mix_shape_hash(read_i64(p, DICT_OFF_SHAPE), h))
+        dict_bump_ver(p)
+        py_incref(def_v)
+        py_unlock(p)
+        return Ok(def_v)
+    }
+    py_incref(def_v)
+    Ok(def_v)
+}
+
+fn call_dict_method(mid Int, self_val Int, args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    if mid == RuntimeMethodsId.MDictGet.tag() {
+        if args.len() < 1 || args.len() > 2 || kw_names.len() > 0 {
+            return Err("TypeError: dict.get() takes 1 or 2 positional arguments")
+        }
+        if !py_is_hashable(args[0]) {
+            let tn = py_type_name(args[0])
+            return Err(f"TypeError: cannot use '{tn}' as a dict key (unhashable type: '{tn}')")
+        }
+        let def_v = if args.len() >= 2 { args[1] } else { VAL_NONE }
+        match py_dict_get_opt(self_val, args[0]) {
+            Some(v) => { return Ok(v) }
+            None => {
+                if exc_occurred() { return Err(py_exc_format(exc_get())) }
+                py_incref(def_v)
+                return Ok(def_v)
+            }
+        }
+    }
+    if mid == RuntimeMethodsId.MDictKeys.tag() {
+        if args.len() != 0 || kw_names.len() != 0 { return Err("TypeError: dict.keys() takes no arguments") }
+        return Ok(py_dict_view_list_new(self_val, 0))
+    }
+    if mid == RuntimeMethodsId.MDictValues.tag() {
+        if args.len() != 0 || kw_names.len() != 0 { return Err("TypeError: dict.values() takes no arguments") }
+        return Ok(py_dict_view_list_new(self_val, 1))
+    }
+    if mid == RuntimeMethodsId.MDictItems.tag() {
+        if args.len() != 0 || kw_names.len() != 0 { return Err("TypeError: dict.items() takes no arguments") }
+        return Ok(py_dict_view_list_new(self_val, 2))
+    }
+    if mid == RuntimeMethodsId.MDictPop.tag() {
+        if args.len() < 1 || args.len() > 2 || kw_names.len() > 0 {
+            return Err("TypeError: dict.pop() takes 1 or 2 positional arguments")
+        }
+        if !py_is_hashable(args[0]) {
+            let tn = py_type_name(args[0])
+            return Err(f"TypeError: cannot use '{tn}' as a dict key (unhashable type: '{tn}')")
+        }
+        match py_dict_del(self_val, args[0]) {
+            Some(v) => { return Ok(v) }
+            None => {
+                if exc_occurred() { return Err(py_exc_format(exc_get())) }
+                if args.len() >= 2 {
+                    py_incref(args[1]); return Ok(args[1])
+                }
+                return py_raise_keyerror(args[0])
+            }
+        }
+    }
+    if mid == RuntimeMethodsId.MDictUpdate.tag() { return py_dict_update_full(self_val, args, kw_names, kw_vals) }
+    if mid == RuntimeMethodsId.MDictSetdef.tag() {
+        if args.len() < 1 || args.len() > 2 || kw_names.len() > 0 {
+            return Err("TypeError: dict.setdefault() takes 1 or 2 positional arguments")
+        }
+        let dv = if args.len() >= 2 { args[1] } else { VAL_NONE }
+        return dict_setdefault_atomic(self_val, args[0], dv)
+    }
+    if mid == RuntimeMethodsId.MDictClear.tag() {
+        if args.len() != 0 || kw_names.len() != 0 { return Err("TypeError: dict.clear() takes no arguments") }
+        py_dict_clear(self_val)
+        return Ok(VAL_NONE)
+    }
+    if mid == RuntimeMethodsId.MDictCopy.tag() {
+        if args.len() != 0 || kw_names.len() != 0 { return Err("TypeError: dict.copy() takes no arguments") }
+        if (read_i64(val_as_ptr(self_val), OFF_OB_META) & RuntimeStdlibStructseqId.DictMetaProxyWrap.tag()) != 0 {
+            let src = read_i64(val_as_ptr(self_val), DICT_OFF_SHAPE)
+            match py_getattr_opt(src, "copy") {
+                Some(cfn) => {
+                    let r = py_call_reentrant(cfn, [], 0)
+                    py_decref(cfn)
+                    return r
+                }
+                None => {}
+            }
+        }
+        return Ok(py_dict_copy(self_val))
+    }
+    Err(f"RuntimeError: unknown dict method id {mid}")
+}
+
+fn call_set_method(mid Int, self_val Int, args List[Int]) Result[Int, Text] {
+    if mid == RuntimeMethodsId.MSetAdd.tag() {
+        if args.len() != 1 { return Err("TypeError: set.add() expects 1 arg") }
+        if !py_is_hashable(args[0]) { return Err(f"TypeError: unhashable type: '{py_type_name(args[0])}'") }
+        py_dict_set(self_val, args[0], VAL_NONE)
+        return Ok(VAL_NONE)
+    }
+    if mid == RuntimeMethodsId.MSetRemove.tag() {
+        if args.len() != 1 { return Err("TypeError: set.remove() expects 1 arg") }
+        match py_dict_del(self_val, args[0]) {
+            Some(v) => {
+                py_decref(v); return Ok(VAL_NONE)
+            }
+            None => { return Err("KeyError: element not in set") }
+        }
+    }
+    if mid == RuntimeMethodsId.MSetDiscard.tag() {
+        if args.len() != 1 { return Err("TypeError: set.discard() expects 1 arg") }
+        match py_dict_del(self_val, args[0]) {
+            Some(v) => { py_decref(v) }
+            None => {}
+        }
+        return Ok(VAL_NONE)
+    }
+    if RuntimeMethodsId.from_tag(mid).match(Some(RuntimeMethodsId.MSetUnion) | Some(RuntimeMethodsId.MSetIntersect) |
+        Some(RuntimeMethodsId.MSetDiff)) {
+        return py_set_op_multi(mid, self_val, args)
+    }
+    if mid == RuntimeMethodsId.MSetIsdisjoint.tag() {
+        if args.len() != 1 { return Err("TypeError: isdisjoint() takes exactly one argument") }
+        let sa = if py_dict_view_kind(self_val) >= 0 { call_core_builtin(B_SET, [self_val], [], [])? } else { py_incref(self_val); self_val }
+        match py_iter_new(args[0]) {
+            Err(e) => {
+                py_decref(sa); return Err(e)
+            }
+            Ok(it_v) => {
+                var disj = true
+                while true {
+                    match py_iter_next_fallible(it_v) {
+                        Ok(Some(v)) => {
+                            if py_is_hashable(v) && py_dict_contains(sa, v) { disj = false }
+                            py_decref(v)
+                            if !disj { break }
+                        }
+                        Ok(None) => { break }
+                        Err(e) => {
+                            py_decref(it_v); py_decref(sa); return Err(e)
+                        }
+                    }
+                }
+                py_decref(it_v); py_decref(sa)
+                return Ok(val_bool(disj))
+            }
+        }
+    }
+    if mid == RuntimeMethodsId.MSetClear.tag() {
+        py_dict_clear(self_val)
+        return Ok(VAL_NONE)
+    }
+    if mid == RuntimeMethodsId.MSetCopy.tag() {
+        let out = py_set_new()
+        let ks = py_dict_keys_list(self_val)
+        let n_ks = py_list_len(ks)
+        var i = 0
+        while i < n_ks {
+            let k = py_list_get(ks, i)?
+            py_dict_set(out, k, VAL_NONE); py_decref(k)
+            i += 1
+        }
+        py_decref(ks)
+        if obj_kind(val_as_ptr(self_val)) == KIND_FROZENSET {
+            let sp = val_as_ptr(out)
+            write_i64(sp, OFF_OB_META, (read_i64(sp, OFF_OB_META) & (~65535)) | KIND_FROZENSET)
+        }
+        return Ok(out)
+    }
+    Err(f"RuntimeError: unknown set method id {mid}")
+}
+
+fn call_memview_cast(self_val Int, args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
+    let p = val_as_ptr(self_val)
+    if (read_i64(p, MEMVIEW_OFF_FLAGS) & (RuntimeStdlibBufferId.MvFlagReleased.tag() | RuntimeStdlibBufferId.MvFlagReleasing.tag())) != 0 {
+        return Err("ValueError: operation forbidden on released memoryview object")
+    }
+    if args.len() < 1 { return Err("TypeError: memoryview.cast() expects format") }
+    let fmt = py_str_to_text(args[0])
+    if fmt.len() == 0 {
+        return Err("ValueError: memoryview: destination format must be a native single character format prefixed with an optional '@'")
+    }
+    let fc = fmt.byte_at(fmt.len() - 1)
+    let isz = if fc.match(100 | 113 | 81 | 108 | 76 | 110 | 78 | 80) { 8 }
+    else if fc.match(102 | 105 | 73) { 4 }
+    else if fc.match(104 | 72 | 101) { 2 }
+    else if fc.match(98 | 66 | 99 | 63) { 1 }
+    else { return Err("ValueError: memoryview: destination format must be a native single character format prefixed with an optional '@'") }
+    let nbytes = read_i64(p, OFF_OB_SIZE)
+    if nbytes % isz != 0 { return Err("TypeError: memoryview: length is not a multiple of itemsize") }
+    var shape_arg = if args.len() >= 2 { args[1] } else { 0 }
+    var ki = 0
+    while ki < kw_names.len() && ki < kw_vals.len() {
+        if kw_names[ki] == "shape" { shape_arg = kw_vals[ki] }
+        ki += 1
+    }
+    var shape_tup = 0
+    if shape_arg != 0 {
+        let it = py_iter_new(shape_arg)?
+        var dims List[Int] = []
+        var prod = 1
+        while true {
+            match py_iter_next_fallible(it) {
+                Ok(Some(dv)) => {
+                    let d = py_as_int(dv); py_decref(dv)
+                    if d < 0 {
+                        py_decref(it)
+                        return Err("ValueError: memoryview.cast(): elements of shape must be integers >= 0")
+                    }
+                    dims.push(d)
+                    prod = wrapping { prod * d }
+                }
+                Ok(None) => { break }
+                Err(e) => {
+                    py_decref(it); return Err(e)
+                }
+            }
+        }
+        py_decref(it)
+        if wrapping { prod * isz } != nbytes {
+            return Err("TypeError: memoryview: product(shape) * itemsize != buffer size")
+        }
+        let st = py_tuple_new(dims.len())
+        var di = 0
+        while di < dims.len() {
+            py_tuple_set_init(st, di, py_int_val(dims[di]))
+            di += 1
+        }
+        shape_tup = st
+    }
+    let dp = read_i64(p, MEMVIEW_OFF_DATA)
+    let owner = read_i64(p, MEMVIEW_OFF_OWNER)
+    let ro = read_i64(p, MEMVIEW_OFF_FLAGS) & 1
+    let mv = obj_alloc(KIND_MEMVIEW, MEMVIEW_OBJ_SIZE)
+    if owner != 0 {
+        py_incref_ptr(owner); py_ba_inc_exports(owner)
+    }
+    write_i64(mv, OFF_OB_SIZE, nbytes)
+    write_i64(mv, MEMVIEW_OFF_DATA, dp)
+    write_i64(mv, MEMVIEW_OFF_OWNER, owner)
+    write_i64(mv, MEMVIEW_OFF_FLAGS, ro | (isz << 8) | (fc << 16))
+    write_i64(mv, MEMVIEW_OFF_SHAPE, shape_tup)
+    write_i64(mv, MEMVIEW_OFF_PY_OWNER, 0)
+    write_i64(mv, MEMVIEW_OFF_INNER, 0)
+    Ok(val_ptr(mv.as(MutPtr[CVoid])))
+}
+
+fn call_ba_insert_method(self_val Int, args List[Int]) Result[Int, Text] {
+    if args.len() != 2 { return Err("TypeError: bytearray.insert() takes exactly 2 arguments") }
+    discard py_check_ba_mutable(self_val)?
+    let (idx_v, _) = py_number_index_pair(args[0])?
+    let raw_i = if py_is_bigint_mp(idx_v) {
+        if py_bigint_cmp(idx_v, py_int_val(0)) < 0 { -2147483648 } else { 2147483647 }
+    } else {
+        py_as_int(idx_v)
+    }
+    py_decref(idx_v)
+    let (bv_v, _) = py_number_index_pair(args[1])?
+    let bval = if py_is_bigint_mp(bv_v) { -1 } else { py_as_int(bv_v) }
+    py_decref(bv_v)
+    if bval < 0 || bval > 255 { return Err("ValueError: byte must be in range(0, 256)") }
+    let p = val_as_ptr(self_val)
+    let n = read_len(p, OFF_OB_SIZE)
+    var pos = if raw_i < 0 { n + raw_i } else { raw_i }
+    if pos < 0 { pos = 0 }
+    if pos > n { pos = n }
+    py_bytearray_append(self_val, 0)
+    let dp = read_i64(p, PyByteArrayLayout.type.offset_of(data_ptr))
+    var k = n
+    while k > pos {
+        write_u8(dp, k, read_u8(dp, k - 1))
+        k -= 1
+    }
+    write_u8(dp, pos, bval)
+    Ok(VAL_NONE)
+}
+
+fn call_buffer_arr_method(
+    mid Int,
+    self_val Int,
+    args List[Int],
+    kw_names List[Text],
+    kw_vals List[Int]
+) Result[Int, Text] {
+    if mid == RuntimeMethodsId.MBytesDecode.tag() {
+        let p = val_as_ptr(self_val)
+        var enc = if args.len() >= 1 { py_str_to_text(args[0]) } else { "utf-8" }
+        var errs = if args.len() >= 2 { py_str_to_text(args[1]) } else { "strict" }
+        var ki = 0
+        while ki < kw_names.len() && ki < kw_vals.len() {
+            if kw_names[ki] == "encoding" { enc = py_str_to_text(kw_vals[ki]) }
+            if kw_names[ki] == "errors" { errs = py_str_to_text(kw_vals[ki]) }
+            ki += 1
+        }
+        let dp = read_i64(p, if obj_kind(p) == KIND_BYTEARRAY { PyByteArrayLayout.type.offset_of(data_ptr) } else { BYTES_OFF_DATA })
+        return py_bytes_decode_codec(dp, read_i64(p, OFF_OB_SIZE), enc, errs)
+    }
+    if mid == RuntimeMethodsId.MBaAppend.tag() {
+        if args.len() != 1 { return Err("TypeError: bytearray.append() expects 1 arg") }
+        discard py_check_ba_mutable(self_val)?
+        py_bytearray_append(self_val, py_as_int(args[0]))
+        return Ok(VAL_NONE)
+    }
+    if mid == RuntimeMethodsId.MBaResize.tag() {
+        if args.len() != 1 { return Err("TypeError: bytearray.resize() takes exactly one argument") }
+        discard py_check_ba_mutable(self_val)?
+        match py_try_index(args[0]) {
+            Some(nsz) => { return py_bytearray_resize(self_val, nsz) }
+            None => { return Err(f"TypeError: '{py_type_name(args[0])}' object cannot be interpreted as an integer") }
+        }
+    }
+    if mid == RuntimeMethodsId.MBaExtend.tag() { return call_ba_extend_method(self_val, args) }
+    if mid == RuntimeMethodsId.MBaInsert.tag() { return call_ba_insert_method(self_val, args) }
+    if mid == RuntimeMethodsId.MMvCast.tag() { return call_memview_cast(self_val, args, kw_names, kw_vals) }
+    if mid == RuntimeMethodsId.MMvTobytes.tag() {
+        let p = val_as_ptr(self_val)
+        if (read_i64(p, MEMVIEW_OFF_FLAGS) & 2) != 0 {
+            return Err("ValueError: operation forbidden on released memoryview object")
+        }
+        return Ok(py_bytes_new_raw(read_i64(p, MEMVIEW_OFF_DATA).as(Ptr[UInt8]), read_i64(p, OFF_OB_SIZE)))
+    }
+    if mid == RuntimeMethodsId.MMvTolist.tag() {
+        let p = val_as_ptr(self_val)
+        if (read_i64(p, MEMVIEW_OFF_FLAGS) & 2) != 0 {
+            return Err("ValueError: operation forbidden on released memoryview object")
+        }
+        let nbytes = read_len(p, OFF_OB_SIZE)
+        let dp = read_i64(p, MEMVIEW_OFF_DATA)
+        let fl = read_i64(p, MEMVIEW_OFF_FLAGS)
+        let isz_raw = (fl >> 8) & 255
+        let isz = if isz_raw > 0 { isz_raw } else { 1 }
+        let fc = (fl >> 16) & 255
+        let n = clamp_nonneg_len(nbytes / isz)
+        let out = py_list_new(n)
+        var i = 0
+        while i < n {
+            if fc == 73 || (fc == 0 && isz == 4) { py_list_append(out, py_int_val(read_u32(dp, i * 4))) }
+            else if fc == 105 {
+                let u = read_u32(dp, i * 4)
+                py_list_append(out, py_int_val(if u >= 2147483648 { u - 4294967296 } else { u }))
+            }
+            else if fc == 100 { py_list_append(out, val_float(read_f64(dp, i * 8))) }
+            else if fc.match(113 | 81 | 108 | 76) { py_list_append(out, py_int_val(read_i64(dp, i * 8))) }
+            else { py_list_append(out, py_int_val(read_u8(dp, i))) }
+            i += 1
+        }
+        return Ok(out)
+    }
+    if mid == RuntimeMethodsId.MMvEnter.tag() {
+        let p = val_as_ptr(self_val)
+        if (read_i64(p, MEMVIEW_OFF_FLAGS) & 2) != 0 {
+            return Err("ValueError: operation forbidden on released memoryview object")
+        }
+        py_incref(self_val)
+        return Ok(self_val)
+    }
+    if mid == RuntimeMethodsId.MMvRelease.tag() || mid == RuntimeMethodsId.MMvExit.tag() {
+        return py_memview_release_impl(self_val)
+    }
+    if mid >= RuntimeStdlibBufferId.MMvToreadonly.tag() && mid <= RuntimeStdlibBufferId.MMvFromFlags.tag() {
+        return call_buffer_protocol_method(mid, self_val, args)
+    }
+    if mid == RuntimeMethodsId.MArrAppend.tag() {
+        if args.len() != 1 { return Err("TypeError: array.append() expects 1 arg") }
+        py_array_append(self_val, args[0])
+        return Ok(VAL_NONE)
+    }
+    if mid == RuntimeMethodsId.MArrTolist.tag() {
+        let n = read_i64(val_as_ptr(self_val), OFF_OB_SIZE)
+        let out = py_list_new(n)
+        var i = 0
+        while i < n {
+            py_list_append(out, py_array_get(self_val, i))
+            i += 1
+        }
+        return Ok(out)
+    }
+    if mid == RuntimeMethodsId.MArrTobytes.tag() {
+        let p = val_as_ptr(self_val)
+        let isz = (read_i64(p, ARRAY_OFF_META) >> 8) & 255
+        let n = read_len(p, OFF_OB_SIZE)
+        return Ok(py_bytes_new_raw(read_i64(p, ARRAY_OFF_DATA).as(Ptr[UInt8]), n * isz))
+    }
+    Err(f"RuntimeError: unknown buffer/array method id {mid}")
+}
+
+fn call_ba_extend_method(self_val Int, args List[Int]) Result[Int, Text] {
+    if args.len() != 1 { return Err("TypeError: bytearray.extend() expects 1 arg") }
+    if val_is_ptr(args[0]) {
+        let sp = val_as_ptr(args[0])
+        let sk = obj_kind(sp)
+        if sk.match(KIND_BYTES | KIND_BYTEARRAY | KIND_MEMVIEW) {
+            discard py_check_ba_mutable(self_val)?
+            let bn = read_len(sp, OFF_OB_SIZE)
+            let sdp = read_i64(
+                sp,
+                if sk == KIND_BYTES { BYTES_OFF_DATA } else if sk == KIND_BYTEARRAY { PyByteArrayLayout.type.offset_of(data_ptr) } else { MEMVIEW_OFF_DATA }
+            )
+            if bn > 0 {
+                let tmp = mem_alloc(bn)
+                mem_copy(tmp, sdp, bn)
+                var bi = 0
+                while bi < bn {
+                    py_bytearray_append(self_val, read_u8(tmp, bi))
+                    bi += 1
+                }
+                mem_free(tmp.as(MutPtr[CVoid]))
+            }
+            return Ok(VAL_NONE)
+        }
+        if sk == KIND_INSTANCE {
+            match py_lookup_special_method(args[0], "__buffer__") {
+                Some(bm) => {
+                    py_decref(bm)
+                    let mv = py_memview_new_with_flags(args[0], 0)?
+                    if py_ba_has_exports(self_val) {
+                        discard py_memview_release_impl(mv); py_decref(mv)
+                        return Err("BufferError: Existing exports of data: object cannot be re-sized")
+                    }
+                    let mp = val_as_ptr(mv)
+                    let bn = read_len(mp, OFF_OB_SIZE)
+                    let sdp = read_i64(mp, MEMVIEW_OFF_DATA)
+                    var bi = 0
+                    while bi < bn {
+                        py_bytearray_append(self_val, read_u8(sdp, bi))
+                        bi += 1
+                    }
+                    let rel_r = py_memview_release_impl(mv); py_decref(mv)
+                    discard rel_r?
+                    return Ok(VAL_NONE)
+                }
+                None => {}
+            }
+        }
+    }
+    discard py_check_ba_mutable(self_val)?
+    discard py_check_length_hint_propagates(args[0])?
+    let it = py_iter_new(args[0])?
+    while true {
+        match py_iter_next_fallible(it) {
+            Ok(Some(v)) => {
+                py_bytearray_append(self_val, py_as_int(v)); py_decref(v)
+            }
+            Ok(None) => { break }
+            Err(e) => {
+                py_decref(it); return Err(e)
+            }
+        }
+    }
+    py_decref(it)
+    Ok(VAL_NONE)
+}
+
+fn call_thread_lock_method(
+    mid Int,
+    self_val Int,
+    args List[Int],
+    kw_names List[Text],
+    kw_vals List[Int]
+) Result[Int, Text] {
+    if mid == RuntimeMethodsId.MThreadStart.tag() { return py_thread_start(self_val) }
+    if mid == RuntimeMethodsId.MThreadJoin.tag() {
+        py_thread_join(self_val)
+        return Ok(VAL_NONE)
+    }
+    if mid == RuntimeMethodsId.MThreadAlive.tag() {
+        return Ok(val_bool(atomic_load64(val_as_ptr(self_val), PyThreadObjLayout.type.offset_of(state)) == 1))
+    }
+    if mid == RuntimeMethodsId.MThreadIsDone.tag() {
+        return Ok(val_bool(atomic_load64(val_as_ptr(self_val), PyThreadObjLayout.type.offset_of(state)) == 2))
+    }
+    if mid == RuntimeMethodsId.MLockAcquire.tag() {
+        var blk = if args.len() >= 1 { py_val_truthy(args[0]) } else { true }
+        var to_s = if args.len() >= 2 && args[1] != VAL_NONE { py_as_float(args[1]) } else { -1.0 }
+        var ki = 0
+        while ki < kw_names.len() && ki < kw_vals.len() {
+            if kw_names[ki] == "blocking" { blk = py_val_truthy(kw_vals[ki]) }
+            if kw_names[ki] == "timeout" && kw_vals[ki] != VAL_NONE { to_s = py_as_float(kw_vals[ki]) }
+            ki += 1
+        }
+        if blk && to_s >= 0.0 {
+            let start_ns = stime.monotonic_ns()
+            let wait_ns = if to_s > 1000000000.0 {
+                1000000000000000000
+            } else {
+                (to_s * 1000000000.0).trunc_as_int() ?? 1000000000000000000
+            }
+            while !py_lock_obj_acquire(self_val, false) {
+                let elapsed = wrapping { stime.monotonic_ns() - start_ns }
+                if elapsed >= wait_ns { return Ok(VAL_FALSE) }
+                sync.sleep_ms(1)
+            }
+            return Ok(VAL_TRUE)
+        }
+        return Ok(val_bool(py_lock_obj_acquire(self_val, blk)))
+    }
+    if mid == RuntimeMethodsId.MLockIsOwned.tag() {
+        let lp = val_as_ptr(self_val)
+        return Ok(val_bool(atomic_load32(lp, PyLockObjLayout.type.offset_of(lock_word)) != 0 && atomic_load64(lp, PyLockObjLayout.type.offset_of(owner_tid)) == current_tid()))
+    }
+    if mid == RuntimeMethodsId.MLockRelSave.tag() {
+        let lp = val_as_ptr(self_val)
+        let cnt = read_i64(lp, PyLockObjLayout.type.offset_of(rec_count))
+        let own = atomic_load64(lp, PyLockObjLayout.type.offset_of(owner_tid))
+        if cnt <= 0 || atomic_load32(lp, PyLockObjLayout.type.offset_of(lock_word)) == 0 {
+            return Err("RuntimeError: cannot release un-acquired lock")
+        }
+        write_i64(lp, PyLockObjLayout.type.offset_of(rec_count), 0)
+        atomic_store64(lp, PyLockObjLayout.type.offset_of(owner_tid), 0)
+        atomic_store32(lp, PyLockObjLayout.type.offset_of(lock_word), 0)
+        let t = py_tuple_new(2)
+        py_tuple_set_init(t, 0, py_int_val(cnt))
+        py_tuple_set_init(t, 1, py_int_val(own))
+        return Ok(t)
+    }
+    if mid == RuntimeMethodsId.MLockAcqRest.tag() {
+        let lp = val_as_ptr(self_val)
+        discard py_lock_obj_acquire(self_val, true)
+        if args.len() >= 1 && val_is_ptr(args[0]) && obj_kind(val_as_ptr(args[0])) == KIND_TUPLE
+            && py_tuple_len(args[0]) >= 1 {
+            write_i64(lp, PyLockObjLayout.type.offset_of(rec_count), py_as_int(py_tuple_get_borrowed(args[0], 0)))
+        }
+        return Ok(VAL_NONE)
+    }
+    if mid == RuntimeMethodsId.MLockRelease.tag() {
+        py_lock_obj_release(self_val)
+        return Ok(VAL_NONE)
+    }
+    if mid == RuntimeMethodsId.MLockEnter.tag() {
+        discard py_lock_obj_acquire(self_val, true)
+        return Ok(VAL_TRUE)
+    }
+    if mid == RuntimeMethodsId.MLockLocked.tag() {
+        return Ok(val_bool(atomic_load32(val_as_ptr(self_val), PyLockObjLayout.type.offset_of(lock_word)) != 0))
+    }
+    if mid == RuntimeMethodsId.MLockAtFork.tag() {
+        let lp = val_as_ptr(self_val)
+        atomic_store32(lp, PyLockObjLayout.type.offset_of(lock_word), 0)
+        atomic_store64(lp, PyLockObjLayout.type.offset_of(owner_tid), 0)
+        if read_i64(lp, PyLockObjLayout.type.offset_of(rec_count)) >= 0 {
+            write_i64(lp, PyLockObjLayout.type.offset_of(rec_count), 0)
+        }
+        return Ok(VAL_NONE)
+    }
+    if mid == RuntimeMethodsId.MLockExit.tag() {
+        py_lock_obj_release(self_val)
+        return Ok(VAL_FALSE)
+    }
+    Err(f"RuntimeError: unknown builtin method id {mid}")
+}

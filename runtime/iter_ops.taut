@@ -1,19 +1,101 @@
 // runtime/iter_ops.taut — Synchronized & Fallible Python Iterator Protocol (P0-01 / P1-29 / P2-05)
 
 import pivot.abi
-//
-// `KIND_ITER` layout (80B):
-//   +40 target       (PyVal: list/tuple/range/str/bytes/keys-snapshot/instance)
-//   +48 cur_idx      (i64)
-//   +56 step_or_flag (i64: step for range, 1 for __getitem__ sequence fallback)
-//   +64 orig_dict    (PyVal: originating dict/set for structural mutation detection, or 0)
-//   +72 expected_sh  (i64: expected dict/set shape_id at `+88` at iterator creation)
+
+pub fn py_range_len_checked(v Int) Result[Int, Text] {
+    let p = val_as_ptr(v)
+    if read_i64(p, PyRangeLayout.type.offset_of(mp_start)) != 0 {
+        let lv = py_range_len_mp(v)
+        let max_v = py_int_val(9223372036854775807)
+        let too_big = py_bigint_cmp(lv, max_v) > 0
+        py_decref(max_v)
+        let iv = py_bigint_to_i64_clamp(lv)
+        py_decref(lv)
+        if too_big || iv < 0 { return Err("OverflowError: Python int too large to convert to C ssize_t") }
+        return Ok(iv)
+    }
+    let start = read_i64(p, PyRangeLayout.type.offset_of(start))
+    let stop = read_i64(p, PyRangeLayout.type.offset_of(stop))
+    let step = read_i64(p, PyRangeLayout.type.offset_of(step))
+    if step > 0 {
+        if stop <= start { return Ok(0) }
+        let diff = wrapping { (stop.wrapping_as(UInt64)) - (start.wrapping_as(UInt64)) - 1u64 }
+        let q_u = diff / (step.as(UInt64))
+        if q_u >= 9223372036854775807u64 {
+            return Err("OverflowError: Python int too large to convert to C ssize_t")
+        }
+        return Ok((q_u + 1u64).as(Int))
+    }
+    if step < 0 {
+        if stop >= start { return Ok(0) }
+        let diff = wrapping { (start.wrapping_as(UInt64)) - (stop.wrapping_as(UInt64)) - 1u64 }
+        let astep = wrapping { 0u64 - (step.wrapping_as(UInt64)) }
+        let q_u = if astep > 0u64 { diff / astep } else { 0u64 }
+        if q_u >= 9223372036854775807u64 {
+            return Err("OverflowError: Python int too large to convert to C ssize_t")
+        }
+        return Ok((q_u + 1u64).as(Int))
+    }
+    Ok(0)
+}
 
 pub fn py_range_len_big_i64(v Int) Int {
     let lv = py_range_len_mp(v)
     let res = py_bigint_to_i64_clamp(lv)
     py_decref(lv)
     res
+}
+
+pub fn py_range_contains_fallible(rng Int, item Int) Result[Bool, Text] {
+    if py_is_int(item) { return Ok(py_range_contains_mp(rng, item)) }
+    if py_is_float(item) {
+        let fv = py_as_float(item)
+        if fv != fv || fv > 1.0e308 || fv < -1.0e308 { return Ok(false) }
+        if fv >= -9007199254740992.0 && fv <= 9007199254740992.0 {
+            let iv = fv.as?(Int) ?? 0
+            if iv.as(Float64) != fv { return Ok(false) }
+            let iv_obj = py_int_val(iv)
+            let ok = py_range_contains_mp(rng, iv_obj)
+            py_decref(iv_obj)
+            return Ok(ok)
+        }
+        match call_m10_int_builtin([item]) {
+            Ok(bv) => {
+                let b_flt = py_as_float(bv)
+                let ok = b_flt == fv && py_range_contains_mp(rng, bv)
+                py_decref(bv)
+                return Ok(ok)
+            }
+            Err(_) => { return Ok(false) }
+        }
+    }
+    let it = py_iter_new(rng)?
+    while true {
+        match py_iter_next_fallible(it) {
+            Ok(Some(cur)) => {
+                let eq = py_val_eq_fallible(cur, item)
+                py_decref(cur)
+                match eq {
+                    Ok(true) => {
+                        py_decref(it)
+                        return Ok(true)
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        py_decref(it)
+                        return Err(e)
+                    }
+                }
+            }
+            Ok(None) => { break }
+            Err(e) => {
+                py_decref(it)
+                return Err(e)
+            }
+        }
+    }
+    py_decref(it)
+    Ok(false)
 }
 
 pub fn py_range_contains_mp(rng Int, item Int) Bool {
@@ -95,9 +177,9 @@ pub fn py_seq_getitem(obj Int, idx Int) Result[Int, Text] {
                 tmp.push(py_tuple_get_borrowed(obj, i))
                 i += step
             }
-            let out = py_tuple_new(len(tmp))
+            let out = py_tuple_new(tmp.len())
             var j = 0
-            while j < len(tmp) {
+            while j < tmp.len() {
                 py_tuple_set_init(out, j, tmp[j])
                 j += 1
             }
@@ -114,7 +196,7 @@ pub fn py_seq_getitem(obj Int, idx Int) Result[Int, Text] {
         }
         if k == KIND_STR { return Ok(py_str_char_slice_adj(p, lo, hi, step)) }
         if k == KIND_BYTES || k == KIND_BYTEARRAY {
-            let dp = read_i64(p, 48)
+            let dp = read_i64(p, BYTES_OFF_DATA)
             let ba = py_bytearray_new(0)
             var i = lo
             while (step > 0 && i < hi) || (step < 0 && i > hi) {
@@ -123,7 +205,7 @@ pub fn py_seq_getitem(obj Int, idx Int) Result[Int, Text] {
             }
             if k == KIND_BYTES {
                 let bp = val_as_ptr(ba)
-                let res = py_bytes_new_raw(read_i64(bp, 48).as(Ptr[UInt8]), read_i64(bp, OFF_OB_SIZE))
+                let res = py_bytes_new_raw(read_i64(bp, PyByteArrayLayout.type.offset_of(data_ptr)).as(Ptr[UInt8]), read_i64(bp, OFF_OB_SIZE))
                 py_decref(ba); return Ok(res)
             }
             return Ok(ba)
@@ -144,58 +226,83 @@ pub fn py_seq_getitem(obj Int, idx Int) Result[Int, Text] {
         let n = read_len(p, OFF_OB_SIZE)
         let ii = if raw_idx < 0 { n + raw_idx } else { raw_idx }
         if ii < 0 || ii >= n { return Err("IndexError: index out of range") }
-        return Ok(py_int_val(read_u8(read_i64(p, 48), ii)))
+        return Ok(py_int_val(read_u8(read_i64(p, BYTES_OFF_DATA), ii)))
     }
     Err(f"TypeError: '{py_type_name(obj)}' object is not subscriptable")
 }
 
 fn iter_exhaust_release(ip Int) {
-    let mode = read_i64(ip, 56)
-    let tgt = read_i64(ip, 40)
-    let orig = read_i64(ip, 64)
+    let mode = read_i64(ip, PyIterLayout.type.offset_of(step_or_flag))
+    let tgt = read_i64(ip, PyIterLayout.type.offset_of(target))
+    let orig = read_i64(ip, PyIterLayout.type.offset_of(orig_dict))
+    let is_rng = tgt != 0 && val_is_ptr(tgt) && obj_kind(val_as_ptr(tgt)) == KIND_RANGE
     var ex_tag = 0
-    if mode == 9 { ex_tag = 3 }
-    else if mode == 0 && orig == 0 && tgt != 0 && val_is_ptr(tgt) {
+    if !is_rng && mode == 9 { ex_tag = 3 }
+    else if !is_rng && mode == 2 { ex_tag = 4 }
+    else if !is_rng && mode == 0 && orig == 0 && tgt != 0 && val_is_ptr(tgt) {
         let tk = obj_kind(val_as_ptr(tgt))
         if tk == KIND_STR { ex_tag = 1 }
         else if tk == KIND_LIST { ex_tag = 2 }
     }
-    write_i64(ip, 56, 8)
-    write_i64(ip, 40, 0)
-    write_i64(ip, 64, 0)
-    write_i64(ip, 72, ex_tag)
+    write_i64(ip, PyIterLayout.type.offset_of(step_or_flag), 8)
+    write_i64(ip, PyIterLayout.type.offset_of(target), 0)
+    write_i64(ip, PyIterLayout.type.offset_of(orig_dict), 0)
+    write_i64(ip, PyIterLayout.type.offset_of(exp_shape), ex_tag)
     if tgt != 0 { py_decref(tgt) }
     if orig != 0 { py_decref(orig) }
 }
 
 pub fn py_iter_setstate(obj Int, args List[Int]) Result[Int, Text] {
-    if len(args) != 1 { return Err("TypeError: __setstate__() takes exactly one argument") }
+    if args.len() != 1 { return Err("TypeError: __setstate__() takes exactly one argument") }
     let (iv_obj, _) = py_number_index_pair(args[0])?
-    let pos_raw = py_as_int(iv_obj)
-    py_decref(iv_obj)
     let ip = val_as_ptr(obj)
-    let mode = read_i64(ip, 56)
-    if mode == 8 { return Ok(VAL_NONE) }
-    let pos = if pos_raw < 0 { 0 } else { pos_raw }
-    let tgt = read_i64(ip, 40)
+    let mode = read_i64(ip, PyIterLayout.type.offset_of(step_or_flag))
+    let tgt = read_i64(ip, PyIterLayout.type.offset_of(target))
     if tgt != 0 && val_is_ptr(tgt) && obj_kind(val_as_ptr(tgt)) == KIND_RANGE {
         let tp = val_as_ptr(tgt)
-        let start = read_i64(tp, 40)
-        let step = read_i64(tp, 56)
-        write_i64(ip, 48, wrapping { start + pos * step })
+        if read_i64(tp, PyRangeLayout.type.offset_of(mp_start)) != 0 {
+            let start_v = read_i64(tp, PyRangeLayout.type.offset_of(mp_start))
+            let step_v = read_i64(tp, PyRangeLayout.type.offset_of(mp_step))
+            let pos_v = if py_bigint_cmp(iv_obj, py_int_val(0)) < 0 { py_int_val(0) } else { iv_obj }
+            let delta = py_int_mul_safe(pos_v, step_v)
+            let new_cur = py_int_add_safe(start_v, delta)
+            py_decref(delta)
+            py_decref(iv_obj)
+            let old_cur = read_i64(ip, PyIterLayout.type.offset_of(orig_dict))
+            write_i64(ip, PyIterLayout.type.offset_of(orig_dict), new_cur)
+            if old_cur != 0 { py_decref(old_cur) }
+            return Ok(VAL_NONE)
+        }
+        let pos_raw = py_as_int(iv_obj)
+        py_decref(iv_obj)
+        let pos = if pos_raw < 0 { 0 } else { pos_raw }
+        let start = read_i64(tp, PyRangeLayout.type.offset_of(start))
+        let step = read_i64(tp, PyRangeLayout.type.offset_of(step))
+        write_i64(ip, PyIterLayout.type.offset_of(cur), wrapping { start + pos * step })
         return Ok(VAL_NONE)
     }
+    if mode == 8 {
+        py_decref(iv_obj)
+        return Ok(VAL_NONE)
+    }
+    let pos_raw = py_as_int(iv_obj)
+    py_decref(iv_obj)
     if mode == 9 && tgt != 0 && val_is_ptr(tgt) {
+        if pos_raw < 0 {
+            iter_exhaust_release(ip)
+            return Ok(VAL_NONE)
+        }
         let n = read_len(val_as_ptr(tgt), OFF_OB_SIZE)
-        let clamped = if pos >= n { n - 1 } else { pos }
-        write_i64(ip, 48, clamped)
+        let clamped = if pos_raw >= n { n - 1 } else { pos_raw }
+        write_i64(ip, PyIterLayout.type.offset_of(cur), clamped)
         return Ok(VAL_NONE)
     }
-    write_i64(ip, 48, pos)
+    let pos = if pos_raw < 0 { 0 } else { pos_raw }
+    write_i64(ip, PyIterLayout.type.offset_of(cur), pos)
     Ok(VAL_NONE)
 }
 
-pub const DICT_META_PROXY      Int = 0x01000000 // bit 24 on KIND_DICT: read-only mappingproxy view
+pub const DICT_META_PROXY Int = 0x01000000 // bit 24 on KIND_DICT: read-only mappingproxy view
 
 pub fn py_dict_view_kind(v Int) Int {
     if !val_is_ptr(v) { return -1 }
@@ -209,7 +316,7 @@ pub fn py_dict_view_kind(v Int) Int {
 pub fn py_dict_view_contains(container Int, item Int) Option[Result[Bool, Text]] {
     let dvk = py_dict_view_kind(container)
     if dvk != 0 && dvk != 2 { return None }
-    let od = read_i64(val_as_ptr(container), 64)
+    let od = read_i64(val_as_ptr(container), PyDictViewLayout.type.offset_of(owner_dict))
     if od == 0 || !val_is_ptr(od) { return None }
     if dvk == 0 {
         if !py_is_hashable(item) { return Some(Ok(false)) }
@@ -225,10 +332,9 @@ pub fn py_dict_view_contains(container Int, item Int) Option[Result[Bool, Text]]
     if !py_is_hashable(ik) { return Some(Ok(false)) }
     match py_dict_get_opt(od, ik) {
         Some(dv) => {
-            let ok = dv == iv || py_val_eq(dv, iv)
+            let ok_r = if dv == iv { Ok(true) } else { py_val_eq_fallible(dv, iv) }
             py_decref(dv)
-            if exc_occurred() { return Some(Err(py_exc_format(exc_get()))) }
-            Some(Ok(ok))
+            return Some(ok_r)
         }
         None => {
             if exc_occurred() { return Some(Err(py_exc_format(exc_get()))) }
@@ -237,63 +343,126 @@ pub fn py_dict_view_contains(container Int, item Int) Option[Result[Bool, Text]]
     }
 }
 
-pub fn py_dict_view_eq_set(a Int, b Int) Bool {
+fn dict_view_is_subset_of(src Int, dst Int) Result[Bool, Text] {
+    let dst_vk = py_dict_view_kind(dst)
+    let it = py_iter_new(src)?
+    while true {
+        match py_iter_next_fallible(it) {
+            Ok(Some(item)) => {
+                let has = if dst_vk == 0 || dst_vk == 2 {
+                    match py_dict_view_contains(dst, item) {
+                        Some(r) => {
+                            match r {
+                                Ok(b) => b
+                                Err(e) => {
+                                    py_decref(item); py_decref(it)
+                                    return Err(e)
+                                }
+                            }
+                        }
+                        None => false
+                    }
+                } else {
+                    if !py_is_hashable(item) {
+                        false
+                    } else {
+                        let c = py_dict_contains(dst, item)
+                        if exc_occurred() {
+                            py_decref(item); py_decref(it)
+                            return Err(py_exc_format(exc_get()))
+                        }
+                        c
+                    }
+                }
+                py_decref(item)
+                if !has {
+                    py_decref(it)
+                    return Ok(false)
+                }
+            }
+            Ok(None) => { break }
+            Err(e) => {
+                py_decref(it)
+                return Err(e)
+            }
+        }
+    }
+    py_decref(it)
+    Ok(true)
+}
+
+pub fn py_dict_view_richcmp(op_idx Int, a Int, b Int) Result[Option[Int], Text] {
     let va = py_dict_view_kind(a)
     let vb = py_dict_view_kind(b)
     let a_setlike = (va == 0 || va == 2)
         || (val_is_ptr(a) && obj_kind(val_as_ptr(a)).match(KIND_SET | KIND_FROZENSET))
     let b_setlike = (vb == 0 || vb == 2)
         || (val_is_ptr(b) && obj_kind(val_as_ptr(b)).match(KIND_SET | KIND_FROZENSET))
-    if !a_setlike || !b_setlike { return false }
-    let sa_r = call_core_builtin(B_SET, [a], [], [])
-    let sb_r = call_core_builtin(B_SET, [b], [], [])
-    match (sa_r, sb_r) {
-        (Ok(sa), Ok(sb)) => {
-            let eq = py_val_eq(sa, sb)
-            py_decref(sa); py_decref(sb)
-            eq
-        }
-        (Ok(sa), Err(_)) => {
-            py_decref(sa)
-            exc_clear()
-            false
-        }
-        (Err(_), Ok(sb)) => {
-            py_decref(sb)
-            exc_clear()
-            false
-        }
-        (Err(_), Err(_)) => {
-            exc_clear()
-            false
-        }
+    if !a_setlike || !b_setlike {
+        if op_idx == RICHCMP_EQ { return Ok(Some(VAL_FALSE)) }
+        if op_idx == RICHCMP_NE { return Ok(Some(VAL_TRUE)) }
+        return Ok(None)
+    }
+    let la = py_len_val(a)?
+    let lb = py_len_val(b)?
+    if op_idx == RICHCMP_EQ || op_idx == RICHCMP_NE {
+        if la != lb { return Ok(Some(val_bool(op_idx == RICHCMP_NE))) }
+        let eq = dict_view_is_subset_of(a, b)?
+        return Ok(Some(val_bool(if op_idx == RICHCMP_NE { !eq } else { eq })))
+    }
+    if op_idx == RICHCMP_LT {
+        if la >= lb { return Ok(Some(VAL_FALSE)) }
+        return Ok(Some(val_bool(dict_view_is_subset_of(a, b)?)))
+    }
+    if op_idx == RICHCMP_LE {
+        if la > lb { return Ok(Some(VAL_FALSE)) }
+        return Ok(Some(val_bool(dict_view_is_subset_of(a, b)?)))
+    }
+    if op_idx == RICHCMP_GT {
+        if la <= lb { return Ok(Some(VAL_FALSE)) }
+        return Ok(Some(val_bool(dict_view_is_subset_of(b, a)?)))
+    }
+    if la < lb { return Ok(Some(VAL_FALSE)) }
+    Ok(Some(val_bool(dict_view_is_subset_of(b, a)?)))
+}
+
+pub fn py_dict_view_eq_set(a Int, b Int) Bool {
+    match py_dict_view_richcmp(RICHCMP_EQ, a, b) {
+        Ok(Some(v)) => v == VAL_TRUE
+        _ => false
     }
 }
 
 pub fn py_code_view_eq(pa Int, pb Int) Bool {
     if pa == pb { return true }
-    let ca = read_i64(pa, 40)
-    let cb = read_i64(pb, 40)
+    let ca = read_i64(pa, PyCodeViewLayout.type.offset_of(code_ptr))
+    let cb = read_i64(pb, PyCodeViewLayout.type.offset_of(code_ptr))
     if ca == cb { return true }
     if ca == 0 || cb == 0 { return false }
-    if read_i64(ca, CO_OFF_ARGCOUNT) != read_i64(cb, CO_OFF_ARGCOUNT) { return false }
-    if read_i64(ca, CO_OFF_NLOCALS) != read_i64(cb, CO_OFF_NLOCALS) { return false }
-    if read_i64(ca, CO_OFF_FLAGS) != read_i64(cb, CO_OFF_FLAGS) { return false }
-    let in_a = read_len(ca, CO_OFF_INS_LEN)
-    let in_b = read_len(cb, CO_OFF_INS_LEN)
+    if read_i64(ca, CodeObjHdrLayout.type.offset_of(argcount)) != read_i64(cb, CodeObjHdrLayout.type.offset_of(argcount)) {
+        return false
+    }
+    if read_i64(ca, CodeObjHdrLayout.type.offset_of(nlocals)) != read_i64(cb, CodeObjHdrLayout.type.offset_of(nlocals)) {
+        return false
+    }
+    if read_i64(ca, CodeObjHdrLayout.type.offset_of(flags)) != read_i64(cb, CodeObjHdrLayout.type.offset_of(flags)) {
+        return false
+    }
+    let in_a = read_len(ca, CodeObjHdrLayout.type.offset_of(ins_len))
+    let in_b = read_len(cb, CodeObjHdrLayout.type.offset_of(ins_len))
     if in_a != in_b { return false }
-    let ip_a = read_i64(ca, CO_OFF_INS_PTR)
-    let ip_b = read_i64(cb, CO_OFF_INS_PTR)
+    let ip_a = read_i64(ca, CodeObjHdrLayout.type.offset_of(ins_ptr))
+    let ip_b = read_i64(cb, CodeObjHdrLayout.type.offset_of(ins_ptr))
     var i = 0
     while i < in_a {
         if read_i64(ip_a, i * 8) != read_i64(ip_b, i * 8) { return false }
         i += 1
     }
-    let cn_a = read_len(ca, CO_OFF_CONSTS_LEN)
-    let cn_b = read_len(cb, CO_OFF_CONSTS_LEN)
+    let cn_a = read_len(ca, CodeObjHdrLayout.type.offset_of(consts_len))
+    let cn_b = read_len(cb, CodeObjHdrLayout.type.offset_of(consts_len))
     if cn_a != cn_b { return false }
-    let cp_a = read_i64(ca, CO_OFF_CONSTS_PTR)
-    let cp_b = read_i64(cb, CO_OFF_CONSTS_PTR)
+    let cp_a = read_i64(ca, CodeObjHdrLayout.type.offset_of(consts_ptr))
+    let cp_b = read_i64(cb, CodeObjHdrLayout.type.offset_of(consts_ptr))
     i = 0
     while i < cn_a {
         let va = read_i64(cp_a, i * 8)
@@ -319,27 +488,79 @@ pub fn py_range_reduce(p Int) Result[Int, Text] {
     Ok(res)
 }
 
-pub fn py_iter_reduce(obj Int) Result[Int, Text] {
+pub fn py_iter_reduce_with_cls(obj Int, cls_override Int) Result[Int, Text] {
     let ip = val_as_ptr(obj)
     let bdict = init_builtins_dict()
-    let is_rev = read_i64(ip, 56) == 9
+    let tgt0 = read_i64(ip, PyIterLayout.type.offset_of(target))
+    let is_rng0 = tgt0 != 0 && val_is_ptr(tgt0) && obj_kind(val_as_ptr(tgt0)) == KIND_RANGE
+    let mode0 = read_i64(ip, PyIterLayout.type.offset_of(step_or_flag))
+    let ex0 = read_i64(ip, PyIterLayout.type.offset_of(exp_shape))
+    if (!is_rng0 && mode0 == 2) || (!is_rng0 && mode0 == 8 && ex0 == 4) {
+        let ecls = if cls_override != 0 {
+            py_incref(cls_override)
+            cls_override
+        } else {
+            py_dict_get_str(bdict, "enumerate") ?? py_builtin_new(B_ENUMERATE, "enumerate", 0)
+        }
+        let m_now = read_i64(ip, PyIterLayout.type.offset_of(step_or_flag))
+        let tgt_now = read_i64(ip, PyIterLayout.type.offset_of(target))
+        let at = py_tuple_new(2)
+        if m_now == 8 || tgt_now == 0 {
+            let empty = py_tuple_new(0)
+            let eit = py_iter_new(empty)?
+            py_decref(empty)
+            py_tuple_set_init(at, 0, eit)
+            py_tuple_set_init(at, 1, py_int_val(0))
+            py_decref(eit)
+        } else {
+            let big_c = read_i64(ip, PyIterLayout.type.offset_of(orig_dict))
+            let cv = if big_c != 0 {
+                py_incref(big_c)
+                big_c
+            } else {
+                py_int_val(read_i64(ip, PyIterLayout.type.offset_of(cur)))
+            }
+            py_tuple_set_init(at, 0, tgt_now)
+            py_tuple_set_init(at, 1, cv)
+            py_decref(cv)
+        }
+        let res = py_tuple_new(2)
+        py_tuple_set_init(res, 0, ecls); py_tuple_set_init(res, 1, at)
+        py_decref(ecls); py_decref(at)
+        return Ok(res)
+    }
+    py_iter_reduce(obj)
+}
+
+pub fn py_iter_reduce(obj Int) Result[Int, Text] {
+    let ip = val_as_ptr(obj)
+    let tgt_chk = read_i64(ip, PyIterLayout.type.offset_of(target))
+    let is_rng_chk = tgt_chk != 0 && val_is_ptr(tgt_chk) && obj_kind(val_as_ptr(tgt_chk)) == KIND_RANGE
+    let mode_chk = read_i64(ip, PyIterLayout.type.offset_of(step_or_flag))
+    if (!is_rng_chk && mode_chk == 2)
+        || (!is_rng_chk && mode_chk == 8 && read_i64(ip, PyIterLayout.type.offset_of(exp_shape)) == 4) {
+        return py_iter_reduce_with_cls(obj, 0)
+    }
+    let bdict = init_builtins_dict()
+    let is_rev = !is_rng_chk && read_i64(ip, PyIterLayout.type.offset_of(step_or_flag)).match(9 | 15)
     let fn_v = if is_rev {
         py_dict_get_str(bdict, "reversed") ?? py_builtin_new(B_REVERSED, "reversed", 0)
     } else {
-        py_dict_get_str(bdict, "iter") ?? py_builtin_new(B_ITER, "iter", 0)
+        py_dict_get_str(bdict, "iter") ?? py_builtin_new(RuntimeBuiltinsId.BIter.tag(), "iter", 0)
     }
     // Re-read iterator fields AFTER dict lookup (lookup may re-entrantly exhaust `obj`!)
-    let mode = read_i64(ip, 56)
-    let tgt = read_i64(ip, 40)
-    if mode == 8 || tgt == 0 {
-        let ex_tag = read_i64(ip, 72)
+    let mode = read_i64(ip, PyIterLayout.type.offset_of(step_or_flag))
+    let tgt = read_i64(ip, PyIterLayout.type.offset_of(target))
+    let is_rng = tgt != 0 && val_is_ptr(tgt) && obj_kind(val_as_ptr(tgt)) == KIND_RANGE
+    if (!is_rng && mode == 8) || tgt == 0 {
+        let ex_tag = read_i64(ip, PyIterLayout.type.offset_of(exp_shape))
         let use_rev = ex_tag == 3
         let rf = if use_rev && !is_rev {
             py_decref(fn_v)
             py_dict_get_str(bdict, "reversed") ?? py_builtin_new(B_REVERSED, "reversed", 0)
         } else if !use_rev && is_rev {
             py_decref(fn_v)
-            py_dict_get_str(bdict, "iter") ?? py_builtin_new(B_ITER, "iter", 0)
+            py_dict_get_str(bdict, "iter") ?? py_builtin_new(RuntimeBuiltinsId.BIter.tag(), "iter", 0)
         } else { fn_v }
         let empty = if ex_tag == 1 { py_str_new("") }
         else if ex_tag == 2 || ex_tag == 3 { py_list_new(0) }
@@ -350,16 +571,16 @@ pub fn py_iter_reduce(obj Int) Result[Int, Text] {
         py_decref(rf); py_decref(at); py_decref(empty)
         return Ok(res)
     }
-    if mode == 9 {
+    if !is_rng && (mode == 9 || mode == 15) {
         let at = py_tuple_new(1); py_tuple_set_init(at, 0, tgt)
         let res = py_tuple_new(3)
         py_tuple_set_init(res, 0, fn_v); py_tuple_set_init(res, 1, at)
-        py_tuple_set_init(res, 2, py_int_val(read_i64(ip, 48)))
+        py_tuple_set_init(res, 2, py_int_val(read_i64(ip, PyIterLayout.type.offset_of(cur))))
         py_decref(fn_v); py_decref(at)
         return Ok(res)
     }
-    if mode == 7 {
-        if read_i64(ip, 48) != 0 {
+    if !is_rng && mode == 7 {
+        if read_i64(ip, PyIterLayout.type.offset_of(cur)) != 0 {
             let empty = py_tuple_new(0)
             let at = py_tuple_new(1); py_tuple_set_init(at, 0, empty)
             let res = py_tuple_new(2)
@@ -367,26 +588,42 @@ pub fn py_iter_reduce(obj Int) Result[Int, Text] {
             py_decref(fn_v); py_decref(at); py_decref(empty)
             return Ok(res)
         }
-        let sent = read_i64(ip, 64)
+        let sent = read_i64(ip, PyIterLayout.type.offset_of(orig_dict))
         let at = py_tuple_new(2); py_tuple_set_init(at, 0, tgt); py_tuple_set_init(at, 1, sent)
         let res = py_tuple_new(2)
         py_tuple_set_init(res, 0, fn_v); py_tuple_set_init(res, 1, at)
         py_decref(fn_v); py_decref(at)
         return Ok(res)
     }
-    var state_idx = read_i64(ip, 48)
+    var state_val = py_int_val(read_i64(ip, PyIterLayout.type.offset_of(cur)))
     if val_is_ptr(tgt) && obj_kind(val_as_ptr(tgt)) == KIND_RANGE {
         let tp = val_as_ptr(tgt)
-        let start = read_i64(tp, 40)
-        let step = read_i64(tp, 56)
-        state_idx = if step != 0 { (state_idx - start) / step } else { 0 }
-        if state_idx < 0 { state_idx = 0 }
+        if read_i64(tp, PyRangeLayout.type.offset_of(mp_start)) != 0 {
+            let cur_v = read_i64(ip, PyIterLayout.type.offset_of(orig_dict))
+            let start_v = read_i64(tp, PyRangeLayout.type.offset_of(mp_start))
+            let step_v = read_i64(tp, PyRangeLayout.type.offset_of(mp_step))
+            let diff = py_int_sub_safe(cur_v, start_v)
+            let (q, rem) = py_bigint_divmod(diff, step_v)?
+            py_decref(diff); py_decref(rem)
+            py_decref(state_val)
+            state_val = if py_bigint_cmp(q, py_int_val(0)) < 0 {
+                py_decref(q)
+                py_int_val(0)
+            } else { q }
+        } else {
+            let start = read_i64(tp, PyRangeLayout.type.offset_of(start))
+            let step = read_i64(tp, PyRangeLayout.type.offset_of(step))
+            var sidx = if step != 0 { (read_i64(ip, PyIterLayout.type.offset_of(cur)) - start) / step } else { 0 }
+            if sidx < 0 { sidx = 0 }
+            py_decref(state_val)
+            state_val = py_int_val(sidx)
+        }
     }
     let at = py_tuple_new(1); py_tuple_set_init(at, 0, tgt)
     let res = py_tuple_new(3)
     py_tuple_set_init(res, 0, fn_v); py_tuple_set_init(res, 1, at)
-    py_tuple_set_init(res, 2, py_int_val(state_idx))
-    py_decref(fn_v); py_decref(at)
+    py_tuple_set_init(res, 2, state_val)
+    py_decref(fn_v); py_decref(at); py_decref(state_val)
     Ok(res)
 }
 
@@ -407,14 +644,14 @@ fn py_is_valid_iterator(rv Int) Bool {
 }
 
 fn alloc_iter_obj(target Int, cur Int, step_or_flag Int, orig_dict Int, expected_sh Int, incref_tgt Bool) Int {
-    let obj = obj_alloc(KIND_ITER, 80)
+    let obj = obj_alloc(KIND_ITER, PyIterLayout.type.size)
     if incref_tgt { py_incref(target) }
     if orig_dict != 0 { py_incref(orig_dict) }
-    write_i64(obj, 40, target)
-    write_i64(obj, 48, cur)
-    write_i64(obj, 56, step_or_flag)
-    write_i64(obj, 64, orig_dict)
-    write_i64(obj, 72, expected_sh)
+    write_i64(obj, PyIterLayout.type.offset_of(target), target)
+    write_i64(obj, PyIterLayout.type.offset_of(cur), cur)
+    write_i64(obj, PyIterLayout.type.offset_of(step_or_flag), step_or_flag)
+    write_i64(obj, PyIterLayout.type.offset_of(orig_dict), orig_dict)
+    write_i64(obj, PyIterLayout.type.offset_of(exp_shape), expected_sh)
     val_ptr(obj.as(MutPtr[CVoid]))
 }
 
@@ -424,11 +661,9 @@ pub const LIST_META_ALL_FLOAT  Int = 0x08000000 // bit 27: verified homogeneous 
 
 /// O(1) cached homogeneous `list[float]` verification (single-threaded Tier-2 / OSR entry guard).
 pub fn py_list_verify_all_float_st(lp Int) Bool {
-    if (atomic_load64(lp, OFF_OB_META) & LIST_META_ALL_FLOAT) != 0 {
-        return true
-    }
+    if (atomic_load64(lp, OFF_OB_META) & LIST_META_ALL_FLOAT) != 0 { return true }
     let ln = read_i64(lp, OFF_OB_SIZE)
-    let items = read_i64(lp, 48)
+    let items = read_i64(lp, LIST_OFF_ITEMS)
     let mask UInt64 = 0xFFF8000000000000u64
     var ei = 0
     while ei + 4 <= ln {
@@ -445,9 +680,7 @@ pub fn py_list_verify_all_float_st(lp Int) Bool {
         ei += 4
     }
     while ei < ln {
-        if !val_is_float(read_i64(items, ei * 8)) {
-            return false
-        }
+        if !val_is_float(read_i64(items, ei * 8)) { return false }
         ei += 1
     }
     let meta = atomic_load64(lp, OFF_OB_META)
@@ -460,7 +693,7 @@ pub fn py_list_canon_nan_f64_slice_st(lp Int, lo_in Int, hi_in Int) {
     let ln = read_i64(lp, OFF_OB_SIZE)
     let lo = if lo_in < 0 { 0 } else if lo_in > ln { ln } else { lo_in }
     let hi = if hi_in < lo { lo } else if hi_in > ln { ln } else { hi_in }
-    let items = read_i64(lp, 48)
+    let items = read_i64(lp, LIST_OFF_ITEMS)
     let mask UInt64 = 0xFFF8000000000000u64
     var ei = lo
     while ei + 4 <= hi {
@@ -477,9 +710,7 @@ pub fn py_list_canon_nan_f64_slice_st(lp Int, lo_in Int, hi_in Int) {
         ei += 4
     }
     while ei < hi {
-        if !val_is_float(read_i64(items, ei * 8)) {
-            write_i64(items, ei * 8, QNAN_CANON_BITS)
-        }
+        if !val_is_float(read_i64(items, ei * 8)) { write_i64(items, ei * 8, QNAN_CANON_BITS) }
         ei += 1
     }
     let meta = atomic_load64(lp, OFF_OB_META)
@@ -501,42 +732,39 @@ pub fn py_dict_view_list_new(dict_val Int, view_kind Int) Int {
     }
     let tp = val_as_ptr(tmp)
     let sz = read_i64(tp, OFF_OB_SIZE)
-    let items = read_i64(tp, 48)
-    let cap = read_i64(tp, 56)
+    let items = read_i64(tp, LIST_OFF_ITEMS)
+    let cap = read_i64(tp, PyListLayout.type.offset_of(cap))
     write_i64(tp, OFF_OB_SIZE, 0)
-    write_i64(tp, 48, 0)
+    write_i64(tp, LIST_OFF_ITEMS, 0)
     py_decref(tmp)
-    let obj = obj_alloc(KIND_LIST, 72)
+    let obj = obj_alloc(KIND_LIST, PyDictViewLayout.type.size)
     write_i64(obj, OFF_OB_SIZE, sz)
-    write_i64(obj, 48, items)
-    write_i64(obj, 56, cap)
+    write_i64(obj, LIST_OFF_ITEMS, items)
+    write_i64(obj, PyListLayout.type.offset_of(cap), cap)
     py_incref(dict_val)
-    write_i64(obj, 64, dict_val)
+    write_i64(obj, PyDictViewLayout.type.offset_of(owner_dict), dict_val)
     let base_meta = read_i64(obj, OFF_OB_META)
     write_i64(obj, OFF_OB_META, base_meta | LIST_META_DICT_VIEW | ((view_kind & 3) << LIST_META_VIEW_SHIFT))
     val_ptr(obj.as(MutPtr[CVoid]))
 }
 
 pub fn py_iter_from_owned_list(lst Int) Result[Int, Text] {
-    let it = alloc_iter_obj(lst, 0, 0, 0, 0, false)
-    Ok(it)
+    Ok(alloc_iter_obj(lst, 0, 0, 0, 0, false))
 }
 
 pub fn py_iter_from_owned_list_tracked(lst Int, orig Int, exp_ver Int) Int {
     alloc_iter_obj(lst, 0, 0, orig, exp_ver, false)
 }
 
-pub fn py_iter_list_reversed_new(lst Int) Int {
-    let n = py_list_len(lst)
-    alloc_iter_obj(lst, n - 1, 9, 0, 0, true)
+pub fn py_iter_from_owned_list_rev_dict(lst Int, orig Int, exp_ver Int, orig_used Int) Int {
+    alloc_iter_obj(lst, 0, 14 | (orig_used << 8), orig, exp_ver, false)
 }
 
-/// Canonical CPython 3.14 `PyNumber_Index(v)`:
-/// - Returns `(owned_int_val, err_type_name)` where `owned_int_val` satisfies `py_is_int` (preserving `KIND_INT_MP` BigInt!).
-/// - Exact `int`/`bool` and `int` subclasses (`class A(int)`, `IntEnum`) use their integer value directly without calling `__index__`.
-/// - Other instances/metaclasses call type-level `__index__` via `lookup_type_special_bound` and emit `DeprecationWarning`
-///   when `__index__` returns a strict `int` subclass (`bool` or `class A(int)`).
-/// - Borrows `v` (does not decref `v`).
+pub fn py_iter_seq_reversed_new(src Int, seq_len Int) Int {
+    alloc_iter_obj(src, seq_len - 1, 15, 0, 0, true)
+}
+
+/// Canonical CPython 3.14 `PyNumber_Index(v)`.
 pub fn py_number_index_pair(v Int) Result[(Int, Text), Text] {
     if py_is_int(v) {
         py_incref(v)
@@ -609,14 +837,14 @@ pub fn py_number_index_pair(v Int) Result[(Int, Text), Text] {
 }
 
 /// Canonical CPython 3.14 `slot_sq_length` / `PyObject_Size` result coercion (`__len__()` -> `0 <= n <= i64::MAX`).
-/// Consumes (decrefs) `lv` on ALL return paths (`Ok` and `Err`).
 pub fn py_len_result_to_ssize(lv Int) Result[Int, Text] {
     let idx_r = py_number_index_pair(lv)
     py_decref(lv)
     let (iv, tn) = idx_r?
     if py_is_bigint_mp(iv) {
         let p = val_as_ptr(iv)
-        let is_neg = if read_i64(p, 48) != 0 && read_i64(p, OFF_OB_SIZE) > 0 { 1 } else { 0 }
+        let is_neg = if read_i64(p, PyIntMpLayout.type.offset_of(sign)) != 0
+            && read_i64(p, OFF_OB_SIZE) > 0 { 1 } else { 0 }
         let max_v = py_int_val(9223372036854775807)
         let exceeds = if is_neg == 0 && py_bigint_cmp(iv, max_v) > 0 { 1 } else { 0 }
         py_decref(max_v)
@@ -636,19 +864,15 @@ pub fn py_len_result_to_ssize(lv Int) Result[Int, Text] {
     }
     let n = py_as_int(iv)
     py_decref(iv)
-    let cls = abi.abi_len_ssize_classify(if n < 0 { 1 } else { 0 }, 0)
-    if cls == -1 {
+    if abi.abi_len_ssize_classify(if n < 0 { 1 } else { 0 }, 0) == -1 {
         return Err("ValueError: __len__() should return >= 0")
     }
     Ok(n)
 }
 
-/// Propagates non-TypeError exceptions from `__len__` / `__length_hint__` when pre-sizing
-/// containers (`list(it)`, `list.extend(it)`, `bytearray.extend(it)`).
+/// Propagates non-TypeError exceptions from `__len__` / `__length_hint__` when pre-sizing containers.
 pub fn py_check_length_hint_propagates(iterable Int) Result[Int, Text] {
-    if !val_is_ptr(iterable) { return Ok(0) }
-    let k = obj_kind(val_as_ptr(iterable))
-    if k != KIND_INSTANCE { return Ok(0) }
+    if !val_is_ptr(iterable) || obj_kind(val_as_ptr(iterable)) != KIND_INSTANCE { return Ok(0) }
     match py_lookup_special_method(iterable, "__len__") {
         Some(lm) => {
             let lr = py_call_reentrant_exc(lm, [], 0)
@@ -696,143 +920,9 @@ pub fn py_check_length_hint_propagates(iterable Int) Result[Int, Text] {
     Ok(0)
 }
 
-pub fn py_iter_enumerate_new(src Int, start Int) Result[Int, Text] {
-    let inner = py_iter_new(src)?
-    Ok(alloc_iter_obj(inner, start, 2, 0, 0, false))
-}
-
-pub fn py_iter_zip_new(srcs List[Int], strict Bool) Result[Int, Text] {
-    let n = len(srcs)
-    var its List[Int] = []
-    var i = 0
-    while i < n {
-        match py_iter_new(srcs[i]) {
-            Ok(it) => { its.push(it) }
-            Err(e) => {
-                var j = 0
-                while j < len(its) {
-                    py_decref(its[j])
-                    j += 1
-                }
-                return Err(e)
-            }
-        }
-        i += 1
-    }
-    let tup = py_tuple_new(n)
-    i = 0
-    while i < n {
-        py_tuple_set_init(tup, i, its[i])
-        py_decref(its[i])
-        i += 1
-    }
-    Ok(alloc_iter_obj(tup, 0, 3, if strict { VAL_TRUE } else { 0 }, 0, false))
-}
-
-pub fn py_iter_map_new(fn_v Int, srcs List[Int]) Result[Int, Text] {
-    let n = len(srcs)
-    var its List[Int] = []
-    var i = 0
-    while i < n {
-        match py_iter_new(srcs[i]) {
-            Ok(it) => { its.push(it) }
-            Err(e) => {
-                var j = 0
-                while j < len(its) {
-                    py_decref(its[j])
-                    j += 1
-                }
-                return Err(e)
-            }
-        }
-        i += 1
-    }
-    let tup = py_tuple_new(n)
-    i = 0
-    while i < n {
-        py_tuple_set_init(tup, i, its[i])
-        py_decref(its[i])
-        i += 1
-    }
-    Ok(alloc_iter_obj(tup, 0, 4, fn_v, 0, false))
-}
-
-pub fn py_iter_filter_new(fn_v Int, src Int) Result[Int, Text] {
-    let inner = py_iter_new(src)?
-    let f = if fn_v == VAL_NONE { 0 } else { fn_v }
-    Ok(alloc_iter_obj(inner, 0, 5, f, 0, false))
-}
-
-pub fn py_iter_callable_new(fn_v Int, sentinel Int) Result[Int, Text] {
-    let ok = call_core_builtin(B_CALLABLE, [fn_v], [], [])? == VAL_TRUE
-    if !ok { return Err("TypeError: iter(v, w): v must be callable") }
-    Ok(alloc_iter_obj(fn_v, 0, 7, sentinel, 0, true))
-}
-
-pub fn py_iter_new(target Int) Result[Int, Text] {
-    if !val_is_ptr(target) {
-        return Err(f"TypeError: '{py_type_name(target)}' object is not iterable")
-    }
-    let p = val_as_ptr(target)
-    let k = obj_kind(p)
-    if k == KIND_ITER || k == KIND_GENERATOR {
-        py_incref(target)
-        return Ok(target)
-    }
-    if k == KIND_WEAKREF && (read_i64(p, 56) & 1) != 0 {
-        let deref = py_weakref_deref(target)
-        if deref == VAL_NONE { return Err(py_weakref_raise_dead()) }
-        let r = py_iter_new(deref)
-        py_decref(deref)
-        return r
-    }
-    if k == KIND_RANGE {
-        if read_i64(p, 64) != 0 {
-            return Ok(alloc_iter_obj(target, 0, 10, read_i64(p, 64), 0, true))
-        }
-        return Ok(alloc_iter_obj(target, read_i64(p, 40), read_i64(p, 56), 0, 0, true))
-    }
-    if k.match(KIND_DICT | KIND_SET | KIND_FROZENSET) {
-        let (keys, exp_sh) = py_dict_keys_snapshot_with_shape(target)
-        let orig = if k == KIND_FROZENSET { 0 } else { target }
-        return Ok(alloc_iter_obj(keys, 0, 0, orig, if k == KIND_FROZENSET { 0 } else { exp_sh }, false))
-    }
-    if k == KIND_COUNTER || k == KIND_ORDERED_DICT {
-        let bd = read_i64(p, 40)
-        let (keys, exp_sh) = py_dict_keys_snapshot_with_shape(bd)
-        return Ok(alloc_iter_obj(keys, 0, 0, bd, exp_sh, false))
-    }
-    if k == KIND_DEFAULTDICT {
-        let bd = read_i64(p, 48)
-        let (keys, exp_sh) = py_dict_keys_snapshot_with_shape(bd)
-        return Ok(alloc_iter_obj(keys, 0, 0, bd, exp_sh, false))
-    }
-    if k == KIND_DEQUE {
-        let lst = py_deque_to_list(target)
-        let ver = read_i64(p, 80)
-        return Ok(alloc_iter_obj(lst, 0, 0, target, ver, false))
-    }
-    if k == KIND_LIST && (read_i64(p, OFF_OB_META) & LIST_META_DICT_VIEW) != 0 {
-        let orig_d = read_i64(p, 64)
-        let vk = (read_i64(p, OFF_OB_META) >> LIST_META_VIEW_SHIFT) & 3
-        if orig_d != 0 && val_is_ptr(orig_d) {
-            let exp_sh = atomic_load64(val_as_ptr(orig_d), 88)
-            let snap = if vk == 0 {
-                py_dict_keys_list(orig_d)
-            } else if vk == 1 {
-                py_dict_values_list(orig_d)
-            } else {
-                py_dict_items_list(orig_d)
-            }
-            return Ok(alloc_iter_obj(snap, 0, 0, orig_d, exp_sh, false))
-        }
-    }
-    if k == KIND_TEMPLATE {
-        let lst = py_template_iter_list(target)
-        return Ok(alloc_iter_obj(lst, 0, 11, 0, 0, false))
-    }
+fn py_iter_new_class_or_inst(target Int, p Int, k Int) Option[Result[Int, Text]] {
     if k == KIND_CLASS {
-        let meta = read_i64(p, 80)
+        let meta = read_i64(p, PyClassLayout.type.offset_of(metaclass))
         if meta != 0 && val_is_ptr(meta) && obj_kind(val_as_ptr(meta)) == KIND_CLASS {
             match py_class_lookup(meta, "__iter__") {
                 Some(m) => {
@@ -846,17 +936,22 @@ pub fn py_iter_new(target Int) Result[Int, Text] {
                                     KIND_DICT | KIND_SET | KIND_FROZENSET | KIND_RANGE) {
                                     let w = py_iter_new(rv)
                                     py_decref(rv)
-                                    return w
+                                    return Some(w)
                                 }
                             }
-                            return Ok(rv)
+                            return Some(Ok(rv))
                         }
-                        Err(e) => { return Err(e) }
+                        Err(e) => { return Some(Err(e)) }
                     }
                 }
                 None => {}
             }
         }
+        match py_dict_get_str(read_i64(p, PyClassLayout.type.offset_of(dict_val)), "_member_list_") {
+            Some(ml) => { return Some(Ok(alloc_iter_obj(ml, 0, 0, 0, 0, false))) }
+            None => {}
+        }
+        return None
     }
     if k == KIND_INSTANCE {
         match py_lookup_special_method(target, "__iter__") {
@@ -868,11 +963,11 @@ pub fn py_iter_new(target Int) Result[Int, Text] {
                         if !py_is_valid_iterator(rv) {
                             let tn = py_type_name(rv)
                             py_decref(rv)
-                            return Err(f"TypeError: iter() returned non-iterator of type '{tn}'")
+                            return Some(Err(f"TypeError: iter() returned non-iterator of type '{tn}'"))
                         }
-                        return Ok(rv)
+                        return Some(Ok(rv))
                     }
-                    Err(e) => { return Err(e) }
+                    Err(e) => { return Some(Err(e)) }
                 }
             }
             None => {}
@@ -882,7 +977,7 @@ pub fn py_iter_new(target Int) Result[Int, Text] {
                 let (keys, exp_sh) = py_dict_keys_snapshot_with_shape(bd)
                 let it = alloc_iter_obj(keys, 0, 0, bd, exp_sh, false)
                 py_decref(bd)
-                return Ok(it)
+                return Some(Ok(it))
             }
             None => {}
         }
@@ -890,7 +985,7 @@ pub fn py_iter_new(target Int) Result[Int, Text] {
             Some(bl) => {
                 let it = py_iter_new(bl)
                 py_decref(bl)
-                return it
+                return Some(it)
             }
             None => {}
         }
@@ -898,31 +993,92 @@ pub fn py_iter_new(target Int) Result[Int, Text] {
             Some(bs) => {
                 let it = py_iter_new(bs)
                 py_decref(bs)
-                return it
+                return Some(it)
             }
             None => {}
         }
-        match py_dict_get_str(read_i64(p, 48), "__tuple_val__") {
+        match py_dict_get_str(read_i64(p, INST_OFF_DICT), "__tuple_val__") {
             Some(tv) => {
                 let it = py_iter_new(tv)
                 py_decref(tv)
-                return it
+                return Some(it)
             }
             None => {}
+        }
+        if py_class_inherits_builtin(read_i64(p, PyInstanceLayout.type.offset_of(cls_val)), B_ENUMERATE) {
+            py_incref(target)
+            return Some(Ok(target))
         }
         match py_lookup_special_method(target, "__getitem__") {
             Some(gm) => {
                 py_decref(gm)
-                return Ok(alloc_iter_obj(target, 0, 1, 0, 0, true))
+                return Some(Ok(alloc_iter_obj(target, 0, 1, 0, 0, true)))
             }
             None => {}
         }
     }
-    if k == KIND_CLASS {
-        match py_dict_get_str(read_i64(p, 56), "_member_list_") {
-            Some(ml) => {
-                return Ok(alloc_iter_obj(ml, 0, 0, 0, 0, false))
-            }
+    None
+}
+
+pub fn py_iter_new(target Int) Result[Int, Text] {
+    if !val_is_ptr(target) {
+        return Err(f"TypeError: '{py_type_name(target)}' object is not iterable")
+    }
+    let p = val_as_ptr(target)
+    let k = obj_kind(p)
+    if k == KIND_ITER || k == KIND_GENERATOR {
+        py_incref(target)
+        return Ok(target)
+    }
+    if k == KIND_WEAKREF && (read_i64(p, PyWeakRefLayout.type.offset_of(is_proxy)) & 1) != 0 {
+        let deref = py_weakref_deref(target)
+        if deref == VAL_NONE { return Err(py_weakref_raise_dead()) }
+        let r = py_iter_new(deref)
+        py_decref(deref)
+        return r
+    }
+    if k == KIND_RANGE {
+        if read_i64(p, PyRangeLayout.type.offset_of(mp_start)) != 0 {
+            return Ok(alloc_iter_obj(target, 0, 10, read_i64(p, PyRangeLayout.type.offset_of(mp_start)), 0, true))
+        }
+        return Ok(alloc_iter_obj(target, read_i64(p, PyRangeLayout.type.offset_of(start)), read_i64(p, PyRangeLayout.type.offset_of(step)), 0, 0, true))
+    }
+    if k.match(KIND_DICT | KIND_SET | KIND_FROZENSET) {
+        let (keys, exp_sh) = py_dict_keys_snapshot_with_shape(target)
+        let orig = if k == KIND_FROZENSET { 0 } else { target }
+        return Ok(alloc_iter_obj(keys, 0, 0, orig, if k == KIND_FROZENSET { 0 } else { exp_sh }, false))
+    }
+    if k == KIND_COUNTER || k == KIND_ORDERED_DICT {
+        let bd = read_i64(p, PyCounterLayout.type.offset_of(dict))
+        let (keys, exp_sh) = py_dict_keys_snapshot_with_shape(bd)
+        return Ok(alloc_iter_obj(keys, 0, 0, bd, exp_sh, false))
+    }
+    if k == KIND_DEFAULTDICT {
+        let bd = read_i64(p, PyDefaultDictLayout.type.offset_of(dict))
+        let (keys, exp_sh) = py_dict_keys_snapshot_with_shape(bd)
+        return Ok(alloc_iter_obj(keys, 0, 0, bd, exp_sh, false))
+    }
+    if k == KIND_DEQUE {
+        let lst = py_deque_to_list(target)
+        return Ok(alloc_iter_obj(lst, 0, 0, target, read_i64(p, PyDequeLayout.type.offset_of(mut_ver)), false))
+    }
+    if k == KIND_LIST && (read_i64(p, OFF_OB_META) & LIST_META_DICT_VIEW) != 0 {
+        let orig_d = read_i64(p, PyDictViewLayout.type.offset_of(owner_dict))
+        let vk = (read_i64(p, OFF_OB_META) >> LIST_META_VIEW_SHIFT) & 3
+        if orig_d != 0 && val_is_ptr(orig_d) {
+            let exp_sh = atomic_load64(val_as_ptr(orig_d), DICT_OFF_SHAPE)
+            let snap = if vk == 0 { py_dict_keys_list(orig_d) }
+            else if vk == 1 { py_dict_values_list(orig_d) }
+            else { py_dict_items_list(orig_d) }
+            return Ok(alloc_iter_obj(snap, 0, 0, orig_d, exp_sh, false))
+        }
+    }
+    if k == KIND_TEMPLATE {
+        return Ok(alloc_iter_obj(py_template_iter_list(target), 0, 11, 0, 0, false))
+    }
+    if k == KIND_CLASS || k == KIND_INSTANCE {
+        match py_iter_new_class_or_inst(target, p, k) {
+            Some(r) => { return r }
             None => {}
         }
     }
@@ -941,22 +1097,15 @@ pub fn py_iter_new(target Int) Result[Int, Text] {
     Err(f"TypeError: '{py_type_name(target)}' object is not iterable")
 }
 
-// Fallible iterator step (P1-29 / P2-05 / P0-01):
-//   - `Ok(Some(v))` : yielded next element (owned ref)
-//   - `Ok(None)`    : normal exhaustion (`StopIteration` / `IndexError` on `__getitem__`)
-//   - `Err(msg)`    : real Python exception raised (and exact exception object left set in thread slot when available!)
+// Fallible iterator step (P1-29 / P2-05 / P0-01)
 pub fn py_iter_next_fallible(it Int) Result[Option[Int], Text] {
     if !val_is_ptr(it) { return Ok(None) }
     let ip = val_as_ptr(it)
     let ik = obj_kind(ip)
     if ik == KIND_GENERATOR {
-        match coro_step_raw(it, VAL_NONE, 1) {
-            Ok(v) => {
-                if v == VAL_UNBOUND { return Ok(None) }
-                return Ok(Some(v))
-            }
-            Err(msg) => { return Err(msg) }
-        }
+        let v = coro_step_raw(it, VAL_NONE, 1)?
+        if v == VAL_UNBOUND { return Ok(None) }
+        return Ok(Some(v))
     }
     if ik == KIND_BYTESIO || ik == KIND_STRINGIO {
         match py_io_next_self(it) {
@@ -988,81 +1137,86 @@ pub fn py_iter_next_fallible(it Int) Result[Option[Int], Text] {
                     }
                 }
             }
-            None => { return Err(f"TypeError: '{py_type_name(it)}' object is not an iterator") }
+            None => {
+                if py_class_inherits_builtin(read_i64(ip, PyInstanceLayout.type.offset_of(cls_val)), B_ENUMERATE) {
+                    let bk = read_i64(ip, PyInstanceLayout.type.offset_of(backing))
+                    if bk != 0 && val_is_ptr(bk) && obj_kind(val_as_ptr(bk)) == KIND_ITER {
+                        return py_iter_next_fallible(bk)
+                    }
+                }
+                return Err(f"TypeError: '{py_type_name(it)}' object is not an iterator")
+            }
         }
     }
     if ik != KIND_ITER {
         return Err(f"TypeError: '{py_type_name(it)}' object is not an iterator")
     }
-    let mode = read_i64(ip, 56)
-    let tgt0 = read_i64(ip, 40)
+    let mode = read_i64(ip, PyIterLayout.type.offset_of(step_or_flag))
+    let tgt0 = read_i64(ip, PyIterLayout.type.offset_of(target))
     if tgt0 != 0 && val_is_ptr(tgt0) && obj_kind(val_as_ptr(tgt0)) == KIND_RANGE {
-        let tp0 = val_as_ptr(tgt0)
-        if read_i64(tp0, 64) != 0 {
-            let cur_v = read_i64(ip, 64)
-            let stop_v = read_i64(tp0, 72)
-            let step_v = read_i64(tp0, 80)
-            let sc = py_bigint_cmp(step_v, py_int_val(0))
-            let cmp = py_bigint_cmp(cur_v, stop_v)
-            if (sc > 0 && cmp >= 0) || (sc < 0 && cmp <= 0) || sc == 0 {
-                iter_exhaust_release(ip)
-                return Ok(None)
-            }
-            let nxt_v = py_int_add_safe(cur_v, step_v)
-            write_i64(ip, 64, nxt_v)
-            return Ok(Some(cur_v))
-        }
-        let cur = read_i64(ip, 48)
-        let stop = read_i64(tp0, 48)
-        let step = read_i64(ip, 56)
-        if (step > 0 && cur >= stop) || (step < 0 && cur <= stop) || step == 0 {
-            iter_exhaust_release(ip)
-            return Ok(None)
-        }
-        write_i64(ip, 48, wrapping { cur + step })
-        return Ok(Some(py_int_val(cur)))
+        return iter_step_range(ip, val_as_ptr(tgt0))
     }
     if mode == 8 { return Ok(None) }
     if mode == 13 { return Ok(py_iter_repeat_step(ip)) }
     if mode == 12 { return py_iter_chain_step(ip) }
     if tgt0 == 0 {
-        write_i64(ip, 56, 8)
+        write_i64(ip, PyIterLayout.type.offset_of(step_or_flag), 8)
         return Ok(None)
     }
+    if mode == 15 { return iter_step_seq_reversed(ip) }
     if mode == 9 {
-        // Live `reversed(list)` cursor (tracks mutations and permanently exhausts on OOB/underflow!)
-        let cur = read_i64(ip, 48)
+        let cur = read_i64(ip, PyIterLayout.type.offset_of(cur))
         let tp9 = val_as_ptr(tgt0)
         let n9 = read_len(tp9, OFF_OB_SIZE)
         if cur < 0 || cur >= n9 {
             iter_exhaust_release(ip)
             return Ok(None)
         }
-        write_i64(ip, 48, cur - 1)
-        let v = read_i64(read_i64(tp9, 48), cur * 8)
+        write_i64(ip, PyIterLayout.type.offset_of(cur), cur - 1)
+        let v = read_i64(read_i64(tp9, LIST_OFF_ITEMS), cur * 8)
         py_incref(v)
         return Ok(Some(v))
     }
     if mode == 6 {
         let is_b = val_is_ptr(tgt0) && obj_kind(val_as_ptr(tgt0)) == KIND_BYTESIO
-        let ln = call_m2_method(if is_b { M_BIO_READLINE } else { M_SIO_READLINE }, tgt0, [], [], [])?
-        let lsz = read_len(val_as_ptr(ln), OFF_OB_SIZE)
-        if lsz == 0 {
+        let ln = call_m2_method(
+            if is_b { RuntimeStdlibIoRngId.MBioReadline.tag() } else { RuntimeStdlibIoRngId.MSioReadline.tag() },
+            tgt0,
+            [],
+            [],
+            []
+        )?
+        if read_len(val_as_ptr(ln), OFF_OB_SIZE) == 0 {
             py_decref(ln)
             return Ok(None)
         }
         return Ok(Some(ln))
     }
     if mode == 2 {
-        // Lazy `enumerate(inner_it, start)`
-        let inner = read_i64(ip, 40)
-        match py_iter_next_fallible(inner)? {
+        match py_iter_next_fallible(tgt0)? {
             Some(v) => {
-                let idx = read_i64(ip, 48)
-                write_i64(ip, 48, wrapping { idx + 1 })
+                let big_c = read_i64(ip, PyIterLayout.type.offset_of(orig_dict))
+                var iv = 0
+                if big_c != 0 {
+                    iv = big_c
+                    let nxt_v = py_int_add_safe(big_c, py_int_val(1))
+                    write_i64(ip, PyIterLayout.type.offset_of(orig_dict), nxt_v)
+                } else {
+                    let idx = read_i64(ip, PyIterLayout.type.offset_of(cur))
+                    if idx >= 35184372088832 {
+                        let cur_v = py_int_val(idx)
+                        let nxt_v = py_int_add_safe(cur_v, py_int_val(1))
+                        write_i64(ip, PyIterLayout.type.offset_of(orig_dict), nxt_v)
+                        iv = cur_v
+                    } else {
+                        write_i64(ip, PyIterLayout.type.offset_of(cur), wrapping { idx + 1 })
+                        iv = py_int_val(idx)
+                    }
+                }
                 let tup = py_tuple_new(2)
-                py_tuple_set_init(tup, 0, py_int_val(idx))
+                py_tuple_set_init(tup, 0, iv)
                 py_tuple_set_init(tup, 1, v)
+                py_decref(iv)
                 py_decref(v)
                 return Ok(Some(tup))
             }
@@ -1072,308 +1226,11 @@ pub fn py_iter_next_fallible(it Int) Result[Option[Int], Text] {
             }
         }
     }
-    if mode == 7 {
-        // 2-arg `iter(callable, sentinel)`
-        if read_i64(ip, 48) != 0 { return Ok(None) }
-        let fn_v = read_i64(ip, 40)
-        let sent = read_i64(ip, 64)
-        py_incref(fn_v)
-        py_incref(sent)
-        let r = py_call_reentrant_exc(fn_v, [], 0)
-        py_decref(fn_v)
-        match r {
-            Ok(v) => {
-                if read_i64(ip, 56) == 8 || read_i64(ip, 48) != 0 {
-                    py_decref(v); py_decref(sent)
-                    return Ok(None)
-                }
-                let eq = py_val_eq(v, sent)
-                py_decref(sent)
-                if eq {
-                    py_decref(v)
-                    write_i64(ip, 48, 1)
-                    iter_exhaust_release(ip)
-                    return Ok(None)
-                }
-                return Ok(Some(v))
-            }
-            Err(ev) => {
-                py_decref(sent)
-                if py_exc_matches_id(ev, EXC_STOP_ITER) {
-                    py_decref(ev)
-                    write_i64(ip, 48, 1)
-                    iter_exhaust_release(ip)
-                    return Ok(None)
-                }
-                let msg = py_exc_format(ev)
-                exc_set(ev)
-                return Err(msg)
-            }
-        }
-    }
-    if mode == 3 {
-        // Lazy `zip(*iters, strict=...)`
-        let it_tup = read_i64(ip, 40)
-        let n = py_tuple_len(it_tup)
-        if n == 0 { return Ok(None) }
-        let strict = read_i64(ip, 64) == VAL_TRUE
-        var elems List[Int] = []
-        var i = 0
-        while i < n {
-            let sub_it = py_tuple_get_borrowed(it_tup, i)
-            match py_iter_next_fallible(sub_it) {
-                Ok(Some(v)) => { elems.push(v) }
-                Ok(None) => {
-                    var k = 0
-                    while k < len(elems) {
-                        py_decref(elems[k])
-                        k += 1
-                    }
-                    if strict {
-                        if i > 0 {
-                            return Err(f"ValueError: zip() argument {i + 1} is shorter than argument 1")
-                        }
-                        var j = 1
-                        while j < n {
-                            let rem = py_iter_next_fallible(py_tuple_get_borrowed(it_tup, j))?
-                            match rem {
-                                Some(rv) => {
-                                    py_decref(rv)
-                                    return Err(f"ValueError: zip() argument {j + 1} is longer than argument 1")
-                                }
-                                None => {}
-                            }
-                            j += 1
-                        }
-                    }
-                    return Ok(None)
-                }
-                Err(e) => {
-                    var k = 0
-                    while k < len(elems) {
-                        py_decref(elems[k])
-                        k += 1
-                    }
-                    return Err(e)
-                }
-            }
-            i += 1
-        }
-        let tup = py_tuple_new(n)
-        i = 0
-        while i < n {
-            py_tuple_set_init(tup, i, elems[i])
-            py_decref(elems[i])
-            i += 1
-        }
-        return Ok(Some(tup))
-    }
-    if mode == 4 {
-        // Lazy `map(fn, *iters)`
-        let it_tup = read_i64(ip, 40)
-        let fn_v = read_i64(ip, 64)
-        let n = py_tuple_len(it_tup)
-        if n == 0 { return Ok(None) }
-        var call_args List[Int] = []
-        var i = 0
-        while i < n {
-            let sub_it = py_tuple_get_borrowed(it_tup, i)
-            match py_iter_next_fallible(sub_it) {
-                Ok(Some(v)) => { call_args.push(v) }
-                Ok(None) => {
-                    var k = 0
-                    while k < len(call_args) {
-                        py_decref(call_args[k])
-                        k += 1
-                    }
-                    return Ok(None)
-                }
-                Err(e) => {
-                    var k = 0
-                    while k < len(call_args) {
-                        py_decref(call_args[k])
-                        k += 1
-                    }
-                    return Err(e)
-                }
-            }
-            i += 1
-        }
-        let r = py_call_reentrant_exc(fn_v, call_args, 0)
-        var k = 0
-        while k < len(call_args) {
-            py_decref(call_args[k])
-            k += 1
-        }
-        match r {
-            Ok(rv) => { return Ok(Some(rv)) }
-            Err(ev) => {
-                let msg = py_exc_format(ev)
-                exc_set(ev)
-                return Err(msg)
-            }
-        }
-    }
-    if mode == 5 {
-        // Lazy `filter(fn, inner_it)`
-        let inner = read_i64(ip, 40)
-        let fn_v = read_i64(ip, 64)
-        while true {
-            match py_iter_next_fallible(inner)? {
-                Some(v) => {
-                    var keep = false
-                    if fn_v == 0 {
-                        match py_val_truthy_fallible(v) {
-                            Ok(t) => { keep = t }
-                            Err(e) => {
-                                py_decref(v)
-                                return Err(e)
-                            }
-                        }
-                    } else {
-                        match py_call_reentrant_exc(fn_v, [v], 0) {
-                            Ok(r) => {
-                                match py_val_truthy_fallible(r) {
-                                    Ok(t) => {
-                                        keep = t
-                                        py_decref(r)
-                                    }
-                                    Err(e) => {
-                                        py_decref(r)
-                                        py_decref(v)
-                                        return Err(e)
-                                    }
-                                }
-                            }
-                            Err(ev) => {
-                                let msg = py_exc_format(ev)
-                                exc_set(ev)
-                                py_decref(v)
-                                return Err(msg)
-                            }
-                        }
-                    }
-                    if keep { return Ok(Some(v)) }
-                    py_decref(v)
-                }
-                None => { return Ok(None) }
-            }
-        }
-    }
-    // P2-05: Detect structural mutation of originating dict/set during iteration!
-    let orig_d = read_i64(ip, 64)
-    if orig_d != 0 && val_is_ptr(orig_d) {
-        let odp = val_as_ptr(orig_d)
-        let odk = obj_kind(odp)
-        let exp_ver = read_i64(ip, 72)
-        if odk == KIND_DEQUE {
-            let cur_v = read_i64(odp, 80)
-            if abi.abi_iter_version_valid(exp_ver, cur_v) == 0 {
-                let msg = "RuntimeError: deque mutated during iteration"
-                exc_set(py_exc_new(EXC_RUNTIME_ERROR, "deque mutated during iteration"))
-                return Err(msg)
-            }
-        } else if odk == KIND_DICT || odk == KIND_SET {
-            let cur_sh = atomic_load64(odp, 88)
-            if abi.abi_iter_version_valid(exp_ver, cur_sh) == 0 {
-                let label = if odk == KIND_SET { "Set" } else { "dictionary" }
-                let msg = f"RuntimeError: {label} changed size during iteration"
-                exc_set(py_exc_new(EXC_RUNTIME_ERROR, f"{label} changed size during iteration"))
-                return Err(msg)
-            }
-        }
-    }
-    let tgt = read_i64(ip, 40)
-    let tp = val_as_ptr(tgt)
-    let tk = obj_kind(tp)
-    if tk == KIND_INSTANCE {
-        let idx = read_len(ip, 48)
-        write_i64(ip, 48, idx + 1)
-        match py_getattr_opt(tgt, "__getitem__") {
-            Some(gm) => {
-                let r = py_call_reentrant_exc(gm, [py_int_val(idx)], 0)
-                py_decref(gm)
-                match r {
-                    Ok(v) => { return Ok(Some(v)) }
-                    Err(ev) => {
-                        if py_exc_matches_id(ev, EXC_INDEX_ERROR) || py_exc_matches_id(ev, EXC_STOP_ITER) {
-                            py_decref(ev)
-                            iter_exhaust_release(ip)
-                            return Ok(None)
-                        }
-                        let msg = py_exc_format(ev)
-                        exc_set(ev)
-                        return Err(msg)
-                    }
-                }
-            }
-            None => {
-                iter_exhaust_release(ip)
-                return Ok(None)
-            }
-        }
-    }
-    if tk == KIND_RANGE {
-        let cur = read_i64(ip, 48)
-        let stop = read_i64(tp, 48)
-        let step = read_i64(ip, 56)
-        if (step > 0 && cur >= stop) || (step < 0 && cur <= stop) || step == 0 {
-            iter_exhaust_release(ip)
-            return Ok(None)
-        }
-        write_i64(ip, 48, wrapping { cur + step })
-        return Ok(Some(py_int_val(cur)))
-    }
-    if tk == KIND_LIST {
-        if atomic_load64(rt_ctrl(), CTRL_ACTIVE_THREADS) > 1 {
-            return Ok(py_list_iter_step_locked(tgt, ip))
-        }
-        let idx = read_len(ip, 48)
-        let n = read_len(tp, OFF_OB_SIZE)
-        if idx >= n {
-            iter_exhaust_release(ip)
-            return Ok(None)
-        }
-        write_i64(ip, 48, idx + 1)
-        let v = read_i64(read_i64(tp, 48), idx * 8)
-        py_incref(v)
-        return Ok(Some(v))
-    }
-    let idx = read_len(ip, 48)
-    let n = read_len(tp, OFF_OB_SIZE)
-    if idx >= n {
-        iter_exhaust_release(ip)
-        return Ok(None)
-    }
-    write_i64(ip, 48, idx + 1)
-    if tk == KIND_TUPLE {
-        let v = read_i64(read_i64(tp, 48), idx * 8)
-        py_incref(v)
-        return Ok(Some(v))
-    }
-    if tk == KIND_STR {
-        let dp = read_i64(tp, 48)
-        let b = read_u8(dp, idx)
-        var step = 1
-        if b >= 0xF0 && idx + 4 <= n { step = 4 }
-        else if b >= 0xE0 && idx + 3 <= n { step = 3 }
-        else if b >= 0xC0 && idx + 2 <= n { step = 2 }
-        write_i64(ip, 48, idx + step)
-        return Ok(Some(py_str_from_bytes_raw(addr_add(dp, idx).as(Ptr[UInt8]), step)))
-    }
-    if tk.match(KIND_BYTES | KIND_BYTEARRAY | KIND_MEMVIEW) {
-        return Ok(Some(py_int_val(read_u8(read_i64(tp, 48), idx))))
-    }
-    if tk == KIND_ARRAY {
-        return Ok(Some(py_array_get(tgt, idx)))
-    }
-    if tk == KIND_STRUCT_ARRAY {
-        match py_struct_array_get(tgt, idx) {
-            Ok(v) => { return Ok(Some(v)) }
-            Err(_) => { return Ok(None) }
-        }
-    }
-    Ok(None)
+    if mode == 7 { return iter_step_callable(ip) }
+    if mode == 3 { return iter_step_zip(ip) }
+    if mode == 4 { return iter_step_map(ip) }
+    if mode == 5 { return iter_step_filter(ip) }
+    iter_step_sequence(ip)
 }
 
 // Legacy non-fallible helper for internal callers that consume all items without custom iterator errors.

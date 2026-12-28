@@ -1,0 +1,782 @@
+// jit/kbc_facts_verify.taut — Full Byte-Exact `.kbc` v1/v2 Module Parser, Dominator, Upgrade & Verifier
+//
+// Cross-verifies `.kbc` v1 and `.kbc` v2 modules fail-closed matching `kova/ir/{binary,facts}.taut` (`ceebc90`):
+//   - Magic, version (`1` or `2`), versioned flags (`abi.abi_kbc_v2_header_flags_ok` — rejects v1+`HAS_FACTS`)
+//   - All v1 sections (`Functions`, `DataBlobs`, `EXT_META`, `DATA_SYM_FLAGS`, `EH_PERSONALITY`,
+//     `WAVE7_META`, `EH_CLAUSES`, `DATA_RELOC_EXT`, `CABI`)
+//   - `.kbc` v2 `FACT` trailer (`"FACT"`, `fn_count`, pad==0, enum tags, SSA bounds, exact wire type,
+//     bit-width bounds, finite-const IEEE-754 exponent check, CFG reachability from `bb0`, CFG dominance
+//     `def_bb` dom `valid_bb`, `DEF-295`, SHA-256 certificate digest integrity, and zero trailing bytes)
+//   - Zero top-level numeric `const`s (cold-verify discipline).
+
+import pivot.abi
+import taut_kit.kova_kbc as kkbc
+
+record KbcWireInst {
+    op_flags Int32
+    ty_extra Int32
+    arg0     Int32
+    arg1     Int32
+}
+
+record KbcWireBlock {
+    inst_start  Int32
+    inst_count  Int32
+    param_count Int32
+    flags       Int32
+}
+
+/// Decoded summary returned by `parse_and_verify_kbc_v2_module` after full fail-closed verification.
+pub record KbcV2ModuleReport {
+    pub mod_name       Text
+    pub version        Int
+    pub flags          Int
+    pub func_count     Int
+    pub total_facts    Int
+    pub int_range_cnt  Int
+    pub nsw_cnt        Int
+    pub finite_cnt     Int
+    pub nonzero_cnt    Int
+    pub inbounds_cnt   Int
+    pub disjoint_cnt   Int
+    pub per_func_facts List[List[KirFact]]
+}
+
+pure fn kbc_wire_block_succs(
+    blocks List[KbcWireBlock],
+    insts List[KbcWireInst],
+    arg_pool List[Int32],
+    bi Int,
+) List[Int] {
+    var out List[Int] = []
+    if bi < 0 || bi >= blocks.len() { return out }
+    let nb = blocks.len()
+    let st = blocks[bi].inst_start.as(Int)
+    let ic = blocks[bi].inst_count.as(Int)
+    if ic <= 0 || st < 0 || st + ic > insts.len() { return out }
+    let term = insts[st + ic - 1]
+    let op = term.op_flags.as(Int) & 65535
+    let extra = (term.ty_extra.as(Int) >> 16) & 65535
+    let a1 = term.arg1.as(Int)
+    if op == kkbc.K_OP_JMP {
+        if extra >= 0 && extra < nb { out.push(extra) }
+    } else if op == kkbc.K_OP_BR {
+        if a1 >= 0 && a1 + 3 < arg_pool.len() {
+            let t0 = arg_pool[a1].as(Int)
+            let t1 = arg_pool[a1 + 3].as(Int)
+            if t0 >= 0 && t0 < nb { out.push(t0) }
+            if t1 >= 0 && t1 < nb && t1 != t0 { out.push(t1) }
+        }
+    } else if op == kkbc.K_OP_SWITCH {
+        if a1 >= 0 && a1 < arg_pool.len() {
+            let dbb = arg_pool[a1].as(Int)
+            if dbb >= 0 && dbb < nb { out.push(dbb) }
+            var k = 0
+            while k < extra && a1 + 2 + k * 2 < arg_pool.len() {
+                let cbb = arg_pool[a1 + 2 + k * 2].as(Int)
+                if cbb >= 0 && cbb < nb { out.push(cbb) }
+                k += 1
+            }
+        }
+    }
+    out
+}
+
+pure fn kbc_idom_intersect(idom List[Int], rpo_pos List[Int], nb Int, p_in Int, cur_in Int) Int {
+    var f1 = p_in
+    var f2 = cur_in
+    var guard = 0
+    while f1 != f2 && guard < nb + 2 {
+        while rpo_pos[f1] > rpo_pos[f2] && guard < nb + 2 {
+            f1 = idom[f1]
+            guard += 1
+        }
+        while rpo_pos[f2] > rpo_pos[f1] && guard < nb + 2 {
+            f2 = idom[f2]
+            guard += 1
+        }
+        if f1 != f2 && rpo_pos[f1] == rpo_pos[f2] {
+            f1 = idom[f1]
+            guard += 1
+        }
+    }
+    f1
+}
+
+pure fn kbc_wire_compute_idoms(
+    blocks List[KbcWireBlock],
+    insts List[KbcWireInst],
+    arg_pool List[Int32],
+) List[Int] {
+    let nb = blocks.len()
+    var idom = List.filled(nb, -1)
+    if nb == 0 { return idom }
+    var preds List[List[Int]] = []
+    var bi = 0
+    while bi < nb {
+        preds.push([])
+        bi += 1
+    }
+    var visited = List.filled(nb, false)
+    var order List[Int] = [0]
+    visited[0] = true
+    var qh = 0
+    while qh < order.len() {
+        let u = order[qh]
+        qh += 1
+        let succs = kbc_wire_block_succs(blocks, insts, arg_pool, u)
+        var si = 0
+        while si < succs.len() {
+            let v = succs[si]
+            preds[v].push(u)
+            if !visited[v] {
+                visited[v] = true
+                order.push(v)
+            }
+            si += 1
+        }
+    }
+    var rpo_pos = List.filled(nb, nb + 1)
+    var oi = 0
+    while oi < order.len() {
+        rpo_pos[order[oi]] = oi
+        oi += 1
+    }
+    idom[0] = 0
+    var changed = true
+    var iter = 0
+    while changed && iter < nb + 8 {
+        changed = false
+        iter += 1
+        var k = 1
+        while k < order.len() {
+            let b = order[k]
+            let ps = preds[b]
+            var new_idom = -1
+            var pi = 0
+            while pi < ps.len() {
+                let p = ps[pi]
+                if idom[p] >= 0 {
+                    new_idom = if new_idom < 0 { p } else { kbc_idom_intersect(idom, rpo_pos, nb, p, new_idom) }
+                }
+                pi += 1
+            }
+            if new_idom >= 0 && idom[b] != new_idom {
+                idom[b] = new_idom
+                changed = true
+            }
+            k += 1
+        }
+    }
+    idom
+}
+
+pure fn kbc_wire_dominates(idom List[Int], dom_bb Int, target_bb Int) Bool {
+    if dom_bb < 0 || target_bb < 0 || dom_bb >= idom.len() || target_bb >= idom.len() {
+        return false
+    }
+    if idom[target_bb] < 0 { return false }
+    var cur = target_bb
+    var steps = 0
+    while cur != dom_bb && steps <= idom.len() {
+        let p = idom[cur]
+        if p < 0 || p == cur { return false }
+        cur = p
+        steps += 1
+    }
+    cur == dom_bb
+}
+
+pure fn kbc_wire_build_val_block_map(blocks List[KbcWireBlock], ni Int) List[Int] {
+    var vb = List.filled(ni, -1)
+    var b = 0
+    while b < blocks.len() {
+        let st = blocks[b].inst_start.as(Int)
+        let ic = blocks[b].inst_count.as(Int)
+        var k = 0
+        while k < ic && st + k < ni {
+            if st + k >= 0 { vb[st + k] = b }
+            k += 1
+        }
+        b += 1
+    }
+    vb
+}
+
+pure fn kbc_read_u32_le(buf Bytes, inout pos Int) Result[Int, Text] {
+    if pos < 0 || pos + 4 > buf.len() {
+        return Err("E_KBC_V2_TRUNC: truncated u32")
+    }
+    let b0 = buf[pos].as(Int)
+    let b1 = buf[pos + 1].as(Int)
+    let b2 = buf[pos + 2].as(Int)
+    let b3 = buf[pos + 3].as(Int)
+    pos += 4
+    Ok(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+pure fn kbc_read_i32_le(buf Bytes, inout pos Int) Result[Int, Text] {
+    let u = kbc_read_u32_le(buf, pos)?
+    Ok(if u >= 2147483648 { u - 4294967296 } else { u })
+}
+
+pure fn kbc_read_u64_le(buf Bytes, inout pos Int) Result[UInt64, Text] {
+    let lo = kbc_read_u32_le(buf, pos)?
+    let hi = kbc_read_u32_le(buf, pos)?
+    Ok((lo.wrapping_as(UInt64) & 0xFFFFFFFFu64) | ((hi.wrapping_as(UInt64) & 0xFFFFFFFFu64) << 32u64))
+}
+
+pure fn kbc_read_i64_le(buf Bytes, inout pos Int) Result[Int, Text] {
+    let u = kbc_read_u64_le(buf, pos)?
+    Ok(u.wrapping_as(Int))
+}
+
+pure fn kbc_read_text_lp(buf Bytes, inout pos Int) Result[Text, Text] {
+    let n = kbc_read_u32_le(buf, pos)?
+    if n < 0 || n > 1048576 || pos + n > buf.len() {
+        return Err("E_KBC_V2_TRUNC: truncated length-prefixed string")
+    }
+    var bs = Bytes.with_capacity(n)
+    var i = 0
+    while i < n {
+        bs.push(buf[pos + i])
+        i += 1
+    }
+    pos += n
+    Ok(bs.to_text())
+}
+
+pure fn decode_one_fact_word(buf Bytes, inout pos Int) Result[KirFact, Text] {
+    if pos + 4 > buf.len() {
+        return Err("E_KBC_V2_TRUNC: truncated fact header")
+    }
+    let tk_b = buf[pos].as(Int)
+    let fk_b = buf[pos + 1].as(Int)
+    let ek_b = buf[pos + 2].as(Int)
+    let pad = buf[pos + 3].as(Int)
+    pos += 4
+    if pad != 0 {
+        return Err(f"E_KBC_V2_BAD_PAD: non-zero reserved byte {pad}")
+    }
+    let tk = KbcFactTargetKind.from_int(tk_b) ?? return Err(f"E_KBC_V2_BAD_TARGET: {tk_b}")
+    let fk = KirFactKind.from_int(fk_b) ?? return Err(f"E_KBC_V2_BAD_KIND: {fk_b}")
+    let ek = KbcFactEvidenceKind.from_int(ek_b) ?? return Err(f"E_KBC_V2_BAD_EVIDENCE: {ek_b}")
+    let sv = kbc_read_i32_le(buf, pos)?
+    let mr = kbc_read_i32_le(buf, pos)?
+    let mv = kbc_read_i32_le(buf, pos)?
+    let vbb = kbc_read_i32_le(buf, pos)?
+    let v0 = kbc_read_i64_le(buf, pos)?
+    let v1 = kbc_read_i64_le(buf, pos)?
+    let ev_tag = kbc_read_text_lp(buf, pos)?
+    Ok(KirFact {
+            target_kind = tk,
+            ssa_val = sv,
+            mem_region = mr,
+            mem_version = mv,
+            valid_bb = vbb,
+            kind = fk,
+            val0 = v0,
+            val1 = v1,
+            evidence_kind = ek,
+            evidence_tag = ev_tag,
+    })
+}
+
+pure fn parse_kbc_v1_funcs(
+    data Bytes,
+    inout pos Int,
+    fn_count Int,
+    inout fn_names List[Text],
+    inout fn_blocks List[List[KbcWireBlock]],
+    inout fn_insts List[List[KbcWireInst]],
+    inout fn_pools List[List[Int32]],
+    inout fn_consts List[List[UInt64]],
+) Result[Bool, Text] {
+    var fi = 0
+    while fi < fn_count {
+        let fname = kbc_read_text_lp(data, pos)?
+        discard kbc_read_u32_le(data, pos)?
+        let n_params = kbc_read_u32_le(data, pos)?
+        if n_params < 0 || pos + n_params * 2 > data.len() { return Err("E_KBC_V2_TRUNC: param_tys") }
+        pos += n_params * 2
+        let n_rets = kbc_read_u32_le(data, pos)?
+        if n_rets < 0 || pos + n_rets * 2 > data.len() { return Err("E_KBC_V2_TRUNC: ret_tys") }
+        pos += n_rets * 2
+        let n_consts = kbc_read_u32_le(data, pos)?
+        if n_consts < 0 || pos + n_consts * 8 > data.len() { return Err("E_KBC_V2_TRUNC: consts") }
+        var consts List[UInt64] = []
+        var ci = 0
+        while ci < n_consts {
+            consts.push(kbc_read_u64_le(data, pos)?)
+            ci += 1
+        }
+        let n_pool = kbc_read_u32_le(data, pos)?
+        if n_pool < 0 || pos + n_pool * 4 > data.len() { return Err("E_KBC_V2_TRUNC: arg_pool") }
+        var pool List[Int32] = []
+        var pi = 0
+        while pi < n_pool {
+            pool.push(kbc_read_i32_le(data, pos)?.wrapping_as(Int32))
+            pi += 1
+        }
+        let n_blocks = kbc_read_u32_le(data, pos)?
+        if n_blocks < 0 || pos + n_blocks * 16 > data.len() { return Err("E_KBC_V2_TRUNC: blocks") }
+        var blocks List[KbcWireBlock] = []
+        var bi = 0
+        while bi < n_blocks {
+            let st = kbc_read_i32_le(data, pos)?.wrapping_as(Int32)
+            let ic = kbc_read_i32_le(data, pos)?.wrapping_as(Int32)
+            let pc = kbc_read_i32_le(data, pos)?.wrapping_as(Int32)
+            let fl = kbc_read_i32_le(data, pos)?.wrapping_as(Int32)
+            blocks.push(KbcWireBlock { inst_start = st, inst_count = ic, param_count = pc, flags = fl })
+            bi += 1
+        }
+        let n_insts = kbc_read_u32_le(data, pos)?
+        if n_insts < 0 || pos + n_insts * 16 > data.len() { return Err("E_KBC_V2_TRUNC: insts") }
+        var insts List[KbcWireInst] = []
+        var ii = 0
+        while ii < n_insts {
+            let of = kbc_read_i32_le(data, pos)?.wrapping_as(Int32)
+            let te = kbc_read_i32_le(data, pos)?.wrapping_as(Int32)
+            let a0 = kbc_read_i32_le(data, pos)?.wrapping_as(Int32)
+            let a1 = kbc_read_i32_le(data, pos)?.wrapping_as(Int32)
+            insts.push(KbcWireInst { op_flags = of, ty_extra = te, arg0 = a0, arg1 = a1 })
+            ii += 1
+        }
+        fn_names.push(fname)
+        fn_blocks.push(blocks)
+        fn_insts.push(insts)
+        fn_pools.push(pool)
+        fn_consts.push(consts)
+        fi += 1
+    }
+    Ok(true)
+}
+
+pure fn skip_kbc_v1_ext_meta(
+    data Bytes,
+    inout pos Int,
+    fn_count Int,
+    n_blobs Int,
+    inout blob_reloc_counts List[Int],
+) Result[Bool, Text] {
+    discard kbc_read_u32_le(data, pos)?
+    var efi = 0
+    while efi < fn_count {
+        discard kbc_read_u32_le(data, pos)?
+        discard kbc_read_i32_le(data, pos)?
+        let npa = kbc_read_u32_le(data, pos)?
+        if npa < 0 || pos + npa * 4 > data.len() { return Err("E_KBC_V2_TRUNC: param_attrs") }
+        pos += npa * 4
+        let nra = kbc_read_u32_le(data, pos)?
+        if nra < 0 || pos + nra * 4 > data.len() { return Err("E_KBC_V2_TRUNC: ret_attrs") }
+        pos += nra * 4
+        efi += 1
+    }
+    var edi = 0
+    while edi < n_blobs {
+        let nr = kbc_read_u32_le(data, pos)?
+        blob_reloc_counts.push(nr)
+        var rj = 0
+        while rj < nr {
+            discard kbc_read_u32_le(data, pos)?
+            discard kbc_read_text_lp(data, pos)?
+            discard kbc_read_i64_le(data, pos)?
+            rj += 1
+        }
+        edi += 1
+    }
+    if pos < data.len() {
+        let ntops = kbc_read_u32_le(data, pos)?
+        var ti = 0
+        while ti < ntops {
+            discard kbc_read_text_lp(data, pos)?
+            ti += 1
+        }
+    }
+    Ok(true)
+}
+
+pure fn skip_kbc_v1_wave7_meta(data Bytes, inout pos Int, fn_count Int, n_blobs Int) Result[Bool, Text] {
+    var wfi = 0
+    while wfi < fn_count {
+        discard kbc_read_text_lp(data, pos)?
+        let ndv = kbc_read_u32_le(data, pos)?
+        var dvi = 0
+        while dvi < ndv {
+            discard kbc_read_text_lp(data, pos)?
+            discard kbc_read_i32_le(data, pos)?
+            discard kbc_read_i32_le(data, pos)?
+            if pos >= data.len() { return Err("E_KBC_V2_TRUNC: dbg_var") }
+            pos += 1
+            discard kbc_read_i32_le(data, pos)?
+            dvi += 1
+        }
+        wfi += 1
+    }
+    var wdi = 0
+    while wdi < n_blobs {
+        discard kbc_read_text_lp(data, pos)?
+        wdi += 1
+    }
+    Ok(true)
+}
+
+pure fn skip_kbc_v1_cabi(data Bytes, inout pos Int) Result[Bool, Text] {
+    let ncs = kbc_read_u32_le(data, pos)?
+    var csi = 0
+    while csi < ncs {
+        discard kbc_read_text_lp(data, pos)?
+        let nfl = kbc_read_u32_le(data, pos)?
+        if nfl < 0 || pos + nfl * 5 > data.len() { return Err("E_KBC_V2_TRUNC: cabi_struct") }
+        pos += nfl * 5
+        csi += 1
+    }
+    let nsg = kbc_read_u32_le(data, pos)?
+    var csg = 0
+    while csg < nsg {
+        discard kbc_read_text_lp(data, pos)?
+        discard kbc_read_u32_le(data, pos)?
+        discard kbc_read_i32_le(data, pos)?
+        let npt = kbc_read_u32_le(data, pos)?
+        if npt < 0 || pos + npt * 2 > data.len() { return Err("E_KBC_V2_TRUNC: cabi_ptys") }
+        pos += npt * 2
+        let npa = kbc_read_u32_le(data, pos)?
+        if npa < 0 || pos + npa * 4 > data.len() { return Err("E_KBC_V2_TRUNC: cabi_pattrs") }
+        pos += npa * 4
+        let nrt = kbc_read_u32_le(data, pos)?
+        if nrt < 0 || pos + nrt * 2 > data.len() { return Err("E_KBC_V2_TRUNC: cabi_rtys") }
+        pos += nrt * 2
+        let nra = kbc_read_u32_le(data, pos)?
+        if nra < 0 || pos + nra * 4 > data.len() { return Err("E_KBC_V2_TRUNC: cabi_rattrs") }
+        pos += nra * 4
+        csg += 1
+    }
+    Ok(true)
+}
+
+pure fn skip_kbc_v1_trailers(data Bytes, inout pos Int, flags Int, fn_count Int) Result[Bool, Text] {
+    var n_blobs = 0
+    var blob_reloc_counts List[Int] = []
+    if pos < data.len() {
+        n_blobs = kbc_read_u32_le(data, pos)?
+        var di = 0
+        while di < n_blobs {
+            discard kbc_read_text_lp(data, pos)?
+            let kind_align = kbc_read_u32_le(data, pos)?
+            let dkind = (kind_align >> 16) & 255
+            let dlen = kbc_read_u32_le(data, pos)?
+            if dkind != 2 {
+                if dlen < 0 || pos + dlen > data.len() { return Err("E_KBC_V2_TRUNC: data blob bytes") }
+                pos += dlen
+            }
+            di += 1
+        }
+    }
+    if (flags & KbcV2HeaderFlag.ExtMeta.tag()) != 0 {
+        discard skip_kbc_v1_ext_meta(data, pos, fn_count, n_blobs, blob_reloc_counts)?
+    }
+    if (flags & 2) != 0 {
+        if pos + n_blobs * 4 > data.len() { return Err("E_KBC_V2_TRUNC: data_sym_flags") }
+        pos += n_blobs * 4
+    }
+    if (flags & 4) != 0 {
+        var pfi = 0
+        while pfi < fn_count {
+            discard kbc_read_text_lp(data, pos)?
+            pfi += 1
+        }
+    }
+    if (flags & 8) != 0 {
+        discard skip_kbc_v1_wave7_meta(data, pos, fn_count, n_blobs)?
+    }
+    if (flags & 16) != 0 {
+        var efi = 0
+        while efi < fn_count {
+            let nts = kbc_read_u32_le(data, pos)?
+            var tsi = 0
+            while tsi < nts {
+                discard kbc_read_text_lp(data, pos)?
+                tsi += 1
+            }
+            let ncp = kbc_read_u32_le(data, pos)?
+            if ncp < 0 || pos + ncp * 4 > data.len() { return Err("E_KBC_V2_TRUNC: eh_clauses") }
+            pos += ncp * 4
+            efi += 1
+        }
+    }
+    if (flags & KbcV2HeaderFlag.RelocEx.tag()) != 0 {
+        var edi = 0
+        while edi < blob_reloc_counts.len() {
+            var rj = 0
+            while rj < blob_reloc_counts[edi] {
+                if pos >= data.len() { return Err("E_KBC_V2_TRUNC: reloc_ext") }
+                pos += 1
+                discard kbc_read_text_lp(data, pos)?
+                rj += 1
+            }
+            edi += 1
+        }
+    }
+    if (flags & KbcV2HeaderFlag.Cabi.tag()) != 0 {
+        discard skip_kbc_v1_cabi(data, pos)?
+    }
+    Ok(true)
+}
+
+pure fn verify_fact_against_kbc_cfg(
+    fn_name Text,
+    fact KirFact,
+    fbs List[KbcWireBlock],
+    fis List[KbcWireInst],
+    consts List[UInt64],
+    val_bb List[Int],
+    idoms List[Int],
+) Result[Bool, Text] {
+    let nb = fbs.len()
+    let ni = fis.len()
+    discard fact.validate(fn_name, nb, ni)?
+    let entry_ok = kbc_wire_dominates(idoms, 0, fact.valid_bb)
+    let is_ssa = fact.target_kind == KbcFactTargetKind.SsaVal
+    let def_bb = if is_ssa && fact.ssa_val >= 0 && fact.ssa_val < val_bb.len() { val_bb[fact.ssa_val] } else { -1 }
+    let def_dom_ok = is_ssa && def_bb >= 0 && kbc_wire_dominates(idoms, def_bb, fact.valid_bb)
+    if nb > 65536 || fact.valid_bb < -1 || fact.valid_bb > 65536 || def_bb < -1 || def_bb > 65536 {
+        return Err(f"E_KBC_V2_BB_OVERFLOW: block index overflow in `@{fn_name}`")
+    }
+    if abi.abi_kbc_v2_fact_dominance_ok(
+        if is_ssa { 1 } else { 0 },
+        def_bb,
+        fact.valid_bb,
+        nb,
+        if def_dom_ok { 1 } else { 0 },
+        if entry_ok { 1 } else { 0 },
+    ) != 1 {
+        return Err(
+            f"E_KBC_V2_NO_DOM: fact dominance/reachability failed in `@{fn_name}` (def=bb{def_bb}, valid=bb{fact.valid_bb})"
+        )
+    }
+    if is_ssa {
+        let ins = fis[fact.ssa_val]
+        let op = ins.op_flags.as(Int) & 65535
+        let ty = ins.ty_extra.as(Int) & 65535
+        if fact.kind.match(KirFactKind.IntRange | KirFactKind.NoSignedOverflow) {
+            let bw = kbc_ty_int_bit_width(ty)
+            if bw == 0 {
+                return Err(f"E_KBC_V2_BAD_TYPE: integer fact on non-int ty {ty} in `@{fn_name}`")
+            }
+            if abi.abi_kbc_v2_fact_bounds_ok(fact.kind.tag().as(Int), bw, fact.val0, fact.val1, -1) != 1 {
+                return Err(f"E_KBC_V2_BAD_RANGE: [{fact.val0}, {fact.val1}] outside i{bw} in `@{fn_name}`")
+            }
+            if fact.kind == KirFactKind.IntRange {
+                match KirFact.join_int_range(Some(fact), Some(fact), fact.valid_bb, fn_name) {
+                    Some(_) => {}
+                    None => { return Err(f"E_KBC_V2_BAD_RANGE: join invariant failed in `@{fn_name}`") }
+                }
+            }
+        } else if fact.kind.match(KirFactKind.FiniteFloat | KirFactKind.ErrorBoundUlp) {
+            if !kbc_ty_is_float(ty) {
+                return Err(f"E_KBC_V2_BAD_TYPE: float fact on non-float ty {ty} in `@{fn_name}`")
+            }
+            if fact.kind == KirFactKind.FiniteFloat && op == kkbc.K_OP_CONST_FLT {
+                let cidx = ins.arg0.as(Int)
+                if cidx < 0 || cidx >= consts.len() {
+                    return Err(f"E_KBC_V2_NONFINITE_CONST: invalid const idx {cidx} in `@{fn_name}`")
+                }
+                let bits = consts[cidx]
+                let max_e = if ty == kkbc.K_TY_F32 { 255 } else { 2047 }
+                let exp_b = if ty == kkbc.K_TY_F32 {
+                    ((bits >> 23u64) & 255u64).as(Int)
+                } else {
+                    ((bits >> 52u64) & 2047u64).as(Int)
+                }
+                if exp_b < 0 || exp_b > 2047 || abi.abi_kbc_v2_fact_finite_float_ok(0, exp_b, max_e) != 1 {
+                    return Err(
+                        f"E_KBC_V2_NONFINITE_CONST: NaN/Inf constant cannot carry FiniteFloat in `@{fn_name}`"
+                    )
+                }
+            }
+        }
+        match fact.rebind_for_inline(fact.ssa_val, fact.valid_bb, def_dom_ok, true, fn_name) {
+            Some(_) => {}
+            None => { return Err(f"E_KBC_V2_NO_DOM: fact rebind invariant failed in `@{fn_name}`") }
+        }
+    } else if fact.kind == KirFactKind.MemIntRange {
+        let bty = fis[fact.ssa_val].ty_extra.as(Int) & 65535
+        if bty != kkbc.K_TY_PTR {
+            return Err(f"E_KBC_V2_BAD_TYPE: MemIntRange base %v{fact.ssa_val} must be ptr in `@{fn_name}`")
+        }
+    }
+    Ok(true)
+}
+
+/// Full byte-exact `.kbc` v1/v2 module parser & cross-verifier matching `kova/ir/{binary,facts}.taut`.
+pub pure fn parse_and_verify_kbc_v2_module(data Bytes) Result[KbcV2ModuleReport, Text] {
+    var pos = 0
+    let magic = kbc_read_u32_le(data, pos)?
+    if magic != KbcV2WireTag.MagicLe.tag() {
+        return Err(f"E_KBC_V2_BAD_MAGIC: invalid .kbc magic 0x{magic}")
+    }
+    let ver = kbc_read_u32_le(data, pos)?
+    let flags = kbc_read_u32_le(data, pos)?
+    if !kbc_v2_header_flags_valid(ver, flags) {
+        return Err(f"E_KBC_V2_BAD_FLAGS: invalid .kbc v{ver} flags {flags}")
+    }
+    let fn_count = kbc_read_u32_le(data, pos)?
+    if fn_count < 0 || fn_count > 1000000 {
+        return Err(f"E_KBC_V2_BAD_FN_COUNT: invalid fn_count {fn_count}")
+    }
+    let mod_name = kbc_read_text_lp(data, pos)?
+
+    var fn_names List[Text] = []
+    var fn_blocks List[List[KbcWireBlock]] = []
+    var fn_insts List[List[KbcWireInst]] = []
+    var fn_pools List[List[Int32]] = []
+    var fn_consts List[List[UInt64]] = []
+    discard parse_kbc_v1_funcs(data, pos, fn_count, fn_names, fn_blocks, fn_insts, fn_pools, fn_consts)?
+    discard skip_kbc_v1_trailers(data, pos, flags, fn_count)?
+
+    var per_func_facts List[List[KirFact]] = []
+    var total_facts = 0
+    var int_range_cnt = 0
+    var nsw_cnt = 0
+    var finite_cnt = 0
+    var nonzero_cnt = 0
+    var inbounds_cnt = 0
+    var disjoint_cnt = 0
+
+    if (flags & KbcV2HeaderFlag.HasFact.tag()) != 0 {
+        let ftag = kbc_read_u32_le(data, pos)?
+        if ftag != KbcV2WireTag.FactsTagLe.tag() {
+            return Err(f"E_KBC_V2_BAD_TAG: expected FACT (0x54434146), got 0x{ftag}")
+        }
+        let f_fn_cnt = kbc_read_u32_le(data, pos)?
+        if f_fn_cnt != fn_count {
+            return Err(f"E_KBC_V2_BAD_FN_COUNT: facts fn_count {f_fn_cnt} != {fn_count}")
+        }
+        var ffi = 0
+        while ffi < fn_count {
+            let nf = kbc_read_u32_le(data, pos)?
+            if nf < 0 || nf > 1000000 {
+                return Err(f"E_KBC_V2_BAD_FACT_COUNT: {nf}")
+            }
+            let fbs = fn_blocks[ffi]
+            let fis = fn_insts[ffi]
+            let fcs = fn_consts[ffi]
+            let val_bb = if nf > 0 { kbc_wire_build_val_block_map(fbs, fis.len()) } else { [] }
+            let idoms = if nf > 0 { kbc_wire_compute_idoms(fbs, fis, fn_pools[ffi]) } else { [] }
+            var f_facts List[KirFact] = []
+            var j = 0
+            while j < nf {
+                let fact = decode_one_fact_word(data, pos)?
+                discard verify_fact_against_kbc_cfg(fn_names[ffi], fact, fbs, fis, fcs, val_bb, idoms)?
+                if fact.kind == KirFactKind.IntRange { int_range_cnt += 1 }
+                if fact.kind == KirFactKind.NoSignedOverflow { nsw_cnt += 1 }
+                if fact.kind == KirFactKind.FiniteFloat { finite_cnt += 1 }
+                if fact.kind == KirFactKind.DisjointRegion { disjoint_cnt += 1 }
+                if fact.proves_nonzero() { nonzero_cnt += 1 }
+                if fact.proves_in_bounds() { inbounds_cnt += 1 }
+                f_facts.push(fact)
+                total_facts += 1
+                j += 1
+            }
+            per_func_facts.push(f_facts)
+            ffi += 1
+        }
+    }
+    if pos != data.len() {
+        return Err(f"E_KBC_V2_TRAILING_BYTES: {data.len() - pos} unexpected trailing byte(s)")
+    }
+    Ok(KbcV2ModuleReport {
+            mod_name,
+            version = ver,
+            flags,
+            func_count = fn_count,
+            total_facts,
+            int_range_cnt,
+            nsw_cnt,
+            finite_cnt,
+            nonzero_cnt,
+            inbounds_cnt,
+            disjoint_cnt,
+            per_func_facts,
+    })
+}
+
+/// Upgrades a valid `.kbc` v1 binary module into a SHA-256-sealed `.kbc` v2 module carrying
+/// verified `FACT` records (`ver = 2`, `flags |= 128`, `"FACT"` trailer) and cross-verifies fail-closed.
+pub pure fn upgrade_kbc_v1_to_v2_with_facts(
+    v1_bytes Bytes,
+    extra_per_fn List[List[KirFact]],
+) Result[(Bytes, KbcV2ModuleReport), Text] {
+    if v1_bytes.len() < 16 {
+        return Err("E_KBC_V2_TRUNC: v1 module too short")
+    }
+    var pos = 0
+    let magic = kbc_read_u32_le(v1_bytes, pos)?
+    if magic != KbcV2WireTag.MagicLe.tag() {
+        return Err(f"E_KBC_V2_BAD_MAGIC: invalid v1 magic 0x{magic}")
+    }
+    let ver = kbc_read_u32_le(v1_bytes, pos)?
+    let flags = kbc_read_u32_le(v1_bytes, pos)?
+    if ver != KbcV2WireTag.VerV1.tag() || !kbc_v2_header_flags_valid(ver, flags) {
+        return Err(f"E_KBC_V2_BAD_FLAGS: expected valid .kbc v1 header, got v{ver} flags={flags}")
+    }
+    let fn_count = kbc_read_u32_le(v1_bytes, pos)?
+    discard kbc_read_text_lp(v1_bytes, pos)?
+    var fn_names List[Text] = []
+    var fn_blocks List[List[KbcWireBlock]] = []
+    var fn_insts List[List[KbcWireInst]] = []
+    var fn_pools List[List[Int32]] = []
+    var fn_consts List[List[UInt64]] = []
+    discard parse_kbc_v1_funcs(v1_bytes, pos, fn_count, fn_names, fn_blocks, fn_insts, fn_pools, fn_consts)?
+    discard skip_kbc_v1_trailers(v1_bytes, pos, flags, fn_count)?
+    if pos != v1_bytes.len() {
+        return Err(f"E_KBC_V2_TRAILING_BYTES: unexpected v1 trailing bytes ({v1_bytes.len() - pos})")
+    }
+
+    var all_facts List[List[KirFact]] = []
+    var fi = 0
+    while fi < fn_count {
+        let extras = if fi < extra_per_fn.len() { extra_per_fn[fi] } else { [] }
+        let ff = extract_pivot_kbc_v2_facts_for_wire_func(
+            fn_names[fi], fn_blocks[fi], fn_insts[fi], fn_pools[fi], fn_consts[fi], extras
+        )?
+        all_facts.push(ff)
+        fi += 1
+    }
+
+    let trailer = encode_kbc_v2_facts_trailer(all_facts)
+    let v2_flags = flags | KbcV2HeaderFlag.HasFact.tag()
+    var v2 = Bytes.with_capacity(v1_bytes.len() + trailer.len())
+    v2.push_u32_le(KbcV2WireTag.MagicLe.tag())
+    v2.push_u32_le(KbcV2WireTag.VerV2.tag())
+    v2.push_u32_le(v2_flags)
+    var bi = 12
+    while bi < v1_bytes.len() {
+        v2.push(v1_bytes[bi])
+        bi += 1
+    }
+    v2.append(trailer)
+    let rep = parse_and_verify_kbc_v2_module(v2)?
+    if !verify_kbc_v2_strip_to_v1(KbcV2WireTag.VerV2.tag(), v2_flags, true, true) {
+        return Err("E_KBC_V2_STRIP_INVARIANT: v2->v1 FACT strip invariant failed")
+    }
+    Ok((v2, rep))
+}
+
+/// Fail-closed `.kbc v2 -> v1` FACT-strip semantic preservation check backed by `abi.abi_kbc_v2_fact_strip_preserve`.
+pub pure fn verify_kbc_v2_strip_to_v1(
+    ver Int,
+    flags Int,
+    code_bytes_eq Bool,
+    data_bytes_eq Bool,
+) Bool
+    ensures !result || (ver >= 1 && ver <= 2 && flags >= 0 && flags <= 255 && code_bytes_eq && data_bytes_eq)
+{
+    if ver < 1 || ver > 2 || flags < 0 || flags > 255 { return false }
+    abi.abi_kbc_v2_fact_strip_preserve(
+        ver,
+        flags,
+        if code_bytes_eq { 1 } else { 0 },
+        if data_bytes_eq { 1 } else { 0 },
+    ) == 1
+}

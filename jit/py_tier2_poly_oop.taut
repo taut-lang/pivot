@@ -1,0 +1,1230 @@
+// jit/py_tier2_poly_oop.taut — General-Purpose PIC-Driven Polymorphic OOP Tier-2 JIT & OSR Compiler
+//
+// Compiles arbitrary hot polymorphic Python OOP functions/loops (whose 4-way PICs in `CodeObj.ic_ptr`
+// have warmed up) together with their PIC-discovered transitive callee cluster (up to 32 functions)
+// into a single Kova `-O3` native `.kbc` module:
+//   - ZERO hardcoded class/function/method names (`D-84` 100% general-purpose)
+//   - ZERO replay deopts (every dynamic guard miss calls a cold exact-VM helper -> P0-05 vacuous!)
+//   - Supports both normal call-entry (`call_mode == 3`) and mid-loop whole-function continuation OSR
+//     (`try_poly_oop_osr` on `while` backedges when `sp == 0 && try_sp == 0 && with_sp == 0`)!
+
+import pivot.abi
+import pivot.compiler
+import pivot.front
+import pivot.runtime
+import taut_kit.kova_kbc.{K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_EQ, K_ICMP_SGE, K_OP_ADD, K_OP_AND, K_OP_ICMP, K_OP_SELECT, K_OP_SUB, K_TY_I1, K_TY_I64, K_TY_PTR, MK_A0_A1_VID, MK_POOL_A0_A1}
+
+const CLUSTER_MAX_FNS Int = 32
+const POLY_FN_MAX_ARGC     Int = 8
+const POLY_FN_MAX_NLOCALS  Int = 32
+const POLY_FN_MAX_INS      Int = 512
+const POLY_FN_MAX_STK      Int = 32
+
+// Compiled Polymorphic OOP metadata layout is defined in `jit/jit_layouts.taut` (`OopJitMetaLayout`).
+
+/// Check whether `co` is eligible for inclusion in a Polymorphic OOP Tier-2 native cluster.
+fn oop_code_eligible(co Int) Bool {
+    if co == 0 { return false }
+    let flags = runtime.read_i64(co, compiler.CodeObjLayout.type.offset_of(flags))
+    if (flags
+        & (compiler.CompilerCodeFlagId.CodeFlagGenerator.tag() | compiler.CompilerCodeFlagId.CodeFlagCoroutine.tag() |
+            compiler.CompilerCodeFlagId.CodeFlagVararg.tag()
+            | compiler.CompilerCodeFlagId.CodeFlagKwarg.tag())) != 0 {
+        return false
+    }
+    if ((flags >> 16) & 65535) != 0 { return false } // kwonlyargs
+    if runtime.read_i64(co, compiler.CODE_OFF_NCELLS) != 0 { return false }
+    let argc = runtime.read_i64(co, compiler.CodeObjLayout.type.offset_of(argcount))
+    let nlocals = runtime.read_i64(co, compiler.CODE_OFF_NLOCALS)
+    let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
+    if argc < 0 || argc > POLY_FN_MAX_ARGC || nlocals < argc || nlocals > POLY_FN_MAX_NLOCALS
+        || ins_len <= 0 || ins_len > POLY_FN_MAX_INS {
+        return false
+    }
+    let ins_ptr = runtime.InsBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_INS_PTR))
+    let names_ptr = runtime.NamesBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_NAMES_PTR))
+    let names_len = runtime.read_i64(co, compiler.CODE_OFF_NAMES_LEN)
+    var pc = 0
+    while pc < ins_len {
+        let raw = ins_ptr.read_instr(pc)
+        let op = compiler.decode_op(raw)
+        let aux = compiler.decode_aux(raw)
+        let arg = compiler.decode_arg(raw)
+        let ok = op.match(
+            compiler.OP_NOP | compiler.OP_LOAD_CONST | compiler.OP_LOAD_FAST | compiler.OP_STORE_FAST
+            | compiler.OP_LOAD_GLOBAL | compiler.OP_STORE_GLOBAL
+            | compiler.OP_POP_TOP | compiler.OP_DUP_TOP | compiler.OP_DUP_TOP_TWO
+            | compiler.OP_ROT_TWO | compiler.OP_ROT_THREE
+            | compiler.OP_UNARY_POS | compiler.OP_UNARY_NEG | compiler.OP_UNARY_NOT | compiler.OP_UNARY_INVERT
+            | compiler.OP_BIN_ADD | compiler.OP_BIN_SUB | compiler.OP_BIN_MUL | compiler.OP_BIN_DIV
+            | compiler.OP_BIN_FLOORDIV | compiler.OP_BIN_MOD | compiler.OP_BIN_POW | compiler.OP_BIN_MATMUL
+            | compiler.OP_BIN_LSHIFT | compiler.OP_BIN_RSHIFT | compiler.OP_BIN_AND | compiler.OP_BIN_OR
+            | compiler.OP_BIN_XOR | compiler.OP_INPLACE_OP
+            | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT | compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT
+            | compiler.OP_MUL_INT | compiler.OP_MUL_FLOAT | compiler.OP_LT_INT | compiler.OP_LT_FLOAT
+            | compiler.OP_CMP | compiler.OP_JUMP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE
+            | compiler.OP_JUMP_IF_FALSE_POP | compiler.OP_JUMP_IF_TRUE_POP
+            | compiler.OP_GET_ITER | compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST
+            | compiler.OP_RETURN_VALUE | compiler.OP_LOAD_ATTR | compiler.OP_LOAD_ATTR_CACHED
+            | compiler.OP_STORE_ATTR | compiler.OP_LOAD_SUBSCR | compiler.OP_STORE_SUBSCR
+            | compiler.OP_CALL | compiler.OP_RAISE_VARARGS
+        )
+        if !ok { return false }
+        if op == compiler.OP_CALL && (arg < 0 || arg > POLY_FN_MAX_ARGC) { return false }
+        // Reject class-body / `exec` custom-locals overlays (`aux != 0`) and VM frame-introspecting
+        // calls (`super()`, `locals()`, `vars()`, `dir()`, `eval()`, `exec()`, `sys._getframe()`).
+        if op == compiler.OP_LOAD_GLOBAL || op == compiler.OP_STORE_GLOBAL {
+            if aux != 0 { return false }
+            if op == compiler.OP_LOAD_GLOBAL && arg >= 0 && arg < names_len {
+                let nm = runtime.py_str_to_text(names_ptr.read_name(arg))
+                if nm.match("super" | "locals" | "vars" | "dir" | "eval" | "exec") { return false }
+            }
+        } else if op == compiler.OP_LOAD_ATTR || op == compiler.OP_LOAD_ATTR_CACHED {
+            if arg >= 0 && arg < names_len && runtime.py_str_to_text(names_ptr.read_name(arg)) == "_getframe" {
+                return false
+            }
+        }
+        pc += 1
+    }
+    true
+}
+
+/// Discover the PIC-reachable call graph starting from `root_co` (strictly same `gdict`, bounded size).
+fn discover_poly_oop_cluster(root_co Int, gdict Int, snap_cver Int) List[Int] {
+    var cos List[Int] = [root_co]
+    var qh = 0
+    while qh < cos.len() && cos.len() < CLUSTER_MAX_FNS {
+        let co = cos[qh]
+        qh += 1
+        // 1. Follow all live 4-way Method PIC entries in `co.ic_ptr`
+        let ic_ptr = runtime.IcTablePtr.from_raw(runtime.read_i64(co, compiler.CodeObjLayout.type.offset_of(ic_ptr)))
+        let ic_len = runtime.read_i64(co, compiler.CODE_OFF_IC_LEN)
+        if !ic_ptr.is_null() && ic_len > 0 {
+            var s = 0
+            while s < ic_len && cos.len() < CLUSTER_MAX_FNS {
+                let sbase = s * OOP_PIC_SLOT_STRIDE
+                var w = 0
+                while w < OOP_PIC_WAYS && cos.len() < CLUSTER_MAX_FNS {
+                    let off = sbase + w * OOP_PIC_WAY_STRIDE
+                    let wk = ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(key_val))
+                    if wk == 0 { break }
+                    let ks = ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(kind_slot))
+                    if (ks & 255) == OopPicKind.Method.tag().as(Int)
+                        && ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(expected_ver)) == snap_cver {
+                        let fn_v = ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(val_or_shape))
+                        if runtime.val_is_ptr(fn_v)
+                            && runtime.obj_kind(runtime.val_as_ptr(fn_v)) == runtime.KIND_FUNC {
+                            let fp = runtime.val_as_ptr(fn_v)
+                            if runtime.read_i64(fp, runtime.PyFuncLayout.type.offset_of(globals_dict)) == gdict
+                                && runtime.read_i64(fp, runtime.PyFuncLayout.type.offset_of(closure_tup)) == 0 {
+                                let cco = runtime.read_i64(fp, runtime.PyFuncLayout.type.offset_of(code_ptr))
+                                var seen = false
+                                for _, ex in cos {
+                                    if ex == cco {
+                                        seen = true
+                                        break
+                                    }
+                                }
+                                if !seen && oop_code_eligible(cco) {
+                                    cos.push(cco)
+                                }
+                            }
+                        }
+                    }
+                    w += 1
+                }
+                s += 1
+            }
+        }
+        // 2. Follow direct module-global function calls in `gdict`
+        if gdict != 0 && runtime.val_is_ptr(gdict) {
+            let ins_ptr = runtime.InsBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_INS_PTR))
+            let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
+            let names_ptr = runtime.NamesBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_NAMES_PTR))
+            let names_len = runtime.read_i64(co, compiler.CODE_OFF_NAMES_LEN)
+            var pc = 0
+            while pc < ins_len && cos.len() < CLUSTER_MAX_FNS {
+                let raw = ins_ptr.read_instr(pc)
+                if compiler.decode_op(raw) == compiler.OP_LOAD_GLOBAL {
+                    let arg = compiler.decode_arg(raw)
+                    if arg >= 0 && arg < names_len {
+                        match runtime.py_dict_get_opt(gdict, names_ptr.read_name(arg)) {
+                            Some(gv) => {
+                                if runtime.val_is_ptr(gv)
+                                    && runtime.obj_kind(runtime.val_as_ptr(gv)) == runtime.KIND_FUNC {
+                                    let fp = runtime.val_as_ptr(gv)
+                                    if runtime.read_i64(fp, runtime.PyFuncLayout.type.offset_of(globals_dict)) == gdict
+                                        && runtime.read_i64(fp, runtime.PyFuncLayout.type.offset_of(closure_tup)) == 0 {
+                                        let cco = runtime.read_i64(fp, runtime.PyFuncLayout.type.offset_of(code_ptr))
+                                        var seen = false
+                                        for _, ex in cos {
+                                            if ex == cco {
+                                                seen = true
+                                                break
+                                            }
+                                        }
+                                        if !seen && oop_code_eligible(cco) {
+                                            cos.push(cco)
+                                        }
+                                    }
+                                }
+                                runtime.py_decref(gv)
+                            }
+                            None => {}
+                        }
+                    }
+                }
+                pc += 1
+            }
+        }
+    }
+    cos
+}
+
+/// Analyze bytecode CFG: basic block starts, verified uniform stack depth at every PC,
+/// written local flags, and maximum stack depth. Fails closed on inconsistent stack heights.
+fn oop_analyze_cfg(co Int) Result[(List[Bool], List[Int], List[Bool], Int), Text] {
+    let ins_ptr = runtime.InsBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_INS_PTR))
+    let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
+    let nlocals = runtime.read_i64(co, compiler.CODE_OFF_NLOCALS)
+    var is_bb = List.filled(ins_len, false)
+    var depth_in = List.filled(ins_len, -1)
+    var local_written = List.filled(nlocals, false)
+    is_bb[0] = true
+
+    var pc = 0
+    while pc < ins_len {
+        let raw = ins_ptr.read_instr(pc)
+        let op = compiler.decode_op(raw)
+        let arg = compiler.decode_arg(raw)
+        if op == compiler.OP_STORE_FAST && arg >= 0 && arg < nlocals {
+            local_written[arg] = true
+        }
+        if op.match(compiler.OP_JUMP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE
+            | compiler.OP_JUMP_IF_FALSE_POP | compiler.OP_JUMP_IF_TRUE_POP
+            | compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST) {
+            if arg < 0 || arg >= ins_len { return Err("jump target out of range in OOP JIT") }
+            is_bb[arg] = true
+            if pc + 1 < ins_len { is_bb[pc + 1] = true }
+        } else if op == compiler.OP_RETURN_VALUE || op == compiler.OP_RAISE_VARARGS {
+            if pc + 1 < ins_len { is_bb[pc + 1] = true }
+        }
+        pc += 1
+    }
+
+    // BFS stack-height verification from pc=0 (depth 0)
+    var q_pc List[Int] = [0]
+    depth_in[0] = 0
+    var max_d = 0
+    var qh = 0
+    while qh < q_pc.len() {
+        let cur = q_pc[qh]
+        qh += 1
+        let d = depth_in[cur]
+        if d > max_d { max_d = d }
+        if d < 0 || d > POLY_FN_MAX_STK { return Err("stack depth overflow in OOP JIT") }
+        let raw = ins_ptr.read_instr(cur)
+        let op = compiler.decode_op(raw)
+        let arg = compiler.decode_arg(raw)
+        var fall_d = -1
+        var jmp_pc = -1
+        var jmp_d = -1
+        if op.match(compiler.OP_LOAD_CONST | compiler.OP_LOAD_FAST | compiler.OP_LOAD_GLOBAL | compiler.OP_DUP_TOP) {
+            fall_d = d + 1
+        } else if op == compiler.OP_DUP_TOP_TWO {
+            if d < 2 { return Err("underflow dup_top_two") }
+            fall_d = d + 2
+        } else if op.match(compiler.OP_STORE_FAST | compiler.OP_STORE_GLOBAL | compiler.OP_POP_TOP) {
+            if d < 1 { return Err("underflow pop/store") }
+            fall_d = d - 1
+        } else if op.match(compiler.OP_NOP | compiler.OP_ROT_TWO | compiler.OP_ROT_THREE
+            | compiler.OP_UNARY_POS | compiler.OP_UNARY_NEG | compiler.OP_UNARY_NOT | compiler.OP_UNARY_INVERT
+            | compiler.OP_GET_ITER | compiler.OP_LOAD_ATTR | compiler.OP_LOAD_ATTR_CACHED) {
+            fall_d = d
+        } else if op == compiler.OP_STORE_ATTR {
+            if d < 2 { return Err("underflow store_attr") }
+            fall_d = d - 2
+        } else if op == compiler.OP_STORE_SUBSCR {
+            if d < 3 { return Err("underflow store_subscr") }
+            fall_d = d - 3
+        } else if op.match(compiler.OP_BIN_ADD | compiler.OP_BIN_SUB | compiler.OP_BIN_MUL | compiler.OP_BIN_DIV
+            | compiler.OP_BIN_FLOORDIV | compiler.OP_BIN_MOD | compiler.OP_BIN_POW | compiler.OP_BIN_MATMUL
+            | compiler.OP_BIN_LSHIFT | compiler.OP_BIN_RSHIFT | compiler.OP_BIN_AND | compiler.OP_BIN_OR
+            | compiler.OP_BIN_XOR | compiler.OP_INPLACE_OP | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT
+            | compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT | compiler.OP_MUL_INT | compiler.OP_MUL_FLOAT
+            | compiler.OP_LT_INT | compiler.OP_LT_FLOAT | compiler.OP_CMP | compiler.OP_LOAD_SUBSCR) {
+            if d < 2 { return Err("underflow binop/cmp/subscr") }
+            fall_d = d - 1
+        } else if op == compiler.OP_CALL {
+            if d < arg + 1 { return Err("underflow call") }
+            fall_d = d - arg
+        } else if op == compiler.OP_JUMP {
+            jmp_pc = arg; jmp_d = d
+        } else if op == compiler.OP_POP_JUMP_IF_FALSE || op == compiler.OP_POP_JUMP_IF_TRUE {
+            if d < 1 { return Err("underflow cond jump") }
+            fall_d = d - 1; jmp_pc = arg; jmp_d = d - 1
+        } else if op == compiler.OP_JUMP_IF_FALSE_POP || op == compiler.OP_JUMP_IF_TRUE_POP {
+            if d < 1 { return Err("underflow short-circuit jump") }
+            fall_d = d - 1; jmp_pc = arg; jmp_d = d
+        } else if op.match(compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST) {
+            if d < 1 { return Err("underflow for_iter") }
+            fall_d = d + 1; jmp_pc = arg; jmp_d = d - 1
+        } else if op == compiler.OP_RETURN_VALUE {
+            if d < 1 { return Err("underflow return") }
+        } else if op == compiler.OP_RAISE_VARARGS {
+            if d < arg { return Err("underflow raise") }
+        } else {
+            return Err(f"unsupported op {op} in OOP CFG")
+        }
+        if fall_d >= 0 && cur + 1 < ins_len {
+            if depth_in[cur + 1] < 0 {
+                depth_in[cur + 1] = fall_d
+                q_pc.push(cur + 1)
+            } else if depth_in[cur + 1] != fall_d {
+                return Err("inconsistent fallthrough stack depth in OOP JIT")
+            }
+        }
+        if jmp_pc >= 0 {
+            if depth_in[jmp_pc] < 0 {
+                depth_in[jmp_pc] = jmp_d
+                q_pc.push(jmp_pc)
+            } else if depth_in[jmp_pc] != jmp_d {
+                return Err("inconsistent branch stack depth in OOP JIT")
+            }
+        }
+    }
+    Ok((is_bb, depth_in, local_written, max_d))
+}
+
+/// Check whether `LOAD_ATTR` / `LOAD_ATTR_CACHED` at `pc` is a pure deferred polymorphic method call
+/// site directly consumed by `OP_CALL` within the same basic block.
+fn oop_is_deferred_method_site(
+    ins_ptr runtime.InsBufPtr,
+    ins_len Int,
+    ic_ptr runtime.IcTablePtr,
+    ic_len Int,
+    pc Int,
+    snap_cver Int,
+    is_bb List[Bool],
+) Bool {
+    let raw = ins_ptr.read_instr(pc)
+    let aux = compiler.decode_aux(raw)
+    if ic_ptr.is_null() || aux < 0 || aux >= ic_len || aux == 255 { return false }
+    let sbase = aux * OOP_PIC_SLOT_STRIDE
+    var has_meth = false
+    var w = 0
+    while w < OOP_PIC_WAYS {
+        let off = sbase + w * OOP_PIC_WAY_STRIDE
+        let wk = ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(key_val))
+        if wk == 0 { break }
+        let kind = ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(kind_slot)) & 255
+        if ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(expected_ver)) == snap_cver {
+            if kind == OopPicKind.Method.tag().as(Int) { has_meth = true }
+            else if kind == OopPicKind.Field.tag().as(Int) { return false }
+        }
+        w += 1
+    }
+    if !has_meth { return false }
+    var d = 0
+    var q = pc + 1
+    while q < ins_len && !is_bb[q] {
+        let qr = ins_ptr.read_instr(q)
+        let qop = compiler.decode_op(qr)
+        let qarg = compiler.decode_arg(qr)
+        if qop == compiler.OP_CALL {
+            return d == qarg
+        }
+        if qop.match(compiler.OP_LOAD_CONST | compiler.OP_LOAD_FAST | compiler.OP_LOAD_GLOBAL) {
+            d += 1
+        } else if qop == compiler.OP_LOAD_ATTR || qop == compiler.OP_LOAD_ATTR_CACHED {
+            if d < 1 { return false }
+        } else if qop == compiler.OP_DUP_TOP {
+            if d < 1 { return false }
+            d += 1
+        } else {
+            return false
+        }
+        q += 1
+    }
+    false
+}
+
+/// Spill `stk[0..depth]` (ensuring ownership) into `spill_slots[0..depth]`.
+fn oop_spill_stack(
+    inout fb KbcBuilder,
+    ctx_vid Int,
+    scr OopScratch,
+    stk List[OopVal],
+    spill_slots List[Int],
+    depth Int,
+) {
+    var i = 0
+    while i < depth && i < stk.len() && i < spill_slots.len() {
+        let owned_v = fb.emit_oop_ensure_owned(ctx_vid, scr, stk[i])
+        fb.store_ty(spill_slots[i], owned_v, 8)
+        i += 1
+    }
+}
+
+/// Check whether `co` contains any `OP_CALL` instruction (leaf methods with 0 calls cannot recurse natively).
+fn oop_code_has_call(co Int) Bool {
+    let ins_ptr = runtime.InsBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_INS_PTR))
+    let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
+    var pc = 0
+    while pc < ins_len {
+        if compiler.decode_op(ins_ptr.read_instr(pc)) == compiler.OP_CALL { return true }
+        pc += 1
+    }
+    false
+}
+
+/// Lower one Python `CodeObj` into a Kova `.kbc` function inside a Polymorphic OOP cluster!
+/// - `osr_hdr_pc < 0`: normal call entry `(ctx_ptr: PTR, a0..a<argc-1>: I64) -> I64`
+/// - `osr_hdr_pc >= 0`: OSR continuation entry `(ctx_ptr: PTR, lbuf_ptr: PTR) -> I64` starting at `osr_hdr_pc`
+fn lower_poly_oop_fn(
+    co Int,
+    fn_name Text,
+    gdict Int,
+    bdict Int,
+    snap_cver Int,
+    snap_gver Int,
+    snap_bver Int,
+    osr_hdr_pc Int,
+    cluster_cos List[Int],
+    cluster_fn_idxs List[Int],
+) Result[KbcBuilder, Text] {
+    let ins_ptr = runtime.InsBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_INS_PTR))
+    let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
+    let consts_ptr = runtime.ConstsBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_CONSTS_PTR))
+    let consts_len = runtime.read_i64(co, compiler.CODE_OFF_CONSTS_LEN)
+    let names_ptr = runtime.NamesBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_NAMES_PTR))
+    let names_len = runtime.read_i64(co, compiler.CODE_OFF_NAMES_LEN)
+    let ic_ptr = runtime.IcTablePtr.from_raw(runtime.read_i64(co, compiler.CodeObjLayout.type.offset_of(ic_ptr)))
+    let ic_len = runtime.read_i64(co, compiler.CODE_OFF_IC_LEN)
+    let argc = runtime.read_i64(co, compiler.CodeObjLayout.type.offset_of(argcount))
+    let nlocals = runtime.read_i64(co, compiler.CODE_OFF_NLOCALS)
+    let is_osr = osr_hdr_pc >= 0
+
+    let (is_bb, depth_in, local_written, max_d) = oop_analyze_cfg(co)?
+    if is_osr && (osr_hdr_pc >= ins_len || !is_bb[osr_hdr_pc] || depth_in[osr_hdr_pc] != 0) {
+        return Err("invalid OSR continuation header in OOP JIT")
+    }
+
+    var ptys List[Int] = [K_TY_PTR]
+    if is_osr {
+        ptys.push(K_TY_PTR) // lbuf_ptr
+    } else {
+        var pi = 0
+        while pi < argc {
+            ptys.push(K_TY_I64)
+            pi += 1
+        }
+    }
+    var fb = KbcBuilder.new(fn_name, ptys, [K_TY_I64])
+    let ctx_vid = fb.param_vid(0)
+    let ctrl_i64_0 = fb.oop_load_off(ctx_vid, OopJitCtxLayout.type.offset_of(ctrl_ptr))
+    let ctrl_p_0 = fb.emit_int_to_ptr(ctrl_i64_0)
+    let scr = OopScratch {
+        res_slot = fb.stack_slot8(),
+        argv_slot = fb.stack_slot_bytes(POLY_FN_MAX_ARGC * 8, 8),
+        status_slot = fb.stack_slot8(),
+        ctrl_p_vid = ctrl_p_0,
+        incref_fn_idx = 0,
+        decref_fn_idx = 1,
+    }
+
+    // Recursion depth guard in bb0 (skipped on leaf functions with 0 OP_CALL instructions!)
+    let need_rec_guard = oop_code_has_call(co)
+    let p_rdep = fb.ptr_add_off(ctx_vid, OopJitCtxLayout.type.offset_of(rec_depth))
+    if need_rec_guard {
+        let p_rlim = fb.ptr_add_off(ctx_vid, OopJitCtxLayout.type.offset_of(rec_limit))
+        let rdep = fb.load_ty(p_rdep, K_TY_I64, 8)
+        let rlim = fb.load_ty(p_rlim, K_TY_I64, 8)
+        let rec_over = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGE, rdep, rlim, MK_A0_A1_VID)
+        let rec_err_bb = fb.new_block()
+        let entry_ok_bb = fb.new_block()
+        fb.emit_br(rec_over, rec_err_bb, entry_ok_bb)
+
+        fb.switch_to(rec_err_bb)
+        let z0_r = fb.const_i64(0)
+        discard fb.emit_oop_call_slow_op(
+            runtime.OopSlowOp.Err, runtime.OopErrKind.Recursion.tag().as(Int), z0_r, z0_r, z0_r,
+        )
+        let unb_r = fb.const_i64(runtime.VAL_UNBOUND)
+        fb.emit_ret1(unb_r)
+
+        fb.switch_to(entry_ok_bb)
+        let one_r = fb.const_i64(1)
+        let rdep_inc = fb.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, rdep, one_r, MK_A0_A1_VID)
+        fb.store_ty(p_rdep, rdep_inc, 8)
+    }
+
+    // Allocate local slots (read-only params in normal mode stay borrowed in param_vid!)
+    let unb_c = fb.const_i64(runtime.VAL_UNBOUND)
+    var local_slots = List.filled(nlocals, -1)
+    var li = 0
+    while li < nlocals {
+        if is_osr || li >= argc || local_written[li] {
+            let sl = fb.stack_slot8()
+            local_slots[li] = sl
+            if is_osr {
+                let lbuf_p = fb.param_vid(1)
+                let p_src = fb.ptr_add_off(lbuf_p, li * 8)
+                let lv = fb.load_ty(p_src, K_TY_I64, 8)
+                fb.store_ty(sl, lv, 8)
+                fb.store_ty(p_src, unb_c, 8) // move ownership cleanly out of VM `lbuf`!
+            } else if li < argc {
+                let pv = fb.param_vid(1 + li)
+                fb.emit_oop_incref(ctx_vid, scr, pv)
+                fb.store_ty(sl, pv, 8)
+            } else {
+                fb.store_ty(sl, unb_c, 8)
+            }
+        }
+        li += 1
+    }
+
+    var spill_slots List[Int] = []
+    var si = 0
+    while si < max_d {
+        let ss = fb.stack_slot8()
+        fb.store_ty(ss, unb_c, 8)
+        spill_slots.push(ss)
+        si += 1
+    }
+
+    // Create basic blocks for all reachable BB starts + shared exception `unwind_bb`
+    let unwind_bb = fb.new_block()
+    var pc_to_bb = List.filled(ins_len, -1)
+    var pc = 0
+    while pc < ins_len {
+        if is_bb[pc] && depth_in[pc] >= 0 {
+            pc_to_bb[pc] = fb.new_block()
+        }
+        pc += 1
+    }
+    let start_pc = if is_osr { osr_hdr_pc } else { 0 }
+    if pc_to_bb[start_pc] < 0 { return Err("unreachable OOP start PC") }
+    fb.emit_jmp(pc_to_bb[start_pc])
+
+    var stk List[OopVal] = []
+    pc = 0
+    while pc < ins_len {
+        if pc_to_bb[pc] >= 0 {
+            if pc > 0 && !fb.is_sealed() {
+                oop_spill_stack(fb, ctx_vid, scr, stk, spill_slots, depth_in[pc])
+                fb.emit_jmp(pc_to_bb[pc])
+            }
+            fb.switch_to(pc_to_bb[pc])
+            stk = []
+            var d = 0
+            while d < depth_in[pc] {
+                stk.push(oop_val_owned(fb.load_ty(spill_slots[d], K_TY_I64, 8)))
+                d += 1
+            }
+        }
+        if depth_in[pc] < 0 || fb.is_sealed() {
+            pc += 1
+            continue
+        }
+        let raw = ins_ptr.read_instr(pc)
+        let op = compiler.decode_op(raw)
+        let aux = compiler.decode_aux(raw)
+        let arg = compiler.decode_arg(raw)
+
+        match op {
+            compiler.OP_NOP => {}
+            compiler.OP_LOAD_CONST => {
+                if arg < 0 || arg >= consts_len { return Err("bad const in OOP JIT") }
+                let cv = consts_ptr.read_const(arg)
+                stk.push(oop_val_const(fb.const_i64(cv), cv))
+            }
+            compiler.OP_LOAD_FAST => {
+                if arg < 0 || arg >= nlocals { return Err("bad local in OOP JIT") }
+                if local_slots[arg] < 0 {
+                    // Read-only borrowed parameter: ZERO RC, ZERO stack load!
+                    stk.push(oop_val_borrowed(fb.param_vid(1 + arg)))
+                } else {
+                    let lv = fb.load_ty(local_slots[arg], K_TY_I64, 8)
+                    if is_osr || arg >= argc {
+                        let is_unb = fb.oop_icmp_imm(K_ICMP_EQ, lv, runtime.VAL_UNBOUND)
+                        let unb_bb = fb.new_block()
+                        let ok_bb = fb.new_block()
+                        let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                        fb.emit_br(is_unb, unb_bb, ok_bb)
+                        fb.switch_to(unb_bb)
+                        let z0 = fb.const_i64(0)
+                        discard fb.emit_oop_call_slow_op(
+                            runtime.OopSlowOp.Err, runtime.OopErrKind.UnboundLocal.tag().as(Int), z0, z0, z0,
+                        )
+                        fb.emit_jmp(err_bb)
+                        fb.switch_to(ok_bb)
+                    }
+                    if abi.abi_oop_borrow_local_rc_safe(0, 1, 1) == 1 {
+                        stk.push(oop_val_borrow_local(lv, arg))
+                    } else {
+                        fb.emit_oop_incref(ctx_vid, scr, lv)
+                        stk.push(oop_val_owned(lv))
+                    }
+                }
+            }
+            compiler.OP_STORE_FAST => {
+                if arg < 0 || arg >= nlocals || local_slots[arg] < 0 || stk.len() == 0 {
+                    return Err("bad store_fast in OOP JIT")
+                }
+                let v = pop_ov(stk)
+                var bi = 0
+                while bi < stk.len() {
+                    if !stk[bi].owned && stk[bi].borrow_local == arg {
+                        fb.emit_oop_incref(ctx_vid, scr, stk[bi].vid)
+                        var up = stk[bi]
+                        up.owned = true
+                        up.borrow_local = -1
+                        stk[bi] = up
+                    }
+                    bi += 1
+                }
+                let owned_v = fb.emit_oop_ensure_owned(ctx_vid, scr, v)
+                let old_v = fb.load_ty(local_slots[arg], K_TY_I64, 8)
+                fb.store_ty(local_slots[arg], owned_v, 8)
+                fb.emit_oop_decref(ctx_vid, scr, old_v)
+            }
+            compiler.OP_LOAD_GLOBAL => {
+                if arg < 0 || arg >= names_len { return Err("bad load_global in OOP JIT") }
+                let nm_v = names_ptr.read_name(arg)
+                let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                // Check compile-time snapshot in `gdict` / `bdict` for O(1) version-guarded load
+                var snap_val = runtime.VAL_UNBOUND
+                var from_bdict = false
+                if gdict != 0 && runtime.val_is_ptr(gdict) {
+                    match runtime.py_dict_get_opt(gdict, nm_v) {
+                        Some(v) => {
+                            snap_val = v
+                            runtime.py_decref(v)
+                        }
+                        None => {}
+                    }
+                }
+                if snap_val == runtime.VAL_UNBOUND && bdict != 0 && runtime.val_is_ptr(bdict) {
+                    match runtime.py_dict_get_opt(bdict, nm_v) {
+                        Some(v) => {
+                            snap_val = v
+                            runtime.py_decref(v)
+                            from_bdict = true
+                        }
+                        None => {}
+                    }
+                }
+                let slow_bb = fb.new_block()
+                let done_bb = fb.new_block()
+                if snap_val != runtime.VAL_UNBOUND && gdict != 0 && runtime.val_is_ptr(gdict) {
+                    let gd_v = fb.oop_load_off(ctx_vid, OopJitCtxLayout.type.offset_of(gdict))
+                    let gver = fb.oop_dict_ver(gd_v)
+                    let g_ok = fb.oop_icmp_imm(K_ICMP_EQ, gver, snap_gver)
+                    let all_ok = if from_bdict {
+                        let bd_v = fb.oop_load_off(ctx_vid, OopJitCtxLayout.type.offset_of(bdict))
+                        let bver = fb.oop_dict_ver(bd_v)
+                        let b_ok = fb.oop_icmp_imm(K_ICMP_EQ, bver, snap_bver)
+                        fb.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, g_ok, b_ok, MK_A0_A1_VID)
+                    } else { g_ok }
+                    let hit_bb = fb.new_block()
+                    fb.emit_br(all_ok, hit_bb, slow_bb)
+                    fb.switch_to(hit_bb)
+                    let sv_c = fb.const_i64(snap_val)
+                    if runtime.val_is_ptr(snap_val) { fb.emit_oop_incref(ctx_vid, scr, sv_c) }
+                    fb.store_ty(scr.res_slot, sv_c, 8)
+                    fb.emit_jmp(done_bb)
+                } else {
+                    fb.emit_jmp(slow_bb)
+                }
+                fb.switch_to(slow_bb)
+                let gd_s = fb.oop_load_off(ctx_vid, OopJitCtxLayout.type.offset_of(gdict))
+                let bd_s = fb.oop_load_off(ctx_vid, OopJitCtxLayout.type.offset_of(bdict))
+                let fp = fb.oop_fn_ptr(c_fn_ptr(runtime.jit_oop_load_global_slow).as(Int))
+                let nm_c = fb.const_i64(nm_v)
+                let sv = fb.emit_call_ind(fp, K_TY_I64, [gd_s, nm_c, bd_s])
+                let is_err = fb.oop_icmp_imm(K_ICMP_EQ, sv, runtime.VAL_UNBOUND)
+                let s_ok_bb = fb.new_block()
+                fb.emit_br(is_err, err_bb, s_ok_bb)
+                fb.switch_to(s_ok_bb)
+                fb.store_ty(scr.res_slot, sv, 8)
+                fb.emit_jmp(done_bb)
+
+                fb.switch_to(done_bb)
+                var out_ov = oop_val_owned(fb.load_ty(scr.res_slot, K_TY_I64, 8))
+                if from_bdict && runtime.py_str_to_text(nm_v) == "isinstance" && snap_val != runtime.VAL_UNBOUND {
+                    out_ov.is_isinstance = true
+                } else if !from_bdict && snap_val != runtime.VAL_UNBOUND && runtime.val_is_ptr(snap_val)
+                    && runtime.obj_kind(runtime.val_as_ptr(snap_val)) == runtime.KIND_FUNC {
+                    let gco = runtime.read_i64(runtime.val_as_ptr(snap_val), runtime.PyFuncLayout.type.offset_of(code_ptr))
+                    var ci = 0
+                    while ci < cluster_cos.len() && ci < cluster_fn_idxs.len() {
+                        if cluster_cos[ci] == gco {
+                            out_ov.gfn_idx = cluster_fn_idxs[ci]
+                            out_ov.gfn_gver = snap_gver
+                            break
+                        }
+                        ci += 1
+                    }
+                }
+                stk.push(out_ov)
+            }
+            compiler.OP_STORE_GLOBAL => {
+                if arg < 0 || arg >= names_len || stk.len() == 0 { return Err("bad store_global in OOP JIT") }
+                let v = pop_ov(stk)
+                let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                let gd_s = fb.oop_load_off(ctx_vid, OopJitCtxLayout.type.offset_of(gdict))
+                let fp = fb.oop_fn_ptr(c_fn_ptr(runtime.jit_oop_store_global_slow).as(Int))
+                let nm_c = fb.const_i64(names_ptr.read_name(arg))
+                let sv = fb.emit_call_ind(fp, K_TY_I64, [gd_s, nm_c, v.vid])
+                fb.emit_oop_decref_ov(ctx_vid, scr, v)
+                let is_err = fb.oop_icmp_imm(K_ICMP_EQ, sv, runtime.VAL_UNBOUND)
+                let ok_bb = fb.new_block()
+                fb.emit_br(is_err, err_bb, ok_bb)
+                fb.switch_to(ok_bb)
+            }
+            compiler.OP_POP_TOP => {
+                if stk.len() > 0 { fb.emit_oop_decref_ov(ctx_vid, scr, pop_ov(stk)) }
+            }
+            compiler.OP_DUP_TOP => {
+                if stk.len() == 0 { return Err("underflow dup_top") }
+                let top = stk[stk.len() - 1]
+                if top.owned && !top.is_nonptr_const() {
+                    fb.emit_oop_incref(ctx_vid, scr, top.vid)
+                }
+                stk.push(top)
+            }
+            compiler.OP_DUP_TOP_TWO => {
+                if stk.len() < 2 { return Err("underflow dup_top_two") }
+                let a = stk[stk.len() - 2]
+                let b = stk[stk.len() - 1]
+                if a.owned && !a.is_nonptr_const() { fb.emit_oop_incref(ctx_vid, scr, a.vid) }
+                if b.owned && !b.is_nonptr_const() { fb.emit_oop_incref(ctx_vid, scr, b.vid) }
+                stk.push(a); stk.push(b)
+            }
+            compiler.OP_ROT_TWO => {
+                if stk.len() < 2 { return Err("underflow rot_two") }
+                let a = pop_ov(stk); let b = pop_ov(stk)
+                stk.push(a); stk.push(b)
+            }
+            compiler.OP_ROT_THREE => {
+                if stk.len() < 3 { return Err("underflow rot_three") }
+                let top = pop_ov(stk); let mid = pop_ov(stk); let bot = pop_ov(stk)
+                stk.push(top); stk.push(bot); stk.push(mid)
+            }
+            compiler.OP_UNARY_NOT => {
+                if stk.len() == 0 { return Err("underflow unary_not") }
+                let v = pop_ov(stk)
+                let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                let tr = fb.emit_oop_truthy_i1(ctx_vid, scr, v, err_bb)
+                fb.emit_oop_decref_ov(ctx_vid, scr, v)
+                let vf_c = fb.const_i64(runtime.VAL_FALSE)
+                let vt_c = fb.const_i64(runtime.VAL_TRUE)
+                let ps = fb.push_pool([tr, vf_c, vt_c])
+                stk.push(oop_val_bool(fb.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps, 3, MK_POOL_A0_A1)))
+            }
+            compiler.OP_UNARY_POS | compiler.OP_UNARY_NEG | compiler.OP_UNARY_INVERT => {
+                if stk.len() == 0 { return Err("underflow unary") }
+                let v = pop_ov(stk)
+                let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                let z0 = fb.const_i64(0)
+                let sv = fb.emit_oop_call_slow_op(runtime.OopSlowOp.Unary, op, v.vid, z0, z0)
+                fb.emit_oop_decref_ov(ctx_vid, scr, v)
+                let is_err = fb.oop_icmp_imm(K_ICMP_EQ, sv, runtime.VAL_UNBOUND)
+                let ok_bb = fb.new_block()
+                fb.emit_br(is_err, err_bb, ok_bb)
+                fb.switch_to(ok_bb)
+                stk.push(oop_val_owned(sv))
+            }
+            compiler.OP_BIN_ADD | compiler.OP_BIN_SUB | compiler.OP_BIN_MUL | compiler.OP_BIN_DIV
+                | compiler.OP_BIN_FLOORDIV | compiler.OP_BIN_MOD | compiler.OP_BIN_POW | compiler.OP_BIN_MATMUL
+                | compiler.OP_BIN_LSHIFT | compiler.OP_BIN_RSHIFT | compiler.OP_BIN_AND | compiler.OP_BIN_OR
+                | compiler.OP_BIN_XOR | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT | compiler.OP_SUB_INT
+                | compiler.OP_SUB_FLOAT | compiler.OP_MUL_INT | compiler.OP_MUL_FLOAT => {
+                if stk.len() < 2 { return Err("underflow binop") }
+                let b = pop_ov(stk); let a = pop_ov(stk)
+                let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                let norm_op = match op {
+                    compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT => compiler.OP_BIN_ADD
+                    compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT => compiler.OP_BIN_SUB
+                    compiler.OP_MUL_INT | compiler.OP_MUL_FLOAT => compiler.OP_BIN_MUL
+                    // @allow(wildcard_match: Int opcode normalization; other opcodes pass through unchanged)
+                    _ => op
+                }
+                stk.push(fb.emit_oop_binop(ctx_vid, scr, op, false, norm_op, a, b, err_bb))
+            }
+            compiler.OP_INPLACE_OP => {
+                if stk.len() < 2 { return Err("underflow inplace") }
+                let b = pop_ov(stk); let a = pop_ov(stk)
+                let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                stk.push(fb.emit_oop_binop(ctx_vid, scr, inplace_bin_to_op(arg), true, arg, a, b, err_bb))
+            }
+            compiler.OP_CMP | compiler.OP_LT_INT | compiler.OP_LT_FLOAT => {
+                if stk.len() < 2 { return Err("underflow cmp") }
+                let b = pop_ov(stk); let a = pop_ov(stk)
+                let cop = if op == compiler.OP_CMP { arg } else { front.FrontCmpOpId.CmpLt.tag() }
+                let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                stk.push(fb.emit_oop_cmp(ctx_vid, scr, cop, a, b, err_bb))
+            }
+            compiler.OP_LOAD_ATTR | compiler.OP_LOAD_ATTR_CACHED => {
+                if stk.len() == 0 || arg < 0 || arg >= names_len { return Err("bad load_attr") }
+                let obj = pop_ov(stk)
+                let nm_v = names_ptr.read_name(arg)
+                if oop_is_deferred_method_site(ins_ptr, ins_len, ic_ptr, ic_len, pc, snap_cver, is_bb) {
+                    var dm = obj
+                    dm.is_def_meth = true
+                    dm.meth_aux = aux
+                    dm.meth_name = nm_v
+                    stk.push(dm)
+                } else {
+                    let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                    stk.push(fb.emit_oop_load_attr(ctx_vid, scr, obj, nm_v, ic_ptr, ic_len, aux, snap_cver, err_bb))
+                }
+            }
+            compiler.OP_STORE_ATTR => {
+                if stk.len() < 2 || arg < 0 || arg >= names_len { return Err("bad store_attr") }
+                let obj = pop_ov(stk); let val = pop_ov(stk)
+                let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                fb.emit_oop_store_attr(
+                    ctx_vid,
+                    scr,
+                    obj,
+                    val,
+                    names_ptr.read_name(arg),
+                    ic_ptr,
+                    ic_len,
+                    aux,
+                    snap_cver,
+                    err_bb
+                )
+            }
+            compiler.OP_LOAD_SUBSCR => {
+                if stk.len() < 2 { return Err("underflow load_subscr") }
+                let idx = pop_ov(stk); let cont = pop_ov(stk)
+                let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                stk.push(fb.emit_oop_subscr_get(ctx_vid, scr, cont, idx, err_bb))
+            }
+            compiler.OP_STORE_SUBSCR => {
+                if stk.len() < 3 { return Err("underflow store_subscr") }
+                let idx = pop_ov(stk); let cont = pop_ov(stk); let val = pop_ov(stk)
+                let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                fb.emit_oop_subscr_set(ctx_vid, scr, cont, idx, val, err_bb)
+            }
+            compiler.OP_CALL => {
+                if arg < 0 || arg > POLY_FN_MAX_ARGC || stk.len() < arg + 1 { return Err("bad call in OOP JIT") }
+                var rev List[OopVal] = []
+                var ai = 0
+                while ai < arg {
+                    rev.push(pop_ov(stk))
+                    ai += 1
+                }
+                var cargs List[OopVal] = []
+                ai = rev.len() - 1
+                while ai >= 0 {
+                    cargs.push(rev[ai])
+                    ai -= 1
+                }
+                let callee = pop_ov(stk)
+                let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                if callee.is_def_meth {
+                    stk.push(fb.emit_oop_call_deferred_method(
+                            ctx_vid, scr, callee, cargs, ic_ptr, ic_len, snap_cver, cluster_cos, cluster_fn_idxs, err_bb,
+                    ))
+                } else if callee.is_isinstance && arg == 2 {
+                    // Guard that `callee` is still the authentic builtin `isinstance`!
+                    let slow_bb = fb.new_block()
+                    let done_bb = fb.new_block()
+                    let bi_fn = match runtime.py_dict_get_str(bdict, "isinstance") {
+                        Some(v) => {
+                            let r = v
+                            runtime.py_decref(v)
+                            r
+                        }
+                        None => 0
+                    }
+                    if bi_fn != 0 {
+                        let is_bi = fb.oop_icmp_imm(K_ICMP_EQ, callee.vid, bi_fn)
+                        let fast_bb = fb.new_block()
+                        fb.emit_br(is_bi, fast_bb, slow_bb)
+                        fb.switch_to(fast_bb)
+                        fb.emit_oop_decref_ov(ctx_vid, scr, callee)
+                        let ir = fb.emit_oop_isinstance(ctx_vid, scr, cargs[0], cargs[1], err_bb)
+                        fb.store_ty(scr.res_slot, ir.vid, 8)
+                        fb.emit_jmp(done_bb)
+                    } else {
+                        fb.emit_jmp(slow_bb)
+                    }
+                    fb.switch_to(slow_bb)
+                    fb.oop_store_off(scr.argv_slot, 0, cargs[0].vid)
+                    fb.oop_store_off(scr.argv_slot, 8, cargs[1].vid)
+                    let cfp = fb.oop_fn_ptr(c_fn_ptr(runtime.jit_oop_call_slow).as(Int))
+                    let c2 = fb.const_i64(2)
+                    let srv = fb.emit_call_ind(cfp, K_TY_I64, [callee.vid, scr.argv_slot, c2])
+                    fb.emit_oop_decref_ov(ctx_vid, scr, cargs[1])
+                    fb.emit_oop_decref_ov(ctx_vid, scr, cargs[0])
+                    fb.emit_oop_decref_ov(ctx_vid, scr, callee)
+                    let is_err = fb.oop_icmp_imm(K_ICMP_EQ, srv, runtime.VAL_UNBOUND)
+                    let ok_s = fb.new_block()
+                    fb.emit_br(is_err, err_bb, ok_s)
+                    fb.switch_to(ok_s)
+                    fb.store_ty(scr.res_slot, srv, 8)
+                    fb.emit_jmp(done_bb)
+
+                    fb.switch_to(done_bb)
+                    stk.push(oop_val_owned(fb.load_ty(scr.res_slot, K_TY_I64, 8)))
+                } else {
+                    // Direct compiled global function call if `gfn_idx >= 0` & `gdict` unchanged, else cold call
+                    let slow_bb = fb.new_block()
+                    let check_bb = fb.new_block()
+                    var did_fast_g = false
+                    if callee.gfn_idx >= 0 {
+                        var ci = 0
+                        while ci < cluster_fn_idxs.len() && ci < cluster_cos.len() {
+                            if cluster_fn_idxs[ci] == callee.gfn_idx
+                                && runtime.read_i64(cluster_cos[ci], compiler.CodeObjLayout.type.offset_of(argcount)) == arg {
+                                did_fast_g = true
+                                let gd_v = fb.oop_load_off(ctx_vid, OopJitCtxLayout.type.offset_of(gdict))
+                                let gver = fb.oop_dict_ver(gd_v)
+                                let g_ok = fb.oop_icmp_imm(K_ICMP_EQ, gver, callee.gfn_gver)
+                                let hit_bb = fb.new_block()
+                                fb.emit_br(g_ok, hit_bb, slow_bb)
+                                fb.switch_to(hit_bb)
+                                var cvids List[Int] = [ctx_vid]
+                                for _, av in cargs { cvids.push(av.vid) }
+                                let rv = fb.emit_call(callee.gfn_idx, K_TY_I64, cvids)
+                                fb.store_ty(scr.res_slot, rv, 8)
+                                fb.emit_jmp(check_bb)
+                                break
+                            }
+                            ci += 1
+                        }
+                    }
+                    if !did_fast_g { fb.emit_jmp(slow_bb) }
+                    fb.switch_to(slow_bb)
+                    let argv_p = if arg > 0 {
+                        var k = 0
+                        while k < arg {
+                            fb.oop_store_off(scr.argv_slot, k * 8, cargs[k].vid)
+                            k += 1
+                        }
+                        scr.argv_slot
+                    } else {
+                        fb.oop_fn_ptr(0)
+                    }
+                    let cfp = fb.oop_fn_ptr(c_fn_ptr(runtime.jit_oop_call_slow).as(Int))
+                    let argc_c = fb.const_i64(arg)
+                    let srv = fb.emit_call_ind(cfp, K_TY_I64, [callee.vid, argv_p, argc_c])
+                    fb.store_ty(scr.res_slot, srv, 8)
+                    fb.emit_jmp(check_bb)
+
+                    fb.switch_to(check_bb)
+                    var di = arg - 1
+                    while di >= 0 {
+                        fb.emit_oop_decref_ov(ctx_vid, scr, cargs[di])
+                        di -= 1
+                    }
+                    fb.emit_oop_decref_ov(ctx_vid, scr, callee)
+                    let out = fb.load_ty(scr.res_slot, K_TY_I64, 8)
+                    let is_err = fb.oop_icmp_imm(K_ICMP_EQ, out, runtime.VAL_UNBOUND)
+                    let ok_bb = fb.new_block()
+                    fb.emit_br(is_err, err_bb, ok_bb)
+                    fb.switch_to(ok_bb)
+                    stk.push(oop_val_owned(out))
+                }
+            }
+            compiler.OP_GET_ITER => {
+                if stk.len() == 0 { return Err("underflow get_iter") }
+                let seq = pop_ov(stk)
+                let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                let fp = fb.oop_fn_ptr(c_fn_ptr(runtime.jit_oop_iter_new_slow).as(Int))
+                let it = fb.emit_call_ind(fp, K_TY_I64, [seq.vid])
+                fb.emit_oop_decref_ov(ctx_vid, scr, seq)
+                let is_err = fb.oop_icmp_imm(K_ICMP_EQ, it, runtime.VAL_UNBOUND)
+                let ok_bb = fb.new_block()
+                fb.emit_br(is_err, err_bb, ok_bb)
+                fb.switch_to(ok_bb)
+                stk.push(oop_val_owned(it))
+            }
+            compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST => {
+                if stk.len() == 0 || arg < 0 || arg >= ins_len || pc_to_bb[arg] < 0 {
+                    return Err("bad for_iter in OOP JIT")
+                }
+                let it = stk[stk.len() - 1]
+                let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                // Build exhaustion bridge spilling `stk[0..len-1]` (without `it`, which `emit_oop_for_iter` decrefs)
+                let exh_bridge = fb.new_block()
+                let saved = fb.cur_block().index()
+                fb.switch_to(exh_bridge)
+                oop_spill_stack(fb, ctx_vid, scr, stk, spill_slots, depth_in[arg])
+                fb.emit_jmp(pc_to_bb[arg])
+                fb.switch_to(saved)
+                let item = fb.emit_oop_for_iter(ctx_vid, scr, it, exh_bridge, err_bb)
+                stk.push(item)
+            }
+            compiler.OP_JUMP => {
+                if arg < 0 || arg >= ins_len || pc_to_bb[arg] < 0 { return Err("bad jump in OOP JIT") }
+                oop_spill_stack(fb, ctx_vid, scr, stk, spill_slots, depth_in[arg])
+                fb.emit_jmp(pc_to_bb[arg])
+            }
+            compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE => {
+                if stk.len() == 0 || arg < 0 || arg >= ins_len || pc_to_bb[arg] < 0
+                    || pc + 1 >= ins_len || pc_to_bb[pc + 1] < 0 {
+                    return Err("bad cond jump in OOP JIT")
+                }
+                let v = pop_ov(stk)
+                let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                let tr = fb.emit_oop_truthy_i1(ctx_vid, scr, v, err_bb)
+                fb.emit_oop_decref_ov(ctx_vid, scr, v)
+                oop_spill_stack(fb, ctx_vid, scr, stk, spill_slots, depth_in[arg])
+                if op == compiler.OP_POP_JUMP_IF_TRUE {
+                    fb.emit_br(tr, pc_to_bb[arg], pc_to_bb[pc + 1])
+                } else {
+                    fb.emit_br(tr, pc_to_bb[pc + 1], pc_to_bb[arg])
+                }
+            }
+            compiler.OP_JUMP_IF_FALSE_POP | compiler.OP_JUMP_IF_TRUE_POP => {
+                if stk.len() == 0 || arg < 0 || arg >= ins_len || pc_to_bb[arg] < 0
+                    || pc + 1 >= ins_len || pc_to_bb[pc + 1] < 0 {
+                    return Err("bad short-circuit jump in OOP JIT")
+                }
+                let v = stk[stk.len() - 1]
+                let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                let tr = fb.emit_oop_truthy_i1(ctx_vid, scr, v, err_bb)
+                let take_bb = fb.new_block()
+                let fall_bb = fb.new_block()
+                if op == compiler.OP_JUMP_IF_TRUE_POP {
+                    fb.emit_br(tr, take_bb, fall_bb)
+                } else {
+                    fb.emit_br(tr, fall_bb, take_bb)
+                }
+                fb.switch_to(take_bb)
+                oop_spill_stack(fb, ctx_vid, scr, stk, spill_slots, depth_in[arg])
+                fb.emit_jmp(pc_to_bb[arg])
+
+                fb.switch_to(fall_bb)
+                fb.emit_oop_decref_ov(ctx_vid, scr, pop_ov(stk))
+                oop_spill_stack(fb, ctx_vid, scr, stk, spill_slots, depth_in[pc + 1])
+                fb.emit_jmp(pc_to_bb[pc + 1])
+            }
+            compiler.OP_RETURN_VALUE => {
+                if stk.len() == 0 { return Err("underflow return") }
+                let rv_ov = pop_ov(stk)
+                let rv = fb.emit_oop_ensure_owned(ctx_vid, scr, rv_ov)
+                // Decref any remaining owned stack items and all mutable local slots
+                var di = stk.len() - 1
+                while di >= 0 {
+                    fb.emit_oop_decref_ov(ctx_vid, scr, stk[di])
+                    di -= 1
+                }
+                var ldi = 0
+                while ldi < nlocals {
+                    if local_slots[ldi] >= 0 {
+                        let lv = fb.load_ty(local_slots[ldi], K_TY_I64, 8)
+                        fb.emit_oop_decref(ctx_vid, scr, lv)
+                    }
+                    ldi += 1
+                }
+                if need_rec_guard {
+                    let cur_d = fb.load_ty(p_rdep, K_TY_I64, 8)
+                    let one_d = fb.const_i64(1)
+                    let nxt_d = fb.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, cur_d, one_d, MK_A0_A1_VID)
+                    fb.store_ty(p_rdep, nxt_d, 8)
+                }
+                fb.emit_ret1(rv)
+            }
+            compiler.OP_RAISE_VARARGS => {
+                if arg < 0 || arg > 2 || stk.len() < arg { return Err("bad raise in OOP JIT") }
+                var a_ov = oop_val_const(fb.const_i64(0), 0)
+                var b_ov = oop_val_const(fb.const_i64(0), 0)
+                if arg == 2 {
+                    b_ov = pop_ov(stk)
+                    a_ov = pop_ov(stk)
+                } else if arg == 1 {
+                    a_ov = pop_ov(stk)
+                }
+                let err_bb = fb.make_oop_err_bb(ctx_vid, scr, stk, unwind_bb)
+                let z0_rv = fb.const_i64(0)
+                discard fb.emit_oop_call_slow_op(runtime.OopSlowOp.Raise, arg, a_ov.vid, b_ov.vid, z0_rv)
+                fb.emit_oop_decref_ov(ctx_vid, scr, b_ov)
+                fb.emit_oop_decref_ov(ctx_vid, scr, a_ov)
+                fb.emit_jmp(err_bb)
+            }
+            // @allow(wildcard_match: Int opcode dispatch; eligibility gate already restricts opcodes)
+            _ => { return Err(f"unsupported op {op} in OOP JIT") }
+        }
+        pc += 1
+    }
+
+    // Emit shared exception unwind block: decref all owned mutable local slots & restore rec_depth
+    fb.switch_to(unwind_bb)
+    var ldi = 0
+    while ldi < nlocals {
+        if local_slots[ldi] >= 0 {
+            let lv = fb.load_ty(local_slots[ldi], K_TY_I64, 8)
+            fb.emit_oop_decref(ctx_vid, scr, lv)
+        }
+        ldi += 1
+    }
+    if need_rec_guard {
+        let cur_d_u = fb.load_ty(p_rdep, K_TY_I64, 8)
+        let one_u = fb.const_i64(1)
+        let nxt_d_u = fb.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, cur_d_u, one_u, MK_A0_A1_VID)
+        fb.store_ty(p_rdep, nxt_d_u, 8)
+    }
+    let unb_u = fb.const_i64(runtime.VAL_UNBOUND)
+    fb.emit_ret1(unb_u)
+
+    Ok(fb)
+}
+
+/// Compile `root_co` + its PIC-discovered polymorphic OOP call graph into ONE Kova `-O3` `.kbc` module!
+pub fn compile_poly_oop_jit(root_co Int, gdict Int, osr_hdr_pc Int) Result[Int, Text] {
+    if !oop_code_eligible(root_co) { return Err("root code not eligible for poly OOP JIT") }
+    if gdict == 0 || !runtime.val_is_ptr(gdict)
+        || runtime.obj_kind(runtime.val_as_ptr(gdict)) != runtime.KIND_DICT {
+        return Err("non-dict globals not eligible for poly OOP JIT")
+    }
+    let ctrl = runtime.rt_ctrl()
+    let bdict = runtime.init_builtins_dict()
+    let snap_cver = runtime.atomic_load64(ctrl, runtime.PivotCtrlBlock.type.offset_of(class_ver))
+    let snap_gver = if gdict != 0 && runtime.val_is_ptr(gdict) { runtime.py_dict_ver(gdict) } else { 0 }
+    let snap_bver = runtime.py_dict_ver(bdict)
+    let cluster_cos = discover_poly_oop_cluster(root_co, gdict, snap_cver)
+
+    // Module function layout:
+    //   - `fn_0` = shared `pivot_oop_incref(ctx, v)`
+    //   - `fn_1` = shared `pivot_oop_decref(ctx, v)`
+    //   - `fn_2` = normal entry of `cluster_cos[0]` (`root_co`)
+    //   - `fn_3` (optional, iff `osr_hdr_pc >= 0`) = OSR continuation entry of `root_co`
+    //   - `fn_k` = normal entry of `cluster_cos[1..]`
+    let has_osr = osr_hdr_pc >= 0
+    var cluster_fn_idxs List[Int] = [2]
+    var ci = 1
+    while ci < cluster_cos.len() {
+        cluster_fn_idxs.push(if has_osr { ci + 3 } else { ci + 2 })
+        ci += 1
+    }
+
+    var fbs List[KbcBuilder] = [build_oop_incref_fn(), build_oop_decref_fn()]
+    var env_vids List[Int] = [-1, -1]
+    let root_fb = lower_poly_oop_fn(
+        root_co, "pivot_oop_root", gdict, bdict, snap_cver, snap_gver, snap_bver, -1, cluster_cos, cluster_fn_idxs,
+    )?
+    fbs.push(root_fb)
+    env_vids.push(-1)
+
+    if has_osr {
+        let osr_fb = lower_poly_oop_fn(
+            root_co, "pivot_oop_osr", gdict, bdict, snap_cver, snap_gver, snap_bver, osr_hdr_pc,
+            cluster_cos, cluster_fn_idxs,
+        )?
+        fbs.push(osr_fb)
+        env_vids.push(-1)
+    }
+
+    ci = 1
+    while ci < cluster_cos.len() {
+        let cfb = lower_poly_oop_fn(
+            cluster_cos[ci], f"pivot_oop_m{ci}", gdict, bdict, snap_cver, snap_gver, snap_bver, -1,
+            cluster_cos, cluster_fn_idxs,
+        )?
+        fbs.push(cfb)
+        env_vids.push(-1)
+        ci += 1
+    }
+
+    // Full Kova IR soundness verification (CFG, CHK SSA dominance, types, P0-07 SmallInt48!)
+    discard verify_kbc_module_soundness(fbs, env_vids, false, [])?
+
+    let kbc = try_encode_kbc_multi_fn_module(fbs)?
+    let (_, fn_addrs, _) = kova_compile_and_publish_multi(kbc, 4, fbs.len())?
+
+    let jmeta = runtime.mem_alloc(OopJitMetaLayout.type.size)
+    runtime.write_i64(jmeta, OopJitMetaLayout.type.offset_of(entry_addr), fn_addrs[2])
+    runtime.write_i64(jmeta, OopJitMetaLayout.type.offset_of(call_mode), 3) // call_mode == 3 (Polymorphic OOP Tier-2)
+    runtime.write_i64(
+        jmeta,
+        OopJitMetaLayout.type.offset_of(argc),
+        runtime.read_i64(root_co, compiler.CodeObjLayout.type.offset_of(argcount))
+    )
+    runtime.write_i64(
+        jmeta,
+        OopJitMetaLayout.type.offset_of(osr_entry),
+        if has_osr && fn_addrs.len() > 3 { fn_addrs[3] } else { 0 }
+    )
+    runtime.write_i64(jmeta, OopJitMetaLayout.type.offset_of(osr_hdr_pc), osr_hdr_pc)
+    runtime.write_i64(jmeta, OopJitMetaLayout.type.offset_of(exp_gdict), gdict)
+    runtime.write_i64(jmeta, OopJitMetaLayout.type.offset_of(root_co), root_co)
+    runtime.write_i64(jmeta, OopJitMetaLayout.type.offset_of(n_cluster_fns), cluster_cos.len())
+    Ok(jmeta)
+}
+
+/// Mid-loop whole-function continuation OSR entry invoked from `vm/vm.taut` on hot `while` backedges
+/// once PICs are warm (`sp == 0 && try_sp == 0 && with_sp == 0`).
+/// Compiles `co` + its entire PIC-reachable polymorphic OOP call graph, caches `jmeta` on
+/// `co.CODE_OFF_JIT_ENTRY` for all future calls, and finishes the current call natively to `return`!
+pub fn try_poly_oop_osr(co Int, hdr_pc Int, gdict Int, lbuf Int, nlocals Int, ctrl Int) (Bool, Int) {
+    if !kova_jit_available() { return (false, 0) }
+    if runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) > 1 { return (false, 0) }
+    if gdict == 0 || !runtime.val_is_ptr(gdict)
+        || runtime.obj_kind(runtime.val_as_ptr(gdict)) != runtime.KIND_DICT {
+        return (false, 0)
+    }
+    let existing = runtime.atomic_load64(co, compiler.CodeObjLayout.type.offset_of(jit_entry))
+    if existing != 0 {
+        if runtime.read_i64(existing, OopJitMetaLayout.type.offset_of(call_mode)) == 3
+            && runtime.read_i64(existing, OopJitMetaLayout.type.offset_of(osr_hdr_pc)) == hdr_pc
+            && runtime.read_i64(existing, OopJitMetaLayout.type.offset_of(exp_gdict)) == gdict {
+            let osr_entry = runtime.read_i64(existing, OopJitMetaLayout.type.offset_of(osr_entry))
+            if osr_entry != 0 {
+                discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_CALLS, 1)
+                let ctx_buf = runtime.mem_alloc(OopJitCtxLayout.type.size)
+                fill_oop_ctx(ctx_buf, gdict, ctrl)
+                let rv = unsafe { c_call_ptr(osr_entry, ctx_buf, lbuf) }
+                runtime.mem_free(ctx_buf.as(MutPtr[CVoid]))
+                return (true, rv)
+            }
+        }
+        return (false, 0)
+    }
+    // Only compile when `CODE_OFF_JIT_SIG == 2` (numeric Tier-2 already tried & skipped) or `0` (top-level / cold entry)
+    let cur_sig = runtime.atomic_load32(co, compiler.CodeObjLayout.type.offset_of(jit_sig))
+    if cur_sig != 2 && cur_sig != 0 { return (false, 0) }
+    if runtime.read_i64(co, compiler.CODE_OFF_IC_LEN) <= 0 { return (false, 0) }
+    if !runtime.atomic_cas32(co, compiler.CodeObjLayout.type.offset_of(jit_sig), cur_sig, 3) { return (false, 0) }
+
+    match compile_poly_oop_jit(co, gdict, hdr_pc) {
+        Ok(jmeta) => {
+            runtime.atomic_store64(co, compiler.CodeObjLayout.type.offset_of(jit_entry), jmeta)
+            discard runtime.atomic_add64(ctrl, runtime.PivotCtrlBlock.type.offset_of(jit_compiled), 1)
+            discard runtime.atomic_add64(ctrl, runtime.PivotCtrlBlock.type.offset_of(osr_compiled), 1)
+            if jit_trace_enabled() {
+                let fn_name = runtime.py_str_to_text(runtime.read_i64(co, compiler.CODE_OFF_NAME))
+                let nfns = runtime.read_i64(jmeta, OopJitMetaLayout.type.offset_of(n_cluster_fns))
+                jit_trace_log(f"poly-oop OSR OK {fn_name}@pc{hdr_pc}: cluster_fns={nfns}")
+            }
+            let osr_entry = runtime.read_i64(jmeta, OopJitMetaLayout.type.offset_of(osr_entry))
+            if osr_entry == 0 { return (false, 0) }
+            discard runtime.atomic_add64(ctrl, runtime.CTRL_JIT_CALLS, 1)
+            let ctx_buf = runtime.mem_alloc(OopJitCtxLayout.type.size)
+            fill_oop_ctx(ctx_buf, gdict, ctrl)
+            let rv = unsafe { c_call_ptr(osr_entry, ctx_buf, lbuf) }
+            runtime.mem_free(ctx_buf.as(MutPtr[CVoid]))
+            (true, rv)
+        }
+        Err(reason) => {
+            if jit_trace_enabled() {
+                let fn_name = runtime.py_str_to_text(runtime.read_i64(co, compiler.CODE_OFF_NAME))
+                jit_trace_log(f"poly-oop OSR FAIL {fn_name}@pc{hdr_pc}: {reason}")
+            }
+            let flags = runtime.read_i64(co, compiler.CodeObjLayout.type.offset_of(flags))
+            runtime.write_i64(
+                co,
+                compiler.CodeObjLayout.type.offset_of(flags),
+                flags | compiler.CompilerCodeFlagId.CodeFlagNoJit.tag()
+            )
+            runtime.atomic_store32(co, compiler.CodeObjLayout.type.offset_of(jit_sig), 4)
+            (false, 0)
+        }
+    }
+}

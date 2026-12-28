@@ -1,0 +1,444 @@
+// vm/generator_step.taut — Full Generator Stepping (`next`/`send`/`throw`/`close`) & PEP 380 `yield from`
+
+import pivot.abi
+import pivot.runtime
+
+fn vm_gen_pop_top_slot(gp Int) {
+    let stk0 = runtime.read_i64(gp, runtime.PyGenCoroLayout.type.offset_of(stk))
+    let sp0 = runtime.read_i64(gp, runtime.PyGenCoroLayout.type.offset_of(sp))
+    if sp0 > 0 {
+        runtime.py_decref(runtime.read_i64(stk0, (sp0 - 1) * 8))
+        runtime.write_i64(gp, runtime.PyGenCoroLayout.type.offset_of(sp), sp0 - 1)
+    }
+}
+
+fn vm_gen_resume_after_delegate(
+    gp Int,
+    co Int,
+    gdict Int,
+    lbuf Int,
+    nlocals Int,
+    closure Int,
+    fp Int,
+    ret_v Int,
+) Result[(Bool, Int), Text] {
+    runtime.write_i64(gp, runtime.GEN_OFF_DELEGATE, 0)
+    let stk0 = runtime.read_i64(gp, runtime.PyGenCoroLayout.type.offset_of(stk))
+    let sp0 = runtime.read_i64(gp, runtime.PyGenCoroLayout.type.offset_of(sp))
+    if sp0 > 0 {
+        runtime.py_decref(runtime.read_i64(stk0, (sp0 - 1) * 8))
+        runtime.write_i64(stk0, (sp0 - 1) * 8, ret_v)
+    } else {
+        runtime.py_decref(ret_v)
+    }
+    runtime.write_i64(
+        gp,
+        runtime.PyGenCoroLayout.type.offset_of(pc),
+        runtime.read_i64(gp, runtime.PyGenCoroLayout.type.offset_of(pc)) + 1
+    )
+    runtime.write_i64(gp, runtime.GEN_OFF_STATE, 3)
+    let r_after = vm_exec_code(
+        co,
+        gdict,
+        lbuf,
+        nlocals,
+        closure,
+        runtime.GenPtr.from_raw(gp),
+        runtime.read_i64(fp, runtime.PyFuncLayout.type.offset_of(owner_cls_val)),
+    )
+    match r_after {
+        Ok(rv) => {
+            if runtime.read_i64(gp, runtime.GEN_OFF_STATE) == 2 { return Ok((false, rv)) }
+            Ok((true, rv))
+        }
+        Err(msg) => {
+            runtime.write_i64(gp, runtime.GEN_OFF_STATE, 2)
+            Err(msg)
+        }
+    }
+}
+
+fn vm_gen_close_delegate(gp Int, del_it Int) Bool {
+    var delegate_close_err = false
+    runtime.exc_clear()
+    runtime.write_i64(gp, runtime.GEN_OFF_DELEGATE, 0)
+    if runtime.val_is_ptr(del_it)
+        && runtime.obj_kind(runtime.val_as_ptr(del_it)).match(runtime.KIND_GENERATOR | runtime.KIND_COROUTINE) {
+        match vm_gen_step_full(del_it, runtime.VAL_NONE, 2) {
+            Ok((_, rv)) => { runtime.py_decref(rv) }
+            Err(e) => {
+                if !runtime.exc_occurred() { vm_set_err(e) }
+                delegate_close_err = true
+            }
+        }
+    } else {
+        match runtime.py_getattr_opt(del_it, "close") {
+            Some(cm) => {
+                let dr = vm_call_value(cm, [], [], [])
+                runtime.py_decref(cm)
+                match dr {
+                    Ok(rv) => { runtime.py_decref(rv) }
+                    Err(e) => {
+                        if !runtime.exc_occurred() { vm_set_err(e) }
+                        delegate_close_err = true
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    vm_gen_pop_top_slot(gp)
+    delegate_close_err
+}
+
+fn vm_gen_throw_delegate(
+    gp Int,
+    del_it Int,
+    throw_ev Int,
+    co Int,
+    gdict Int,
+    lbuf Int,
+    nlocals Int,
+    closure Int,
+    fp Int,
+) Option[Result[(Bool, Int), Text]] {
+    runtime.exc_clear()
+    if runtime.val_is_ptr(del_it)
+        && runtime.obj_kind(runtime.val_as_ptr(del_it)).match(runtime.KIND_GENERATOR | runtime.KIND_COROUTINE) {
+        match vm_gen_step_full(del_it, throw_ev, 1) {
+            Ok((is_y, yv)) => {
+                runtime.py_decref(throw_ev)
+                if is_y { return Some(Ok((true, yv))) }
+                return Some(vm_gen_resume_after_delegate(gp, co, gdict, lbuf, nlocals, closure, fp, yv))
+            }
+            Err(e) => {
+                if !runtime.exc_occurred() { vm_set_err(e) }
+                runtime.py_decref(throw_ev)
+                runtime.write_i64(gp, runtime.GEN_OFF_DELEGATE, 0)
+                vm_gen_pop_top_slot(gp)
+                return None
+            }
+        }
+    }
+    match runtime.py_getattr_opt(del_it, "throw") {
+        Some(tm) => {
+            let tr = vm_call_value(tm, [throw_ev], [], [])
+            runtime.py_decref(tm)
+            match tr {
+                Ok(yv) => {
+                    runtime.py_decref(throw_ev)
+                    return Some(Ok((true, yv)))
+                }
+                Err(e) => {
+                    if runtime.exc_occurred()
+                        && runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_STOP_ITER) {
+                        let ev = runtime.exc_get()
+                        let sv = runtime.read_i64(runtime.val_as_ptr(ev), runtime.PyExceptionLayout.type.offset_of(extra_val))
+                        let ret_v = if sv != 0 { sv } else { runtime.VAL_NONE }
+                        runtime.py_incref(ret_v)
+                        runtime.exc_clear()
+                        runtime.py_decref(throw_ev)
+                        return Some(vm_gen_resume_after_delegate(gp, co, gdict, lbuf, nlocals, closure, fp, ret_v))
+                    }
+                    if !runtime.exc_occurred() { vm_set_err(e) }
+                    runtime.py_decref(throw_ev)
+                    runtime.write_i64(gp, runtime.GEN_OFF_DELEGATE, 0)
+                    vm_gen_pop_top_slot(gp)
+                    return None
+                }
+            }
+        }
+        None => {
+            runtime.write_i64(gp, runtime.GEN_OFF_DELEGATE, 0)
+            vm_gen_pop_top_slot(gp)
+            None
+        }
+    }
+}
+
+fn vm_gen_finish_err(gp Int, mode Int, is_agen Bool, msg Text) Result[(Bool, Int), Text] {
+    runtime.write_i64(gp, runtime.GEN_OFF_STATE, 2)
+    let is_gen_exit = if runtime.exc_occurred() {
+        runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_GEN_EXIT)
+    } else {
+        msg.starts_with("GeneratorExit")
+    }
+    let is_stop_iter = if runtime.exc_occurred() {
+        runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_STOP_ITER)
+    } else {
+        msg.starts_with("StopIteration")
+    }
+    let is_stop_async = is_agen && if runtime.exc_occurred() {
+        runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_STOP_ASYNC_ITER)
+    } else {
+        msg.starts_with("StopAsyncIteration")
+    }
+    if mode == 2 && (is_gen_exit || is_stop_iter || is_stop_async) {
+        runtime.exc_clear()
+        return Ok((false, runtime.VAL_NONE))
+    }
+    if mode != 2 && (is_stop_iter || is_stop_async) {
+        let orig = if runtime.exc_occurred() {
+            let e = runtime.exc_get()
+            runtime.py_incref(e)
+            e
+        } else {
+            runtime.py_exc_new(if is_stop_async { runtime.EXC_STOP_ASYNC_ITER } else { runtime.EXC_STOP_ITER }, "")
+        }
+        let rmsg = if is_stop_async {
+            "async generator raised StopAsyncIteration"
+        } else if is_agen {
+            "async generator raised StopIteration"
+        } else {
+            "generator raised StopIteration"
+        }
+        let re = runtime.py_exc_new(runtime.EXC_RUNTIME_ERROR, rmsg)
+        runtime.py_exc_set_chain(re, orig, orig, true)
+        runtime.py_decref(orig)
+        runtime.exc_set(re)
+        return Err(f"RuntimeError: {rmsg}")
+    }
+    Err(msg)
+}
+
+// Full Generator Stepping: `next(g)`, `g.send(v)`, `g.throw(exc)`, `g.close()`
+//   mode == 0 : next / send(send_val)
+//   mode == 1 : throw(exc_val)
+//   mode == 2 : close()
+pub fn vm_gen_step_full(gen_val Int, send_val Int, mode Int) Result[(Bool, Int), Text] {
+    let gp = runtime.val_as_ptr(gen_val)
+    let st = runtime.read_i64(gp, runtime.GEN_OFF_STATE)
+    let abi_st = if st == 3 { 2 } else if st == 2 { 3 } else if st == 1 { 1 } else { 0 }
+    if abi.abi_gen_reentry_allowed(abi_st) == 0 {
+        return Err("ValueError: generator already executing")
+    }
+    let gen4_st = if st == 3 { 1 } else if st == 1 { 2 } else if st == 2 { 3 } else { 0 }
+    let gen4_ev = if mode == 2 { 5 } else if mode == 1 { 4 } else if send_val != runtime.VAL_NONE { 1 } else { 0 }
+    let tr_res = abi.abi_gen_state_transition(gen4_st, gen4_ev)
+    if tr_res == -2 {
+        return Err("ValueError: generator already executing")
+    }
+    if tr_res == -1 {
+        return Err("TypeError: can't send non-None value to a just-started generator")
+    }
+    if st == 2 {
+        if mode == 2 { return Ok((false, runtime.VAL_NONE)) }
+        if mode == 1 {
+            runtime.py_incref(send_val)
+            let ev = vm_materialize_exc(send_val)?
+            let msg = runtime.py_exc_format(ev)
+            runtime.exc_set(ev)
+            return Err(msg)
+        }
+        return Ok((false, runtime.VAL_NONE))
+    }
+    if mode == 0 && st == 0 && send_val != runtime.VAL_NONE {
+        return Err("TypeError: can't send non-None value to a just-started generator")
+    }
+    if mode == 2 && st == 0 {
+        runtime.write_i64(gp, runtime.GEN_OFF_STATE, 2)
+        return Ok((false, runtime.VAL_NONE))
+    }
+
+    let fn_val = runtime.read_i64(gp, runtime.PyGenCoroLayout.type.offset_of(func_val))
+    let fp = runtime.val_as_ptr(fn_val)
+    let co = runtime.read_i64(fp, runtime.PyFuncLayout.type.offset_of(code_ptr))
+    let gdict = runtime.read_i64(fp, runtime.PyFuncLayout.type.offset_of(globals_dict))
+    let closure = runtime.read_i64(fp, runtime.PyFuncLayout.type.offset_of(closure_tup))
+    let lbuf = runtime.read_i64(gp, runtime.PyGenCoroLayout.type.offset_of(lbuf))
+    let nlocals = runtime.read_i64(gp, runtime.PyGenCoroLayout.type.offset_of(nlocals))
+
+    var throw_ev = 0
+    if mode == 1 {
+        runtime.py_incref(send_val)
+        throw_ev = vm_materialize_exc(send_val)?
+    }
+
+    var delegate_close_err = false
+    if st == 1 && (mode == 1 || mode == 2) {
+        let del_it = runtime.read_i64(gp, runtime.GEN_OFF_DELEGATE)
+        if del_it != 0 {
+            let close_del = mode == 2
+                || (mode == 1 && throw_ev != 0 && runtime.py_exc_matches_id(throw_ev, runtime.EXC_GEN_EXIT))
+            if close_del {
+                delegate_close_err = vm_gen_close_delegate(gp, del_it)
+                if delegate_close_err && throw_ev != 0 {
+                    runtime.py_decref(throw_ev)
+                    throw_ev = 0
+                }
+            } else {
+                let had_throw_method = runtime.val_is_ptr(del_it)
+                    && runtime.obj_kind(runtime.val_as_ptr(del_it))
+                .match(runtime.KIND_GENERATOR | runtime.KIND_COROUTINE)
+                match vm_gen_throw_delegate(gp, del_it, throw_ev, co, gdict, lbuf, nlocals, closure, fp) {
+                    Some(res) => { return res }
+                    None => {
+                        if had_throw_method || runtime.exc_occurred() { throw_ev = 0 }
+                    }
+                }
+            }
+        }
+    }
+
+    if mode == 0 && st == 1 {
+        let stk = runtime.read_i64(gp, runtime.PyGenCoroLayout.type.offset_of(stk))
+        let sp = runtime.read_i64(gp, runtime.PyGenCoroLayout.type.offset_of(sp))
+        runtime.py_incref(send_val)
+        runtime.write_i64(stk, sp * 8, send_val)
+        runtime.write_i64(gp, runtime.PyGenCoroLayout.type.offset_of(sp), sp + 1)
+    } else if mode == 1 {
+        if throw_ev != 0 {
+            if !runtime.exc_occurred() {
+                runtime.exc_set(throw_ev)
+            } else {
+                runtime.py_decref(throw_ev)
+            }
+            throw_ev = 0
+        }
+    } else if mode == 2 && !delegate_close_err {
+        runtime.exc_set(runtime.py_exc_new(runtime.EXC_GEN_EXIT, ""))
+    }
+
+    runtime.write_i64(gp, runtime.GEN_OFF_STATE, 3)
+    let is_agen = runtime.py_is_async_gen(gen_val)
+    let r = vm_exec_code(
+        co,
+        gdict,
+        lbuf,
+        nlocals,
+        closure,
+        runtime.GenPtr.from_raw(gp),
+        runtime.read_i64(fp, runtime.PyFuncLayout.type.offset_of(owner_cls_val)),
+    )
+    match r {
+        Ok(rv) => {
+            if runtime.read_i64(gp, runtime.GEN_OFF_STATE) == 2 { return Ok((false, rv)) }
+            if mode == 2 && (!is_agen || runtime.read_i64(gp, runtime.GEN_OFF_DELEGATE) == 0) {
+                runtime.py_decref(rv)
+                return Err(
+                    if is_agen {
+                        "RuntimeError: async generator ignored GeneratorExit"
+                    } else {
+                        "RuntimeError: generator ignored GeneratorExit"
+                    },
+                )
+            }
+            Ok((true, rv))
+        }
+        Err(msg) => vm_gen_finish_err(gp, mode, is_agen, msg)
+    }
+}
+
+// P1-22 (PEP 380): `yield from` step supporting generator + custom `.send()` + `StopIteration.value`!
+// Returns `(new_sp, new_pc, has_err)`
+pub fn vm_exec_yield_from_step(
+    stk runtime.StackBufPtr,
+    sp_in Int,
+    pc_in Int,
+    arg Int,
+    gen_ptr runtime.GenPtr,
+) (Int, Int, Bool) {
+    let sp = sp_in - 1
+    let send_v = stk.read_slot(sp)
+    let sub_it = stk.read_slot(sp - 1)
+    if runtime.val_is_ptr(sub_it) && runtime.obj_kind(runtime.val_as_ptr(sub_it)) == runtime.KIND_GENERATOR {
+        match vm_gen_step_full(sub_it, send_v, 0) {
+            Ok((is_y, yv)) => {
+                runtime.py_decref(send_v)
+                if is_y {
+                    if !gen_ptr.is_null() { gen_ptr.write_i64(runtime.GEN_OFF_DELEGATE, sub_it) }
+                    stk.write_slot(sp, yv)
+                    return (sp + 1, pc_in, false)
+                }
+                if !gen_ptr.is_null() { gen_ptr.write_i64(runtime.GEN_OFF_DELEGATE, 0) }
+                runtime.py_decref(sub_it)
+                stk.write_slot(sp - 1, yv)
+                return (sp, arg, false)
+            }
+            Err(e) => {
+                if !gen_ptr.is_null() { gen_ptr.write_i64(runtime.GEN_OFF_DELEGATE, 0) }
+                runtime.py_decref(send_v)
+                vm_set_err(e)
+                return (sp, pc_in, true)
+            }
+        }
+    }
+    if send_v != runtime.VAL_NONE {
+        match runtime.py_getattr_opt(sub_it, "send") {
+            Some(sm) => {
+                let r = vm_call_value(sm, [send_v], [], [])
+                runtime.py_decref(sm)
+                runtime.py_decref(send_v)
+                return vm_yield_from_finish_call(r, stk, sp, pc_in, arg, sub_it, gen_ptr)
+            }
+            None => {
+                if !gen_ptr.is_null() { gen_ptr.write_i64(runtime.GEN_OFF_DELEGATE, 0) }
+                runtime.py_decref(send_v)
+                vm_set_err(f"AttributeError: '{runtime.py_type_name(sub_it)}' object has no attribute 'send'")
+                return (sp, pc_in, true)
+            }
+        }
+    }
+    runtime.py_decref(send_v)
+    if runtime.val_is_ptr(sub_it) && runtime.obj_kind(runtime.val_as_ptr(sub_it)) == runtime.KIND_INSTANCE {
+        match runtime.py_getattr_opt(sub_it, "__next__") {
+            Some(nm) => {
+                let r = vm_call_value(nm, [], [], [])
+                runtime.py_decref(nm)
+                return vm_yield_from_finish_call(r, stk, sp, pc_in, arg, sub_it, gen_ptr)
+            }
+            None => {}
+        }
+    }
+    match runtime.py_iter_next_fallible(sub_it) {
+        Ok(Some(yv)) => {
+            if !gen_ptr.is_null() { gen_ptr.write_i64(runtime.GEN_OFF_DELEGATE, sub_it) }
+            stk.write_slot(sp, yv)
+            (sp + 1, pc_in, false)
+        }
+        Ok(None) => {
+            if !gen_ptr.is_null() { gen_ptr.write_i64(runtime.GEN_OFF_DELEGATE, 0) }
+            runtime.py_decref(sub_it)
+            stk.write_slot(sp - 1, runtime.VAL_NONE)
+            (sp, arg, false)
+        }
+        Err(e) => {
+            if !gen_ptr.is_null() { gen_ptr.write_i64(runtime.GEN_OFF_DELEGATE, 0) }
+            vm_set_err(e)
+            (sp, pc_in, true)
+        }
+    }
+}
+
+fn vm_yield_from_finish_call(
+    r Result[Int, Text],
+    stk runtime.StackBufPtr,
+    sp Int,
+    pc_in Int,
+    arg Int,
+    sub_it Int,
+    gen_ptr runtime.GenPtr,
+) (Int, Int, Bool) {
+    match r {
+        Ok(yv) => {
+            if !gen_ptr.is_null() { gen_ptr.write_i64(runtime.GEN_OFF_DELEGATE, sub_it) }
+            stk.write_slot(sp, yv)
+            (sp + 1, pc_in, false)
+        }
+        Err(e) => {
+            if !gen_ptr.is_null() { gen_ptr.write_i64(runtime.GEN_OFF_DELEGATE, 0) }
+            if runtime.exc_occurred() && runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_STOP_ITER) {
+                let ev = runtime.exc_get()
+                let sv = runtime.read_i64(runtime.val_as_ptr(ev), runtime.PyExceptionLayout.type.offset_of(extra_val))
+                let ret_v = if sv != 0 { sv } else { runtime.VAL_NONE }
+                runtime.py_incref(ret_v)
+                runtime.exc_clear()
+                runtime.py_decref(sub_it)
+                stk.write_slot(sp - 1, ret_v)
+                return (sp, arg, false)
+            }
+            vm_set_err(e)
+            (sp, pc_in, true)
+        }
+    }
+}

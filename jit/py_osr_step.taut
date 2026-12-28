@@ -1,0 +1,1111 @@
+// jit/py_osr_step.taut — OSR Per-Opcode Lowering & Cohesive Domain Sub-Dispatchers
+//
+// Decomposes OSR loop body lowering (`osr_step_op`) into focused domain helpers for loop iteration,
+// variable stores, arithmetic/comparison, subscript stores, and method/constructor calls.
+
+import pivot.abi
+import pivot.compiler
+import pivot.front
+import pivot.runtime
+import taut_kit.kova_kbc.{
+    K_FCMP_OEQ, K_FCMP_OGT, K_FCMP_OLT, K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_EQ, K_ICMP_NE, K_ICMP_SGT, K_ICMP_SLT,
+    K_ICMP_ULT, K_INTRIN_FCEIL, K_INTRIN_FFLOOR, K_INTRIN_FTRUNC, K_OP_ADD, K_OP_AND, K_OP_ASHR, K_OP_BITCAST,
+    K_OP_FCMP, K_OP_FDIV, K_OP_FNEG, K_OP_FPTOSI, K_OP_FTRUNC, K_OP_ICMP, K_OP_LSHR, K_OP_MUL, K_OP_OR, K_OP_PTR_ADD,
+    K_OP_SELECT, K_OP_SHL, K_OP_SUB, K_OP_TRUNC, K_OP_XOR, K_TY_F32, K_TY_F64, K_TY_I1, K_TY_I64, K_TY_I8, K_TY_PTR,
+    MK_A0_A1_VID, MK_A0_VID, MK_POOL_A0_A1,
+}
+
+fn osr_emit_list_elem(
+    raw_el Int,
+    list_iter_elem_jty Int,
+    list_iter_elem_meta Int,
+    env_vid Int,
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) {
+    if list_iter_elem_jty == JTY_INT {
+        let sh16 = fb.const_i64(16)
+        let sl = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, raw_el, sh16, MK_A0_A1_VID)
+        let iv = fb.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, sl, sh16, MK_A0_A1_VID)
+        stk.push(mk_jv(iv, JTY_INT))
+    } else if list_iter_elem_jty == JTY_FLOAT {
+        let sh48 = fb.const_i64(48)
+        let hi16 = fb.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, raw_el, sh48, MK_A0_A1_VID)
+        let tlim = fb.const_i64(runtime.TAG_SPECIAL_HI)
+        let is_f = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, hi16, tlim, MK_A0_A1_VID)
+        fb.emit_deopt_bail(env_vid, is_f)
+        let fv = fb.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_F64, 0, raw_el, 0, MK_A0_VID)
+        stk.push(mk_jv(fv, JTY_FLOAT))
+    } else if list_iter_elem_jty == JTY_INST && list_iter_elem_meta != 0 {
+        let ents_p = fb.emit_inst_load_ents_proven_desc(raw_el, list_iter_elem_meta)
+        stk.push(JitVal {
+                vid = ents_p, jty = JTY_INST, special = 18,
+                aux_a = raw_el, aux_b = list_iter_elem_meta, aux_c = -1,
+        })
+    } else {
+        stk.push(mk_jv(raw_el, JTY_PYVAL))
+    }
+}
+
+fn osr_step_for_iter(
+    op Int,
+    pc Int,
+    hdr_pc Int,
+    loop_kind Int,
+    env_vid Int,
+    cur_slot Int,
+    stop_slot Int,
+    step_slot Int,
+    dp_slot Int,
+    exit_bb Int,
+    list_iter_elem_jty Int,
+    list_iter_elem_meta Int,
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if op == compiler.OP_FOR_ITER_RANGE {
+        if pc != hdr_pc { return Err(f"unsupported opcode {op} in OSR") }
+        let cur = fb.load_ty(cur_slot, K_TY_I64, 8)
+        let stop = fb.load_ty(stop_slot, K_TY_I64, 8)
+        let step = fb.load_ty(step_slot, K_TY_I64, 8)
+        let z0 = fb.const_i64(0)
+        let step_pos = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, step, z0, MK_A0_A1_VID)
+        let c_lt = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, cur, stop, MK_A0_A1_VID)
+        let c_gt = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SGT, cur, stop, MK_A0_A1_VID)
+        let ps_c = fb.push_pool([step_pos, c_lt, c_gt])
+        let cond = fb.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I1, 0, ps_c, 3, MK_POOL_A0_A1)
+        let step_bb = fb.new_block()
+        fb.emit_br(cond, step_bb, exit_bb)
+        fb.switch_to(step_bb)
+        let nxt = fb.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, cur, step, MK_A0_A1_VID)
+        fb.store_ty(cur_slot, nxt, 8)
+        var iv_jv = mk_jv(cur, JTY_INT)
+        iv_jv.aux_c = 1
+        stk.push(iv_jv)
+        return Ok(1)
+    }
+    if op == compiler.OP_FOR_ITER {
+        if loop_kind != OSR_LOOP_ENUM_LIST || pc != hdr_pc {
+            return Err(f"unsupported opcode {op} in OSR")
+        }
+        let cur = fb.load_ty(cur_slot, K_TY_I64, 8)
+        let stop = fb.load_ty(stop_slot, K_TY_I64, 8)
+        let cond = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, cur, stop, MK_A0_A1_VID)
+        let step_bb = fb.new_block()
+        fb.emit_br(cond, step_bb, exit_bb)
+        fb.switch_to(step_bb)
+        let one = fb.const_i64(1)
+        let nxt = fb.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, cur, one, MK_A0_A1_VID)
+        fb.store_ty(cur_slot, nxt, 8)
+        let ecur = fb.load_ty(step_slot, K_TY_I64, 8)
+        let enxt = fb.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, ecur, one, MK_A0_A1_VID)
+        fb.store_ty(step_slot, enxt, 8)
+        let dp = fb.load_ty(dp_slot, K_TY_PTR, 8)
+        let sh3 = fb.const_i64(3)
+        let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, cur, sh3, MK_A0_A1_VID)
+        let ep = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+        let raw_el = fb.load_ty(ep, K_TY_I64, 8)
+        osr_emit_list_elem(raw_el, list_iter_elem_jty, list_iter_elem_meta, env_vid, fb, stk)
+        stk.push(mk_jv(ecur, JTY_INT))
+        return Ok(2)
+    }
+    if pc != hdr_pc { return Err(f"unsupported opcode {op} in OSR") }
+    let cur = fb.load_ty(cur_slot, K_TY_I64, 8)
+    let stop = fb.load_ty(stop_slot, K_TY_I64, 8)
+    let cond = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, cur, stop, MK_A0_A1_VID)
+    let step_bb = fb.new_block()
+    fb.emit_br(cond, step_bb, exit_bb)
+    fb.switch_to(step_bb)
+    let one = fb.const_i64(1)
+    let nxt = fb.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, cur, one, MK_A0_A1_VID)
+    fb.store_ty(cur_slot, nxt, 8)
+    let dp = fb.load_ty(dp_slot, K_TY_PTR, 8)
+    let sh3 = fb.const_i64(3)
+    let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, cur, sh3, MK_A0_A1_VID)
+    let ep = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+    let raw_el = fb.load_ty(ep, K_TY_I64, 8)
+    osr_emit_list_elem(raw_el, list_iter_elem_jty, list_iter_elem_meta, env_vid, fb, stk)
+    Ok(1)
+}
+
+fn osr_step_store_var(
+    op Int,
+    arg Int,
+    pc Int,
+    hdr_pc Int,
+    nv Int,
+    env_vid Int,
+    list_target_vi Int,
+    int_ctx OsrIntCtx,
+    v_is_g List[Int],
+    v_idx List[Int],
+    v_jty List[Int],
+    v_meta List[Int],
+    v_slots List[Int],
+    v_pyval_slots List[Int],
+    v_store_cnt List[Int],
+    inout v_bounded List[Int],
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    let vidx = find_osr_var(v_is_g, v_idx, if op == compiler.OP_STORE_GLOBAL { 1 } else { 0 }, arg)
+    if vidx < 0 || vidx >= nv || stk.len() == 0 { return Err("bad store in OSR") }
+    let jv = pop_jv(stk)
+    let jt = v_jty[vidx]
+    if jt == JTY_FLOAT {
+        if jv.jty != JTY_FLOAT && jv.jty != JTY_INT {
+            return Err("unsupported store into float OSR var")
+        }
+        let fv = fb.to_f64_vid(jv)
+        fb.store_ty(v_slots[vidx], fv, 8)
+    } else if jt == JTY_INT {
+        if jv.jty == JTY_BOOL { return Err("cannot store bool into int OSR var (P1-01)") }
+        let iv = if jv.jty == JTY_FLOAT {
+            fb.emit(K_OP_FPTOSI, K_FLAG_NONE, K_TY_I64, 0, jv.vid, 0, MK_A0_VID)
+        } else if jv.jty == JTY_PYVAL {
+            fb.emit_unbox_small_int_guarded(jv.vid, env_vid)
+        } else if jv.jty == JTY_INT {
+            jv.vid
+        } else {
+            return Err("unsupported store into int OSR var")
+        }
+        fb.store_ty(v_slots[vidx], iv, 8)
+        if vidx < v_bounded.len() && vidx < v_store_cnt.len() {
+            v_bounded[vidx] = if v_store_cnt[vidx] == 1 && jv.jty == JTY_INT
+                && jv.aux_c > 0 { jv.aux_c } else { 0 }
+        }
+    } else if jt == JTY_BOOL {
+        if jv.jty != JTY_BOOL { return Err("type mismatch storing non-bool into bool OSR var") }
+        fb.store_ty(v_slots[vidx], jv.vid, 8)
+    } else if jt == JTY_PYVAL && jv.jty == JTY_PYVAL {
+        fb.store_ty(v_slots[vidx], jv.vid, 8)
+    } else if jt == JTY_INST && jv.special == 18 && jv.aux_b != 0 && vidx < v_meta.len() && jv.aux_b == v_meta[vidx] {
+        fb.store_ty(v_slots[vidx], jv.vid, 8)
+        if vidx < v_pyval_slots.len() && v_pyval_slots[vidx] >= 0 && jv.aux_a >= 0 {
+            fb.store_ty(v_pyval_slots[vidx], jv.aux_a, 8)
+        }
+    } else {
+        return Err("unsupported store type in OSR")
+    }
+    if vidx < 62 {
+        let old_wm = fb.load_ty(int_ctx.written_mask_slot, K_TY_I64, 8)
+        let bit_v = fb.const_i64(1 << vidx)
+        let new_wm = fb.emit(K_OP_OR, K_FLAG_NONE, K_TY_I64, 0, old_wm, bit_v, MK_A0_A1_VID)
+        fb.store_ty(int_ctx.written_mask_slot, new_wm, 8)
+    }
+    Ok(1)
+}
+
+fn osr_step_binop_arith(
+    op Int,
+    loop_kind Int,
+    osr_safe_bce Bool,
+    int_ctx OsrIntCtx,
+    env_vid Int,
+    helper_env Int,
+    exc_exit_bb Int,
+    inout precheck_flags Int,
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if stk.len() < 2 { return Err("stack underflow in OSR binop") }
+    let b = pop_jv(stk); let a = pop_jv(stk)
+    if op == compiler.OP_BIN_DIV && osr_safe_bce && a.is_scalar() && b.is_scalar()
+        && is_jty_numeric(a.jty) && is_jty_numeric(b.jty) {
+        let fa = fb.to_f64_vid(a)
+        let fbv = if b.has_const() { fb.const_f64(b.const_f()) } else { fb.to_f64_vid(b) }
+        if !(b.has_const() && b.const_f() != 0.0 && b.const_f() == b.const_f()) {
+            let zf = fb.const_f64(0.0)
+            let is_z = fb.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OEQ, fbv, zf, MK_A0_A1_VID)
+            let z_bb = fb.new_block()
+            let ok_bb = fb.new_block()
+            fb.emit_br(is_z, z_bb, ok_bb)
+            fb.switch_to(z_bb)
+            let ep = fb.ptr_add_off(helper_env, JIT_DEOPT_OFF_EXC_CODE)
+            let c1 = fb.const_i64(abi.ABI_JIT_EXC_ZDE)
+            fb.store_ty(ep, c1, 8)
+            fb.emit_jmp(exc_exit_bb)
+            fb.switch_to(ok_bb)
+        }
+        stk.push(mk_jv(fb.emit(K_OP_FDIV, K_FLAG_NONE, K_TY_F64, 0, fa, fbv, MK_A0_A1_VID), JTY_FLOAT))
+        return Ok(1)
+    }
+    let is_mul = op.match(compiler.OP_BIN_MUL | compiler.OP_MUL_INT)
+    let is_add = op.match(compiler.OP_BIN_ADD | compiler.OP_ADD_INT)
+    let is_sub = op.match(compiler.OP_BIN_SUB | compiler.OP_SUB_INT)
+    if int_ctx.int_safe && a.jty == JTY_INT && b.jty == JTY_INT && (is_add || is_sub || is_mul) {
+        let kop = if is_add { K_OP_ADD } else if is_sub { K_OP_SUB } else { K_OP_MUL }
+        stk.push(mk_jv(fb.emit(kop, K_FLAG_WRAP, K_TY_I64, 0, a.vid, b.vid, MK_A0_A1_VID), JTY_INT))
+        return Ok(1)
+    }
+    if osr_safe_bce && loop_kind == OSR_LOOP_WHILE && a.jty == JTY_INT && b.jty == JTY_INT
+        && (is_add || is_mul) {
+        let kop = if is_add { K_OP_ADD } else { K_OP_MUL }
+        stk.push(mk_jv(fb.emit(kop, K_FLAG_WRAP, K_TY_I64, 0, a.vid, b.vid, MK_A0_A1_VID), JTY_INT))
+        return Ok(1)
+    }
+    if loop_kind == OSR_LOOP_RANGE && a.jty == JTY_INT && b.jty == JTY_INT {
+        let a_b1 = a.aux_c == 1 || (a.special == 20 && a.aux_a >= -100000000 && a.aux_a <= 100000000)
+        let b_b1 = b.aux_c == 1 || (b.special == 20 && b.aux_a >= -100000000 && b.aux_a <= 100000000)
+        let a_sm = a.special == 20 && a.aux_a >= -10000 && a.aux_a <= 10000
+        let b_sm = b.special == 20 && b.aux_a >= -10000 && b.aux_a <= 10000
+        if is_mul && ((a.aux_c == 1 && b_sm) || (b.aux_c == 1 && a_sm)) {
+            precheck_flags = precheck_flags | OSR_PRE_RANGE_BOUNDED_DICT
+            let rv = fb.emit(K_OP_MUL, K_FLAG_WRAP, K_TY_I64, 0, a.vid, b.vid, MK_A0_A1_VID)
+            var out_jv = mk_jv(rv, JTY_INT)
+            out_jv.aux_c = 2
+            stk.push(out_jv)
+            return Ok(1)
+        }
+        if (is_add || (is_sub && osr_i64_sub_const_safe(-100000000, 100000000)))
+            && a_b1 && b_b1 {
+            precheck_flags = precheck_flags | OSR_PRE_RANGE_BOUNDED_DICT
+            let kop = if is_add { K_OP_ADD } else { K_OP_SUB }
+            let rv = fb.emit(kop, K_FLAG_WRAP, K_TY_I64, 0, a.vid, b.vid, MK_A0_A1_VID)
+            var out_jv = mk_jv(rv, JTY_INT)
+            out_jv.aux_c = 2
+            stk.push(out_jv)
+            return Ok(1)
+        }
+    }
+    stk.push(fb.emit_py_binop_num(op, a, b, env_vid)?)
+    Ok(1)
+}
+
+fn osr_step_store_subscr(
+    nv Int,
+    env_vid Int,
+    loop_kind Int,
+    osr_safe_bce Bool,
+    int_ctx OsrIntCtx,
+    fn_dict_set_i64_addr abi.NativeCodePtr,
+    fn_dict_set_int_inf_addr abi.NativeCodePtr,
+    v_slots List[Int],
+    v_len_slots List[Int],
+    inout precheck_flags Int,
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if stk.len() < 3 { return Err("stack underflow in OSR store_subscr") }
+    let idx = pop_jv(stk); let cont = pop_jv(stk); let val = pop_jv(stk)
+    if cont.special != 10 || cont.aux_a < 0 || cont.aux_a >= nv {
+        return Err("unsupported store_subscr in OSR")
+    }
+    if cont.jty == JTY_DICT && val.jty == JTY_INT {
+        let d_val = fb.load_ty(v_slots[cont.aux_a], K_TY_I64, 8)
+        let idx_bnd = idx.jty == JTY_INT
+            && (idx.aux_c > 0 || (idx.special == 20 && idx.aux_a >= -100000000 && idx.aux_a <= 100000000))
+        let val_bnd = val.aux_c > 0 || (val.special == 20 && val.aux_a >= -100000000 && val.aux_a <= 100000000)
+        if loop_kind == OSR_LOOP_RANGE && idx_bnd && val_bnd {
+            precheck_flags = precheck_flags | OSR_PRE_RANGE_BOUNDED_DICT
+            let fp_c = fb.const_i64(fn_dict_set_int_inf_addr.addr())
+            let fp = fb.emit_int_to_ptr(fp_c)
+            discard fb.emit_call_ind(fp, K_TY_I64, [d_val, idx.vid, val.vid])
+        } else {
+            let k_val = fb.emit_to_pyval_for_key(idx, env_vid)?
+            let fp_c = fb.const_i64(fn_dict_set_i64_addr.addr())
+            let fp = fb.emit_int_to_ptr(fp_c)
+            discard fb.emit_call_ind(fp, K_TY_I64, [d_val, k_val, val.vid])
+        }
+        return Ok(1)
+    }
+    if cont.jty == JTY_LIST_I64 && idx.jty == JTY_INT && val.jty == JTY_INT && int_ctx.int_safe
+        && v_len_slots[cont.aux_a] >= 0 && cont.aux_a < int_ctx.v_list_pyval_slots.len()
+        && int_ctx.v_list_pyval_slots[cont.aux_a] >= 0 {
+        let cs = cont.aux_a
+        let dp = fb.load_ty(v_slots[cs], K_TY_PTR, 8)
+        let lv = fb.load_ty(v_len_slots[cs], K_TY_I64, 8)
+        let lst_pv = fb.load_ty(int_ctx.v_list_pyval_slots[cs], K_TY_I64, 8)
+        fb.emit_osr_list_i64_store_safe(
+            dp, lv, lst_pv, idx.vid, val.vid, cs == int_ctx.bce_vi,
+            int_ctx.hi_or_slot, int_ctx.err_slot, int_ctx.py_exc_exit_bb,
+        )
+        return Ok(1)
+    }
+    if cont.jty == JTY_LIST_ANY && idx.jty == JTY_INT && val.jty == JTY_PYVAL && int_ctx.list_any_safe {
+        let lst_val = fb.load_ty(v_slots[cont.aux_a], K_TY_I64, 8)
+        fb.emit_osr_list_any_store_safe(lst_val, idx.vid, val.vid, int_ctx.err_slot, int_ctx.py_exc_exit_bb)
+        return Ok(1)
+    }
+    if cont.jty == JTY_LIST_ANY && val.special == 46 && osr_safe_bce && idx.jty == JTY_INT {
+        let lst_val = fb.load_ty(v_slots[cont.aux_a], K_TY_I64, 8)
+        let fp_c = fb.const_i64(c_fn_ptr(runtime.py_list_set_move_st).as(Int))
+        let fp = fb.emit_int_to_ptr(fp_c)
+        discard fb.emit_call_ind(fp, K_TY_I64, [lst_val, idx.vid, val.vid])
+        return Ok(1)
+    }
+    if cont.jty == JTY_LIST_F64 && osr_safe_bce && idx.jty == JTY_INT && val.is_scalar()
+        && is_jty_numeric(val.jty) && v_len_slots[cont.aux_a] >= 0
+        && abi.abi_osr_float_list_store_safe(1, 1, 1, 1) == 1 {
+        let dp = fb.load_ty(v_slots[cont.aux_a], K_TY_PTR, 8)
+        let sh3 = fb.const_i64(3)
+        let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
+        let ep = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+        let fv = fb.to_f64_vid(val)
+        let cfv = fb.emit_canon_f64_nanbox(fv)
+        fb.store_ty(ep, cfv, 8)
+        return Ok(1)
+    }
+    if is_osr_contig_buf_jty(cont.jty) && cont.jty != JTY_BYTES && idx.jty == JTY_INT
+        && v_len_slots[cont.aux_a] >= 0 {
+        let dp = fb.load_ty(v_slots[cont.aux_a], K_TY_PTR, 8)
+        if !osr_safe_bce {
+            let lv = fb.load_ty(v_len_slots[cont.aux_a], K_TY_I64, 8)
+            let inb = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_ULT, idx.vid, lv, MK_A0_A1_VID)
+            fb.emit_deopt_bail(env_vid, inb)
+        }
+        match cont.jty {
+            JTY_ARR_F64 => {
+                let sh3 = fb.const_i64(3)
+                let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
+                let ep = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                let fv = fb.to_f64_vid(val)
+                fb.store_ty(ep, fv, 8)
+            }
+            JTY_ARR_F32 => {
+                let fv = fb.to_f64_vid(val)
+                let f32v = fb.emit(K_OP_FTRUNC, K_FLAG_NONE, K_TY_F32, 0, fv, 0, MK_A0_VID)
+                let sh2 = fb.const_i64(2)
+                let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh2, MK_A0_A1_VID)
+                let ep = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                fb.store_ty(ep, f32v, 4)
+            }
+            JTY_ARR_I64 => {
+                if val.jty != JTY_INT { return Err("unsupported store_subscr in OSR") }
+                let sh3 = fb.const_i64(3)
+                let off = fb.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, idx.vid, sh3, MK_A0_A1_VID)
+                let ep = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, off, MK_A0_A1_VID)
+                fb.store_ty(ep, val.vid, 8)
+            }
+            JTY_BYTEARRAY => {
+                if val.jty != JTY_INT { return Err("unsupported store_subscr in OSR") }
+                if !(val.special == 20 && abi.abi_byte_in_range(val.aux_a) == 1) && val.aux_c != 255 {
+                    let lim256 = fb.const_i64(256)
+                    let ok_b = fb.emit(
+                        K_OP_ICMP,
+                        K_FLAG_NONE,
+                        K_TY_I1,
+                        K_ICMP_ULT,
+                        val.vid,
+                        lim256,
+                        MK_A0_A1_VID
+                    )
+                    fb.emit_deopt_bail(env_vid, ok_b)
+                }
+                let ep = fb.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, dp, idx.vid, MK_A0_A1_VID)
+                let b8 = fb.emit(K_OP_TRUNC, K_FLAG_NONE, K_TY_I8, 0, val.vid, 0, MK_A0_VID)
+                fb.store_ty(ep, b8, 1)
+            }
+            _ => { return Err("unsupported store_subscr in OSR") }
+        }
+        return Ok(1)
+    }
+    Err("unsupported store_subscr in OSR")
+}
+
+fn osr_step_call_method(
+    arg Int,
+    aux Int,
+    names_ptr runtime.NamesBufPtr,
+    names_len Int,
+    nv Int,
+    env_vid Int,
+    fn_dict_get_addr abi.NativeCodePtr,
+    fn_list_app_i64_addr abi.NativeCodePtr,
+    v_slots List[Int],
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if arg < 0 || arg >= names_len || aux < 0 || stk.len() < aux + 1 { return Err("bad call_method in OSR") }
+    let mname = runtime.py_str_to_text(names_ptr.read_name(arg))
+    var margs List[JitVal] = []
+    var ci = 0
+    while ci < aux {
+        margs.push(pop_jv(stk))
+        ci += 1
+    }
+    let recv = pop_jv(stk)
+    if margs.len() != aux {
+        return Err(f"unsupported method `{mname}` in OSR")
+    }
+    if recv.is_scalar() && (recv.jty == JTY_INT || recv.jty == JTY_BOOL) && aux == 0 {
+        if mname == "bit_count" {
+            stk.push(fb.emit_hw_int_bit_count(recv)?)
+            return Ok(1)
+        }
+        if mname == "bit_length" {
+            stk.push(fb.emit_hw_int_bit_length(recv)?)
+            return Ok(1)
+        }
+    }
+    if recv.aux_a < 0 || recv.aux_a >= nv {
+        return Err(f"unsupported method `{mname}` in OSR")
+    }
+    if recv.special == 10 && recv.jty == JTY_DICT && mname == "get" && (aux == 1 || aux == 2) {
+        let d_val = fb.load_ty(v_slots[recv.aux_a], K_TY_I64, 8)
+        let k_jv = margs[aux - 1]
+        let k_val = fb.emit_to_pyval_for_key(k_jv, env_vid)?
+        let def_val = if aux == 2 {
+            let d_jv = margs[0]
+            if d_jv.jty != JTY_INT { return Err("non-int default in OSR dict.get") }
+            fb.emit_box_small_int(d_jv.vid, env_vid)
+        } else {
+            fb.const_i64(runtime.VAL_NONE)
+        }
+        let fp_c = fb.const_i64(fn_dict_get_addr.addr())
+        let fp = fb.emit_int_to_ptr(fp_c)
+        let raw_r = fb.emit_call_ind(fp, K_TY_I64, [d_val, k_val, def_val])
+        let iv = fb.emit_unbox_small_int_guarded(raw_r, env_vid)
+        stk.push(mk_jv(iv, JTY_INT))
+        return Ok(1)
+    }
+    if recv.special == 10 && recv.jty == JTY_LIST_ANY && mname == "append" && aux == 1 {
+        let a_jv = margs[0]
+        if a_jv.jty != JTY_INT { return Err("non-int append in OSR") }
+        let lst_val = fb.load_ty(v_slots[recv.aux_a], K_TY_I64, 8)
+        let fp_c = fb.const_i64(fn_list_app_i64_addr.addr())
+        let fp = fb.emit_int_to_ptr(fp_c)
+        discard fb.emit_call_ind(fp, K_TY_I64, [lst_val, a_jv.vid])
+        stk.push(mk_jv_ci(fb.const_i64(0), 0))
+        return Ok(1)
+    }
+    Err(f"unsupported method `{mname}` in OSR")
+}
+
+fn osr_step_call(
+    arg Int,
+    gdict Int,
+    nv Int,
+    env_vid Int,
+    helper_env Int,
+    exc_exit_bb Int,
+    osr_safe_bce Bool,
+    v_jty List[Int],
+    v_len_slots List[Int],
+    v_pyval_slots List[Int],
+    v_sample_val List[Int],
+    inout osr_helpers List[JitHelperSpec],
+    inout osr_init_helper_idxs List[Int],
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if arg < 0 || stk.len() < arg + 1 { return Err("stack underflow in OSR call") }
+    var rev_args List[JitVal] = []
+    var ci = 0
+    while ci < arg {
+        rev_args.push(pop_jv(stk))
+        ci += 1
+    }
+    var pos_args List[JitVal] = []
+    ci = rev_args.len() - 1
+    while ci >= 0 {
+        pos_args.push(rev_args[ci])
+        ci -= 1
+    }
+    let callee = pop_jv(stk)
+    if pos_args.len() != arg { return Err("OSR call arg count mismatch") }
+    if callee.special == 2 {
+        if arg != 1 || !pos_args[0].is_scalar() || !is_jty_numeric(pos_args[0].jty) {
+            return Err("unsupported float() arg in OSR")
+        }
+        stk.push(mk_jv(fb.to_f64_vid(pos_args[0]), JTY_FLOAT))
+        return Ok(1)
+    }
+    if callee.special == 3 {
+        if arg != 1 || !pos_args[0].is_scalar() || !is_jty_numeric(pos_args[0].jty) {
+            return Err("unsupported int() arg in OSR")
+        }
+        let a = pos_args[0]
+        if a.jty == JTY_INT || a.jty == JTY_BOOL {
+            stk.push(mk_jv(a.vid, JTY_INT))
+            return Ok(1)
+        }
+        stk.push(fb.emit_hw_round_int(K_INTRIN_FTRUNC, a, env_vid, helper_env, exc_exit_bb)?)
+        return Ok(1)
+    }
+    if callee.special == 5 {
+        if arg != 1 || pos_args[0].special != 10 || pos_args[0].aux_a < 0
+            || pos_args[0].aux_a >= v_len_slots.len() || v_len_slots[pos_args[0].aux_a] < 0 {
+            return Err("unsupported len() in OSR")
+        }
+        stk.push(mk_jv(fb.load_ty(v_len_slots[pos_args[0].aux_a], K_TY_I64, 8), JTY_INT))
+        return Ok(1)
+    }
+    if callee.special == 13 || callee.special == 14 {
+        if arg != 2 { return Err("unsupported min/max arg count in OSR") }
+        let a = pos_args[0]; let b = pos_args[1]
+        if !a.is_scalar() || !b.is_scalar() || !is_jty_numeric(a.jty) || !is_jty_numeric(b.jty) {
+            return Err("unsupported min/max arg types in OSR")
+        }
+        let is_min = callee.special == 13
+        if a.jty == JTY_FLOAT || b.jty == JTY_FLOAT {
+            discard abi.abi_jit_py_minmax_select_rhs(if is_min { 1 } else { 0 }, 1, 0)
+            let fa = fb.to_f64_vid(a); let fbv = fb.to_f64_vid(b)
+            let fpred = if is_min { K_FCMP_OLT } else { K_FCMP_OGT }
+            let pick_b = fb.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, fpred, fbv, fa, MK_A0_A1_VID)
+            let ps = fb.push_pool([pick_b, fbv, fa])
+            stk.push(mk_jv(fb.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_F64, 0, ps, 3, MK_POOL_A0_A1), JTY_FLOAT))
+        } else {
+            let ipred = if is_min { K_ICMP_SLT } else { K_ICMP_SGT }
+            let pick_b = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, ipred, b.vid, a.vid, MK_A0_A1_VID)
+            let ps = fb.push_pool([pick_b, b.vid, a.vid])
+            stk.push(mk_jv(fb.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps, 3, MK_POOL_A0_A1), JTY_INT))
+        }
+        return Ok(1)
+    }
+    if callee.special.match(40 | 41 | 42 | 43 | 44) {
+        if arg != 1 { return Err("unsupported math unary arg count in OSR") }
+        stk.push(fb.emit_math_unary_call(callee.special, pos_args[0], env_vid)?)
+        return Ok(1)
+    }
+    if callee.special == 4 || callee.special == 15 {
+        if arg != 1 { return Err("unsupported abs/fabs arg count in OSR") }
+        let a = pos_args[0]
+        if a.jty == JTY_FLOAT || callee.special == 15 {
+            stk.push(fb.emit_hw_fabs(a)?)
+            return Ok(1)
+        }
+        if a.is_scalar() && (a.jty == JTY_INT || a.jty == JTY_BOOL) {
+            let min_i64 = fb.const_i64(-9223372036854775807 - 1)
+            let ok_min = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, a.vid, min_i64, MK_A0_A1_VID)
+            fb.emit_deopt_bail(env_vid, ok_min)
+            let z = fb.const_i64(0)
+            let neg = fb.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, z, a.vid, MK_A0_A1_VID)
+            let is_neg = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, a.vid, z, MK_A0_A1_VID)
+            let ps = fb.push_pool([is_neg, neg, a.vid])
+            stk.push(mk_jv(fb.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_I64, 0, ps, 3, MK_POOL_A0_A1), JTY_INT))
+            return Ok(1)
+        }
+        return Err("unsupported abs() arg in OSR")
+    }
+    if callee.special == 7 {
+        if arg != 1 { return Err("unsupported math.sqrt arg count in OSR") }
+        stk.push(fb.emit_hw_sqrt(pos_args[0], helper_env, exc_exit_bb)?)
+        return Ok(1)
+    }
+    if callee.special.match(16 | 17 | 47) {
+        if arg != 1 { return Err("unsupported math round arg count in OSR") }
+        let intr = if callee.special == 16 {
+            K_INTRIN_FFLOOR
+        } else if callee.special == 17 {
+            K_INTRIN_FCEIL
+        } else {
+            K_INTRIN_FTRUNC
+        }
+        stk.push(fb.emit_hw_round_int(intr, pos_args[0], env_vid, helper_env, exc_exit_bb)?)
+        return Ok(1)
+    }
+    if callee.special == 48 {
+        if arg != 3 { return Err("unsupported math.fma arg count in OSR") }
+        stk.push(fb.emit_hw_fma(pos_args[0], pos_args[1], pos_args[2], helper_env, exc_exit_bb)?)
+        return Ok(1)
+    }
+    if callee.special == 49 || callee.special == 50 {
+        if arg != 0 || callee.aux_a < 0 { return Err("unsupported int bitmanip call in OSR") }
+        let recv = mk_jv(callee.aux_a, callee.aux_b)
+        if callee.special == 49 {
+            stk.push(fb.emit_hw_int_bit_count(recv)?)
+        } else {
+            stk.push(fb.emit_hw_int_bit_length(recv)?)
+        }
+        return Ok(1)
+    }
+    if callee.special == 38 && callee.aux_c != 0 && callee.aux_b != 0 && callee.aux_a >= 0 {
+        let mco = callee.aux_c
+        let m_argc = runtime.read_i64(mco, compiler.CodeObjLayout.type.offset_of(argcount))
+        let m_kwonly = (runtime.read_i64(mco, compiler.CodeObjLayout.type.offset_of(flags)) >> 16) & 65535
+        if m_kwonly != 0 || arg + 1 != m_argc { return Err("OSR method arity mismatch") }
+        var h_jtys List[Int] = [JTY_INST]
+        var h_metas List[Int] = [callee.aux_b]
+        var call_vids List[Int] = [helper_env, callee.aux_a]
+        ci = 0
+        while ci < pos_args.len() {
+            let pa = pos_args[ci]
+            if pa.jty == JTY_INT {
+                h_jtys.push(JTY_INT); h_metas.push(0); call_vids.push(pa.vid)
+            } else if pa.jty == JTY_FLOAT {
+                h_jtys.push(JTY_FLOAT); h_metas.push(0)
+                call_vids.push(fb.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_I64, 0, pa.vid, 0, MK_A0_VID))
+            } else if pa.jty == JTY_INST && pa.aux_b != 0 {
+                let pa_pv = if pa.special == 10 && pa.aux_a >= 0 && pa.aux_a < v_pyval_slots.len()
+                    && v_pyval_slots[pa.aux_a] >= 0 {
+                    fb.load_ty(v_pyval_slots[pa.aux_a], K_TY_I64, 8)
+                } else if pa.special == 18 && pa.aux_a >= 0 { pa.aux_a } else { -1 }
+                if pa_pv < 0 || abi.abi_osr_inst_method_arg_safe(1, 1, 1, 1) != 1 {
+                    return Err("unsupported OSR method arg type")
+                }
+                h_jtys.push(JTY_INST); h_metas.push(pa.aux_b); call_vids.push(pa_pv)
+            } else {
+                return Err("unsupported OSR method arg type")
+            }
+            ci += 1
+        }
+        let (h_idx, h_ret, h_ret_meta) = find_or_add_helper_ex(osr_helpers, mco, gdict, h_jtys, h_metas, false)
+        let rv = fb.emit_call(h_idx, K_TY_I64, call_vids)
+        let ef_p = fb.ptr_add_off(helper_env, JIT_DEOPT_OFF_EXC_CODE)
+        let ef = fb.load_ty(ef_p, K_TY_I64, 8)
+        let z0 = fb.const_i64(0)
+        let ok_e = fb.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, ef, z0, MK_A0_A1_VID)
+        let cont_bb = fb.new_block()
+        fb.emit_br(ok_e, cont_bb, exc_exit_bb)
+        fb.switch_to(cont_bb)
+        if h_ret == JTY_FLOAT {
+            stk.push(mk_jv(fb.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_F64, 0, rv, 0, MK_A0_VID), JTY_FLOAT))
+        } else if h_ret.match(JTY_INT | JTY_BOOL | JTY_NONE) {
+            stk.push(mk_jv(rv, h_ret))
+        } else if h_ret == JTY_INST && h_ret_meta != 0 {
+            let rents = fb.emit_inst_load_ents_proven_desc(rv, h_ret_meta)
+            stk.push(JitVal {
+                    vid = rents, jty = JTY_INST, special = 18,
+                    aux_a = rv, aux_b = h_ret_meta, aux_c = -1,
+            })
+        } else {
+            return Err("unsupported OSR method return type")
+        }
+        return Ok(1)
+    }
+    if callee.special == 45 && callee.aux_a != 0 && osr_safe_bce {
+        let cls_val = callee.aux_a
+        var desc = 0
+        var init_co = 0
+        var svi = 0
+        while svi < nv && svi < v_sample_val.len() && desc == 0 {
+            if v_jty[svi] == JTY_LIST_ANY {
+                let (d, ico, _) = osr_find_class_alloc_spec(cls_val, v_sample_val[svi], arg, gdict)
+                if d != 0 && ico != 0 {
+                    desc = d
+                    init_co = ico
+                }
+            }
+            svi += 1
+        }
+        if desc == 0 || init_co == 0 { return Err("class constructor not OSR-eligible") }
+        var h_jtys List[Int] = [JTY_INST]
+        var h_metas List[Int] = [desc]
+        var arg_vids List[Int] = []
+        ci = 0
+        while ci < pos_args.len() {
+            let pa = pos_args[ci]
+            if pa.jty == JTY_INT {
+                h_jtys.push(JTY_INT); h_metas.push(0); arg_vids.push(pa.vid)
+            } else if pa.jty == JTY_FLOAT {
+                h_jtys.push(JTY_FLOAT); h_metas.push(0)
+                arg_vids.push(fb.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_I64, 0, pa.vid, 0, MK_A0_VID))
+            } else {
+                return Err("unsupported OSR __init__ arg type")
+            }
+            ci += 1
+        }
+        let (h_idx, h_ret, _) = find_or_add_helper_ex(osr_helpers, init_co, gdict, h_jtys, h_metas, false)
+        if h_ret != JTY_NONE { return Err("OSR __init__ must return None") }
+        osr_init_helper_idxs.push(h_idx)
+        let alloc_fp_c = fb.const_i64(c_fn_ptr(runtime.py_inst_alloc_shaped_st).as(Int))
+        let alloc_fp = fb.emit_int_to_ptr(alloc_fp_c)
+        let desc_v = fb.const_i64(desc)
+        let raw_inst = fb.emit_call_ind(alloc_fp, K_TY_I64, [desc_v])
+        var call_vids List[Int] = [helper_env, raw_inst]
+        for _, av in arg_vids { call_vids.push(av) }
+        discard fb.emit_call(h_idx, K_TY_I64, call_vids)
+        stk.push(JitVal {
+                vid = raw_inst, jty = JTY_PYVAL, special = 46,
+                aux_a = desc, aux_b = -1, aux_c = -1,
+        })
+        return Ok(1)
+    }
+    Err("unsupported OP_CALL in OSR")
+}
+
+fn osr_step_load_attr(
+    arg Int,
+    names_ptr runtime.NamesBufPtr,
+    names_len Int,
+    gdict Int,
+    nv Int,
+    env_vid Int,
+    v_slots List[Int],
+    v_pyval_slots List[Int],
+    inout osr_deps List[JitSpecDep],
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if stk.len() == 0 || arg < 0 || arg >= names_len { return Err("bad load_attr in OSR") }
+    let obj = pop_jv(stk)
+    let an = runtime.py_str_to_text(names_ptr.read_name(arg))
+    if obj.special == 6 {
+        let sp = math_name_to_special(an)
+        if sp.match(7 | 15 | 16 | 17 | 40 | 41 | 42 | 43 | 44 | 47 | 48) && gdict_math_attr_is_authentic(gdict, an) {
+            record_jit_dep(
+                osr_deps,
+                JitDepKind.MathAttr.tag().as(Int),
+                an,
+                expected_math_fn_id(an),
+                gdict_math_dict(gdict)
+            )
+            stk.push(mk_spec(sp, -1, -1, -1))
+            return Ok(1)
+        }
+        return Err(f"unsupported or modified math attr `{an}` in OSR")
+    }
+    if obj.is_scalar() && (obj.jty == JTY_INT || obj.jty == JTY_BOOL) {
+        if an == "bit_count" {
+            stk.push(mk_spec(49, obj.vid, obj.jty, -1))
+            return Ok(1)
+        }
+        if an == "bit_length" {
+            stk.push(mk_spec(50, obj.vid, obj.jty, -1))
+            return Ok(1)
+        }
+    }
+    if (obj.special == 10 || obj.special == 18) && obj.jty == JTY_INST && obj.aux_b != 0 {
+        let ents_p = if obj.special == 10 {
+            if obj.aux_a < 0 || obj.aux_a >= nv { return Err("bad inst slot in OSR") }
+            fb.load_ty(v_slots[obj.aux_a], K_TY_PTR, 8)
+        } else { obj.vid }
+        let (fslot, _, _) = class_shape_find_field(obj.aux_b, an)
+        if fslot >= 0 {
+            stk.push(fb.emit_inst_load_attr(ents_p, obj.aux_b, an, env_vid)?)
+            return Ok(1)
+        }
+        let (mco, mgd) = lookup_inst_method_fn(obj.aux_b, an)
+        let recv_pv = if obj.special == 10 && obj.aux_a >= 0 && obj.aux_a < v_pyval_slots.len()
+            && v_pyval_slots[obj.aux_a] >= 0 {
+            fb.load_ty(v_pyval_slots[obj.aux_a], K_TY_I64, 8)
+        } else if obj.special == 18 && obj.aux_a >= 0 { obj.aux_a } else { -1 }
+        if mco != 0 && mgd == gdict && recv_pv >= 0 {
+            stk.push(JitVal {
+                    vid = ents_p, jty = JTY_INST, special = 38,
+                    aux_a = recv_pv, aux_b = obj.aux_b, aux_c = mco,
+            })
+            return Ok(1)
+        }
+        return Err(f"unsupported attr `{an}` in OSR")
+    }
+    Err(f"unsupported attr `{an}` in OSR")
+}
+
+fn osr_step_cmp_op(
+    op Int,
+    arg Int,
+    nv Int,
+    env_vid Int,
+    fn_dict_has_addr abi.NativeCodePtr,
+    v_slots List[Int],
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if stk.len() < 2 { return Err("stack underflow in OSR cmp") }
+    let b = pop_jv(stk); let a = pop_jv(stk)
+    let cop = if op == compiler.OP_CMP { arg } else { front.FrontCmpOpId.CmpLt.tag() }
+    if (cop == front.CMP_IN || cop == front.CMP_NOT_IN) && b.special == 10
+        && (b.jty == JTY_DICT || b.jty == JTY_DEFAULTDICT) && b.aux_a >= 0 && b.aux_a < nv {
+        let raw_d = fb.load_ty(v_slots[b.aux_a], K_TY_I64, 8)
+        let d_val = if b.jty == JTY_DEFAULTDICT {
+            let lo_mask = fb.const_i64(281474976710655)
+            let daddr = fb.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, raw_d, lo_mask, MK_A0_A1_VID)
+            let dp = fb.emit_int_to_ptr(daddr)
+            let dp_dict = fb.ptr_add_off(dp, runtime.PyDefaultDictLayout.type.offset_of(dict))
+            fb.load_ty(dp_dict, K_TY_I64, 8)
+        } else { raw_d }
+        let k_val = fb.emit_to_pyval_for_key(a, env_vid)?
+        let fp_c = fb.const_i64(fn_dict_has_addr.addr())
+        let fp = fb.emit_int_to_ptr(fp_c)
+        let has = fb.emit_call_ind(fp, K_TY_I64, [d_val, k_val])
+        if cop == front.CMP_NOT_IN {
+            let one = fb.const_i64(1)
+            stk.push(mk_jv(fb.emit(K_OP_XOR, K_FLAG_NONE, K_TY_I64, 0, has, one, MK_A0_A1_VID), JTY_BOOL))
+        } else {
+            stk.push(mk_jv(has, JTY_BOOL))
+        }
+        return Ok(1)
+    }
+    stk.push(fb.emit_py_cmp(cop, a, b, env_vid)?)
+    Ok(1)
+}
+
+fn osr_step_jump_op(
+    op Int,
+    arg Int,
+    hdr_pc Int,
+    rel Int,
+    rel_len Int,
+    int_ctx OsrIntCtx,
+    pc_to_bb List[Int],
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    let tgt_rel = arg - hdr_pc
+    if op == compiler.OP_JUMP {
+        if tgt_rel < 0 || tgt_rel > rel_len || pc_to_bb[tgt_rel] < 0 { return Err("bad jump in OSR") }
+        fb.emit_jmp(pc_to_bb[tgt_rel])
+        return Ok(1)
+    }
+    if op.match(compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE) {
+        if stk.len() == 0 || tgt_rel < 0 || tgt_rel > rel_len || pc_to_bb[tgt_rel] < 0
+            || pc_to_bb[rel + 1] < 0 {
+            return Err("bad cond jump in OSR")
+        }
+        discard fb.emit_py_truthy_branch(
+            pop_jv(stk), op == compiler.OP_POP_JUMP_IF_TRUE, pc_to_bb[tgt_rel], pc_to_bb[rel + 1],
+        )?
+        return Ok(1)
+    }
+    if stk.len() == 0 || tgt_rel < 0 || tgt_rel >= int_ctx.merge_slots.len()
+        || int_ctx.merge_slots[tgt_rel] < 0 || pc_to_bb[tgt_rel] < 0 || pc_to_bb[rel + 1] < 0 {
+        return Err("bad short-circuit jump in OSR")
+    }
+    let c = pop_jv(stk)
+    if c.jty != JTY_BOOL { return Err("non-bool short-circuit jump in OSR") }
+    fb.store_ty(int_ctx.merge_slots[tgt_rel], c.vid, 8)
+    discard fb.emit_py_truthy_branch(
+        c, op == compiler.OP_JUMP_IF_TRUE_POP, pc_to_bb[tgt_rel], pc_to_bb[rel + 1],
+    )?
+    Ok(1)
+}
+
+fn osr_step_stack_or_const(
+    op Int,
+    arg Int,
+    consts_ptr runtime.ConstsBufPtr,
+    consts_len Int,
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if op == compiler.OP_LOAD_CONST {
+        if arg < 0 || arg >= consts_len { return Err("bad const in OSR") }
+        let cv = consts_ptr.read_const(arg)
+        if runtime.val_is_float(cv) {
+            let fv = runtime.val_as_float(cv)
+            stk.push(mk_jv_cf(fb.const_f64(fv), fv))
+        } else if runtime.val_is_bool(cv) {
+            stk.push(mk_jv(fb.const_i64(if cv == runtime.VAL_TRUE { 1 } else { 0 }), JTY_BOOL))
+        } else if runtime.py_is_int(cv) && !runtime.py_is_bigint_mp(cv) {
+            let iv = runtime.py_as_int(cv)
+            stk.push(mk_jv_ci(fb.const_i64(iv), iv))
+        } else if runtime.val_is_ptr(cv) && runtime.obj_kind(runtime.val_as_ptr(cv)) == runtime.KIND_STR {
+            stk.push(mk_jv(fb.const_i64(cv), JTY_PYVAL))
+        } else {
+            return Err("unsupported or BigInt const in OSR")
+        }
+        return Ok(1)
+    }
+    if op == compiler.OP_POP_TOP {
+        if stk.len() > 0 { discard stk.pop() }
+    } else if op == compiler.OP_DUP_TOP {
+        if stk.len() == 0 { return Err("stack underflow") }
+        let top = stk[stk.len() - 1]
+        stk.push(top)
+    } else if op == compiler.OP_DUP_TOP_TWO {
+        if stk.len() < 2 { return Err("stack underflow in OSR dup_top_two") }
+        let a = stk[stk.len() - 2]; let b = stk[stk.len() - 1]
+        stk.push(a); stk.push(b)
+    } else if op == compiler.OP_ROT_TWO {
+        if stk.len() < 2 { return Err("stack underflow in OSR rot_two") }
+        let a = pop_jv(stk); let b = pop_jv(stk)
+        stk.push(a); stk.push(b)
+    } else if op == compiler.OP_ROT_THREE {
+        if stk.len() < 3 { return Err("stack underflow in OSR rot_three") }
+        let top = pop_jv(stk); let mid = pop_jv(stk); let bot = pop_jv(stk)
+        stk.push(top); stk.push(bot); stk.push(mid)
+    } else if op == compiler.OP_UNARY_NOT {
+        if stk.len() == 0 { return Err("stack underflow in OSR not") }
+        let a = pop_jv(stk)
+        stk.push(fb.emit_py_unary_not(a)?)
+    }
+    Ok(1)
+}
+
+fn osr_step_op(
+    ins_ptr runtime.InsBufPtr,
+    consts_ptr runtime.ConstsBufPtr,
+    consts_len Int,
+    names_ptr runtime.NamesBufPtr,
+    names_len Int,
+    gdict Int,
+    hdr_pc Int,
+    end_pc Int,
+    rel_len Int,
+    pc Int,
+    rel Int,
+    raw Int,
+    op Int,
+    arg Int,
+    aux Int,
+    nv Int,
+    env_vid Int,
+    helper_env Int,
+    loop_kind Int,
+    osr_safe_bce Bool,
+    int_ctx OsrIntCtx,
+    nested_ctx OsrNestedCtx,
+    cur_slot Int,
+    stop_slot Int,
+    step_slot Int,
+    dp_slot Int,
+    exit_bb Int,
+    exc_exit_bb Int,
+    list_iter_elem_jty Int,
+    list_iter_elem_meta Int,
+    list_target_vi Int,
+    fn_dict_get_addr abi.NativeCodePtr,
+    fn_dict_has_addr abi.NativeCodePtr,
+    fn_dict_set_i64_addr abi.NativeCodePtr,
+    fn_dict_set_int_inf_addr abi.NativeCodePtr,
+    fn_dict_inc_addr abi.NativeCodePtr,
+    fn_dict_inc_str_inf_addr abi.NativeCodePtr,
+    fn_list_app_i64_addr abi.NativeCodePtr,
+    v_is_g List[Int],
+    v_idx List[Int],
+    v_jty List[Int],
+    v_meta List[Int],
+    v_slots List[Int],
+    v_len_slots List[Int],
+    v_pyval_slots List[Int],
+    v_sample_val List[Int],
+    pc_to_bb List[Int],
+    v_store_cnt List[Int],
+    inout v_bounded List[Int],
+    inout precheck_flags Int,
+    inout osr_helpers List[JitHelperSpec],
+    inout osr_init_helper_idxs List[Int],
+    inout osr_deps List[JitSpecDep],
+    inout fb KbcBuilder,
+    inout stk List[JitVal],
+) Result[Int, Text] {
+    if v_jty.len() < nv || v_meta.len() < nv || v_slots.len() < nv || v_len_slots.len() < nv
+        || pc_to_bb.len() <= rel_len || rel < 0 || rel >= rel_len {
+        return Err("osr step table invariant violation")
+    }
+    match op {
+        compiler.OP_NOP => { Ok(1) }
+        compiler.OP_GET_ITER => osr_step_nested_get_iter(
+            pc, nv, env_vid, nested_ctx, v_slots, v_len_slots, fb, stk,
+        )
+        compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_LIST => {
+            if pc != hdr_pc && nested_ctx.spec.valid && pc == nested_ctx.spec.inner_hdr_pc {
+                osr_step_nested_for_iter(pc, hdr_pc, env_vid, nested_ctx, pc_to_bb, fb, stk)
+            } else {
+                osr_step_for_iter(
+                    op, pc, hdr_pc, loop_kind, env_vid, cur_slot, stop_slot, step_slot, dp_slot,
+                    exit_bb, list_iter_elem_jty, list_iter_elem_meta, fb, stk,
+                )
+            }
+        }
+        compiler.OP_LOAD_CONST | compiler.OP_POP_TOP | compiler.OP_DUP_TOP | compiler.OP_DUP_TOP_TWO
+            | compiler.OP_ROT_TWO | compiler.OP_ROT_THREE | compiler.OP_UNARY_NOT => osr_step_stack_or_const(
+            op, arg, consts_ptr, consts_len, fb, stk,
+        )
+        compiler.OP_LOAD_FAST | compiler.OP_LOAD_GLOBAL => osr_step_load_var(
+            ins_ptr, consts_ptr, consts_len, names_ptr, names_len, gdict, end_pc, pc, raw,
+            op == compiler.OP_LOAD_GLOBAL, arg, nv, env_vid, loop_kind, list_iter_elem_jty, list_target_vi,
+            fn_dict_inc_addr, fn_dict_inc_str_inf_addr,
+            v_is_g, v_idx, v_jty, v_meta, v_slots, v_bounded, precheck_flags, osr_deps, fb, stk,
+        )
+        compiler.OP_UNARY_POS | compiler.OP_UNARY_NEG | compiler.OP_UNARY_INVERT => {
+            if stk.len() == 0 { return Err("stack underflow in OSR unary") }
+            let a = pop_jv(stk)
+            if !a.is_scalar() || !is_jty_numeric(a.jty) { return Err("non-numeric unary in OSR") }
+            if op == compiler.OP_UNARY_POS {
+                stk.push(mk_jv(a.vid, if a.jty == JTY_FLOAT { JTY_FLOAT } else { JTY_INT }))
+            } else if op == compiler.OP_UNARY_NEG {
+                if a.jty == JTY_FLOAT {
+                    stk.push(mk_jv(fb.emit(K_OP_FNEG, K_FLAG_NONE, K_TY_F64, 0, a.vid, 0, MK_A0_VID), JTY_FLOAT))
+                } else {
+                    stk.push(mk_jv(fb.emit_checked_neg_i64(a.vid, env_vid), JTY_INT))
+                }
+            } else {
+                if a.jty == JTY_FLOAT { return Err("float invert in OSR") }
+                let m1 = fb.const_i64(-1)
+                stk.push(mk_jv(fb.emit(K_OP_XOR, K_FLAG_NONE, K_TY_I64, 0, a.vid, m1, MK_A0_A1_VID), JTY_INT))
+            }
+            Ok(1)
+        }
+        compiler.OP_STORE_FAST | compiler.OP_STORE_GLOBAL => osr_step_store_var(
+            op, arg, pc, hdr_pc, nv, env_vid, list_target_vi, int_ctx,
+            v_is_g, v_idx, v_jty, v_meta, v_slots, v_pyval_slots, v_store_cnt, v_bounded, fb, stk,
+        )
+        compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT | compiler.OP_BIN_SUB
+            | compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT | compiler.OP_BIN_MUL | compiler.OP_MUL_INT
+            | compiler.OP_MUL_FLOAT | compiler.OP_BIN_DIV => osr_step_binop_arith(
+            op, loop_kind, osr_safe_bce, int_ctx, env_vid, helper_env, exc_exit_bb, precheck_flags, fb, stk,
+        )
+        compiler.OP_BIN_FLOORDIV | compiler.OP_BIN_MOD => {
+            if stk.len() < 2 { return Err("stack underflow") }
+            let b = pop_jv(stk); let a = pop_jv(stk)
+            if !a.is_scalar() || !b.is_scalar() || a.jty != JTY_INT || b.jty != JTY_INT {
+                return Err("non-int mod/floordiv in OSR")
+            }
+            let res_v = fb.emit_divmod_i64(a, b, op == compiler.OP_BIN_MOD, env_vid)
+            var res_jv = mk_jv(res_v, JTY_INT)
+            if op == compiler.OP_BIN_MOD && b.special == 20 && b.aux_a > 0 && b.aux_a <= 1000000 {
+                res_jv.aux_c = 1
+            } else if op == compiler.OP_BIN_FLOORDIV && a.aux_c == 1 && b.special == 20 && b.aux_a > 0 {
+                res_jv.aux_c = 1
+            }
+            stk.push(res_jv)
+            Ok(1)
+        }
+        compiler.OP_BIN_AND | compiler.OP_BIN_OR | compiler.OP_BIN_XOR | compiler.OP_BIN_LSHIFT
+            | compiler.OP_BIN_RSHIFT => {
+            if stk.len() < 2 { return Err("stack underflow in OSR bitop") }
+            let b = pop_jv(stk); let a = pop_jv(stk)
+            stk.push(fb.emit_py_bitop(op, a, b, env_vid)?)
+            Ok(1)
+        }
+        compiler.OP_CMP | compiler.OP_LT_INT | compiler.OP_LT_FLOAT => osr_step_cmp_op(
+            op, arg, nv, env_vid, fn_dict_has_addr, v_slots, fb, stk,
+        )
+        compiler.OP_CALL_METHOD => osr_step_call_method(
+            arg, aux, names_ptr, names_len, nv, env_vid, fn_dict_get_addr, fn_list_app_i64_addr, v_slots, fb, stk,
+        )
+        compiler.OP_LOAD_SUBSCR => {
+            var next_op = compiler.OP_NOP
+            var next_is_pyval_store = false
+            if pc + 1 < end_pc {
+                let nr = ins_ptr.read_instr(pc + 1)
+                next_op = compiler.decode_op(nr)
+                if next_op == compiler.OP_STORE_FAST || next_op == compiler.OP_STORE_GLOBAL {
+                    let nvi = find_osr_var(
+                        v_is_g, v_idx, if next_op == compiler.OP_STORE_GLOBAL { 1 } else { 0 }, compiler.decode_arg(nr),
+                    )
+                    if nvi >= 0 && nvi < nv && v_jty[nvi] == JTY_PYVAL { next_is_pyval_store = true }
+                }
+            }
+            osr_step_load_subscr(
+                pc, next_op, next_is_pyval_store, nv, env_vid, cur_slot, osr_safe_bce, int_ctx, nested_ctx,
+                v_slots, v_len_slots, fb, stk,
+            )
+        }
+        compiler.OP_STORE_SUBSCR => osr_step_store_subscr(
+            nv, env_vid, loop_kind, osr_safe_bce, int_ctx, fn_dict_set_i64_addr, fn_dict_set_int_inf_addr,
+            v_slots, v_len_slots, precheck_flags, fb, stk,
+        )
+        compiler.OP_LOAD_ATTR | compiler.OP_LOAD_ATTR_CACHED => osr_step_load_attr(
+            arg, names_ptr, names_len, gdict, nv, env_vid, v_slots, v_pyval_slots, osr_deps, fb, stk,
+        )
+        compiler.OP_CALL => osr_step_call(
+            arg, gdict, nv, env_vid, helper_env, exc_exit_bb, osr_safe_bce, v_jty, v_len_slots, v_pyval_slots,
+            v_sample_val, osr_helpers, osr_init_helper_idxs, fb, stk,
+        )
+        compiler.OP_STORE_ATTR => {
+            if stk.len() < 2 || arg < 0 || arg >= names_len { return Err("bad store_attr in OSR") }
+            let obj = pop_jv(stk); let val = pop_jv(stk)
+            let an = runtime.py_str_to_text(names_ptr.read_name(arg))
+            if (obj.special == 10 || obj.special == 18) && obj.jty == JTY_INST && obj.aux_b != 0 {
+                let ents_p = if obj.special == 10 {
+                    if obj.aux_a < 0 || obj.aux_a >= nv { return Err("bad inst slot in OSR") }
+                    fb.load_ty(v_slots[obj.aux_a], K_TY_PTR, 8)
+                } else { obj.vid }
+                discard fb.emit_inst_store_attr(ents_p, obj.aux_b, an, val, env_vid)?
+                Ok(1)
+            } else {
+                Err(f"unsupported store_attr `{an}` in OSR")
+            }
+        }
+        compiler.OP_JUMP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE
+            | compiler.OP_JUMP_IF_FALSE_POP | compiler.OP_JUMP_IF_TRUE_POP => osr_step_jump_op(
+            op, arg, hdr_pc, rel, rel_len, int_ctx, pc_to_bb, fb, stk,
+        )
+        // @allow(wildcard_match: Int opcode dispatch; unsupported Python opcodes fail closed to VM)
+        _ => Err(f"unsupported opcode {op} in OSR")
+    }
+}

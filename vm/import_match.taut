@@ -8,9 +8,185 @@ import pivot.compiler
 import pivot.front
 import pivot.runtime
 
+fn load_zip_module_in_dir(dir Text, full_name Text, mods Int) Result[Option[Int], Text] {
+    match runtime.py_find_spec_in_zip_entry(dir, full_name) {
+        Some(spec) => {
+            let m = runtime.py_module_new(full_name)
+            let md = runtime.py_module_dict(m)
+            runtime.py_dict_set_str(md, "__spec__", spec)
+            match runtime.py_getattr_opt(spec, "loader") {
+                Some(ld) => {
+                    runtime.py_dict_set_str(md, "__loader__", ld)
+                    match runtime.py_getattr_opt(spec, "origin") {
+                        Some(ov) => {
+                            if ov != runtime.VAL_NONE { runtime.py_dict_set_str(md, "__file__", ov) }
+                            runtime.py_decref(ov)
+                        }
+                        None => {}
+                    }
+                    match runtime.py_getattr_opt(spec, "parent") {
+                        Some(pv) => {
+                            if pv != runtime.VAL_NONE { runtime.py_dict_set_str(md, "__package__", pv) }
+                            runtime.py_decref(pv)
+                        }
+                        None => {}
+                    }
+                    match runtime.py_getattr_opt(spec, "submodule_search_locations") {
+                        Some(sl) => {
+                            if sl != runtime.VAL_NONE { runtime.py_dict_set_str(md, "__path__", sl) }
+                            runtime.py_decref(sl)
+                        }
+                        None => {}
+                    }
+                    runtime.py_dict_set_str(mods, full_name, m)
+                    match runtime.py_getattr_opt(ld, "exec_module") {
+                        Some(em) => {
+                            let er = vm_call_value(em, [m], [], [])
+                            runtime.py_decref(em)
+                            match er {
+                                Ok(rv) => { runtime.py_decref(rv) }
+                                Err(e) => {
+                                    runtime.py_decref(ld)
+                                    runtime.py_decref(spec)
+                                    runtime.py_decref(m)
+                                    return Err(e)
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                    runtime.py_decref(ld)
+                }
+                None => { runtime.py_dict_set_str(mods, full_name, m) }
+            }
+            runtime.py_decref(spec)
+            match runtime.py_dict_get_str(mods, full_name) {
+                Some(cur_m) => {
+                    runtime.py_decref(m)
+                    return Ok(Some(cur_m))
+                }
+                None => {}
+            }
+            Ok(Some(m))
+        }
+        None => Ok(None)
+    }
+}
+
+fn load_py_source_module(
+    full_name Text,
+    file_path Text,
+    pkg_dir Text,
+    is_pkg Bool,
+    mods Int,
+) Result[Int, Text] {
+    let src = vm_read_py_source_file(file_path)?
+    let co = match compiler.compile_source(src, full_name) {
+        Ok(c) => c
+        Err(e) => {
+            vm_set_syntax_err(e, src, file_path)
+            return Err(runtime.py_exc_format(runtime.exc_get()))
+        }
+    }
+    let m = runtime.py_module_new(full_name)
+    let md = runtime.py_module_dict(m)
+    if is_pkg {
+        let p_list = runtime.py_list_new(1)
+        let pd_str = runtime.py_str_new(pkg_dir)
+        runtime.py_list_append(p_list, pd_str)
+        runtime.py_decref(pd_str)
+        runtime.py_dict_set_str(md, "__path__", p_list)
+        runtime.py_decref(p_list)
+        let pkg_str = runtime.py_str_new(full_name)
+        runtime.py_dict_set_str(md, "__package__", pkg_str)
+        runtime.py_decref(pkg_str)
+    } else {
+        var pkg_parent = ""
+        let fparts = full_name.split(".")
+        if fparts.len() > 1 {
+            var fpi = 0
+            while fpi < fparts.len() - 1 {
+                if fpi > 0 { pkg_parent = f"{pkg_parent}." }
+                pkg_parent = f"{pkg_parent}{fparts[fpi]}"
+                fpi += 1
+            }
+        }
+        let pkg_str = runtime.py_str_new(pkg_parent)
+        runtime.py_dict_set_str(md, "__package__", pkg_str)
+        runtime.py_decref(pkg_str)
+    }
+    let file_str = runtime.py_str_new(file_path)
+    runtime.py_dict_set_str(md, "__file__", file_str)
+    runtime.py_decref(file_str)
+    runtime.py_dict_set_str(md, "__builtins__", runtime.init_builtins_dict())
+    let sp_v = runtime.py_make_module_spec(full_name, file_path, if is_pkg { pkg_dir } else { "" }, is_pkg)
+    runtime.py_dict_set_str(md, "__spec__", sp_v)
+    runtime.py_dict_set_str(md, "__cached__", runtime.VAL_NONE)
+    let ldr_v = runtime.py_getattr_opt(sp_v, "loader") ?? runtime.VAL_NONE
+    runtime.py_dict_set_str(md, "__loader__", ldr_v)
+    runtime.py_decref(ldr_v)
+    runtime.py_decref(sp_v)
+    runtime.py_dict_set_str(mods, full_name, m)
+    match vm_exec_code(co, md, 0, 0, 0, runtime.GenPtr.null(), 0) {
+        Ok(rv) => { runtime.py_decref(rv) }
+        Err(e) => {
+            vm_dict_del_str(mods, full_name)
+            runtime.py_decref(m)
+            return Err(e)
+        }
+    }
+    match runtime.py_dict_get_str(mods, full_name) {
+        Some(cur_m) => {
+            runtime.py_decref(m)
+            return Ok(cur_m)
+        }
+        None => {}
+    }
+    Ok(m)
+}
+
+fn load_namespace_package_in_dirs(full_name Text, leaf_name Text, dirs List[Text], mods Int) Option[Int] {
+    var ns_dirs List[Text] = []
+    var i = 0
+    while i < dirs.len() {
+        let cand = f"{dirs[i]}/{leaf_name}"
+        if fs.is_dir(cand) { ns_dirs.push(cand) }
+        i += 1
+    }
+    if ns_dirs.len() == 0 { return None }
+    let m = runtime.py_module_new(full_name)
+    let md = runtime.py_module_dict(m)
+    let p_list = runtime.py_list_new(ns_dirs.len())
+    i = 0
+    while i < ns_dirs.len() {
+        let ds = runtime.py_str_new(ns_dirs[i])
+        runtime.py_list_append(p_list, ds)
+        runtime.py_decref(ds)
+        i += 1
+    }
+    runtime.py_dict_set_str(md, "__path__", p_list)
+    let pkg_str = runtime.py_str_new(full_name)
+    runtime.py_dict_set_str(md, "__package__", pkg_str)
+    runtime.py_decref(pkg_str)
+    runtime.py_dict_set_str(md, "__file__", runtime.VAL_NONE)
+    runtime.py_dict_set_str(md, "__loader__", runtime.VAL_NONE)
+    runtime.py_dict_set_str(md, "__cached__", runtime.VAL_NONE)
+    let sp_v = runtime.py_make_module_spec(full_name, "", ns_dirs[0], true)
+    let sp_d = runtime.read_i64(runtime.val_as_ptr(sp_v), runtime.INST_OFF_DICT)
+    if sp_d != 0 {
+        runtime.py_dict_set_str(sp_d, "origin", runtime.VAL_NONE)
+        runtime.py_dict_set_str(sp_d, "submodule_search_locations", p_list)
+    }
+    runtime.py_dict_set_str(md, "__spec__", sp_v)
+    runtime.py_decref(sp_v)
+    runtime.py_decref(p_list)
+    runtime.py_dict_set_str(mods, full_name, m)
+    Some(m)
+}
+
 // Import resolution:
-//   sys.modules -> stdlib -> PEP 3149 ABI-tagged native C-extension (`<mod>.pivot-314t-<os>-<arch>.{so,pyd}`)
-//   -> fallback generic native extension -> package (`<dir>/<leaf>/__init__.py`) -> module (`<dir>/<leaf>.py`).
+//   sys.modules -> stdlib -> PEP 3149 ABI-tagged native C-extension -> Pure-Taut `.taut` extension
+//   -> package (`<dir>/<leaf>/__init__.py`) -> module (`<dir>/<leaf>.py`) -> PEP 420 namespace package.
 fn load_module_in_dirs(
     full_name Text,
     leaf_name Text,
@@ -20,78 +196,18 @@ fn load_module_in_dirs(
 ) Result[Option[Int], Text] {
     let exts = runtime.pivot_extension_suffixes()
     var pi = 0
-    while pi < len(dirs) {
+    while pi < dirs.len() {
         let dir = dirs[pi]
-        // 0. Check zip archive entry on sys.path (e.g. `sources.zip`)
         if fs.is_file(dir) {
-            match runtime.py_find_spec_in_zip_entry(dir, full_name) {
-                Some(spec) => {
-                    let m = runtime.py_module_new(full_name)
-                    let md = runtime.py_module_dict(m)
-                    runtime.py_dict_set_str(md, "__spec__", spec)
-                    match runtime.py_getattr_opt(spec, "loader") {
-                        Some(ld) => {
-                            runtime.py_dict_set_str(md, "__loader__", ld)
-                            match runtime.py_getattr_opt(spec, "origin") {
-                                Some(ov) => {
-                                    if ov != runtime.VAL_NONE { runtime.py_dict_set_str(md, "__file__", ov) }
-                                    runtime.py_decref(ov)
-                                }
-                                None => {}
-                            }
-                            match runtime.py_getattr_opt(spec, "parent") {
-                                Some(pv) => {
-                                    if pv != runtime.VAL_NONE { runtime.py_dict_set_str(md, "__package__", pv) }
-                                    runtime.py_decref(pv)
-                                }
-                                None => {}
-                            }
-                            match runtime.py_getattr_opt(spec, "submodule_search_locations") {
-                                Some(sl) => {
-                                    if sl != runtime.VAL_NONE { runtime.py_dict_set_str(md, "__path__", sl) }
-                                    runtime.py_decref(sl)
-                                }
-                                None => {}
-                            }
-                            runtime.py_dict_set_str(mods, full_name, m)
-                            match runtime.py_getattr_opt(ld, "exec_module") {
-                                Some(em) => {
-                                    let er = vm_call_value(em, [m], [], [])
-                                    runtime.py_decref(em)
-                                    match er {
-                                        Ok(rv) => { runtime.py_decref(rv) }
-                                        Err(e) => {
-                                            runtime.py_decref(ld)
-                                            runtime.py_decref(spec)
-                                            runtime.py_decref(m)
-                                            return Err(e)
-                                        }
-                                    }
-                                }
-                                None => {}
-                            }
-                            runtime.py_decref(ld)
-                        }
-                        None => { runtime.py_dict_set_str(mods, full_name, m) }
-                    }
-                    runtime.py_decref(spec)
-                    match runtime.py_dict_get_str(mods, full_name) {
-                        Some(cur_m) => {
-                            runtime.py_decref(m)
-                            return Ok(Some(cur_m))
-                        }
-                        None => {}
-                    }
-                    return Ok(Some(m))
-                }
+            match load_zip_module_in_dir(dir, full_name, mods)? {
+                Some(m) => { return Ok(Some(m)) }
                 None => {}
             }
             pi += 1
             continue
         }
-        // 1. Check PEP 3149 ABI-tagged native C-extension FIRST, then generic fallback
         var ei = 0
-        while ei < len(exts) {
+        while ei < exts.len() {
             let cand = f"{dir}/{leaf_name}{exts[ei]}"
             if fs.is_file(cand) && cext_hook != 0 {
                 let mod_sv = runtime.py_str_new(leaf_name)
@@ -103,15 +219,10 @@ fn load_module_in_dirs(
                     runtime.py_dict_set_str(mods, full_name, loaded)
                     return Ok(Some(loaded))
                 }
-                if runtime.exc_occurred() {
-                    return Err(runtime.py_exc_format(runtime.exc_get()))
-                }
+                if runtime.exc_occurred() { return Err(runtime.py_exc_format(runtime.exc_get())) }
             }
             ei += 1
         }
-        // 2. Check zero-glue Pure-Taut extension module (`<dir>/<leaf_name>.taut`)!
-        //    Content-addressed cache under `<dir>/__pivotcache__/<leaf>.<hash16><pivot_ext_suffix>`
-        //    Cold compile via `taut build --lib shared --backend kova --opt O3`, warm hit via `dlopen`/`LoadLibraryA`!
         let taut_cand = f"{dir}/{leaf_name}.taut"
         if fs.is_file(taut_cand) && cext_hook != 0 {
             let so_path = compile_or_cache_taut_module(dir, leaf_name, taut_cand)?
@@ -124,120 +235,20 @@ fn load_module_in_dirs(
                 runtime.py_dict_set_str(mods, full_name, loaded)
                 return Ok(Some(loaded))
             }
-            if runtime.exc_occurred() {
-                return Err(runtime.py_exc_format(runtime.exc_get()))
-            }
+            if runtime.exc_occurred() { return Err(runtime.py_exc_format(runtime.exc_get())) }
         }
-        // 3. Check package directory (`<dir>/<leaf_name>/__init__.py`)
         let pkg_dir = f"{dir}/{leaf_name}"
         let pkg_init = f"{pkg_dir}/__init__.py"
         if fs.is_file(pkg_init) {
-            let src = vm_read_py_source_file(pkg_init)?
-            let co = match compiler.compile_source(src, full_name) {
-                Ok(c) => c
-                Err(e) => {
-                    vm_set_syntax_err(e, src, pkg_init)
-                    return Err(runtime.py_exc_format(runtime.exc_get()))
-                }
-            }
-            let m = runtime.py_module_new(full_name)
-            let md = runtime.py_module_dict(m)
-            let p_list = runtime.py_list_new(1)
-            let pd_str = runtime.py_str_new(pkg_dir)
-            runtime.py_list_append(p_list, pd_str)
-            runtime.py_decref(pd_str)
-            runtime.py_dict_set_str(md, "__path__", p_list)
-            runtime.py_decref(p_list)
-            let pkg_str = runtime.py_str_new(full_name)
-            runtime.py_dict_set_str(md, "__package__", pkg_str)
-            runtime.py_decref(pkg_str)
-            let file_str = runtime.py_str_new(pkg_init)
-            runtime.py_dict_set_str(md, "__file__", file_str)
-            runtime.py_decref(file_str)
-            runtime.py_dict_set_str(md, "__builtins__", runtime.init_builtins_dict())
-            let sp_v = runtime.py_make_module_spec(full_name, pkg_init, pkg_dir, true)
-            runtime.py_dict_set_str(md, "__spec__", sp_v)
-            runtime.py_dict_set_str(md, "__cached__", runtime.VAL_NONE)
-            let ldr_v = runtime.py_getattr_opt(sp_v, "loader") ?? runtime.VAL_NONE
-            runtime.py_dict_set_str(md, "__loader__", ldr_v)
-            runtime.py_decref(ldr_v)
-            runtime.py_decref(sp_v)
-            runtime.py_dict_set_str(mods, full_name, m)
-            match vm_exec_code(co, md, 0, 0, 0, runtime.GenPtr.null(), 0) {
-                Ok(rv) => { runtime.py_decref(rv) }
-                Err(e) => {
-                    vm_dict_del_str(mods, full_name)
-                    runtime.py_decref(m)
-                    return Err(e)
-                }
-            }
-            match runtime.py_dict_get_str(mods, full_name) {
-                Some(cur_m) => {
-                    runtime.py_decref(m)
-                    return Ok(Some(cur_m))
-                }
-                None => {}
-            }
-            return Ok(Some(m))
+            return Ok(Some(load_py_source_module(full_name, pkg_init, pkg_dir, true, mods)?))
         }
-        // 3. Check pure Python module (`<dir>/<leaf_name>.py`)
         let py_cand = f"{dir}/{leaf_name}.py"
         if fs.is_file(py_cand) {
-            let src = vm_read_py_source_file(py_cand)?
-            let co = match compiler.compile_source(src, full_name) {
-                Ok(c) => c
-                Err(e) => {
-                    vm_set_syntax_err(e, src, py_cand)
-                    return Err(runtime.py_exc_format(runtime.exc_get()))
-                }
-            }
-            let m = runtime.py_module_new(full_name)
-            let md = runtime.py_module_dict(m)
-            var pkg_parent = ""
-            let fparts = full_name.split(".")
-            if len(fparts) > 1 {
-                var fpi = 0
-                while fpi < len(fparts) - 1 {
-                    if fpi > 0 { pkg_parent = f"{pkg_parent}." }
-                    pkg_parent = f"{pkg_parent}{fparts[fpi]}"
-                    fpi += 1
-                }
-            }
-            let pkg_str = runtime.py_str_new(pkg_parent)
-            runtime.py_dict_set_str(md, "__package__", pkg_str)
-            runtime.py_decref(pkg_str)
-            let file_str = runtime.py_str_new(py_cand)
-            runtime.py_dict_set_str(md, "__file__", file_str)
-            runtime.py_decref(file_str)
-            runtime.py_dict_set_str(md, "__builtins__", runtime.init_builtins_dict())
-            let sp_v = runtime.py_make_module_spec(full_name, py_cand, "", false)
-            runtime.py_dict_set_str(md, "__spec__", sp_v)
-            runtime.py_dict_set_str(md, "__cached__", runtime.VAL_NONE)
-            let ldr_v = runtime.py_getattr_opt(sp_v, "loader") ?? runtime.VAL_NONE
-            runtime.py_dict_set_str(md, "__loader__", ldr_v)
-            runtime.py_decref(ldr_v)
-            runtime.py_decref(sp_v)
-            runtime.py_dict_set_str(mods, full_name, m)
-            match vm_exec_code(co, md, 0, 0, 0, runtime.GenPtr.null(), 0) {
-                Ok(rv) => { runtime.py_decref(rv) }
-                Err(e) => {
-                    vm_dict_del_str(mods, full_name)
-                    runtime.py_decref(m)
-                    return Err(e)
-                }
-            }
-            match runtime.py_dict_get_str(mods, full_name) {
-                Some(cur_m) => {
-                    runtime.py_decref(m)
-                    return Ok(Some(cur_m))
-                }
-                None => {}
-            }
-            return Ok(Some(m))
+            return Ok(Some(load_py_source_module(full_name, py_cand, "", false, mods)?))
         }
         pi += 1
     }
-    Ok(None)
+    Ok(load_namespace_package_in_dirs(full_name, leaf_name, dirs, mods))
 }
 
 fn vm_dict_del_str(d Int, k Text) {
@@ -275,7 +286,7 @@ fn bootstrap_frozen_importlib(want_name Text, mods Int) Result[Int, Text] {
     var b_path = ""
     var be_path = ""
     var di = 0
-    while di < len(dirs) {
+    while di < dirs.len() {
         let cb = f"{dirs[di]}/importlib/_bootstrap.py"
         let cbe = f"{dirs[di]}/importlib/_bootstrap_external.py"
         if fs.is_file(cb) && fs.is_file(cbe) {
@@ -336,7 +347,7 @@ fn bootstrap_frozen_importlib(want_name Text, mods Int) Result[Int, Text] {
 pub fn vm_import_module(mod_name Text, want_leaf Bool) Result[Int, Text] {
     let mods = runtime.init_stdlib_modules()
     let parts = mod_name.split(".")
-    if len(parts) <= 1 {
+    if parts.len() <= 1 {
         match runtime.py_dict_get_str(mods, mod_name) {
             Some(m) => {
                 if m == runtime.VAL_NONE {
@@ -352,11 +363,11 @@ pub fn vm_import_module(mod_name Text, want_leaf Bool) Result[Int, Text] {
         if mod_name == "atexit" {
             let m_ax = runtime.py_module_new("atexit")
             let dax = runtime.py_module_dict(m_ax)
-            let b_reg = runtime.py_builtin_new(runtime.S_ATEXIT_REG_NEW, "register", 0)
-            let b_unreg = runtime.py_builtin_new(runtime.S_ATEXIT_UNREG, "unregister", 0)
-            let b_clr = runtime.py_builtin_new(runtime.S_ATEXIT_CLEAR, "_clear", 0)
-            let b_nc = runtime.py_builtin_new(runtime.S_ATEXIT_NCALLS, "_ncalls", 0)
-            let b_run = runtime.py_builtin_new(runtime.S_ATEXIT_RUN, "_run_exitfuncs", 0)
+            let b_reg = runtime.py_builtin_new(runtime.RuntimeStdlibMarshalStrId.SAtexitRegNew.tag(), "register", 0)
+            let b_unreg = runtime.py_builtin_new(runtime.RuntimeStdlibMarshalStrId.SAtexitUnreg.tag(), "unregister", 0)
+            let b_clr = runtime.py_builtin_new(runtime.RuntimeStdlibMarshalStrId.SAtexitClear.tag(), "_clear", 0)
+            let b_nc = runtime.py_builtin_new(runtime.RuntimeStdlibMarshalStrId.SAtexitNcalls.tag(), "_ncalls", 0)
+            let b_run = runtime.py_builtin_new(runtime.RuntimeStdlibMarshalStrId.SAtexitRun.tag(), "_run_exitfuncs", 0)
             runtime.py_dict_set_str(dax, "register", b_reg); runtime.py_decref(b_reg)
             runtime.py_dict_set_str(dax, "unregister", b_unreg); runtime.py_decref(b_unreg)
             runtime.py_dict_set_str(dax, "_clear", b_clr); runtime.py_decref(b_clr)
@@ -372,7 +383,7 @@ pub fn vm_import_module(mod_name Text, want_leaf Bool) Result[Int, Text] {
             }
             None => {}
         }
-        let cext_hook = runtime.read_i64(runtime.rt_ctrl(), runtime.CTRL_CEXT_LOAD_HOOK)
+        let cext_hook = runtime.read_i64(runtime.rt_ctrl(), runtime.PivotCtrlBlock.type.offset_of(cext_load_hook))
         match load_module_in_dirs(mod_name, mod_name, sys_path_dirs(), mods, cext_hook)? {
             Some(m) => { return Ok(m) }
             None => {
@@ -388,9 +399,9 @@ pub fn vm_import_module(mod_name Text, want_leaf Bool) Result[Int, Text] {
     let top_mod = vm_import_module(parts[0], true)?
     var parent_mod = top_mod
     var prefix = parts[0]
-    let cext_hook = runtime.read_i64(runtime.rt_ctrl(), runtime.CTRL_CEXT_LOAD_HOOK)
+    let cext_hook = runtime.read_i64(runtime.rt_ctrl(), runtime.PivotCtrlBlock.type.offset_of(cext_load_hook))
     var i = 1
-    while i < len(parts) {
+    while i < parts.len() {
         let seg = parts[i]
         let cur_name = f"{prefix}.{seg}"
         var sub_mod = 0
@@ -426,7 +437,7 @@ pub fn vm_import_module(mod_name Text, want_leaf Bool) Result[Int, Text] {
                     }
                     None => {}
                 }
-                if len(search_dirs) == 0 { search_dirs = sys_path_dirs() }
+                if search_dirs.len() == 0 { search_dirs = sys_path_dirs() }
                 match load_module_in_dirs(cur_name, seg, search_dirs, mods, cext_hook)? {
                     Some(loaded) => { sub_mod = loaded }
                     None => {
@@ -486,7 +497,7 @@ fn find_taut_compiler_bin() Text {
         Some(p) => { if !p.is_empty() && fs.is_file(p) { return p } }
         None => {}
     }
-    let home = env.Env.get("HOME").unwrap_or("")
+    let home = env.Env.get("HOME") ?? ""
     if !home.is_empty() {
         let loc = f"{home}/.local/bin/taut"
         if fs.is_file(loc) { return loc }
@@ -549,7 +560,7 @@ pub fn vm_match_slice_star(subj Int, before_n Int, after_n Int) Int {
     let k = runtime.obj_kind(p)
     if k != runtime.KIND_LIST && k != runtime.KIND_TUPLE { return out }
     let n = runtime.read_i64(p, runtime.OFF_OB_SIZE)
-    let items = runtime.read_i64(p, 48)
+    let items = runtime.read_i64(p, runtime.LIST_OFF_ITEMS)
     let end = n - after_n
     var i = before_n
     while i < end && i < n {
@@ -567,19 +578,20 @@ pub fn vm_match_map_rest(subj Int, excl_keys List[Int]) Int {
     let p = runtime.val_as_ptr(subj)
     let k = runtime.obj_kind(p)
     let d = if k == runtime.KIND_DICT { subj }
-    else if k == runtime.KIND_DEFAULTDICT { runtime.read_i64(p, 48) }
-    else if k == runtime.KIND_COUNTER { runtime.read_i64(p, 40) }
+    else if k == runtime.KIND_DEFAULTDICT { runtime.read_i64(p, runtime.PyDefaultDictLayout.type.offset_of(dict)) }
+    else if k == runtime.KIND_COUNTER { runtime.read_i64(p, runtime.PyCounterLayout.type.offset_of(dict)) }
     else { return out }
     let dp = runtime.val_as_ptr(d)
-    let used = runtime.read_i64(dp, 56)
-    let ents = runtime.read_i64(dp, 48)
+    let used = runtime.read_i64(dp, runtime.DICT_OFF_USED)
+    let ents = runtime.read_i64(dp, runtime.DICT_OFF_ENTRIES)
     var i = 0
     while i < used {
-        let ek = runtime.read_i64(ents, i * 24 + 8)
+        let eoff = i * runtime.DICT_ENTRY_STRIDE
+        let ek = runtime.read_i64(ents, eoff + runtime.DICT_ENT_OFF_KEY)
         if ek != runtime.VAL_UNBOUND {
             var skip = false
             var j = 0
-            while j < len(excl_keys) {
+            while j < excl_keys.len() {
                 if runtime.py_val_eq(ek, excl_keys[j]) {
                     skip = true
                     break
@@ -587,7 +599,7 @@ pub fn vm_match_map_rest(subj Int, excl_keys List[Int]) Int {
                 j += 1
             }
             if !skip {
-                runtime.py_dict_set(out, ek, runtime.read_i64(ents, i * 24 + 16))
+                runtime.py_dict_set(out, ek, runtime.read_i64(ents, eoff + runtime.DICT_ENT_OFF_VAL))
             }
         }
         i += 1
@@ -620,15 +632,15 @@ pub fn vm_match_class_attr(subj Int, is_kw Bool, pos_idx Int, kw_name Text) (Int
     }
     if k == runtime.KIND_INTERP {
         if pos_idx >= 0 && pos_idx <= 3 {
-            let v = runtime.read_i64(p, 40 + pos_idx * 8)
+            let v = runtime.read_i64(p, runtime.PyInterpLayout.type.offset_of(val) + pos_idx * 8)
             runtime.py_incref(v)
             return (v, true)
         }
         return (runtime.VAL_NONE, false)
     }
     if k == runtime.KIND_STRUCT_INST {
-        let st_val = runtime.read_i64(p, 40)
-        let ftup = runtime.read_i64(runtime.val_as_ptr(st_val), 48)
+        let st_val = runtime.read_i64(p, runtime.PyStructInstLayout.type.offset_of(st_type))
+        let ftup = runtime.read_i64(runtime.val_as_ptr(st_val), runtime.PyStructTypeLayout.type.offset_of(fields_tup))
         if pos_idx >= 0 && pos_idx < runtime.py_tuple_len(ftup) {
             let fn_s = runtime.py_str_to_text(runtime.py_tuple_get_borrowed(ftup, pos_idx))
             match runtime.py_struct_inst_getattr(subj, fn_s) {
@@ -639,7 +651,7 @@ pub fn vm_match_class_attr(subj Int, is_kw Bool, pos_idx Int, kw_name Text) (Int
         return (runtime.VAL_NONE, false)
     }
     if k == runtime.KIND_INSTANCE {
-        let cls = runtime.read_i64(p, 40)
+        let cls = runtime.read_i64(p, runtime.PyInstanceLayout.type.offset_of(cls_val))
         match runtime.py_class_lookup(cls, "__match_args__") {
             Some(ma) => {
                 var res_v = runtime.VAL_NONE
@@ -649,7 +661,7 @@ pub fn vm_match_class_attr(subj Int, is_kw Bool, pos_idx Int, kw_name Text) (Int
                     let mk = runtime.obj_kind(mp)
                     if (mk == runtime.KIND_TUPLE || mk == runtime.KIND_LIST)
                         && pos_idx >= 0 && pos_idx < runtime.read_i64(mp, runtime.OFF_OB_SIZE) {
-                        let an_v = runtime.read_i64(runtime.read_i64(mp, 48), pos_idx * 8)
+                        let an_v = runtime.read_i64(runtime.read_i64(mp, runtime.LIST_OFF_ITEMS), pos_idx * 8)
                         match runtime.py_getattr_opt(subj, runtime.py_str_to_text(an_v)) {
                             Some(v) => {
                                 res_v = v
@@ -671,7 +683,7 @@ pub fn vm_match_class_attr(subj Int, is_kw Bool, pos_idx Int, kw_name Text) (Int
 pub fn vm_read_py_source_file(path Text) Result[Text, Text] {
     match fs.read_bytes(path) {
         Ok(bs) => {
-            let n = len(bs)
+            let n = bs.len()
             if n == 0 { return Ok("") }
             let raw = runtime.mem_alloc(n)
             var i = 0
@@ -724,7 +736,7 @@ pub fn vm_emit_compile_warnings(src Text, fname Text) Bool {
     if !src.contains("\\") { return true }
     let warns = front.scan_invalid_escapes(src)
     var i = 0
-    while i < len(warns) {
+    while i < warns.len() {
         let (ln, col, msg) = warns[i]
         match runtime.py_emit_warning_loc(msg, "SyntaxWarning", fname, ln) {
             Ok(_) => {}
@@ -735,7 +747,7 @@ pub fn vm_emit_compile_warnings(src Text, fname Text) Bool {
                     let tn = runtime.py_type_name(cur_ev)
                     if tn == "SyntaxWarning" {
                         let parts = msg.split("Such sequences will not work in the future. ")
-                        let emsg = if len(parts) == 2 { f"{parts[0]}{parts[1]}" } else { msg }
+                        let emsg = if parts.len() == 2 { f"{parts[0]}{parts[1]}" } else { msg }
                         vm_set_syntax_err(f"SyntaxError at line {ln}, col {col}: {emsg}", src, fname)
                     }
                 }
@@ -751,7 +763,7 @@ pub fn vm_needs_dedent_incomplete(src Text, flags_i Int) Bool {
     if (flags_i & 0x4200) != 0x4200 { return false }
     if src.ends_with("\n\n") || src.ends_with("\r\n\r\n") { return false }
     let lines = src.split("\n")
-    var i = len(lines) - 1
+    var i = lines.len() - 1
     var last = ""
     while i >= 0 {
         if !lines[i].trim().is_empty() {
@@ -791,9 +803,9 @@ pub fn vm_set_syntax_err_flags(err_raw Text, src Text, fname Text, flags_i Int) 
                     if runtime.val_is_ptr(old_ev)
                         && runtime.obj_kind(runtime.val_as_ptr(old_ev)) == runtime.KIND_EXCEPTION {
                         let ep = runtime.val_as_ptr(old_ev)
-                        let old_c = runtime.read_i64(ep, 64)
+                        let old_c = runtime.read_i64(ep, runtime.PyExceptionLayout.type.offset_of(cls_val))
                         runtime.py_incref(cls)
-                        runtime.write_i64(ep, 64, cls)
+                        runtime.write_i64(ep, runtime.PyExceptionLayout.type.offset_of(cls_val), cls)
                         if old_c != 0 { runtime.py_decref(old_c) }
                     }
                 }
@@ -872,7 +884,7 @@ pub fn vm_init_class_ns(cdict Int, cls_co Int, cls_name Text, gdict Int, mro_cha
         runtime.py_str_new("__main__")
     }
     let qn_v = runtime.py_str_new(cls_name)
-    let raw_fl = (runtime.read_i64(cls_co, compiler.CODE_OFF_POSONLY) >> 32) & 0xFFFFFFFF
+    let raw_fl = (runtime.read_i64(cls_co, compiler.CodeObjLayout.type.offset_of(posonly)) >> 32) & 0xFFFFFFFF
     let fl_v = runtime.py_int_val(if raw_fl > 0 { raw_fl } else { 1 })
     vm_set_class_ns_attr(cdict, "__module__", mod_v)
     vm_set_class_ns_attr(cdict, "__qualname__", qn_v)
@@ -894,12 +906,12 @@ pub fn vm_callee_qual_prefix(callee Int) Text {
     let cp = runtime.val_as_ptr(callee)
     let ck = runtime.obj_kind(cp)
     if ck == runtime.KIND_BUILTIN {
-        let bn = runtime.py_str_to_text(runtime.read_i64(cp, 48))
+        let bn = runtime.py_str_to_text(runtime.read_i64(cp, runtime.PyBuiltinLayout.type.offset_of(name_str)))
         if !bn.is_empty() { return f"{bn}() " }
     }
     if ck == runtime.KIND_FUNC {
-        let fnm = runtime.py_str_to_text(runtime.read_i64(cp, 72))
-        let gd = runtime.read_i64(cp, 48)
+        let fnm = runtime.py_str_to_text(runtime.read_i64(cp, runtime.PyFuncLayout.type.offset_of(name_str)))
+        let gd = runtime.read_i64(cp, runtime.PyFuncLayout.type.offset_of(globals_dict))
         if gd != 0 && runtime.val_is_ptr(gd) {
             match runtime.py_dict_get_str(gd, "__name__") {
                 Some(mv) => {
@@ -949,7 +961,7 @@ pub fn vm_frame_teardown(
         if gen_ptr.is_null() {
             if stk_cap == 256 { runtime.vm_pool_free_stk256(stk.addr()) } else { runtime.mem_free(stk.raw()) }
         } else {
-            gen_ptr.write_i64(runtime.GEN_OFF_SP, 0)
+            gen_ptr.write_i64(runtime.PyGenCoroLayout.type.offset_of(sp), 0)
         }
     }
     if own_lbuf { free_locals_buf(lbuf.addr(), nlocals) }
@@ -964,9 +976,9 @@ pub fn vm_frame_teardown(
     if !try_buf.is_null() && !(yielded && !gen_ptr.is_null()) {
         runtime.mem_free(try_buf.raw())
         if !gen_ptr.is_null() {
-            gen_ptr.write_i64(runtime.GEN_OFF_TRY_BUF, 0)
-            gen_ptr.write_i64(runtime.GEN_OFF_TRY_SP, 0)
-            gen_ptr.write_i64(runtime.GEN_OFF_TRY_CAP, 0)
+            gen_ptr.write_i64(runtime.PyGenCoroLayout.type.offset_of(try_buf), 0)
+            gen_ptr.write_i64(runtime.PyGenCoroLayout.type.offset_of(try_sp), 0)
+            gen_ptr.write_i64(runtime.PyGenCoroLayout.type.offset_of(try_cap), 0)
         }
     }
     if !with_buf.is_null() && !(yielded && !gen_ptr.is_null()) {
@@ -977,9 +989,9 @@ pub fn vm_frame_teardown(
         }
         runtime.mem_free(with_buf.raw())
         if !gen_ptr.is_null() {
-            gen_ptr.write_i64(runtime.GEN_OFF_WITH_BUF, 0)
-            gen_ptr.write_i64(runtime.GEN_OFF_WITH_SP, 0)
-            gen_ptr.write_i64(runtime.GEN_OFF_WITH_CAP, 0)
+            gen_ptr.write_i64(runtime.PyGenCoroLayout.type.offset_of(with_buf), 0)
+            gen_ptr.write_i64(runtime.PyGenCoroLayout.type.offset_of(with_sp), 0)
+            gen_ptr.write_i64(runtime.PyGenCoroLayout.type.offset_of(with_cap), 0)
         }
     }
 }
@@ -1000,7 +1012,7 @@ pub fn vm_delete_subscr(obj Int, idx Int) Result[Int, Text] {
         }
     }
     if k == runtime.KIND_ORDERED_DICT {
-        let bd = runtime.read_i64(p, 40)
+        let bd = runtime.read_i64(p, runtime.PyOrderedDictLayout.type.offset_of(dict))
         match runtime.py_dict_del(bd, idx) {
             Some(v) => {
                 runtime.py_decref(v)
@@ -1019,15 +1031,15 @@ pub fn vm_delete_subscr(obj Int, idx Int) Result[Int, Text] {
     }
     if k == runtime.KIND_BYTEARRAY {
         let n = runtime.read_len(p, runtime.OFF_OB_SIZE)
-        let dp = runtime.read_i64(p, 48)
+        let dp = runtime.read_i64(p, runtime.PyByteArrayLayout.type.offset_of(data_ptr))
         if runtime.val_is_ptr(idx) && runtime.obj_kind(runtime.val_as_ptr(idx)) == runtime.KIND_SLICE {
             let sp = runtime.val_as_ptr(idx)
             let (lo, hi, step) = runtime.adjust_slice_indices(
                 n,
-                runtime.read_i64(sp, 40),
-                runtime.read_i64(sp, 48),
-                runtime.read_i64(sp, 56),
-                runtime.read_i64(sp, 64),
+                runtime.read_i64(sp, runtime.PySliceLayout.type.offset_of(start)),
+                runtime.read_i64(sp, runtime.PySliceLayout.type.offset_of(stop)),
+                runtime.read_i64(sp, runtime.PySliceLayout.type.offset_of(step)),
+                runtime.read_i64(sp, runtime.PySliceLayout.type.offset_of(flags)),
             )
             if step == 0 { return Err("ValueError: slice step cannot be zero") }
             if step == 1 && lo < hi {

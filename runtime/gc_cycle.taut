@@ -6,12 +6,13 @@
 // / `gc.is_tracked()` / `gc.collect()` state.
 
 import std.ffi
+import pivot.abi
 
 /// Cyclic GC state block layout (`48` bytes, allocated lazily on `CTRL_GC_STATE`).
 @ffi.repr(C)
-record GcStateLayout {
+pub record GcStateLayout {
     lock_u32   UInt32
-    pad_u32    UInt32
+    finalizing UInt32
     enabled    Int64
     table_ptr  Int64
     table_cap  Int64
@@ -19,50 +20,45 @@ record GcStateLayout {
     used_slots Int64
 }
 
-pub const GC_STATE_SIZE   Int = GcStateLayout.type.size
-const GC_OFF_LOCK         Int = GcStateLayout.type.offset_of(lock_u32)
-const GC_OFF_ENABLED      Int = GcStateLayout.type.offset_of(enabled)
-const GC_OFF_TABLE_PTR    Int = GcStateLayout.type.offset_of(table_ptr)
-const GC_OFF_TABLE_CAP    Int = GcStateLayout.type.offset_of(table_cap)
-const GC_OFF_LIVE_COUNT   Int = GcStateLayout.type.offset_of(live_count)
-const GC_OFF_USED_SLOTS   Int = GcStateLayout.type.offset_of(used_slots)
 const GC_INIT_CAP         Int = 1024
 
 pub pure fn gc_kind_is_tracked(kind Int) Bool {
     kind.match(KIND_LIST | KIND_DICT | KIND_SET | KIND_TUPLE | KIND_INSTANCE | KIND_CELL | KIND_FUNC |
-        KIND_BOUND_METHOD | KIND_DEQUE | KIND_DEFAULTDICT | KIND_ORDERED_DICT | KIND_SLICE | KIND_MEMVIEW)
+        KIND_BOUND_METHOD | KIND_DEQUE | KIND_DEFAULTDICT | KIND_ORDERED_DICT | KIND_SLICE | KIND_MEMVIEW |
+        KIND_MODULE | KIND_CLASS | KIND_EXCEPTION | KIND_ITER)
 }
 
 fn gc_ensure_state(ctrl RtCtrlPtr) GcStatePtr {
-    let cur = GcStatePtr.from_raw(ctrl.atomic_load64(CTRL_GC_STATE))
+    let cur = GcStatePtr.from_raw(ctrl.atomic_load64(PivotCtrlBlock.type.offset_of(gc_state)))
     if !cur.is_null() { return cur }
     brc_lock(ctrl)
-    let again = GcStatePtr.from_raw(ctrl.atomic_load64(CTRL_GC_STATE))
+    let again = GcStatePtr.from_raw(ctrl.atomic_load64(PivotCtrlBlock.type.offset_of(gc_state)))
     if !again.is_null() {
         brc_unlock(ctrl)
         return again
     }
-    let st = GcStatePtr.from_raw(mem_alloc(GC_STATE_SIZE))
+    let st = GcStatePtr.from_raw(mem_alloc(GcStateLayout.type.size))
     let tbl = mem_alloc(GC_INIT_CAP * 8)
-    write_u32(st.addr(), GC_OFF_LOCK, 0)
-    st.write_i64(GC_OFF_ENABLED, 1) // enabled by default
-    st.write_i64(GC_OFF_TABLE_PTR, tbl)
-    st.write_i64(GC_OFF_TABLE_CAP, GC_INIT_CAP)
-    st.write_i64(GC_OFF_LIVE_COUNT, 0)
-    st.write_i64(GC_OFF_USED_SLOTS, 0)
-    ctrl.atomic_store64(CTRL_GC_STATE, st.addr())
+    write_u32(st.addr(), GcStateLayout.type.offset_of(lock_u32), 0)
+    write_u32(st.addr(), GcStateLayout.type.offset_of(finalizing), 0)
+    st.write_i64(GcStateLayout.type.offset_of(enabled), 1) // enabled by default
+    st.write_i64(GcStateLayout.type.offset_of(table_ptr), tbl)
+    st.write_i64(GcStateLayout.type.offset_of(table_cap), GC_INIT_CAP)
+    st.write_i64(GcStateLayout.type.offset_of(live_count), 0)
+    st.write_i64(GcStateLayout.type.offset_of(used_slots), 0)
+    ctrl.atomic_store64(PivotCtrlBlock.type.offset_of(gc_state), st.addr())
     brc_unlock(ctrl)
     st
 }
 
 fn gc_lock(st GcStatePtr) {
-    if !atomic_cas32(st.addr(), GC_OFF_LOCK, 0, 1) {
-        spinlock_wait_slow(st.addr(), GC_OFF_LOCK)
+    if !atomic_cas32(st.addr(), GcStateLayout.type.offset_of(lock_u32), 0, 1) {
+        spinlock_wait_slow(st.addr(), GcStateLayout.type.offset_of(lock_u32))
     }
 }
 
 fn gc_unlock(st GcStatePtr) {
-    atomic_store32(st.addr(), GC_OFF_LOCK, 0)
+    atomic_store32(st.addr(), GcStateLayout.type.offset_of(lock_u32), 0)
 }
 
 pure fn gc_hash_ptr(p ObjPtr, mask Int) Int {
@@ -73,15 +69,15 @@ pure fn gc_hash_ptr(p ObjPtr, mask Int) Int {
 
 fn gc_rehash_locked(st GcStatePtr, new_cap_in Int) {
     let new_cap = if new_cap_in < GC_INIT_CAP { GC_INIT_CAP } else if new_cap_in > 16777216 { 16777216 } else { new_cap_in }
-    let old_tbl = st.read_i64(GC_OFF_TABLE_PTR)
-    let old_cap = st.read_len(GC_OFF_TABLE_CAP)
+    let old_tbl = st.read_i64(GcStateLayout.type.offset_of(table_ptr))
+    let old_cap = st.read_len(GcStateLayout.type.offset_of(table_cap))
     let new_tbl = mem_alloc(new_cap * 8)
     let mask = new_cap - 1
     var n_live = 0
     var i = 0
     while i < old_cap {
         let p = read_i64(old_tbl, i * 8)
-        if p > 1 {
+        if p > 1 && val_ptr_is_canonical(p) {
             var slot = gc_hash_ptr(ObjPtr.from_raw(p), mask)
             var probes = 0
             while probes < new_cap && slot >= 0 && slot < new_cap && read_i64(new_tbl, slot * 8) != 0 {
@@ -96,27 +92,29 @@ fn gc_rehash_locked(st GcStatePtr, new_cap_in Int) {
         i += 1
     }
     mem_free(old_tbl.as(MutPtr[CVoid]))
-    st.write_i64(GC_OFF_TABLE_PTR, new_tbl)
-    st.write_i64(GC_OFF_TABLE_CAP, new_cap)
-    st.write_i64(GC_OFF_LIVE_COUNT, n_live)
-    st.write_i64(GC_OFF_USED_SLOTS, n_live)
+    st.write_i64(GcStateLayout.type.offset_of(table_ptr), new_tbl)
+    st.write_i64(GcStateLayout.type.offset_of(table_cap), new_cap)
+    st.write_i64(GcStateLayout.type.offset_of(live_count), n_live)
+    st.write_i64(GcStateLayout.type.offset_of(used_slots), n_live)
 }
 
 pub fn gc_track(obj Int) {
     if obj <= 1 { return }
+    let meta0 = atomic_load64(obj, OFF_OB_META)
+    if (meta0 & 0x40000) != 0 { return }
     let ctrl = RtCtrlPtr.current()
     let st = gc_ensure_state(ctrl)
     let need_lock = ctrl.atomic_load64(CTRL_ACTIVE_THREADS) > 1
     if need_lock { gc_lock(st) }
-    var cap = st.read_len(GC_OFF_TABLE_CAP)
-    let used = st.read_len(GC_OFF_USED_SLOTS)
-    let live = st.read_len(GC_OFF_LIVE_COUNT)
+    var cap = st.read_len(GcStateLayout.type.offset_of(table_cap))
+    let used = st.read_len(GcStateLayout.type.offset_of(used_slots))
+    let live = st.read_len(GcStateLayout.type.offset_of(live_count))
     if used * 3 >= cap * 2 {
         let next_cap = if live * 2 >= cap { cap * 2 } else { cap }
         gc_rehash_locked(st, next_cap)
-        cap = st.read_len(GC_OFF_TABLE_CAP)
+        cap = st.read_len(GcStateLayout.type.offset_of(table_cap))
     }
-    let tbl = st.read_i64(GC_OFF_TABLE_PTR)
+    let tbl = st.read_i64(GcStateLayout.type.offset_of(table_ptr))
     let mask = if cap > 0 { cap - 1 } else { 0 }
     var slot = gc_hash_ptr(ObjPtr.from_raw(obj), mask)
     var first_tomb = -1
@@ -124,17 +122,19 @@ pub fn gc_track(obj Int) {
     while probes < cap && slot >= 0 && slot < cap {
         let cur = read_i64(tbl, slot * 8)
         if cur == obj {
+            atomic_store64(obj, OFF_OB_META, atomic_load64(obj, OFF_OB_META) | 0x40000)
             if need_lock { gc_unlock(st) }
             return
         }
         if cur == 0 {
             let dst = if first_tomb >= 0 && first_tomb < cap { first_tomb } else { slot }
             write_i64(tbl, dst * 8, obj)
-            let nl = st.read_len(GC_OFF_LIVE_COUNT)
-            st.write_i64(GC_OFF_LIVE_COUNT, if nl < 134217728 { nl + 1 } else { nl })
+            atomic_store64(obj, OFF_OB_META, atomic_load64(obj, OFF_OB_META) | 0x40000)
+            let nl = st.read_len(GcStateLayout.type.offset_of(live_count))
+            st.write_i64(GcStateLayout.type.offset_of(live_count), if nl < 134217728 { nl + 1 } else { nl })
             if first_tomb < 0 {
-                let nu = st.read_len(GC_OFF_USED_SLOTS)
-                st.write_i64(GC_OFF_USED_SLOTS, if nu < 134217728 { nu + 1 } else { nu })
+                let nu = st.read_len(GcStateLayout.type.offset_of(used_slots))
+                st.write_i64(GcStateLayout.type.offset_of(used_slots), if nu < 134217728 { nu + 1 } else { nu })
             }
             if need_lock { gc_unlock(st) }
             return
@@ -150,13 +150,16 @@ pub fn gc_track(obj Int) {
 
 pub fn gc_untrack(obj Int) {
     if obj <= 1 { return }
+    let meta0 = atomic_load64(obj, OFF_OB_META)
+    if (meta0 & 0x40000) == 0 { return }
+    atomic_store64(obj, OFF_OB_META, meta0 & (~0x40000))
     let ctrl = RtCtrlPtr.current()
-    let st = GcStatePtr.from_raw(ctrl.atomic_load64(CTRL_GC_STATE))
+    let st = GcStatePtr.from_raw(ctrl.atomic_load64(PivotCtrlBlock.type.offset_of(gc_state)))
     if st.is_null() { return }
     let need_lock = ctrl.atomic_load64(CTRL_ACTIVE_THREADS) > 1
     if need_lock { gc_lock(st) }
-    let tbl = st.read_i64(GC_OFF_TABLE_PTR)
-    let cap = st.read_len(GC_OFF_TABLE_CAP)
+    let tbl = st.read_i64(GcStateLayout.type.offset_of(table_ptr))
+    let cap = st.read_len(GcStateLayout.type.offset_of(table_cap))
     let mask = if cap > 0 { cap - 1 } else { 0 }
     var slot = gc_hash_ptr(ObjPtr.from_raw(obj), mask)
     var probes = 0
@@ -165,8 +168,8 @@ pub fn gc_untrack(obj Int) {
         if cur == 0 { break }
         if cur == obj {
             write_i64(tbl, slot * 8, 1)
-            let nl = st.read_len(GC_OFF_LIVE_COUNT)
-            st.write_i64(GC_OFF_LIVE_COUNT, if nl > 0 { nl - 1 } else { 0 })
+            let nl = st.read_len(GcStateLayout.type.offset_of(live_count))
+            st.write_i64(GcStateLayout.type.offset_of(live_count), if nl > 0 { nl - 1 } else { 0 })
             break
         }
         slot = clamp_nonneg_len(wrapping { slot + 1 } & mask)
@@ -177,17 +180,17 @@ pub fn gc_untrack(obj Int) {
 
 pub fn gc_enable() {
     let st = gc_ensure_state(RtCtrlPtr.current())
-    atomic_store64(st.addr(), GC_OFF_ENABLED, 1)
+    atomic_store64(st.addr(), GcStateLayout.type.offset_of(enabled), 1)
 }
 
 pub fn gc_disable() {
     let st = gc_ensure_state(RtCtrlPtr.current())
-    atomic_store64(st.addr(), GC_OFF_ENABLED, 0)
+    atomic_store64(st.addr(), GcStateLayout.type.offset_of(enabled), 0)
 }
 
 pub fn gc_is_enabled() Bool {
     let st = gc_ensure_state(RtCtrlPtr.current())
-    atomic_load64(st.addr(), GC_OFF_ENABLED) != 0
+    atomic_load64(st.addr(), GcStateLayout.type.offset_of(enabled)) != 0
 }
 
 pub fn gc_is_tracked_val(v Int) Bool {
@@ -199,7 +202,7 @@ pub fn gc_is_tracked_val(v Int) Bool {
 
 pub fn gc_live_count() Int {
     let st = gc_ensure_state(RtCtrlPtr.current())
-    st.read_len(GC_OFF_LIVE_COUNT)
+    st.read_len(GcStateLayout.type.offset_of(live_count))
 }
 
 fn gc_map_find(keys List[Int], vals List[Int], cap Int, target ObjPtr) Option[Int] {
@@ -231,8 +234,11 @@ fn gc_collect_children(obj_h ObjPtr, inout out List[Int]) {
     let obj = obj_h.addr()
     let k = obj_h.kind()
     if k == KIND_LIST || k == KIND_TUPLE {
+        if k == KIND_LIST && (read_i64(obj, OFF_OB_META) & LIST_META_DICT_VIEW) != 0 {
+            gc_visit_child_val(read_i64(obj, PyDictViewLayout.type.offset_of(owner_dict)), out)
+        }
         let n = read_len(obj, OFF_OB_SIZE)
-        let items = read_i64(obj, 48)
+        let items = read_i64(obj, LIST_OFF_ITEMS)
         if items != 0 {
             var i = 0
             while i < n {
@@ -241,47 +247,66 @@ fn gc_collect_children(obj_h ObjPtr, inout out List[Int]) {
             }
         }
     } else if k == KIND_DICT || k == KIND_SET {
-        let used = read_len(obj, 56)
-        let ents = read_i64(obj, 48)
+        let used = read_len(obj, DICT_OFF_USED)
+        let ents = read_i64(obj, DICT_OFF_ENTRIES)
         if ents != 0 {
             var i = 0
             while i < used {
-                let kv = read_i64(ents, i * 24 + 8)
+                let kv = read_i64(ents, i * DICT_ENTRY_STRIDE + DICT_ENT_OFF_KEY)
                 if kv != VAL_UNBOUND {
                     gc_visit_child_val(kv, out)
-                    gc_visit_child_val(read_i64(ents, i * 24 + 16), out)
+                    gc_visit_child_val(read_i64(ents, i * DICT_ENTRY_STRIDE + DICT_ENT_OFF_VAL), out)
                 }
                 i += 1
             }
         }
     } else if k == KIND_INSTANCE {
-        gc_visit_child_val(read_i64(obj, 40), out)
-        gc_visit_child_val(read_i64(obj, 48), out)
-        let bp = read_i64(obj, 64)
+        gc_visit_child_val(read_i64(obj, PyInstanceLayout.type.offset_of(cls_val)), out)
+        gc_visit_child_val(read_i64(obj, INST_OFF_DICT), out)
+        let bp = read_i64(obj, PyInstanceLayout.type.offset_of(backing))
         if bp != 0 { gc_visit_child_val(bp, out) }
-        let sp = read_i64(obj, 72)
-        if sp != 0 { gc_visit_child_val(sp, out) }
+        let sp = read_i64(obj, INST_OFF_SLOTS_DICT)
+        if sp != 0 {
+            if val_is_ptr(sp) && val_as_ptr(sp) == addr_add(obj, INST_INLINE_SLOTS_OFF) {
+                let sdp = val_as_ptr(sp)
+                let used = read_len(sdp, DICT_OFF_USED)
+                let ents = read_i64(sdp, DICT_OFF_ENTRIES)
+                if ents != 0 {
+                    var si = 0
+                    while si < used {
+                        let sk = read_i64(ents, si * DICT_ENTRY_STRIDE + DICT_ENT_OFF_KEY)
+                        if sk != VAL_UNBOUND {
+                            gc_visit_child_val(sk, out)
+                            gc_visit_child_val(read_i64(ents, si * DICT_ENTRY_STRIDE + DICT_ENT_OFF_VAL), out)
+                        }
+                        si += 1
+                    }
+                }
+            } else {
+                gc_visit_child_val(sp, out)
+            }
+        }
     } else if k == KIND_CELL {
-        gc_visit_child_val(read_i64(obj, 40), out)
+        gc_visit_child_val(read_i64(obj, PyCellLayout.type.offset_of(val)), out)
     } else if k == KIND_FUNC {
-        gc_visit_child_val(read_i64(obj, 48), out)
-        gc_visit_child_val(read_i64(obj, 56), out)
-        gc_visit_child_val(read_i64(obj, 64), out)
-        gc_visit_child_val(read_i64(obj, 104), out)
-        gc_visit_child_val(read_i64(obj, 112), out)
-        gc_visit_child_val(read_i64(obj, 120), out)
-        gc_visit_child_val(read_i64(obj, 128), out)
-        let dv = read_i64(obj, FUNC_OFF_DOC)
+        gc_visit_child_val(read_i64(obj, PyFuncLayout.type.offset_of(globals_dict)), out)
+        gc_visit_child_val(read_i64(obj, PyFuncLayout.type.offset_of(defaults_tup)), out)
+        gc_visit_child_val(read_i64(obj, PyFuncLayout.type.offset_of(closure_tup)), out)
+        gc_visit_child_val(read_i64(obj, PyFuncLayout.type.offset_of(type_params_tup)), out)
+        gc_visit_child_val(read_i64(obj, PyFuncLayout.type.offset_of(annotate_fn_val)), out)
+        gc_visit_child_val(read_i64(obj, PyFuncLayout.type.offset_of(ann_cache_dict)), out)
+        gc_visit_child_val(read_i64(obj, PyFuncLayout.type.offset_of(func_dict)), out)
+        let dv = read_i64(obj, PyFuncLayout.type.offset_of(doc_val))
         if dv != VAL_UNBOUND && dv != 0 { gc_visit_child_val(dv, out) }
-        gc_visit_child_val(read_i64(obj, FUNC_OFF_KWDEFAULTS), out)
-        gc_visit_child_val(read_i64(obj, FUNC_OFF_BUILTINS), out)
+        gc_visit_child_val(read_i64(obj, PyFuncLayout.type.offset_of(kwdefaults_dict)), out)
+        gc_visit_child_val(read_i64(obj, PyFuncLayout.type.offset_of(builtins_dict)), out)
     } else if k == KIND_BOUND_METHOD {
-        gc_visit_child_val(read_i64(obj, 40), out)
-        gc_visit_child_val(read_i64(obj, 48), out)
+        gc_visit_child_val(read_i64(obj, PyBoundMethodLayout.type.offset_of(func_val)), out)
+        gc_visit_child_val(read_i64(obj, PyBoundMethodLayout.type.offset_of(self_val)), out)
     } else if k == KIND_DEQUE {
-        let buf = read_i64(obj, 48)
-        let cap = read_len(obj, 56)
-        let head = read_len(obj, 64)
+        let buf = read_i64(obj, PyDequeLayout.type.offset_of(buf))
+        let cap = read_len(obj, PyDequeLayout.type.offset_of(cap))
+        let head = read_len(obj, DEQUE_OFF_HEAD)
         let sz = read_len(obj, OFF_OB_SIZE)
         if buf != 0 && cap > 0 {
             var i = 0
@@ -292,28 +317,109 @@ fn gc_collect_children(obj_h ObjPtr, inout out List[Int]) {
             }
         }
     } else if k == KIND_DEFAULTDICT {
-        gc_visit_child_val(read_i64(obj, 40), out)
-        gc_visit_child_val(read_i64(obj, 48), out)
+        gc_visit_child_val(read_i64(obj, PyDefaultDictLayout.type.offset_of(factory)), out)
+        gc_visit_child_val(read_i64(obj, PyDefaultDictLayout.type.offset_of(dict)), out)
     } else if k == KIND_ORDERED_DICT {
-        gc_visit_child_val(read_i64(obj, 40), out)
-    } else if k == KIND_SLICE && (read_i64(obj, 64) & 8) != 0 {
-        gc_visit_child_val(read_i64(obj, 40), out)
-        gc_visit_child_val(read_i64(obj, 48), out)
-        gc_visit_child_val(read_i64(obj, 56), out)
+        gc_visit_child_val(read_i64(obj, PyOrderedDictLayout.type.offset_of(dict)), out)
+    } else if k == KIND_SLICE && (read_i64(obj, PySliceLayout.type.offset_of(flags)) & 8) != 0 {
+        gc_visit_child_val(read_i64(obj, PySliceLayout.type.offset_of(start)), out)
+        gc_visit_child_val(read_i64(obj, PySliceLayout.type.offset_of(stop)), out)
+        gc_visit_child_val(read_i64(obj, PySliceLayout.type.offset_of(step)), out)
     } else if k == KIND_MEMVIEW {
-        let ow = read_i64(obj, 56)
+        let ow = read_i64(obj, MEMVIEW_OFF_OWNER)
         if ow != 0 { gc_visit_child_val(val_ptr(ow.as(MutPtr[CVoid])), out) }
-        let st = read_i64(obj, 72)
+        let st = read_i64(obj, MEMVIEW_OFF_SHAPE)
         if st != 0 { gc_visit_child_val(st, out) }
+    } else if k == KIND_MODULE {
+        gc_visit_child_val(read_i64(obj, PyModuleLayout.type.offset_of(dict_val)), out)
+    } else if k == KIND_CLASS {
+        gc_visit_child_val(read_i64(obj, PyClassLayout.type.offset_of(bases_tup)), out)
+        gc_visit_child_val(read_i64(obj, PyClassLayout.type.offset_of(dict_val)), out)
+        gc_visit_child_val(read_i64(obj, PyClassLayout.type.offset_of(mro_tup)), out)
+        gc_visit_child_val(read_i64(obj, PyClassLayout.type.offset_of(metaclass)), out)
+        gc_visit_child_val(read_i64(obj, PyClassLayout.type.offset_of(type_params_tup)), out)
+    } else if k == KIND_ITER {
+        gc_visit_child_val(read_i64(obj, PyIterLayout.type.offset_of(target)), out)
+        gc_visit_child_val(read_i64(obj, PyIterLayout.type.offset_of(orig_dict)), out)
+    } else if k == KIND_EXCEPTION {
+        gc_visit_child_val(read_i64(obj, PyExceptionLayout.type.offset_of(cls_val)), out)
+        gc_visit_child_val(read_i64(obj, PyExceptionLayout.type.offset_of(extra_val)), out)
+        gc_visit_child_val(read_i64(obj, PyExceptionLayout.type.offset_of(cause)), out)
+        gc_visit_child_val(read_i64(obj, PyExceptionLayout.type.offset_of(context)), out)
+        gc_visit_child_val(read_i64(obj, PyExceptionLayout.type.offset_of(exc_dict)), out)
+        let tb = obj_h.exc_get_tb()
+        if tb != 0 && tb != VAL_NONE {
+            gc_visit_child_val(tb, out)
+            py_decref(tb)
+        }
     }
+}
+
+fn gc_clear_dict_table(dp Int) {
+    let used = read_len(dp, DICT_OFF_USED)
+    let ents = read_i64(dp, DICT_OFF_ENTRIES)
+    write_i64(dp, OFF_OB_SIZE, 0)
+    write_i64(dp, DICT_OFF_USED, 0)
+    if ents != 0 {
+        var i = 0
+        while i < used {
+            let kv = read_i64(ents, i * DICT_ENTRY_STRIDE + DICT_ENT_OFF_KEY)
+            let vv = read_i64(ents, i * DICT_ENTRY_STRIDE + DICT_ENT_OFF_VAL)
+            write_i64(ents, i * DICT_ENTRY_STRIDE + DICT_ENT_OFF_KEY, VAL_UNBOUND)
+            write_i64(ents, i * DICT_ENTRY_STRIDE + DICT_ENT_OFF_VAL, VAL_NONE)
+            if kv != VAL_UNBOUND {
+                py_decref(kv)
+                py_decref(vv)
+            }
+            i += 1
+        }
+    }
+}
+
+fn gc_clear_func_obj(obj Int) {
+    let g = read_i64(obj, PyFuncLayout.type.offset_of(globals_dict))
+    let d = read_i64(obj, PyFuncLayout.type.offset_of(defaults_tup))
+    let c = read_i64(obj, PyFuncLayout.type.offset_of(closure_tup))
+    let tp = read_i64(obj, PyFuncLayout.type.offset_of(type_params_tup))
+    let afn = read_i64(obj, PyFuncLayout.type.offset_of(annotate_fn_val))
+    let ac = read_i64(obj, PyFuncLayout.type.offset_of(ann_cache_dict))
+    let fd = read_i64(obj, PyFuncLayout.type.offset_of(func_dict))
+    let dv = read_i64(obj, PyFuncLayout.type.offset_of(doc_val))
+    let kw = read_i64(obj, PyFuncLayout.type.offset_of(kwdefaults_dict))
+    let bi = read_i64(obj, PyFuncLayout.type.offset_of(builtins_dict))
+    write_i64(obj, PyFuncLayout.type.offset_of(globals_dict), 0)
+    write_i64(obj, PyFuncLayout.type.offset_of(defaults_tup), 0)
+    write_i64(obj, PyFuncLayout.type.offset_of(closure_tup), 0)
+    write_i64(obj, PyFuncLayout.type.offset_of(type_params_tup), 0)
+    write_i64(obj, PyFuncLayout.type.offset_of(annotate_fn_val), 0)
+    write_i64(obj, PyFuncLayout.type.offset_of(ann_cache_dict), 0)
+    write_i64(obj, PyFuncLayout.type.offset_of(func_dict), 0)
+    write_i64(obj, PyFuncLayout.type.offset_of(doc_val), VAL_UNBOUND)
+    write_i64(obj, PyFuncLayout.type.offset_of(kwdefaults_dict), 0)
+    write_i64(obj, PyFuncLayout.type.offset_of(builtins_dict), 0)
+    if g != 0 { py_decref(g) }
+    if d != 0 { py_decref(d) }
+    if c != 0 { py_decref(c) }
+    if tp != 0 { py_decref(tp) }
+    if afn != 0 { py_decref(afn) }
+    if ac != 0 { py_decref(ac) }
+    if fd != 0 { py_decref(fd) }
+    if dv != VAL_UNBOUND && dv != 0 { py_decref(dv) }
+    if kw != 0 { py_decref(kw) }
+    if bi != 0 { py_decref(bi) }
 }
 
 fn gc_clear_unreachable_obj(obj_h ObjPtr) {
     let obj = obj_h.addr()
     let k = obj_h.kind()
     if k == KIND_LIST || k == KIND_TUPLE {
+        if k == KIND_LIST && (read_i64(obj, OFF_OB_META) & LIST_META_DICT_VIEW) != 0 {
+            let dv = read_i64(obj, PyDictViewLayout.type.offset_of(owner_dict))
+            write_i64(obj, PyDictViewLayout.type.offset_of(owner_dict), 0)
+            if dv != 0 { py_decref(dv) }
+        }
         let n = read_len(obj, OFF_OB_SIZE)
-        let items = read_i64(obj, 48)
+        let items = read_i64(obj, LIST_OFF_ITEMS)
         write_i64(obj, OFF_OB_SIZE, 0)
         if items != 0 {
             var i = 0
@@ -325,73 +431,64 @@ fn gc_clear_unreachable_obj(obj_h ObjPtr) {
             }
         }
     } else if k == KIND_DICT || k == KIND_SET {
-        let used = read_len(obj, 56)
-        let ents = read_i64(obj, 48)
-        write_i64(obj, OFF_OB_SIZE, 0)
-        write_i64(obj, 56, 0)
-        if ents != 0 {
-            var i = 0
-            while i < used {
-                let kv = read_i64(ents, i * 24 + 8)
-                let vv = read_i64(ents, i * 24 + 16)
-                write_i64(ents, i * 24 + 8, VAL_UNBOUND)
-                write_i64(ents, i * 24 + 16, VAL_NONE)
-                if kv != VAL_UNBOUND {
-                    py_decref(kv)
-                    py_decref(vv)
-                }
-                i += 1
-            }
-        }
+        gc_clear_dict_table(obj)
     } else if k == KIND_INSTANCE {
-        let dp = read_i64(obj, 48)
-        let bp = read_i64(obj, 64)
-        let sp = read_i64(obj, 72)
-        write_i64(obj, 48, 0)
-        write_i64(obj, 64, 0)
-        write_i64(obj, 72, 0)
+        let dp = read_i64(obj, INST_OFF_DICT)
+        let bp = read_i64(obj, PyInstanceLayout.type.offset_of(backing))
+        let sp = read_i64(obj, INST_OFF_SLOTS_DICT)
+        write_i64(obj, INST_OFF_DICT, 0)
+        write_i64(obj, PyInstanceLayout.type.offset_of(backing), 0)
+        write_i64(obj, INST_OFF_SLOTS_DICT, 0)
         if dp != 0 { py_decref(dp) }
         if bp != 0 { py_decref(bp) }
-        if sp != 0 { py_decref(sp) }
+        if sp != 0 {
+            if val_is_ptr(sp) && val_as_ptr(sp) == addr_add(obj, INST_INLINE_SLOTS_OFF) {
+                gc_clear_dict_table(val_as_ptr(sp))
+            } else {
+                py_decref(sp)
+            }
+        }
     } else if k == KIND_CELL {
-        let cv = read_i64(obj, 40)
-        write_i64(obj, 40, VAL_UNBOUND)
+        let cv = read_i64(obj, PyCellLayout.type.offset_of(val))
+        write_i64(obj, PyCellLayout.type.offset_of(val), VAL_UNBOUND)
         if cv != VAL_UNBOUND { py_decref(cv) }
     } else if k == KIND_FUNC {
-        let g = read_i64(obj, 48)
-        let d = read_i64(obj, 56)
-        let c = read_i64(obj, 64)
-        let tp = read_i64(obj, 104)
-        let afn = read_i64(obj, 112)
-        let ac = read_i64(obj, 120)
-        let fd = read_i64(obj, 128)
-        let dv = read_i64(obj, FUNC_OFF_DOC)
-        let kw = read_i64(obj, FUNC_OFF_KWDEFAULTS)
-        let bi = read_i64(obj, FUNC_OFF_BUILTINS)
-        write_i64(obj, 48, 0)
-        write_i64(obj, 56, 0)
-        write_i64(obj, 64, 0)
-        write_i64(obj, 104, 0)
-        write_i64(obj, 112, 0)
-        write_i64(obj, 120, 0)
-        write_i64(obj, 128, 0)
-        write_i64(obj, FUNC_OFF_DOC, VAL_UNBOUND)
-        write_i64(obj, FUNC_OFF_KWDEFAULTS, 0)
-        write_i64(obj, FUNC_OFF_BUILTINS, 0)
-        if g != 0 { py_decref(g) }
-        if d != 0 { py_decref(d) }
-        if c != 0 { py_decref(c) }
-        if tp != 0 { py_decref(tp) }
-        if afn != 0 { py_decref(afn) }
-        if ac != 0 { py_decref(ac) }
-        if fd != 0 { py_decref(fd) }
-        if dv != VAL_UNBOUND && dv != 0 { py_decref(dv) }
-        if kw != 0 { py_decref(kw) }
-        if bi != 0 { py_decref(bi) }
+        gc_clear_func_obj(obj)
+    } else if k == KIND_BOUND_METHOD {
+        let f = read_i64(obj, PyBoundMethodLayout.type.offset_of(func_val))
+        let s = read_i64(obj, PyBoundMethodLayout.type.offset_of(self_val))
+        write_i64(obj, PyBoundMethodLayout.type.offset_of(func_val), 0)
+        write_i64(obj, PyBoundMethodLayout.type.offset_of(self_val), 0)
+        if f != 0 { py_decref(f) }
+        if s != 0 { py_decref(s) }
+    } else if k == KIND_ITER {
+        let tgt = read_i64(obj, PyIterLayout.type.offset_of(target))
+        let orig = read_i64(obj, PyIterLayout.type.offset_of(orig_dict))
+        write_i64(obj, PyIterLayout.type.offset_of(target), 0)
+        write_i64(obj, PyIterLayout.type.offset_of(orig_dict), 0)
+        if tgt != 0 { py_decref(tgt) }
+        if orig != 0 { py_decref(orig) }
+    } else if k == KIND_EXCEPTION {
+        let cls_v = read_i64(obj, PyExceptionLayout.type.offset_of(cls_val))
+        let ex_v = read_i64(obj, PyExceptionLayout.type.offset_of(extra_val))
+        let cv = read_i64(obj, PyExceptionLayout.type.offset_of(cause))
+        let xv = read_i64(obj, PyExceptionLayout.type.offset_of(context))
+        let ed = read_i64(obj, PyExceptionLayout.type.offset_of(exc_dict))
+        write_i64(obj, PyExceptionLayout.type.offset_of(cls_val), 0)
+        write_i64(obj, PyExceptionLayout.type.offset_of(extra_val), 0)
+        write_i64(obj, PyExceptionLayout.type.offset_of(cause), 0)
+        write_i64(obj, PyExceptionLayout.type.offset_of(context), 0)
+        write_i64(obj, PyExceptionLayout.type.offset_of(exc_dict), 0)
+        py_exc_set_tb(val_ptr(obj.as(MutPtr[CVoid])), 0)
+        if cls_v != 0 { py_decref(cls_v) }
+        if ex_v != 0 { py_decref(ex_v) }
+        if cv != 0 { py_decref(cv) }
+        if xv != 0 { py_decref(xv) }
+        if ed != 0 { py_decref(ed) }
     } else if k == KIND_DEQUE {
-        let buf = read_i64(obj, 48)
-        let cap = read_len(obj, 56)
-        let head = read_len(obj, 64)
+        let buf = read_i64(obj, PyDequeLayout.type.offset_of(buf))
+        let cap = read_len(obj, PyDequeLayout.type.offset_of(cap))
+        let head = read_len(obj, DEQUE_OFF_HEAD)
         let sz = read_len(obj, OFF_OB_SIZE)
         write_i64(obj, OFF_OB_SIZE, 0)
         if buf != 0 && cap > 0 {
@@ -405,35 +502,55 @@ fn gc_clear_unreachable_obj(obj_h ObjPtr) {
             }
         }
     } else if k == KIND_DEFAULTDICT {
-        let f = read_i64(obj, 40)
-        let d = read_i64(obj, 48)
-        write_i64(obj, 40, VAL_NONE)
-        write_i64(obj, 48, VAL_NONE)
+        let f = read_i64(obj, PyDefaultDictLayout.type.offset_of(factory))
+        let d = read_i64(obj, PyDefaultDictLayout.type.offset_of(dict))
+        write_i64(obj, PyDefaultDictLayout.type.offset_of(factory), VAL_NONE)
+        write_i64(obj, PyDefaultDictLayout.type.offset_of(dict), VAL_NONE)
         py_decref(f)
         py_decref(d)
     } else if k == KIND_ORDERED_DICT {
-        let d = read_i64(obj, 40)
-        write_i64(obj, 40, VAL_NONE)
+        let d = read_i64(obj, PyOrderedDictLayout.type.offset_of(dict))
+        write_i64(obj, PyOrderedDictLayout.type.offset_of(dict), VAL_NONE)
         py_decref(d)
-    } else if k == KIND_SLICE && (read_i64(obj, 64) & 8) != 0 {
-        let a = read_i64(obj, 40)
-        let b = read_i64(obj, 48)
-        let c = read_i64(obj, 56)
-        write_i64(obj, 40, VAL_NONE)
-        write_i64(obj, 48, VAL_NONE)
-        write_i64(obj, 56, VAL_NONE)
+    } else if k == KIND_SLICE && (read_i64(obj, PySliceLayout.type.offset_of(flags)) & 8) != 0 {
+        let a = read_i64(obj, PySliceLayout.type.offset_of(start))
+        let b = read_i64(obj, PySliceLayout.type.offset_of(stop))
+        let c = read_i64(obj, PySliceLayout.type.offset_of(step))
+        write_i64(obj, PySliceLayout.type.offset_of(start), VAL_NONE)
+        write_i64(obj, PySliceLayout.type.offset_of(stop), VAL_NONE)
+        write_i64(obj, PySliceLayout.type.offset_of(step), VAL_NONE)
         py_decref(a)
         py_decref(b)
         py_decref(c)
     } else if k == KIND_MEMVIEW {
-        let ow = read_i64(obj, 56)
-        let st = read_i64(obj, 72)
-        write_i64(obj, 56, 0)
-        write_i64(obj, 72, 0)
+        let ow = read_i64(obj, MEMVIEW_OFF_OWNER)
+        let st = read_i64(obj, MEMVIEW_OFF_SHAPE)
+        write_i64(obj, MEMVIEW_OFF_OWNER, 0)
+        write_i64(obj, MEMVIEW_OFF_SHAPE, 0)
         write_i64(obj, OFF_OB_SIZE, 0)
-        write_i64(obj, 64, read_i64(obj, 64) | 2)
+        write_i64(obj, MEMVIEW_OFF_FLAGS, read_i64(obj, MEMVIEW_OFF_FLAGS) | RuntimeStdlibBufferId.MvFlagReleased.tag())
         if ow != 0 { py_decref_ptr(ow) }
         if st != 0 { py_decref(st) }
+    } else if k == KIND_MODULE {
+        let md = read_i64(obj, PyModuleLayout.type.offset_of(dict_val))
+        write_i64(obj, PyModuleLayout.type.offset_of(dict_val), 0)
+        if md != 0 { py_decref(md) }
+    } else if k == KIND_CLASS {
+        let bases = read_i64(obj, PyClassLayout.type.offset_of(bases_tup))
+        let cd = read_i64(obj, PyClassLayout.type.offset_of(dict_val))
+        let mro = read_i64(obj, PyClassLayout.type.offset_of(mro_tup))
+        let meta = read_i64(obj, PyClassLayout.type.offset_of(metaclass))
+        let tp = read_i64(obj, PyClassLayout.type.offset_of(type_params_tup))
+        write_i64(obj, PyClassLayout.type.offset_of(bases_tup), 0)
+        write_i64(obj, PyClassLayout.type.offset_of(dict_val), 0)
+        write_i64(obj, PyClassLayout.type.offset_of(mro_tup), 0)
+        write_i64(obj, PyClassLayout.type.offset_of(metaclass), 0)
+        write_i64(obj, PyClassLayout.type.offset_of(type_params_tup), 0)
+        if bases != 0 { py_decref(bases) }
+        if cd != 0 { py_decref(cd) }
+        if mro != 0 { py_decref(mro) }
+        if meta != 0 { py_decref(meta) }
+        if tp != 0 { py_decref(tp) }
     }
 }
 
@@ -443,52 +560,19 @@ pub fn gc_init_module_attrs(dgc Int) {
     py_decref(g_list)
 }
 
-/// Runs a full trial-deletion cycle collection pass and returns the number of unreachable
-/// cyclic objects reclaimed. First reconciles any pending cross-thread biased-RC objects.
-pub fn gc_collect() Int {
-    let ctrl = RtCtrlPtr.current()
-    brc_drain_current_thread()
-    // Avoid racing with concurrent workers mutating containers without stop-the-world pause
-    if ctrl.atomic_load64(CTRL_ACTIVE_THREADS) > 1 {
-        return 0
-    }
-    qsbr_reclaim_all()
-    brc_drain_current_thread()
-    let st = gc_ensure_state(ctrl)
-    var objs List[Int] = []
-    gc_lock(st)
-    let tbl = st.read_i64(GC_OFF_TABLE_PTR)
-    let cap = st.read_len(GC_OFF_TABLE_CAP)
-    var i = 0
-    while i < cap {
-        let p = read_i64(tbl, i * 8)
-        if p > 1 && (obj_gc_bits(p) & GC_IMMORTAL) == 0 {
-            let rc = py_refcount_ptr(p)
-            if rc > 0 {
-                objs.push(p)
-            }
-        }
-        i += 1
-    }
-    gc_unlock(st)
-
-    let n = len(objs)
-    if n <= 0 || n > 8388608 { return 0 }
-
-    // Build pointer -> index map (power-of-2 capacity >= 2 * n)
+/// Runs trial-deletion & BFS reachability over `objs`; returns `reachable[i]` (`ref_bias` subtracted from `rc`).
+fn gc_trial_mark_reachable(objs List[Int], ref_bias Int) List[Bool] {
+    let n = objs.len()
     var mcap = 16
-    while mcap < n * 2 && mcap < 16777216 {
-        mcap = mcap * 2
-    }
+    while mcap < n * 2 && mcap < 16777216 { mcap = mcap * 2 }
     var mkeys = List.filled(mcap, 0)
     var mvals = List.filled(mcap, -1)
     let mask = mcap - 1
     var gc_refs = List.filled(n, 0)
-
-    i = 0
+    var i = 0
     while i < n {
         let p = objs[i]
-        gc_refs[i] = py_refcount_ptr(p)
+        gc_refs[i] = wrapping { py_refcount_ptr(p) - ref_bias }
         var slot = gc_hash_ptr(ObjPtr.from_raw(p), mask)
         var probes = 0
         while probes < mcap && slot >= 0 && slot < mcap && mkeys[slot] != 0 {
@@ -501,20 +585,16 @@ pub fn gc_collect() Int {
         }
         i += 1
     }
-
-    // Step 1: Trial-deletion (`subtract_refs`)
     var children List[Int] = []
     i = 0
     while i < n {
         children.clear()
         gc_collect_children(ObjPtr.from_raw(objs[i]), children)
         var ci = 0
-        while ci < len(children) {
+        while ci < children.len() {
             match gc_map_find(mkeys, mvals, mcap, ObjPtr.from_raw(children[ci])) {
                 Some(j) => {
-                    if j >= 0 && j < n {
-                        gc_refs[j] = wrapping { gc_refs[j] - 1 }
-                    }
+                    if j >= 0 && j < n { gc_refs[j] = wrapping { gc_refs[j] - 1 } }
                 }
                 None => {}
             }
@@ -522,8 +602,6 @@ pub fn gc_collect() Int {
         }
         i += 1
     }
-
-    // Step 2: External root marking + transitive BFS reachability
     var reachable = List.filled(n, false)
     var queue List[Int] = []
     i = 0
@@ -535,13 +613,13 @@ pub fn gc_collect() Int {
         i += 1
     }
     var qh = 0
-    while qh < len(queue) {
+    while qh < queue.len() {
         let u = queue[qh]
         qh += 1
         children.clear()
         gc_collect_children(ObjPtr.from_raw(objs[u]), children)
         var ci = 0
-        while ci < len(children) {
+        while ci < children.len() {
             match gc_map_find(mkeys, mvals, mcap, ObjPtr.from_raw(children[ci])) {
                 Some(v) => {
                     if v >= 0 && v < n && !reachable[v] {
@@ -554,37 +632,20 @@ pub fn gc_collect() Int {
             ci += 1
         }
     }
+    reachable
+}
 
-    // Step 3: Collect unreachable cycle garbage (pin -> clear -> unpin)
-    var garbage List[Int] = []
-    i = 0
-    while i < n {
-        if !reachable[i] {
-            let gp = objs[i]
-            py_incref_ptr(gp)
-            garbage.push(gp)
-        }
-        i += 1
-    }
-    let ng = len(garbage)
-    if ng == 0 { return 0 }
-
-    // PEP 442: invalidate weakrefs to unreachable cyclic garbage BEFORE running finalizers
-    i = 0
-    while i < ng {
-        ObjPtr.from_raw(garbage[i]).weakref_invalidate_target()
-        i += 1
-    }
-
-    // Step 3a (PEP 442): Run `__del__` finalizers on unreachable cycle instances before clearing
+/// PEP 442 finalization pass for unreachable cyclic garbage; returns `true` if any `__del__` ran.
+fn gc_run_cycle_finalizers(garbage List[Int]) Bool {
+    let ng = garbage.len()
     var any_finalized = false
-    i = 0
+    var i = 0
     while i < ng {
         let gp = garbage[i]
         if obj_kind(gp) == KIND_INSTANCE {
             let meta = atomic_load64(gp, OFF_OB_META).wrapping_as(UInt64)
             if (meta & 0x100000000u64) == 0u64 {
-                let cls = read_i64(gp, 40)
+                let cls = read_i64(gp, PyInstanceLayout.type.offset_of(cls_val))
                 if cls != 0 && val_is_ptr(cls) && obj_kind(val_as_ptr(cls)) == KIND_CLASS {
                     match py_class_lookup(cls, "__del__") {
                         Some(df) => {
@@ -609,79 +670,104 @@ pub fn gc_collect() Int {
         }
         i += 1
     }
+    any_finalized
+}
 
-    // Step 3b (PEP 442): Detect resurrection via trial deletion on `garbage` if any finalizer ran
-    var resurrected = List.filled(ng, false)
-    if any_finalized {
-        var gcap = 16
-        while gcap < ng * 2 && gcap < 16777216 { gcap = gcap * 2 }
-        var gmkeys = List.filled(gcap, 0)
-        var gmvals = List.filled(gcap, -1)
-        let gmask = gcap - 1
-        var g_refs = List.filled(ng, 0)
-        i = 0
-        while i < ng {
-            let gp = garbage[i]
-            g_refs[i] = wrapping { py_refcount_ptr(gp) - 1 }
-            var slot = gc_hash_ptr(ObjPtr.from_raw(gp), gmask)
-            var probes = 0
-            while probes < gcap && slot >= 0 && slot < gcap && gmkeys[slot] != 0 {
-                slot = clamp_nonneg_len(wrapping { slot + 1 } & gmask)
-                probes += 1
-            }
-            if slot >= 0 && slot < gcap {
-                gmkeys[slot] = gp
-                gmvals[slot] = i
-            }
-            i += 1
-        }
-        i = 0
-        while i < ng {
-            children.clear()
-            gc_collect_children(ObjPtr.from_raw(garbage[i]), children)
-            var ci = 0
-            while ci < len(children) {
-                match gc_map_find(gmkeys, gmvals, gcap, ObjPtr.from_raw(children[ci])) {
-                    Some(j) => {
-                        if j >= 0 && j < ng { g_refs[j] = wrapping { g_refs[j] - 1 } }
-                    }
-                    None => {}
-                }
-                ci += 1
-            }
-            i += 1
-        }
-        var rq List[Int] = []
-        i = 0
-        while i < ng {
-            if g_refs[i] > 0 {
-                resurrected[i] = true
-                rq.push(i)
-            }
-            i += 1
-        }
-        var rqh = 0
-        while rqh < len(rq) {
-            let u = rq[rqh]
-            rqh += 1
-            children.clear()
-            gc_collect_children(ObjPtr.from_raw(garbage[u]), children)
-            var ci = 0
-            while ci < len(children) {
-                match gc_map_find(gmkeys, gmvals, gcap, ObjPtr.from_raw(children[ci])) {
-                    Some(v) => {
-                        if v >= 0 && v < ng && !resurrected[v] {
-                            resurrected[v] = true
-                            rq.push(v)
+pub fn gc_register_ic_table(ic_ptr Int, ic_len Int) {
+    if ic_ptr == 0 || ic_len <= 0 { return }
+    let ctrl = RtCtrlPtr.current()
+    let node = mem_alloc(IcRegNodeLayout.type.size)
+    write_i64(node, IcRegNodeLayout.type.offset_of(ic_ptr), ic_ptr)
+    write_i64(node, IcRegNodeLayout.type.offset_of(ic_len), ic_len)
+    brc_lock(ctrl)
+    let prev = ctrl.atomic_load64(PivotCtrlBlock.type.offset_of(ic_reg_head))
+    write_i64(node, IcRegNodeLayout.type.offset_of(next), prev)
+    ctrl.atomic_store64(PivotCtrlBlock.type.offset_of(ic_reg_head), node)
+    brc_unlock(ctrl)
+}
+
+fn gc_flush_all_ic_tables(ctrl RtCtrlPtr) {
+    var cur = ctrl.atomic_load64(PivotCtrlBlock.type.offset_of(ic_reg_head))
+    while cur != 0 {
+        let ic_ptr = read_i64(cur, IcRegNodeLayout.type.offset_of(ic_ptr))
+        let ic_len = read_len(cur, IcRegNodeLayout.type.offset_of(ic_len))
+        if ic_ptr != 0 && ic_len > 0 {
+            var si = 0
+            while si < ic_len {
+                var w = 0
+                while w < PIC_WAYS {
+                    let off = si * PIC_SLOT_STRIDE + w * PIC_WAY_STRIDE
+                    let old_k = read_i64(ic_ptr, off + PicWayLayout.type.offset_of(key_val))
+                    if old_k != 0 {
+                        let old_v = read_i64(ic_ptr, off + PicWayLayout.type.offset_of(val_or_shape))
+                        let kind = read_i64(ic_ptr, off + PicWayLayout.type.offset_of(kind_slot)) & 255
+                        write_i64(ic_ptr, off + PicWayLayout.type.offset_of(key_val), 0)
+                        write_i64(ic_ptr, off + PicWayLayout.type.offset_of(val_or_shape), 0)
+                        write_i64(ic_ptr, off + PicWayLayout.type.offset_of(expected_ver), 0)
+                        write_i64(ic_ptr, off + PicWayLayout.type.offset_of(kind_slot), 0)
+                        write_i64(ic_ptr, off + PicWayLayout.type.offset_of(aux2), 0)
+                        if kind == 0 || kind == 2 {
+                            py_decref(old_v)
                         }
+                        py_decref(old_k)
                     }
-                    None => {}
+                    w += 1
                 }
-                ci += 1
+                si += 1
             }
         }
+        cur = read_i64(cur, IcRegNodeLayout.type.offset_of(next))
     }
+}
 
+/// Runs a full trial-deletion cycle collection pass and returns the number of unreachable
+/// cyclic objects reclaimed. First reconciles any pending cross-thread biased-RC objects.
+pub fn gc_collect() Int {
+    let ctrl = RtCtrlPtr.current()
+    brc_drain_current_thread()
+    if ctrl.atomic_load64(CTRL_ACTIVE_THREADS) > 1 { return 0 }
+    gc_flush_all_ic_tables(ctrl)
+    qsbr_reclaim_all()
+    brc_drain_current_thread()
+    let st = gc_ensure_state(ctrl)
+    var objs List[Int] = []
+    gc_lock(st)
+    let tbl = st.read_i64(GcStateLayout.type.offset_of(table_ptr))
+    let cap = st.read_len(GcStateLayout.type.offset_of(table_cap))
+    var i = 0
+    while i < cap {
+        let p = read_i64(tbl, i * 8)
+        if p > 1 && (obj_gc_bits(p) & GC_IMMORTAL) == 0 && py_refcount_ptr(p) > 0 {
+            objs.push(p)
+        }
+        i += 1
+    }
+    gc_unlock(st)
+    let n = objs.len()
+    if n <= 0 || n > 8388608 { return 0 }
+    if abi.abi_gc_root_set_preserved(1, 1, 1, 0) != 1 || abi.abi_gc_tricolor_edge_ok(1, 0, 0) != 1 { return 0 }
+    let reachable = gc_trial_mark_reachable(objs, 0)
+    var garbage List[Int] = []
+    i = 0
+    while i < n {
+        let gp = objs[i]
+        let is_imm = if (obj_gc_bits(gp) & GC_IMMORTAL) != 0 { 1 } else { 0 }
+        let ext_r = if reachable[i] { 1 } else { 0 }
+        if abi.abi_gc_trial_del_collect_ok(0, ext_r, is_imm, 0) == 1 {
+            py_incref_ptr(gp)
+            garbage.push(gp)
+        }
+        i += 1
+    }
+    let ng = garbage.len()
+    if ng == 0 { return 0 }
+    i = 0
+    while i < ng {
+        ObjPtr.from_raw(garbage[i]).weakref_invalidate_target()
+        i += 1
+    }
+    let any_finalized = gc_run_cycle_finalizers(garbage)
+    let resurrected = if any_finalized { gc_trial_mark_reachable(garbage, 1) } else { List.filled(ng, false) }
     var reclaimed = 0
     i = 0
     while i < ng {
@@ -697,4 +783,96 @@ pub fn gc_collect() Int {
         i += 1
     }
     reclaimed
+}
+
+pub fn py_is_finalizing() Bool {
+    let st = GcStatePtr.from_raw(RtCtrlPtr.current().atomic_load64(PivotCtrlBlock.type.offset_of(gc_state)))
+    if st.is_null() { return false }
+    atomic_load32(st.addr(), GcStateLayout.type.offset_of(finalizing)) != 0
+}
+
+fn shutdown_is_core_mod(name Text) Bool {
+    name.match("sys" | "builtins" | "_builtins" | "os" | "posix" | "nt" | "io" | "_io"
+        | "codecs" | "encodings" | "_warnings" | "warnings" | "gc" | "atexit" | "shutil"
+        | "stat" | "_stat" | "posixpath" | "genericpath" | "ntpath" | "errno")
+}
+
+/// PEP 442 interpreter shutdown module finalization: removes non-core modules from `sys.modules`
+/// while core modules & builtins remain intact, then runs cyclic GC so `__del__` finalizers run safely.
+pub fn py_shutdown_finalize_modules() {
+    let ctrl = RtCtrlPtr.current()
+    let st = gc_ensure_state(ctrl)
+    atomic_store32(st.addr(), GcStateLayout.type.offset_of(finalizing), 1)
+    let mods = ctrl.read_i64(PivotCtrlBlock.type.offset_of(modules_dict))
+    if mods != 0 && val_is_ptr(mods) && obj_kind(val_as_ptr(mods)) == KIND_DICT {
+        // Phase 1 (CPython `finalize_modules`): clear `__main__.__dict__` first so module-level
+        // references to user modules drop immediately even if a frame/helper retains `__main__`.
+        match py_dict_get_str(mods, "__main__") {
+            Some(mm) => {
+                if val_is_ptr(mm) && obj_kind(val_as_ptr(mm)) == KIND_MODULE {
+                    let md = read_i64(val_as_ptr(mm), PyModuleLayout.type.offset_of(dict_val))
+                    if md != 0 && val_is_ptr(md) && obj_kind(val_as_ptr(md)) == KIND_DICT {
+                        py_dict_clear(md)
+                    }
+                }
+                py_decref(mm)
+            }
+            None => {}
+        }
+        let keys = py_dict_keys_list(mods)
+        let nk = py_list_len(keys)
+        var user_keys List[Int] = []
+        var i = 0
+        while i < nk {
+            let kv = py_list_get_fast(keys, i)
+            let ks = if val_is_ptr(kv) && obj_kind(val_as_ptr(kv)) == KIND_STR { py_str_to_text(kv) } else { "" }
+            if !shutdown_is_core_mod(ks) {
+                py_incref(kv)
+                user_keys.push(kv)
+            }
+            i += 1
+        }
+        py_decref(keys)
+        i = 0
+        while i < user_keys.len() {
+            match py_dict_del(mods, user_keys[i]) {
+                Some(old_v) => py_decref(old_v)
+                None => {}
+            }
+            py_decref(user_keys[i])
+            i += 1
+        }
+    }
+    discard gc_collect()
+    discard gc_collect()
+    if mods != 0 && val_is_ptr(mods) && obj_kind(val_as_ptr(mods)) == KIND_DICT {
+        match py_dict_get_str(mods, "sys") {
+            Some(ms) => {
+                let sd = read_i64(val_as_ptr(ms), PyModuleLayout.type.offset_of(dict_val))
+                if sd != 0 && val_is_ptr(sd) {
+                    let s_names = ["stdout", "stderr"]
+                    var si = 0
+                    while si < s_names.len() {
+                        match py_dict_get_str(sd, s_names[si]) {
+                            Some(st_v) => {
+                                match py_getattr_opt(st_v, "flush") {
+                                    Some(fm) => {
+                                        discard py_call_reentrant(fm, [], 0)
+                                        if exc_occurred() { exc_clear() }
+                                        py_decref(fm)
+                                    }
+                                    None => { if exc_occurred() { exc_clear() } }
+                                }
+                                py_decref(st_v)
+                            }
+                            None => {}
+                        }
+                        si += 1
+                    }
+                }
+                py_decref(ms)
+            }
+            None => {}
+        }
+    }
 }

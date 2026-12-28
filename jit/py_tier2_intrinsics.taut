@@ -1,0 +1,354 @@
+// jit/py_tier2_intrinsics.taut — A-11 OPT-01 (Hardware FP) & OPT-02 (Hardware Bitmanip) Intrinsics
+//
+// Single-source-of-truth KBC lowering for `math.{sqrt,fabs,floor,ceil,trunc,fma}`, `abs(float)`,
+// `int.bit_count()`, and `int.bit_length()`, shared by BOTH Tier-2 JIT and OSR JIT:
+//   - Zero C/libm fallback calls on the fast path for `FSQRT`, `FABS`, `FFLOOR`, `FCEIL`, `FTRUNC`,
+//     `POPCNT`, `CLZ`, and single-rounding AArch64 `FMA` (`fmadd`).
+//   - Strict `DEF-295` single-rounding guarantee on `math.fma`: emits `K_INTRIN_FMA` ONLY when the
+//     host target guarantees single-rounding hardware FMA (AArch64 baseline `fmadd`); falls back to
+//     exact single-rounded C99 `fma` on targets where Kova v1.4.0 lacks `FEAT_FMA`.
+//   - 100% Python 3.14 exception & IEEE-754 edge parity (`-0.0`, `+0.0`, subnormals, `±Inf`, `NaN`,
+//     `math.sqrt(-1.0)` `ValueError`, `floor`/`ceil`/`trunc` `±Inf`/`NaN` `OverflowError`/`ValueError`,
+//     BigInt deopt for `|x| >= 2^63`, negative & `INT64_MIN` `int.bit_count()`/`int.bit_length()`).
+
+import pivot.abi
+import pivot.runtime
+import taut_kit.kova_kbc.{
+    K_FCMP_OEQ, K_FCMP_OGE, K_FCMP_OLT, K_FLAG_NONE, K_FLAG_WRAP, K_INTRIN_CLZ, K_INTRIN_FABS, K_INTRIN_FCEIL,
+    K_INTRIN_FFLOOR, K_INTRIN_FMA, K_INTRIN_FSQRT, K_INTRIN_FTRUNC, K_INTRIN_POPCNT, K_OP_AND, K_OP_ASHR, K_OP_FCMP,
+    K_OP_FPTOSI, K_OP_INTRIN, K_OP_SUB, K_OP_XOR, K_TY_F64, K_TY_I1, K_TY_I64, MK_A0_A1_VID, MK_A0_VID, MK_POOL_A0_A1,
+}
+
+/// Structured `TargetCaps`-driven single-rounding hardware FMA eligibility (`OPT-06` + `DEF-295`).
+pub pure fn host_has_hw_single_round_fma() Bool {
+    TargetCaps.host().allows_hw_single_round_fma(64)
+}
+
+/// Map `ABI_JIT_EXC_*` non-replaying Tier-2 exception code (`1..=6`) to Python exception error text.
+pub pure fn jit_fp_exc_error_msg(exc_code Int) Text {
+    match exc_code {
+        abi.ABI_JIT_EXC_ZDE => "ZeroDivisionError: float division by zero"
+        abi.ABI_JIT_EXC_MATH_DOMAIN => "ValueError: math domain error"
+        abi.ABI_JIT_EXC_NAN_TO_INT => "ValueError: cannot convert float NaN to integer"
+        abi.ABI_JIT_EXC_INF_TO_INT => "OverflowError: cannot convert float infinity to integer"
+        abi.ABI_JIT_EXC_FMA_DOMAIN => "ValueError: invalid operation in fma"
+        abi.ABI_JIT_EXC_FMA_OVERFLOW => "OverflowError: overflow in fma"
+        _ => "RuntimeError: unknown JIT exception exit"
+    }
+}
+
+/// Set active thread exception for OSR terminating FP/math exception exit code (`1..=6`).
+pub fn osr_set_fp_exc(exc_code Int) {
+    match exc_code {
+        abi.ABI_JIT_EXC_ZDE => {
+            runtime.exc_set(runtime.py_exc_new(runtime.EXC_ZERO_DIV, "float division by zero"))
+        }
+        abi.ABI_JIT_EXC_MATH_DOMAIN => {
+            runtime.exc_set(runtime.py_exc_new(runtime.EXC_VALUE_ERROR, "math domain error"))
+        }
+        abi.ABI_JIT_EXC_NAN_TO_INT => {
+            runtime.exc_set(runtime.py_exc_new(runtime.EXC_VALUE_ERROR, "cannot convert float NaN to integer"))
+        }
+        abi.ABI_JIT_EXC_INF_TO_INT => {
+            runtime.exc_set(runtime.py_exc_new(runtime.EXC_OVERFLOW_ERROR, "cannot convert float infinity to integer"))
+        }
+        abi.ABI_JIT_EXC_FMA_DOMAIN => {
+            runtime.exc_set(runtime.py_exc_new(runtime.EXC_VALUE_ERROR, "invalid operation in fma"))
+        }
+        abi.ABI_JIT_EXC_FMA_OVERFLOW => {
+            runtime.exc_set(runtime.py_exc_new(runtime.EXC_OVERFLOW_ERROR, "overflow in fma"))
+        }
+        _ => {}
+    }
+}
+
+impl KbcBuilder {
+    /// Emit a terminating exception store+exit (`env[8] = exc_code`) for Tier-2 (`osr_exc_bb < 0`),
+    /// or `helper_env[8] = exc_code; jmp osr_exc_bb` for OSR (`osr_exc_bb >= 0`).
+    fn emit_fp_exc_exit_now(inout self, exc_env_vid Int, exc_code Int, osr_exc_bb Int) {
+        if exc_env_vid >= 0 {
+            let ep = self.ptr_add_off(exc_env_vid, JIT_DEOPT_OFF_EXC_CODE)
+            let cv = self.const_i64(exc_code)
+            self.store_ty(ep, cv, 8)
+        }
+        if osr_exc_bb >= 0 {
+            self.emit_jmp(osr_exc_bb)
+        } else {
+            let z0 = self.const_i64(0)
+            self.emit_ret1(z0)
+        }
+    }
+
+    /// Branch to non-replaying terminating exception when `cond_raise_vid` is true.
+    fn emit_fp_exc_if_true(inout self, exc_env_vid Int, exc_code Int, cond_raise_vid Int, osr_exc_bb Int) {
+        let raise_bb = self.new_block()
+        let ok_bb = self.new_block()
+        self.emit_br(cond_raise_vid, raise_bb, ok_bb)
+        self.switch_to(raise_bb)
+        self.emit_fp_exc_exit_now(exc_env_vid, exc_code, osr_exc_bb)
+        self.switch_to(ok_bb)
+    }
+
+    /// `OPT-01` + `OPT-06`: Guarded native `K_INTRIN_FSQRT` for `math.sqrt(x)` gated by `TargetCaps`.
+    /// Uses `FCMP_OLT(x, 0.0)` so `-0.0`, `+0.0`, `+Inf`, and `NaN` pass straight to hardware `FSQRT`
+    /// while strictly negative non-NaN inputs (`-1.0`, `-5e-324`, `-Inf`) raise `ValueError`.
+    pub fn emit_hw_sqrt(
+        inout self,
+        a JitVal,
+        exc_env_vid Int,
+        osr_exc_bb Int,
+    ) Result[JitVal, Text] {
+        if !a.is_scalar() || !is_jty_numeric(a.jty) {
+            return Err("non-numeric argument to math.sqrt in JIT")
+        }
+        if !TargetCaps.host().query_intrin(CapIntrinKind.Fsqrt, 64).is_supported() {
+            return Err("host TargetCaps does not support hardware f64 sqrt")
+        }
+        let fa = self.to_f64_vid(a)
+        if a.aux_c != 77 {
+            let zf = self.const_f64(0.0)
+            let is_neg = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OLT, fa, zf, MK_A0_A1_VID)
+            self.emit_fp_exc_if_true(exc_env_vid, abi.ABI_JIT_EXC_MATH_DOMAIN, is_neg, osr_exc_bb)
+        }
+        let ps = self.push_pool([fa])
+        var rjv = mk_jv(
+            self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_F64, K_INTRIN_FSQRT, ps, 1, MK_POOL_A0_A1),
+            JTY_FLOAT,
+        )
+        rjv.aux_c = 77
+        Ok(rjv)
+    }
+
+    /// `OPT-01` + `OPT-06`: Native `K_INTRIN_FABS` for `math.fabs(x)` / `abs(float)` (exact IEEE-754 bit parity).
+    pub fn emit_hw_fabs(inout self, a JitVal) Result[JitVal, Text] {
+        if !a.is_scalar() || !is_jty_numeric(a.jty) {
+            return Err("non-numeric argument to math.fabs in JIT")
+        }
+        if !TargetCaps.host().query_intrin(CapIntrinKind.Fabs, 64).is_supported() {
+            return Err("host TargetCaps does not support f64 fabs")
+        }
+        let fa = self.to_f64_vid(a)
+        let ps = self.push_pool([fa])
+        var rjv = mk_jv(
+            self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_F64, K_INTRIN_FABS, ps, 1, MK_POOL_A0_A1),
+            JTY_FLOAT,
+        )
+        rjv.aux_c = 77
+        Ok(rjv)
+    }
+
+    /// `OPT-01` + `OPT-06`: Guarded native `K_INTRIN_{FFLOOR,FCEIL,FTRUNC}` + trap-free `K_OP_FPTOSI` for `math.{floor,ceil,trunc}`.
+    /// Fast path executes hardware `frintm`/`frintp`/`frintz` (`roundsd`) + range check `[-2^63, 2^63)` + `fcvtzs`.
+    /// Cold path classifies `NaN` -> `ValueError`, `±Inf` -> `OverflowError`, and finite `|x| >= 2^63` -> VM BigInt deopt.
+    pub fn emit_hw_round_int(
+        inout self,
+        intrin_id Int,
+        a JitVal,
+        deopt_env_vid Int,
+        exc_env_vid Int,
+        osr_exc_bb Int,
+    ) Result[JitVal, Text] {
+        if !a.is_scalar() || !is_jty_numeric(a.jty) {
+            return Err("non-numeric argument to math.{floor,ceil,trunc} in JIT")
+        }
+        if a.jty == JTY_INT || a.jty == JTY_BOOL {
+            return Ok(mk_jv(a.vid, JTY_INT))
+        }
+        let cap_kind = if intrin_id == K_INTRIN_FFLOOR {
+            CapIntrinKind.Ffloor
+        } else if intrin_id == K_INTRIN_FCEIL {
+            CapIntrinKind.Fceil
+        } else if intrin_id == K_INTRIN_FTRUNC {
+            CapIntrinKind.Ftrunc
+        } else {
+            return Err("unsupported rounding intrinsic in JIT")
+        }
+        if !TargetCaps.host().query_intrin(cap_kind, 64).is_supported() {
+            return Err("host TargetCaps does not support f64 rounding intrinsic")
+        }
+        let fa = self.to_f64_vid(a)
+        let ps = self.push_pool([fa])
+        let fv = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_F64, intrin_id, ps, 1, MK_POOL_A0_A1)
+        let lo_f = self.const_f64(-9223372036854775808.0)
+        let hi_f = self.const_f64(9223372036854775808.0)
+        let lo_ok = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OGE, fv, lo_f, MK_A0_A1_VID)
+        let hi_ok = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OLT, fv, hi_f, MK_A0_A1_VID)
+        let in_i64 = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, lo_ok, hi_ok, MK_A0_A1_VID)
+        let fast_bb = self.new_block()
+        let slow_bb = self.new_block()
+        self.emit_br(in_i64, fast_bb, slow_bb)
+
+        self.switch_to(slow_bb)
+        let is_ord = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OEQ, fv, fv, MK_A0_A1_VID)
+        let not_nan_bb = self.new_block()
+        let nan_bb = self.new_block()
+        self.emit_br(is_ord, not_nan_bb, nan_bb)
+
+        self.switch_to(nan_bb)
+        self.emit_fp_exc_exit_now(exc_env_vid, abi.ABI_JIT_EXC_NAN_TO_INT, osr_exc_bb)
+
+        self.switch_to(not_nan_bb)
+        let ps_a = self.push_pool([fv])
+        let af = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_F64, K_INTRIN_FABS, ps_a, 1, MK_POOL_A0_A1)
+        let pinf = self.const_f64(1.0 / 0.0)
+        let is_inf = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OEQ, af, pinf, MK_A0_A1_VID)
+        let inf_bb = self.new_block()
+        let bigint_bb = self.new_block()
+        self.emit_br(is_inf, inf_bb, bigint_bb)
+
+        self.switch_to(inf_bb)
+        self.emit_fp_exc_exit_now(exc_env_vid, abi.ABI_JIT_EXC_INF_TO_INT, osr_exc_bb)
+
+        self.switch_to(bigint_bb)
+        if deopt_env_vid >= 0 {
+            let one = self.const_i64(1)
+            self.store_ty(deopt_env_vid, one, 8)
+        }
+        let z0 = self.const_i64(0)
+        self.emit_ret1(z0)
+
+        self.switch_to(fast_bb)
+        let iv = self.emit(K_OP_FPTOSI, K_FLAG_NONE, K_TY_I64, 0, fv, 0, MK_A0_VID)
+        Ok(mk_jv(iv, JTY_INT))
+    }
+
+    /// `OPT-01` + `OPT-06` + `DEF-295`: Strict single-rounding `math.fma(x, y, z)` driven by `TargetCaps`.
+    /// Emits native `K_INTRIN_FMA` (`fmadd`) ONLY when `caps.query_intrin(CapIntrinKind.Fma, 64).is_native()`
+    /// guarantees hardware single-rounding; otherwise calls exact single-rounded C99 `jit_rt_fma`.
+    pub fn emit_hw_fma_with_caps(
+        inout self,
+        caps TargetCaps,
+        a JitVal,
+        b JitVal,
+        c JitVal,
+        exc_env_vid Int,
+        osr_exc_bb Int,
+    ) Result[JitVal, Text] {
+        if !a.is_scalar() || !b.is_scalar() || !c.is_scalar()
+            || !is_jty_numeric(a.jty) || !is_jty_numeric(b.jty) || !is_jty_numeric(c.jty) {
+            return Err("non-numeric argument to math.fma in JIT")
+        }
+        let fa = self.to_f64_vid(a)
+        let fbv = self.to_f64_vid(b)
+        let fc = self.to_f64_vid(c)
+        if caps.can_contract_fma(FpContractMode.FiniteOnly, false) {
+            return Err("DEF-295 invariant violation: FiniteOnly cannot authorize FMA contraction")
+        }
+        let fma_q = caps.query_intrin(CapIntrinKind.Fma, 64)
+        let rv = if fma_q.is_native() && caps.allows_hw_single_round_fma(64) {
+            let ps = self.push_pool([fa, fbv, fc])
+            self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_F64, K_INTRIN_FMA, ps, 3, MK_POOL_A0_A1)
+        } else {
+            let fp_c = self.const_i64(c_fn_ptr(jit_rt_fma).as(Int))
+            let fp = self.emit_int_to_ptr(fp_c)
+            self.emit_call_ind(fp, K_TY_F64, [fa, fbv, fc])
+        }
+        let pinf = self.const_f64(1.0 / 0.0)
+        let ps_r = self.push_pool([rv])
+        let ar = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_F64, K_INTRIN_FABS, ps_r, 1, MK_POOL_A0_A1)
+        let r_fin = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OLT, ar, pinf, MK_A0_A1_VID)
+        let done_bb = self.new_block()
+        let slow_bb = self.new_block()
+        self.emit_br(r_fin, done_bb, slow_bb)
+
+        self.switch_to(slow_bb)
+        let r_ord = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OEQ, rv, rv, MK_A0_A1_VID)
+        let inf_chk_bb = self.new_block()
+        let nan_chk_bb = self.new_block()
+        self.emit_br(r_ord, inf_chk_bb, nan_chk_bb)
+
+        // r is NaN: raise ValueError iff ALL three inputs were ordered (non-NaN)
+        self.switch_to(nan_chk_bb)
+        let oa = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OEQ, fa, fa, MK_A0_A1_VID)
+        let ob = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OEQ, fbv, fbv, MK_A0_A1_VID)
+        let oc = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OEQ, fc, fc, MK_A0_A1_VID)
+        let oab = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, oa, ob, MK_A0_A1_VID)
+        let all_ord = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, oab, oc, MK_A0_A1_VID)
+        let dom_bb = self.new_block()
+        self.emit_br(all_ord, dom_bb, done_bb)
+        self.switch_to(dom_bb)
+        self.emit_fp_exc_exit_now(exc_env_vid, abi.ABI_JIT_EXC_FMA_DOMAIN, osr_exc_bb)
+
+        // r is ±Inf: raise OverflowError iff ALL three inputs were finite
+        self.switch_to(inf_chk_bb)
+        let pa0 = self.push_pool([fa])
+        let aa = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_F64, K_INTRIN_FABS, pa0, 1, MK_POOL_A0_A1)
+        let fa_fin = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OLT, aa, pinf, MK_A0_A1_VID)
+        let pb0 = self.push_pool([fbv])
+        let ab = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_F64, K_INTRIN_FABS, pb0, 1, MK_POOL_A0_A1)
+        let fb_fin = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OLT, ab, pinf, MK_A0_A1_VID)
+        let pc0 = self.push_pool([fc])
+        let ac = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_F64, K_INTRIN_FABS, pc0, 1, MK_POOL_A0_A1)
+        let fc_fin = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OLT, ac, pinf, MK_A0_A1_VID)
+        let fab_fin = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, fa_fin, fb_fin, MK_A0_A1_VID)
+        let all_fin = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, fab_fin, fc_fin, MK_A0_A1_VID)
+        let ovf_bb = self.new_block()
+        self.emit_br(all_fin, ovf_bb, done_bb)
+        self.switch_to(ovf_bb)
+        self.emit_fp_exc_exit_now(exc_env_vid, abi.ABI_JIT_EXC_FMA_OVERFLOW, osr_exc_bb)
+
+        self.switch_to(done_bb)
+        Ok(mk_jv(rv, JTY_FLOAT))
+    }
+
+    /// Host-target `math.fma(x, y, z)` delegating to `emit_hw_fma_with_caps(TargetCaps.host(), ...)`.
+    pub fn emit_hw_fma(
+        inout self,
+        a JitVal,
+        b JitVal,
+        c JitVal,
+        exc_env_vid Int,
+        osr_exc_bb Int,
+    ) Result[JitVal, Text] {
+        self.emit_hw_fma_with_caps(TargetCaps.host(), a, b, c, exc_env_vid, osr_exc_bb)
+    }
+
+    /// Branchless 64-bit unsigned magnitude `|x|` for ALL `Int64` (including `INT64_MIN = -2^63`):
+    /// `mask = x >>s 63; mag = (x ^ mask) -w mask` (proved in Lean 4 `PivotMetatheory.intAbsU64_eq_natAbs`).
+    fn emit_abs_u64_i64(inout self, x_vid Int) Int {
+        let c63 = self.const_i64(63)
+        let mask = self.emit(K_OP_ASHR, K_FLAG_NONE, K_TY_I64, 0, x_vid, c63, MK_A0_A1_VID)
+        let xored = self.emit(K_OP_XOR, K_FLAG_NONE, K_TY_I64, 0, x_vid, mask, MK_A0_A1_VID)
+        self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, xored, mask, MK_A0_A1_VID)
+    }
+
+    /// `OPT-02` + `OPT-06` + `DEF-296`: `TargetCaps`-driven `K_INTRIN_POPCNT` for `int.bit_count()`.
+    pub fn emit_hw_int_bit_count_with_caps(inout self, caps TargetCaps, a JitVal) Result[JitVal, Text] {
+        if !a.is_scalar() || (a.jty != JTY_INT && a.jty != JTY_BOOL) {
+            return Err("non-int receiver for bit_count() in JIT")
+        }
+        if !caps.query_intrin(CapIntrinKind.Popcnt, 64).is_supported() {
+            return Err("target caps cannot lower 64-bit POPCNT")
+        }
+        let mag = self.emit_abs_u64_i64(a.vid)
+        let ps = self.push_pool([mag])
+        let cnt = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_I64, K_INTRIN_POPCNT, ps, 1, MK_POOL_A0_A1)
+        Ok(mk_jv(cnt, JTY_INT))
+    }
+
+    /// `OPT-02`: Native hardware `K_INTRIN_POPCNT` for `int.bit_count()` (branchless, exact on all 2^64 `Int64`).
+    pub fn emit_hw_int_bit_count(inout self, a JitVal) Result[JitVal, Text] {
+        self.emit_hw_int_bit_count_with_caps(TargetCaps.host(), a)
+    }
+
+    /// `OPT-02` + `OPT-06` + `DEF-296`: `TargetCaps`-driven `K_INTRIN_CLZ` for `int.bit_length()` (`64 - clz(|x|)`).
+    pub fn emit_hw_int_bit_length_with_caps(inout self, caps TargetCaps, a JitVal) Result[JitVal, Text] {
+        if !a.is_scalar() || (a.jty != JTY_INT && a.jty != JTY_BOOL) {
+            return Err("non-int receiver for bit_length() in JIT")
+        }
+        if !caps.query_intrin(CapIntrinKind.Clz, 64).is_supported() {
+            return Err("target caps cannot lower 64-bit CLZ")
+        }
+        let mag = self.emit_abs_u64_i64(a.vid)
+        let ps = self.push_pool([mag])
+        let lz = self.emit(K_OP_INTRIN, K_FLAG_NONE, K_TY_I64, K_INTRIN_CLZ, ps, 1, MK_POOL_A0_A1)
+        let c64 = self.const_i64(64)
+        let bl = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, c64, lz, MK_A0_A1_VID)
+        Ok(mk_jv(bl, JTY_INT))
+    }
+
+    /// `OPT-02`: Native hardware `K_INTRIN_CLZ` for `int.bit_length()` (`64 - clz(|x|)`, branchless, exact on all 2^64 `Int64`).
+    pub fn emit_hw_int_bit_length(inout self, a JitVal) Result[JitVal, Text] {
+        self.emit_hw_int_bit_length_with_caps(TargetCaps.host(), a)
+    }
+}

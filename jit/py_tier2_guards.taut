@@ -15,6 +15,46 @@ pub pure fn jit_version_valid(expected Int, current Int) Bool {
     abi.abi_iter_version_valid(expected, current) == 1
 }
 
+/// Redundant dominated type-guard elision gate backed by `abi.abi_jit_guard_elim_sound`.
+pub pure fn jit_guard_can_elide(
+    dom_ty Int,
+    req_ty Int,
+    dom_ok Bool,
+    redefined Bool,
+    side_effect Bool,
+) Bool
+    ensures !result || (dom_ty >= 0 && dom_ty <= 3 && req_ty >= 0 && req_ty <= 3
+    && dom_ok && !redefined && !side_effect)
+{
+    if dom_ty < 0 || dom_ty > 3 || req_ty < 0 || req_ty > 3 { return false }
+    abi.abi_jit_guard_elim_sound(
+        dom_ty,
+        req_ty,
+        if dom_ok { 1 } else { 0 },
+        if redefined { 1 } else { 0 },
+        if side_effect { 1 } else { 0 },
+    ) == 1
+}
+
+/// Guard-backed speculative narrowing check (`Top -> Int | Float`) backed by `abi.abi_jit_speculative_narrow_ok`.
+pub pure fn jit_speculative_narrow_safe(
+    from_ty Int,
+    to_ty Int,
+    guard_emitted Bool,
+    muts_before Bool,
+) Bool
+    ensures !result || (from_ty >= 0 && from_ty <= 3 && to_ty >= 0 && to_ty <= 3
+    && guard_emitted && !muts_before)
+{
+    if from_ty < 0 || from_ty > 3 || to_ty < 0 || to_ty > 3 { return false }
+    abi.abi_jit_speculative_narrow_ok(
+        from_ty,
+        to_ty,
+        if guard_emitted { 1 } else { 0 },
+        if muts_before { 1 } else { 0 },
+    ) == 1
+}
+
 /// Single-authority entry guard for unboxed `JTY_INT` slots (Tier-2 JIT & OSR): rejects bools & arbitrary-precision BigInts.
 pub fn jit_val_fits_int_slot(v Int) Bool {
     v != runtime.VAL_UNBOUND && runtime.py_is_int(v) && !runtime.val_is_bool(v) && !runtime.py_is_bigint_mp(v)
@@ -84,6 +124,7 @@ pub enum JitDepKind {
     HelperCo    = 6
     PivotMod    = 7
     PivotPrange = 8
+    ClassVal    = 9
 }
 
 pub record JitSpecDep {
@@ -95,7 +136,7 @@ pub record JitSpecDep {
 
 pub fn record_jit_dep(inout deps List[JitSpecDep], kind Int, name Text, exp_id Int, mod_dict Int) {
     var i = 0
-    while i < len(deps) {
+    while i < deps.len() {
         if deps[i].kind == kind && deps[i].name == name && deps[i].exp_id == exp_id && deps[i].mod_dict == mod_dict {
             return
         }
@@ -106,17 +147,18 @@ pub fn record_jit_dep(inout deps List[JitSpecDep], kind Int, name Text, exp_id I
 
 // Serialize exact specialization dependencies into C-heap table (32B/entry: kind, immortal_str, exp_id, mod_dict).
 pub fn serialize_jit_deps(deps List[JitSpecDep]) (Int, Int) {
-    let n = len(deps)
+    let n = deps.len()
     if n <= 0 { return (0, 0) }
-    let buf = runtime.mem_alloc(n * 32)
+    let buf = runtime.mem_alloc(n * JitDepEntryLayout.type.size)
     var i = 0
     while i < n {
         let ns = runtime.py_str_new(deps[i].name)
         runtime.obj_set_immortal(runtime.val_as_ptr(ns))
-        runtime.write_i64(buf, i * 32, deps[i].kind)
-        runtime.write_i64(buf, i * 32 + 8, ns)
-        runtime.write_i64(buf, i * 32 + 16, deps[i].exp_id)
-        runtime.write_i64(buf, i * 32 + 24, deps[i].mod_dict)
+        let off = i * JitDepEntryLayout.type.size
+        runtime.write_i64(buf, off + JitDepEntryLayout.type.offset_of(kind), deps[i].kind)
+        runtime.write_i64(buf, off + JitDepEntryLayout.type.offset_of(name_str), ns)
+        runtime.write_i64(buf, off + JitDepEntryLayout.type.offset_of(exp_id), deps[i].exp_id)
+        runtime.write_i64(buf, off + JitDepEntryLayout.type.offset_of(mod_dict), deps[i].mod_dict)
         i += 1
     }
     (buf, n)
@@ -130,10 +172,11 @@ pub fn revalidate_jit_deps(deps_buf Int, dep_count Int, gdict Int) Bool {
     if deps_buf == 0 || gdict == 0 || !runtime.val_is_ptr(gdict) { return false }
     var i = 0
     while i < dep_count {
-        let kind = runtime.read_i64(deps_buf, i * 32)
-        let nm = runtime.py_str_to_text(runtime.read_i64(deps_buf, i * 32 + 8))
-        let exp_id = runtime.read_i64(deps_buf, i * 32 + 16)
-        let exp_md = runtime.read_i64(deps_buf, i * 32 + 24)
+        let off = i * JitDepEntryLayout.type.size
+        let kind = runtime.read_i64(deps_buf, off + JitDepEntryLayout.type.offset_of(kind))
+        let nm = runtime.py_str_to_text(runtime.read_i64(deps_buf, off + JitDepEntryLayout.type.offset_of(name_str)))
+        let exp_id = runtime.read_i64(deps_buf, off + JitDepEntryLayout.type.offset_of(exp_id))
+        let exp_md = runtime.read_i64(deps_buf, off + JitDepEntryLayout.type.offset_of(mod_dict))
         if kind == JitDepKind.Builtin.tag().as(Int) {
             if !gdict_builtin_is_authentic(gdict, nm) { return false }
         } else if kind == JitDepKind.MathMod.tag().as(Int) {
@@ -152,6 +195,15 @@ pub fn revalidate_jit_deps(deps_buf Int, dep_count Int, gdict Int) Bool {
             } else {
                 if !gdict_is_pivot_prange_fn(gdict) { return false }
             }
+        } else if kind == JitDepKind.ClassVal.tag().as(Int) {
+            match runtime.py_dict_get_str(gdict, nm) {
+                Some(v) => {
+                    let ok_c = v == exp_id
+                    runtime.py_decref(v)
+                    if !ok_c { return false }
+                }
+                None => { return false }
+            }
         } else {
             return false
         }
@@ -162,21 +214,31 @@ pub fn revalidate_jit_deps(deps_buf Int, dep_count Int, gdict Int) Bool {
 
 pub fn expected_builtin_id(name Text) Int {
     if name == "range" { return runtime.B_RANGE }
-    if name == "len" { return runtime.B_LEN }
+    if name == "len" { return runtime.RuntimeBuiltinsId.BLen.tag() }
     if name == "float" { return runtime.B_FLOAT }
     if name == "int" { return runtime.B_INT }
-    if name == "abs" { return runtime.B_ABS }
-    if name == "min" { return runtime.B_MIN }
-    if name == "max" { return runtime.B_MAX }
-    if name == "round" { return runtime.B_ROUND }
+    if name == "abs" { return runtime.RuntimeBuiltinsId.BAbs.tag() }
+    if name == "min" { return runtime.RuntimeBuiltinsId.BMin.tag() }
+    if name == "max" { return runtime.RuntimeBuiltinsId.BMax.tag() }
+    if name == "round" { return runtime.RuntimeBuiltinsId.BRound.tag() }
+    if name == "enumerate" { return runtime.B_ENUMERATE }
+    if name == "zip" { return runtime.B_ZIP }
+    if name == "list" { return runtime.B_LIST }
     -1
 }
 
 pub fn expected_math_fn_id(name Text) Int {
-    if name == "sqrt" { return runtime.S_MATH_SQRT }
-    if name == "fabs" { return runtime.S_MATH_FABS }
-    if name == "floor" { return runtime.S_MATH_FLOOR }
-    if name == "ceil" { return runtime.S_MATH_CEIL }
+    if name == "sqrt" { return runtime.RuntimeStdlibId.SMathSqrt.tag() }
+    if name == "fabs" { return runtime.RuntimeStdlibId.SMathFabs.tag() }
+    if name == "floor" { return runtime.RuntimeStdlibId.SMathFloor.tag() }
+    if name == "ceil" { return runtime.RuntimeStdlibId.SMathCeil.tag() }
+    if name == "trunc" { return runtime.RuntimeStdlibId.SMathTrunc.tag() }
+    if name == "fma" { return runtime.RuntimeStdlibId.SMathFma.tag() }
+    if name == "sin" { return runtime.RuntimeStdlibId.SMathSin.tag() }
+    if name == "cos" { return runtime.RuntimeStdlibId.SMathCos.tag() }
+    if name == "tan" { return runtime.RuntimeStdlibId.SMathTan.tag() }
+    if name == "exp" { return runtime.RuntimeStdlibId.SMathExp.tag() }
+    if name == "log" { return runtime.RuntimeStdlibId.SMathLog.tag() }
     -1
 }
 
@@ -188,7 +250,8 @@ pub fn gdict_builtin_is_authentic(gdict Int, name Text) Bool {
         Some(v) => {
             let p = if runtime.val_is_ptr(v) { runtime.val_as_ptr(v) } else { 0 }
             let ok = p != 0 && runtime.obj_kind(p) == runtime.KIND_BUILTIN
-                && runtime.read_i64(p, 40) == exp_id && runtime.read_i64(p, 56) == 0
+                && runtime.read_i64(p, runtime.BUILTIN_OFF_ID) == exp_id
+                && runtime.read_i64(p, runtime.PyBuiltinLayout.type.offset_of(self_val)) == 0
             runtime.py_decref(v)
             ok
         }
@@ -204,8 +267,8 @@ pub fn gdict_math_dict_owned(gdict Int) Int {
             if runtime.val_is_ptr(v) {
                 let p = runtime.val_as_ptr(v)
                 if runtime.obj_kind(p) == runtime.KIND_MODULE
-                    && runtime.py_str_to_text(runtime.read_i64(p, 40)) == "math" {
-                    let md = runtime.read_i64(p, 48)
+                    && runtime.py_str_to_text(runtime.read_i64(p, runtime.PyModuleLayout.type.offset_of(name_str))) == "math" {
+                    let md = runtime.read_i64(p, runtime.PyModuleLayout.type.offset_of(dict_val))
                     if md != 0 && runtime.val_is_ptr(md) {
                         runtime.py_incref(md)
                         mdict = md
@@ -238,7 +301,8 @@ pub fn gdict_math_attr_is_authentic(gdict Int, attr Text) Bool {
         Some(v) => {
             let p = if runtime.val_is_ptr(v) { runtime.val_as_ptr(v) } else { 0 }
             let m = p != 0 && runtime.obj_kind(p) == runtime.KIND_BUILTIN
-                && runtime.read_i64(p, 40) == exp_id && runtime.read_i64(p, 56) == 0
+                && runtime.read_i64(p, runtime.BUILTIN_OFF_ID) == exp_id
+                && runtime.read_i64(p, runtime.PyBuiltinLayout.type.offset_of(self_val)) == 0
             runtime.py_decref(v)
             m
         }
@@ -255,7 +319,8 @@ pub fn gdict_is_math_fn(gdict Int, name Text) Bool {
         Some(v) => {
             let p = if runtime.val_is_ptr(v) { runtime.val_as_ptr(v) } else { 0 }
             let ok = p != 0 && runtime.obj_kind(p) == runtime.KIND_BUILTIN
-                && runtime.read_i64(p, 40) == exp_id && runtime.read_i64(p, 56) == 0
+                && runtime.read_i64(p, runtime.BUILTIN_OFF_ID) == exp_id
+                && runtime.read_i64(p, runtime.PyBuiltinLayout.type.offset_of(self_val)) == 0
             runtime.py_decref(v)
             ok
         }
@@ -271,8 +336,8 @@ pub fn gdict_pivot_dict_owned(gdict Int) Int {
             if runtime.val_is_ptr(v) {
                 let p = runtime.val_as_ptr(v)
                 if runtime.obj_kind(p) == runtime.KIND_MODULE
-                    && runtime.py_str_to_text(runtime.read_i64(p, 40)) == "pivot" {
-                    let pd = runtime.read_i64(p, 48)
+                    && runtime.py_str_to_text(runtime.read_i64(p, runtime.PyModuleLayout.type.offset_of(name_str))) == "pivot" {
+                    let pd = runtime.read_i64(p, runtime.PyModuleLayout.type.offset_of(dict_val))
                     if pd != 0 && runtime.val_is_ptr(pd) {
                         runtime.py_incref(pd)
                         pdict = pd
@@ -303,7 +368,8 @@ pub fn gdict_pivot_prange_is_authentic(gdict Int) Bool {
         Some(v) => {
             let p = if runtime.val_is_ptr(v) { runtime.val_as_ptr(v) } else { 0 }
             let m = p != 0 && runtime.obj_kind(p) == runtime.KIND_BUILTIN
-                && runtime.read_i64(p, 40) == runtime.PivotStdId.Prange.tag().as(Int) && runtime.read_i64(p, 56) == 0
+                && runtime.read_i64(p, runtime.BUILTIN_OFF_ID) == runtime.PivotStdId.Prange.tag().as(Int)
+                && runtime.read_i64(p, runtime.PyBuiltinLayout.type.offset_of(self_val)) == 0
             runtime.py_decref(v)
             m
         }
@@ -319,7 +385,8 @@ pub fn gdict_is_pivot_prange_fn(gdict Int) Bool {
         Some(v) => {
             let p = if runtime.val_is_ptr(v) { runtime.val_as_ptr(v) } else { 0 }
             let ok = p != 0 && runtime.obj_kind(p) == runtime.KIND_BUILTIN
-                && runtime.read_i64(p, 40) == runtime.PivotStdId.Prange.tag().as(Int) && runtime.read_i64(p, 56) == 0
+                && runtime.read_i64(p, runtime.BUILTIN_OFF_ID) == runtime.PivotStdId.Prange.tag().as(Int)
+                && runtime.read_i64(p, runtime.PyBuiltinLayout.type.offset_of(self_val)) == 0
             runtime.py_decref(v)
             ok
         }
@@ -332,7 +399,7 @@ pub fn gdict_matches_self_co(gdict Int, fn_name Text, co Int) Bool {
     match runtime.py_dict_get_str(gdict, fn_name) {
         Some(v) => {
             let ok = runtime.val_is_ptr(v) && runtime.obj_kind(runtime.val_as_ptr(v)) == runtime.KIND_FUNC
-                && runtime.read_i64(runtime.val_as_ptr(v), 40) == co
+                && runtime.read_i64(runtime.val_as_ptr(v), runtime.PyFuncLayout.type.offset_of(code_ptr)) == co
             runtime.py_decref(v)
             ok
         }
@@ -353,7 +420,7 @@ pub fn check_locals_definitely_assigned(co Int, argc Int) Bool {
     var w_pc List[Int] = [0]
     var w_mask List[Int] = [init_mask]
     var wi = 0
-    while wi < len(w_pc) {
+    while wi < w_pc.len() {
         let pc = w_pc[wi]
         let cur = w_mask[wi]
         wi += 1
@@ -408,15 +475,43 @@ pub fn check_locals_definitely_assigned(co Int, argc Int) Bool {
     true
 }
 
+/// Returns `1` if `cv` is statically always truthy, `0` if statically always falsy, `-1` if unknown.
+pub fn static_const_truthy(cv Int) Int {
+    if cv == runtime.VAL_TRUE { return 1 }
+    if cv == runtime.VAL_FALSE || cv == runtime.VAL_NONE { return 0 }
+    if runtime.val_is_small_int(cv) {
+        return if runtime.val_as_small_int(cv) != 0 { 1 } else { 0 }
+    }
+    if runtime.val_is_float(cv) {
+        return if runtime.val_as_float(cv) == 0.0 { 0 } else { 1 }
+    }
+    -1
+}
+
 pub fn compute_reachable_pcs(co Int) List[Bool] {
     let ins_ptr = runtime.InsBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_INS_PTR))
     let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
+    let consts_ptr = runtime.ConstsBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_CONSTS_PTR))
+    let consts_len = runtime.read_i64(co, compiler.CODE_OFF_CONSTS_LEN)
     if ins_len <= 0 || ins_len > 65536 { return [] }
+    var is_jtgt = List.filled(ins_len, false)
+    var jp = 0
+    while jp < ins_len {
+        let jraw = ins_ptr.read_instr(jp)
+        let jop = compiler.decode_op(jraw)
+        let jarg = compiler.decode_arg(jraw)
+        if jop.match(compiler.OP_JUMP | compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE |
+            compiler.OP_JUMP_IF_FALSE_POP | compiler.OP_JUMP_IF_TRUE_POP | compiler.OP_FOR_ITER |
+            compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST) && jarg >= 0 && jarg < ins_len {
+            is_jtgt[jarg] = true
+        }
+        jp += 1
+    }
     var seen = List.filled(ins_len, false)
     var q List[Int] = [0]
     seen[0] = true
     var qi = 0
-    while qi < len(q) {
+    while qi < q.len() {
         let pc = q[qi]
         qi += 1
         if pc < 0 || pc >= ins_len { continue }
@@ -432,6 +527,26 @@ pub fn compute_reachable_pcs(co Int) List[Bool] {
                 q.push(arg)
             }
             continue
+        }
+        if (op == compiler.OP_POP_JUMP_IF_FALSE || op == compiler.OP_POP_JUMP_IF_TRUE)
+            && pc > 0 && !is_jtgt[pc] {
+            let prev = ins_ptr.read_instr(pc - 1)
+            if compiler.decode_op(prev) == compiler.OP_LOAD_CONST {
+                let carg = compiler.decode_arg(prev)
+                if carg >= 0 && carg < consts_len {
+                    let st = static_const_truthy(consts_ptr.read_const(carg))
+                    if st >= 0 {
+                        let take_jump = (op == compiler.OP_POP_JUMP_IF_FALSE && st == 0)
+                            || (op == compiler.OP_POP_JUMP_IF_TRUE && st == 1)
+                        let nxt_pc = if take_jump { arg } else { pc + 1 }
+                        if nxt_pc >= 0 && nxt_pc < ins_len && !seen[nxt_pc] {
+                            seen[nxt_pc] = true
+                            q.push(nxt_pc)
+                        }
+                        continue
+                    }
+                }
+            }
         }
         if op.match(compiler.OP_POP_JUMP_IF_FALSE | compiler.OP_POP_JUMP_IF_TRUE | compiler.OP_JUMP_IF_FALSE_POP |
             compiler.OP_JUMP_IF_TRUE_POP | compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE |
@@ -472,7 +587,8 @@ pub fn revalidate_jit_globals(co Int, gdict Int) Bool {
         if op == compiler.OP_LOAD_GLOBAL {
             if arg < 0 || arg >= names_len { return false }
             let gn = runtime.py_str_to_text(names_ptr.read_name(arg))
-            if gn.match("range" | "len" | "float" | "int" | "abs" | "min" | "max" | "round") {
+            if gn.match("range" | "len" | "float" | "int" | "abs" | "min" | "max" | "round" | "enumerate" | "zip"
+                | "list") {
                 if !gdict_builtin_is_authentic(gdict, gn) { return false }
             } else if gn == "math" {
                 if !gdict_is_math_module(gdict) { return false }
@@ -495,7 +611,8 @@ pub fn revalidate_jit_globals(co Int, gdict Int) Bool {
                 if !gdict_is_pivot_module(gdict) || !gdict_pivot_prange_is_authentic(gdict) { return false }
             } else if gn == "prange" {
                 if !gdict_is_pivot_prange_fn(gdict) { return false }
-            } else if gn.match("sqrt" | "fabs" | "floor" | "ceil") {
+            } else if gn.match("sqrt" | "fabs" | "floor" | "ceil" | "trunc" | "fma" | "sin" | "cos" | "tan" | "exp"
+                | "log") {
                 if !gdict_is_math_fn(gdict, gn) { return false }
             } else if gn == fn_name {
                 if !gdict_matches_self_co(gdict, fn_name, co) { return false }
@@ -521,7 +638,7 @@ impl KbcBuilder {
         self.switch_to(bail_bb)
         self.emit_ret1(z0)
         self.switch_to(ok_bb)
-        let ep = self.ptr_add_off(env_vid, 8)
+        let ep = self.ptr_add_off(env_vid, JIT_DEOPT_OFF_EXC_CODE)
         let ef = self.load_ty(ep, K_TY_I64, 8)
         let ok_e = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, ef, z0, MK_A0_A1_VID)
         let ok_e_bb = self.new_block()

@@ -3533,6 +3533,4276 @@ theorem byteStoreRangeGuard_exact (v : Int) :
   omega
 
 -- =========================================================================
+-- 22b. A-11 OPT-01 (Hardware FP Intrinsics) & OPT-02 (Bitmanip Intrinsics)
+-- =========================================================================
+
+/-- Production-mirror of `abi/jit_loop.taut::abi_jit_fp_exc_classify`. -/
+def jitFpExcClassify (deoptFlag excCode : Nat) : Nat :=
+  if deoptFlag ≠ 0 then 1
+  else if excCode == 0 then 0
+  else 1 + excCode
+
+theorem jitFpExcClassify_exact (deoptFlag excCode : Nat)
+    (hd : deoptFlag ≤ 1) (he : excCode ≤ 6) :
+    (deoptFlag ≠ 0 → jitFpExcClassify deoptFlag excCode = 1) ∧
+    (deoptFlag = 0 → excCode = 0 → jitFpExcClassify deoptFlag excCode = 0) ∧
+    (deoptFlag = 0 → excCode > 0 → jitFpExcClassify deoptFlag excCode = 1 + excCode) ∧
+    jitFpExcClassify deoptFlag excCode ≤ 7 := by
+  unfold jitFpExcClassify
+  by_cases h1 : deoptFlag = 0
+  · subst h1
+    by_cases h2 : excCode = 0
+    · subst h2; simp
+    · simp [h2]; omega
+  · simp [h1]
+
+/-- Production-mirror of `abi/jit_loop.taut::abi_jit_sqrt_domain_safe`. -/
+def jitSqrtDomainSafe (isNeg isNan : Nat) : Nat :=
+  if isNeg == 1 && isNan == 0 then 0 else 1
+
+theorem jitSqrtDomainSafe_exact (isNeg isNan : Nat)
+    (_hn : isNeg ≤ 1) (_ha : isNan ≤ 1) :
+    (isNeg = 1 ∧ isNan = 0 → jitSqrtDomainSafe isNeg isNan = 0) ∧
+    (isNeg = 0 ∨ isNan = 1 → jitSqrtDomainSafe isNeg isNan = 1) := by
+  unfold jitSqrtDomainSafe
+  by_cases h1 : isNeg = 1 <;> by_cases h2 : isNan = 0 <;> simp [h1, h2] <;> omega
+
+/-- Abstract IEEE-754 binary64 value classification for guarded `FSQRT` domain safety. -/
+inductive IeeeSqrtClass where
+  | negInf
+  | negFin
+  | negZero
+  | posZero
+  | posFin
+  | posInf
+  | nan
+  deriving DecidableEq
+
+/-- Exact IEEE-754 ordered less-than-zero predicate (`FCMP_OLT x 0.0`).
+    Crucially, `FCMP_OLT (-0.0) 0.0 = false` and `FCMP_OLT NaN 0.0 = false`. -/
+def ieeeOltZero : IeeeSqrtClass → Bool
+  | .negInf  => true
+  | .negFin  => true
+  | .negZero => false
+  | .posZero => false
+  | .posFin  => false
+  | .posInf  => false
+  | .nan     => false
+
+theorem jitSqrtOltZero_matches_domain (v : IeeeSqrtClass) :
+    jitSqrtDomainSafe (if ieeeOltZero v then 1 else 0) (if v == .nan then 1 else 0) = 1 ↔
+      (v = .negZero ∨ v = .posZero ∨ v = .posFin ∨ v = .posInf ∨ v = .nan) := by
+  cases v <;> decide
+
+/-- Production-mirror of `abi/jit_loop.taut::abi_jit_round_int_route`. -/
+def jitRoundIntRoute (inI64 isNan isInf : Nat) : Nat :=
+  if isNan == 1 then 1
+  else if isInf == 1 then 2
+  else if inI64 == 1 then 0
+  else 3
+
+theorem jitRoundIntRoute_exact (inI64 isNan isInf : Nat)
+    (_hr : inI64 ≤ 1) (_hn : isNan ≤ 1) (_hi : isInf ≤ 1) :
+    (isNan = 1 → jitRoundIntRoute inI64 isNan isInf = 1) ∧
+    (isNan = 0 → isInf = 1 → jitRoundIntRoute inI64 isNan isInf = 2) ∧
+    (isNan = 0 → isInf = 0 → inI64 = 1 → jitRoundIntRoute inI64 isNan isInf = 0) ∧
+    (isNan = 0 → isInf = 0 → inI64 = 0 → jitRoundIntRoute inI64 isNan isInf = 3) := by
+  unfold jitRoundIntRoute
+  by_cases h1 : isNan = 1 <;> by_cases h2 : isInf = 1 <;> by_cases h3 : inI64 = 1 <;>
+    simp [h1, h2, h3] <;> omega
+
+theorem jitRoundIntRoute_never_fptosi_on_nan_or_inf (inI64 isNan isInf : Nat)
+    (hbad : isNan = 1 ∨ isInf = 1) :
+    jitRoundIntRoute inI64 isNan isInf ≠ 0 := by
+  unfold jitRoundIntRoute
+  rcases hbad with rfl | rfl <;> simp
+  split <;> omega
+
+/-- Production-mirror of `abi/jit_loop.taut::abi_jit_fma_hw_allowed` (`DEF-295`). -/
+def jitFmaHwAllowed (targetIsAarch64 kovaSingleRoundFma : Nat) : Nat :=
+  if targetIsAarch64 == 1 || kovaSingleRoundFma == 1 then 1 else 0
+
+theorem jitFmaHwAllowed_single_round_only (targetIsAarch64 kovaSingleRoundFma : Nat)
+    (_ha : targetIsAarch64 ≤ 1) (_hk : kovaSingleRoundFma ≤ 1) :
+    (targetIsAarch64 = 0 ∧ kovaSingleRoundFma = 0 → jitFmaHwAllowed targetIsAarch64 kovaSingleRoundFma = 0) ∧
+    (targetIsAarch64 = 1 ∨ kovaSingleRoundFma = 1 → jitFmaHwAllowed targetIsAarch64 kovaSingleRoundFma = 1) := by
+  unfold jitFmaHwAllowed
+  by_cases h1 : targetIsAarch64 = 1 <;> by_cases h2 : kovaSingleRoundFma = 1 <;>
+    simp [h1, h2] <;> omega
+
+/-- Exact integer witnesses of the `DEF-295` single-rounding FMA identities:
+    1. `(1 + 2^-12)^2 - (1 + 2^-11) = 2^-24 ≠ 0` (scaled by `2^24`: `4097^2 - (2^24 + 2^13) = 1`)
+    2. `(1 + 2^-27)*(1 - 2^-27) - 1 = -2^-54 ≠ 0` (binary64: double-rounding gives `0`, single-rounding gives `-2^-54`). -/
+theorem jitFmaSingleRound_def295_witness :
+    ((4096 + 1 : Int) * (4096 + 1) - (16777216 + 8192) = 1) ∧
+    ((134217728 + 1 : Int) * (134217728 - 1) - 18014398509481984 = -1) := by
+  decide
+
+/-- Production-mirror of `abi/jit_loop.taut::abi_jit_bit_length_from_clz`. -/
+def jitBitLengthFromClz (clz64 : Nat) : Nat :=
+  64 - clz64
+
+theorem jitBitLengthFromClz_exact (clz64 : Nat) (h : clz64 ≤ 64) :
+    jitBitLengthFromClz clz64 ≤ 64 ∧ jitBitLengthFromClz clz64 + clz64 = 64 := by
+  unfold jitBitLengthFromClz
+  omega
+
+/-- Branchless 64-bit two's-complement magnitude `|x|` emitted by `emit_abs_u64_i64`
+    for `int.bit_count()` (`K_INTRIN_POPCNT`) and `int.bit_length()` (`64 - K_INTRIN_CLZ`). -/
+def absU64 (x : BitVec 64) : BitVec 64 :=
+  let mask := x.sshiftRight 63
+  (x ^^^ mask) - mask
+
+private theorem sshiftRight63_of_msb_false (x : BitVec 64) (h : x.msb = false) :
+    x.sshiftRight 63 = 0#64 := by
+  apply BitVec.eq_of_getElem_eq
+  intro i hi
+  rw [BitVec.getElem_sshiftRight]
+  by_cases hi0 : i = 0
+  · subst hi0
+    simp [BitVec.msb_eq_getLsbD_last] at h ⊢
+    exact h
+  · have hnot : ¬ (63 + i < 64) := by omega
+    simp [hnot, h]
+
+private theorem sshiftRight63_of_msb_true (x : BitVec 64) (h : x.msb = true) :
+    x.sshiftRight 63 = BitVec.allOnes 64 := by
+  apply BitVec.eq_of_getElem_eq
+  intro i hi
+  rw [BitVec.getElem_sshiftRight, BitVec.getElem_allOnes]
+  by_cases hi0 : i = 0
+  · subst hi0
+    simp [BitVec.msb_eq_getLsbD_last] at h ⊢
+    exact h
+  · have hnot : ¬ (63 + i < 64) := by omega
+    simp [hnot, h]
+
+private theorem xor_allOnes_sub_allOnes (x : BitVec 64) :
+    (x ^^^ BitVec.allOnes 64) - BitVec.allOnes 64 = -x := by
+  have h1 : x ^^^ BitVec.allOnes 64 = ~~~x := by
+    apply BitVec.eq_of_getElem_eq
+    intro i hi
+    simp only [BitVec.getElem_xor, BitVec.getElem_not, BitVec.getElem_allOnes, Bool.xor_true]
+  rw [h1]
+  have h2 : BitVec.allOnes 64 = (-1#64 : BitVec 64) := by decide
+  rw [h2]
+  have h3 : ~~~x - (-1#64 : BitVec 64) = ~~~x + 1#64 := by
+    rw [BitVec.sub_eq_add_neg, BitVec.neg_neg]
+  rw [h3]
+  exact (BitVec.neg_eq_not_add x).symm
+
+/-- Core `OPT-02` Soundness Theorem:
+    For ALL `2^64` signed 64-bit integers `x : BitVec 64` (including `0`, negative ints, AND `INT64_MIN = -2^63`),
+    the branchless 3-op sequence `(x ^ (x >>s 63)) -w (x >>s 63)` produces exact unsigned magnitude `x.toInt.natAbs`. -/
+theorem intAbsU64_eq_natAbs (x : BitVec 64) :
+    (absU64 x).toNat = x.toInt.natAbs := by
+  unfold absU64
+  cases hmsb : x.msb with
+  | false =>
+    rw [sshiftRight63_of_msb_false x hmsb]
+    have hx0 : (x ^^^ 0#64) - 0#64 = x := by simp
+    rw [hx0]
+    rw [BitVec.toInt_eq_msb_cond]
+    simp [hmsb]
+  | true =>
+    rw [sshiftRight63_of_msb_true x hmsb, xor_allOnes_sub_allOnes x]
+    rw [BitVec.toInt_eq_msb_cond]
+    simp only [hmsb, ↓reduceIte]
+    have hlt : x.toNat < 2 ^ 64 := x.isLt
+    have hge : 2 ^ 63 ≤ x.toNat := by
+      have hmsb2 := BitVec.msb_eq_decide x
+      rw [hmsb] at hmsb2
+      simpa using hmsb2
+    have hpos : 0 < x.toNat := by omega
+    rw [BitVec.toNat_neg]
+    have hmod : (2 ^ 64 - x.toNat) % 2 ^ 64 = 2 ^ 64 - x.toNat := Nat.mod_eq_of_lt (by omega)
+    rw [hmod]
+    omega
+
+/-- Exact binary popcount (`int.bit_count()` specification on natural magnitudes). -/
+def popcountNat : Nat → Nat
+  | 0 => 0
+  | n + 1 => ((n + 1) % 2) + popcountNat ((n + 1) / 2)
+
+/-- Exact binary bit length (`int.bit_length()` specification on natural magnitudes). -/
+def natBitLength : Nat → Nat
+  | 0 => 0
+  | n + 1 => 1 + natBitLength ((n + 1) / 2)
+
+theorem natBitLength_le_of_lt_pow2 : ∀ (k n : Nat), n < 2 ^ k → natBitLength n ≤ k
+  | 0, n, h => by
+    have : n = 0 := by simpa using h
+    subst this; simp [natBitLength]
+  | k + 1, 0, _ => by simp [natBitLength]
+  | k + 1, n + 1, h => by
+    simp only [natBitLength]
+    have hdiv : (n + 1) / 2 < 2 ^ k := by
+      have hpow : 2 ^ (k + 1) = 2 * 2 ^ k := by rw [Nat.pow_succ, Nat.mul_comm]
+      omega
+    have ih := natBitLength_le_of_lt_pow2 k ((n + 1) / 2) hdiv
+    omega
+
+/-- Hardware 64-bit `CLZ` (`K_INTRIN_CLZ`) model: `64 - natBitLength n` (equals `64` at `0`, `0` at `2^63`). -/
+def clz64 (x : BitVec 64) : Nat :=
+  64 - natBitLength x.toNat
+
+/-- `OPT-02` `int.bit_count()` Soundness Theorem across ALL `2^64` `Int64` values (incl. negatives & `INT64_MIN`). -/
+theorem intBitCount_absU64_exact (x : BitVec 64) :
+    popcountNat (absU64 x).toNat = popcountNat x.toInt.natAbs := by
+  rw [intAbsU64_eq_natAbs]
+
+/-- `OPT-02` `int.bit_length()` Soundness Theorem across ALL `2^64` `Int64` values (incl. `0`, negatives & `INT64_MIN`). -/
+theorem intBitLength_clz64_exact (x : BitVec 64) :
+    jitBitLengthFromClz (clz64 (absU64 x)) = natBitLength x.toInt.natAbs := by
+  unfold jitBitLengthFromClz clz64
+  have hle : natBitLength (absU64 x).toNat ≤ 64 := natBitLength_le_of_lt_pow2 64 (absU64 x).toNat (absU64 x).isLt
+  rw [intAbsU64_eq_natAbs] at hle ⊢
+  omega
+
+private def popcountFuel : Nat → Nat → Nat
+  | 0, _ => 0
+  | k + 1, n => (n % 2) + popcountFuel k (n / 2)
+
+private def bitLengthFuel : Nat → Nat → Nat
+  | 0, _ => 0
+  | k + 1, n => if n = 0 then 0 else 1 + bitLengthFuel k (n / 2)
+
+private theorem popcountFuel_zero (k : Nat) : popcountFuel k 0 = 0 := by
+  induction k with
+  | zero => rfl
+  | succ k ih => simp [popcountFuel, ih]
+
+private theorem popcountFuel_eq_popcountNat : ∀ (k n : Nat), n < 2 ^ k → popcountFuel k n = popcountNat n
+  | 0, n, h => by
+    have : n = 0 := by simpa using h
+    subst this; simp [popcountFuel, popcountNat]
+  | k + 1, 0, _ => by simp [popcountFuel, popcountFuel_zero, popcountNat]
+  | k + 1, n + 1, h => by
+    simp only [popcountFuel, popcountNat]
+    have hdiv : (n + 1) / 2 < 2 ^ k := by
+      have hpow : 2 ^ (k + 1) = 2 * 2 ^ k := by rw [Nat.pow_succ, Nat.mul_comm]
+      omega
+    rw [popcountFuel_eq_popcountNat k ((n + 1) / 2) hdiv]
+
+private theorem bitLengthFuel_eq_natBitLength : ∀ (k n : Nat), n < 2 ^ k → bitLengthFuel k n = natBitLength n
+  | 0, n, h => by
+    have : n = 0 := by simpa using h
+    subst this; simp [bitLengthFuel, natBitLength]
+  | k + 1, 0, _ => by simp [bitLengthFuel, natBitLength]
+  | k + 1, n + 1, h => by
+    simp only [bitLengthFuel, natBitLength, Nat.succ_ne_zero, ↓reduceIte]
+    have hdiv : (n + 1) / 2 < 2 ^ k := by
+      have hpow : 2 ^ (k + 1) = 2 * 2 ^ k := by rw [Nat.pow_succ, Nat.mul_comm]
+      omega
+    rw [bitLengthFuel_eq_natBitLength k ((n + 1) / 2) hdiv]
+
+private theorem popcountNat_bv64 (x : BitVec 64) : popcountNat x.toNat = popcountFuel 64 x.toNat :=
+  (popcountFuel_eq_popcountNat 64 x.toNat x.isLt).symm
+
+private theorem natBitLength_bv64 (x : BitVec 64) : natBitLength x.toNat = bitLengthFuel 64 x.toNat :=
+  (bitLengthFuel_eq_natBitLength 64 x.toNat x.isLt).symm
+
+/-- Concrete edge-case parity witnesses (`0`, `-5`, `INT64_MIN = -2^63`, `INT64_MAX = 2^63 - 1`). -/
+theorem intBitManip_edge_cases :
+    (popcountNat (absU64 (0#64)).toNat = 0) ∧
+    (jitBitLengthFromClz (clz64 (absU64 (0#64))) = 0) ∧
+    (popcountNat (absU64 (-5#64)).toNat = 2) ∧
+    (jitBitLengthFromClz (clz64 (absU64 (-5#64))) = 3) ∧
+    (popcountNat (absU64 (BitVec.intMin 64)).toNat = 1) ∧
+    (jitBitLengthFromClz (clz64 (absU64 (BitVec.intMin 64))) = 64) ∧
+    (popcountNat (absU64 (BitVec.intMax 64)).toNat = 63) ∧
+    (jitBitLengthFromClz (clz64 (absU64 (BitVec.intMax 64))) = 63) := by
+  simp only [clz64, jitBitLengthFromClz, popcountNat_bv64, natBitLength_bv64]
+  decide
+
+-- =========================================================================
+-- 22.5. General Dict/List Container OSR Forward-Progress, Nested `list[int32]`
+--       SmallInt48 Overflow-Freedom & Per-Header Bounded-Deopt State Machine
+-- =========================================================================
+
+/-- Production mirror of `abi.abi_osr_step_advance`. -/
+def osrStepAdvance (pc stepInc endPc : Nat) : Nat :=
+  if stepInc ≥ 1 ∧ pc + stepInc ≤ endPc then 1 else 0
+
+/-- Every accepted OSR opcode lowering step strictly advances `pc` within `endPc`. -/
+theorem osrStepAdvance_strict_progress (pc stepInc endPc : Nat)
+    (h : osrStepAdvance pc stepInc endPc = 1) :
+    pc < pc + stepInc ∧ pc + stepInc ≤ endPc := by
+  unfold osrStepAdvance at h
+  split at h <;> omega
+
+/-- Negative control: zero-advance (`step_inc = 0`) is unconditionally rejected fail-closed. -/
+theorem osrStepAdvance_rejects_zero (pc endPc : Nat) :
+    osrStepAdvance pc 0 endPc = 0 := by
+  simp [osrStepAdvance]
+
+/-- Production mirror of `abi.abi_osr_nested_int32_safe`. -/
+def osrNestedInt32Safe (outerRem totalInner maxAbsDelta aliasFree : Nat) : Nat :=
+  if outerRem ≤ 16384 ∧ totalInner ≤ 16777216 ∧ maxAbsDelta ≤ 1024 ∧ aliasFree = 1 then 1 else 0
+
+/-- Nested `list[int32]` accumulation soundness: starting from any `|v0| ≤ 2^30` and applying
+    at most `k ≤ totalInner ≤ 2^24` steps with `|delta| ≤ maxAbsDelta ≤ 1024` keeps the result
+    strictly inside `SmallInt48 = [-2^47, 2^47 - 1]` (zero truncation, zero `Int64` overflow). -/
+theorem osrNestedInt32Safe_fits_smallint48
+    (outerRem totalInner maxAbsDelta aliasFree k : Nat)
+    (initVal delta : Int)
+    (hsafe : osrNestedInt32Safe outerRem totalInner maxAbsDelta aliasFree = 1)
+    (hk : k ≤ totalInner)
+    (hinitLo : -(1073741824 : Int) ≤ initVal)
+    (hinitHi : initVal ≤ (1073741824 : Int))
+    (hdLo : -(maxAbsDelta : Int) ≤ delta)
+    (hdHi : delta ≤ (maxAbsDelta : Int)) :
+    -(140737488355328 : Int) ≤ initVal + (k : Int) * delta ∧
+    initVal + (k : Int) * delta ≤ (140737488355327 : Int) := by
+  unfold osrNestedInt32Safe at hsafe
+  split at hsafe
+  · rename_i hcond
+    have hk_le : k ≤ 16777216 := Nat.le_trans hk hcond.2.1
+    have hd_lo : -(1024 : Int) ≤ delta := by omega
+    have hd_hi : delta ≤ (1024 : Int) := by omega
+    have hmul_hi : (k : Int) * delta ≤ (k : Int) * 1024 :=
+      Int.mul_le_mul_of_nonneg_left hd_hi (Int.natCast_nonneg k)
+    have hmul_lo : (k : Int) * (-(1024 : Int)) ≤ (k : Int) * delta :=
+      Int.mul_le_mul_of_nonneg_left hd_lo (Int.natCast_nonneg k)
+    have hk_int : (k : Int) ≤ 16777216 := Int.ofNat_le.mpr hk_le
+    omega
+  · cases hsafe
+
+/-- Negative control: aliasing (`aliasFree = 0`) or excessive inner work (`> 2^24`) is rejected. -/
+theorem osrNestedInt32Safe_rejects_alias_or_overflow
+    (outerRem totalInner maxAbsDelta : Nat) :
+    (osrNestedInt32Safe outerRem totalInner maxAbsDelta 0 = 0) ∧
+    (osrNestedInt32Safe outerRem 16777217 maxAbsDelta 1 = 0) := by
+  simp [osrNestedInt32Safe]
+
+/-- Production mirror of `abi.abi_osr_header_next_tier`. -/
+def osrHeaderNextTier (curTier execOk isCompiled deoptCnt maxDeopts : Nat) : Nat :=
+  if curTier = 3 then 3
+  else if execOk = 1 then 1
+  else if isCompiled = 0 then 3
+  else if deoptCnt + 1 ≥ maxDeopts then 3
+  else 2
+
+/-- Per-header OSR state machine stays in `[0, 3]` and tier `3` (disabled) is absorbing. -/
+theorem osrHeaderNextTier_bounded_and_absorbing
+    (curTier execOk isCompiled deoptCnt maxDeopts : Nat) :
+    (osrHeaderNextTier curTier execOk isCompiled deoptCnt maxDeopts ≤ 3) ∧
+    (osrHeaderNextTier 3 execOk isCompiled deoptCnt maxDeopts = 3) := by
+  unfold osrHeaderNextTier
+  constructor
+  · split
+    · omega
+    · split
+      · omega
+      · split
+        · omega
+        · split <;> omega
+  · simp
+
+/-- Exhausting the per-header deopt budget permanently disables retries (`tier = 3`). -/
+theorem osrHeaderNextTier_exhausted_disables
+    (curTier deoptCnt maxDeopts : Nat)
+    (hexh : deoptCnt + 1 ≥ maxDeopts) :
+    osrHeaderNextTier curTier 0 1 deoptCnt maxDeopts = 3 := by
+  unfold osrHeaderNextTier
+  split
+  · rfl
+  · simp
+
+-- =========================================================================
+-- 22.6. General Dict/List Container OSR Safety, Deopt State Equivalence,
+--       Index Bounds Elision, Zero-Deopt Steady-State & Unboxed Memory Safety
+-- =========================================================================
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_osr_container_guard_ok`. -/
+def osrContainerGuard (kindMatch shapeMatch versionMatch stOk : Nat) : Nat :=
+  if kindMatch = 1 ∧ shapeMatch = 1 ∧ versionMatch = 1 ∧ stOk = 1 then 1 else 0
+
+theorem osrContainerGuard_exact (kindMatch shapeMatch versionMatch stOk : Nat)
+    (_hk : kindMatch ≤ 1) (_hs : shapeMatch ≤ 1) (_hv : versionMatch ≤ 1) (_ht : stOk ≤ 1) :
+    (kindMatch = 1 ∧ shapeMatch = 1 ∧ versionMatch = 1 ∧ stOk = 1 →
+      osrContainerGuard kindMatch shapeMatch versionMatch stOk = 1) ∧
+    (kindMatch = 0 ∨ shapeMatch = 0 ∨ versionMatch = 0 ∨ stOk = 0 →
+      osrContainerGuard kindMatch shapeMatch versionMatch stOk = 0) := by
+  unfold osrContainerGuard
+  constructor
+  · intro h; simp [h]
+  · intro h
+    split
+    · omega
+    · rfl
+
+theorem osrContainerGuard_rejects_kind_mismatch (shapeMatch versionMatch stOk : Nat) :
+    osrContainerGuard 0 shapeMatch versionMatch stOk = 0 := by
+  simp [osrContainerGuard]
+
+theorem osrContainerGuard_rejects_shape_mismatch (kindMatch versionMatch stOk : Nat) :
+    osrContainerGuard kindMatch 0 versionMatch stOk = 0 := by
+  simp [osrContainerGuard]
+
+theorem osrContainerGuard_rejects_version_drift (kindMatch shapeMatch stOk : Nat) :
+    osrContainerGuard kindMatch shapeMatch 0 stOk = 0 := by
+  simp [osrContainerGuard]
+
+theorem osrContainerGuard_rejects_multithread_st (kindMatch shapeMatch versionMatch : Nat) :
+    osrContainerGuard kindMatch shapeMatch versionMatch 0 = 0 := by
+  simp [osrContainerGuard]
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_osr_deopt_commit_plan`. -/
+def osrDeoptCommitPlan (deoptFlag excCode hasMut : Nat) : Nat :=
+  if deoptFlag = 1 then
+    if hasMut = 1 then 3 else 1
+  else if excCode > 0 then 2
+  else 0
+
+theorem osrDeoptCommitPlan_exact (deoptFlag excCode hasMut : Nat)
+    (_hd : deoptFlag ≤ 1) (_he : excCode ≤ 6) (_hm : hasMut ≤ 1) :
+    (deoptFlag = 1 ∧ hasMut = 1 → osrDeoptCommitPlan deoptFlag excCode hasMut = 3) ∧
+    (deoptFlag = 1 ∧ hasMut = 0 → osrDeoptCommitPlan deoptFlag excCode hasMut = 1) ∧
+    (deoptFlag = 0 ∧ excCode > 0 → osrDeoptCommitPlan deoptFlag excCode hasMut = 2) ∧
+    (deoptFlag = 0 ∧ excCode = 0 → osrDeoptCommitPlan deoptFlag excCode hasMut = 0) ∧
+    osrDeoptCommitPlan deoptFlag excCode hasMut ≤ 3 := by
+  unfold osrDeoptCommitPlan
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro ⟨h1, h2⟩; simp [h1, h2]
+  · intro ⟨h1, h2⟩; simp [h1, h2]
+  · intro ⟨h1, h2⟩; simp [h1, h2]
+  · intro ⟨h1, h2⟩; simp [h1, h2]
+  · split
+    · split <;> omega
+    · split <;> omega
+
+theorem osrDeoptCommitPlan_rejects_postmut_deopt (excCode : Nat) :
+    osrDeoptCommitPlan 1 excCode 1 = 3 := by
+  simp [osrDeoptCommitPlan]
+
+theorem osrDeoptCommitPlan_clean_deopt_premut_only (deoptFlag excCode hasMut : Nat)
+    (hm : hasMut ≤ 1)
+    (h : osrDeoptCommitPlan deoptFlag excCode hasMut = 1) :
+    deoptFlag = 1 ∧ hasMut = 0 := by
+  unfold osrDeoptCommitPlan at h
+  split at h
+  · split at h <;> omega
+  · split at h <;> omega
+
+theorem osrDeoptCommitPlan_exc_never_replays (excCode hasMut : Nat) (hpos : excCode > 0) :
+    osrDeoptCommitPlan 0 excCode hasMut = 2 := by
+  simp [osrDeoptCommitPlan, hpos]
+
+theorem osrDeoptCommitPlan_normal_zero_deopt (hasMut : Nat) :
+    osrDeoptCommitPlan 0 0 hasMut = 0 := by
+  simp [osrDeoptCommitPlan]
+
+/-- Abstract OSR container loop state for deopt state-equivalence & prefix-commit proofs. -/
+structure OsrExecState where
+  mem     : List Int
+  cur     : Nat
+  deopt   : Bool
+  exc     : Nat
+  mutated : Bool
+  deriving DecidableEq
+
+/-- Single-iteration transition of a container OSR body (guard -> optional mutation -> cursor advance). -/
+inductive OsrIterOutcome where
+  | ok    (nextMem : List Int)
+  | deopt
+  | raise (excCode : Nat)
+  deriving DecidableEq
+
+def stepOsrIter (st : OsrExecState) (out : OsrIterOutcome) : OsrExecState :=
+  if st.deopt || st.exc ≠ 0 then st
+  else match out with
+    | .ok m     => { mem := m, cur := st.cur + 1, deopt := false, exc := 0, mutated := true }
+    | .deopt    => { st with deopt := true }
+    | .raise ec => { st with exc := ec }
+
+def runOsrTrace : OsrExecState → List OsrIterOutcome → OsrExecState
+  | st, []      => st
+  | st, o :: os => runOsrTrace (stepOsrIter st o) os
+
+/-- Reference VM loop step on normal (non-deopt, non-raising) iterations. -/
+def stepVmIter (_mem : List Int) (cur : Nat) (nextMem : List Int) : List Int × Nat :=
+  (nextMem, cur + 1)
+
+def runVmTrace : List Int → Nat → List (List Int) → List Int × Nat
+  | mem, cur, []      => (mem, cur)
+  | mem, cur, m :: ms =>
+    let p := stepVmIter mem cur m
+    runVmTrace p.1 p.2 ms
+
+theorem osrCleanDeopt_preserves_mem (st : OsrExecState) (h0 : st.deopt = false) (he : st.exc = 0) :
+    (stepOsrIter st .deopt).mem = st.mem := by
+  simp [stepOsrIter, h0, he]
+
+theorem osrCleanDeopt_preserves_cursor (st : OsrExecState) (h0 : st.deopt = false) (he : st.exc = 0) :
+    (stepOsrIter st .deopt).cur = st.cur := by
+  simp [stepOsrIter, h0, he]
+
+theorem osrNormalStep_eq_vmStep (st : OsrExecState) (m : List Int)
+    (h0 : st.deopt = false) (he : st.exc = 0) :
+    let st' := stepOsrIter st (.ok m)
+    (st'.mem, st'.cur) = stepVmIter st.mem st.cur m := by
+  simp [stepOsrIter, stepVmIter, h0, he]
+
+theorem osrNormalLoop_eq_vmLoop :
+    ∀ (ms : List (List Int)) (st : OsrExecState),
+      st.deopt = false → st.exc = 0 →
+      let st' := runOsrTrace st (ms.map OsrIterOutcome.ok)
+      (st'.mem, st'.cur) = runVmTrace st.mem st.cur ms ∧ st'.deopt = false ∧ st'.exc = 0
+  | [], st, hd, he => by
+    simp [runOsrTrace, runVmTrace, hd, he]
+  | m :: ms, st, hd, he => by
+    simp only [List.map_cons, runOsrTrace, runVmTrace, stepOsrIter, stepVmIter, hd, he,
+      ne_eq, not_true_eq_false, Bool.false_or]
+    exact osrNormalLoop_eq_vmLoop ms { mem := m, cur := st.cur + 1, deopt := false, exc := 0, mutated := true } rfl rfl
+
+theorem osrExcStep_commits_exact_prefix
+    (prefixMs : List (List Int)) (tail : List OsrIterOutcome)
+    (st : OsrExecState) (ec : Nat)
+    (hd : st.deopt = false) (he : st.exc = 0) (hec : ec ≠ 0) :
+    let finalSt := runOsrTrace st (prefixMs.map OsrIterOutcome.ok ++ (.raise ec :: tail))
+    (finalSt.mem, finalSt.cur) = runVmTrace st.mem st.cur prefixMs ∧
+    finalSt.deopt = false ∧ finalSt.exc = ec := by
+  have hrun_append : ∀ (xs ys : List OsrIterOutcome) (s : OsrExecState),
+      runOsrTrace s (xs ++ ys) = runOsrTrace (runOsrTrace s xs) ys := by
+    intro xs
+    induction xs with
+    | nil => intro ys s; rfl
+    | cons x xs ih => intro ys s; exact ih ys (stepOsrIter s x)
+  have hstuck : ∀ (ys : List OsrIterOutcome) (s : OsrExecState),
+      s.exc ≠ 0 → runOsrTrace s ys = s := by
+    intro ys
+    induction ys with
+    | nil => intro s _; rfl
+    | cons y ys ih =>
+      intro s hs
+      have hstep : stepOsrIter s y = s := by
+        unfold stepOsrIter
+        simp [hs]
+      simp [runOsrTrace, hstep, ih s hs]
+  dsimp only
+  rw [hrun_append]
+  have hpref := osrNormalLoop_eq_vmLoop prefixMs st hd he
+  rcases hpref with ⟨hvm, hpd, hpe⟩
+  have hstepRaise :
+      stepOsrIter (runOsrTrace st (prefixMs.map OsrIterOutcome.ok)) (.raise ec) =
+      { runOsrTrace st (prefixMs.map OsrIterOutcome.ok) with exc := ec } := by
+    unfold stepOsrIter
+    simp [hpd, hpe]
+  simp only [runOsrTrace, hstepRaise]
+  rw [hstuck tail { runOsrTrace st (prefixMs.map OsrIterOutcome.ok) with exc := ec } hec]
+  exact ⟨hvm, hpd, rfl⟩
+
+theorem osrPostMutDeopt_forbidden_by_plan (st : OsrExecState) (m : List Int)
+    (hd : st.deopt = false) (he : st.exc = 0) :
+    let st1 := stepOsrIter st (.ok m)
+    let st2 := stepOsrIter st1 .deopt
+    osrDeoptCommitPlan (if st2.deopt then 1 else 0) st2.exc (if st2.mutated then 1 else 0) = 3 := by
+  simp [stepOsrIter, osrDeoptCommitPlan, hd, he]
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_osr_list_idx_elision_ok`. -/
+def osrListIdxElision (idxLo idxHi listLen listMutatedLen : Int) : Nat :=
+  if idxLo ≥ idxHi then 1
+  else if idxLo ≥ 0 ∧ idxHi ≤ listLen ∧ listMutatedLen = 0 then 1
+  else 0
+
+theorem osrListIdxElision_elem_safe (idxLo idxHi listLen listMutatedLen idx : Int)
+    (hok : osrListIdxElision idxLo idxHi listLen listMutatedLen = 1)
+    (hlo : idxLo ≤ idx) (hhi : idx < idxHi) :
+    0 ≤ idx ∧ idx < listLen ∧ listMutatedLen = 0 := by
+  unfold osrListIdxElision at hok
+  split at hok
+  · omega
+  · split at hok <;> omega
+
+theorem osrListIdxElision_empty_vacuous (idxLo idxHi listLen listMutatedLen : Int)
+    (hempty : idxLo ≥ idxHi) :
+    osrListIdxElision idxLo idxHi listLen listMutatedLen = 1 := by
+  unfold osrListIdxElision
+  simp [hempty]
+
+theorem osrListIdxElision_rejects_len_mutation (idxLo idxHi listLen : Int) (hne : idxLo < idxHi) :
+    osrListIdxElision idxLo idxHi listLen 1 = 0 := by
+  unfold osrListIdxElision
+  split
+  · omega
+  · split <;> omega
+
+theorem osrListIdxElision_rejects_neg_lo (idxLo idxHi listLen listMutatedLen : Int)
+    (hne : idxLo < idxHi) (hneg : idxLo < 0) :
+    osrListIdxElision idxLo idxHi listLen listMutatedLen = 0 := by
+  unfold osrListIdxElision
+  split
+  · omega
+  · split <;> omega
+
+theorem osrListIdxElision_rejects_oob_hi (idxLo idxHi listLen listMutatedLen : Int)
+    (hne : idxLo < idxHi) (hoob : idxHi > listLen) :
+    osrListIdxElision idxLo idxHi listLen listMutatedLen = 0 := by
+  unfold osrListIdxElision
+  split
+  · omega
+  · split <;> omega
+
+theorem osrListIdxElision_monotone_len (idxLo idxHi len1 len2 listMutatedLen : Int)
+    (hok : osrListIdxElision idxLo idxHi len1 listMutatedLen = 1) (hle : len1 ≤ len2) :
+    osrListIdxElision idxLo idxHi len2 listMutatedLen = 1 := by
+  unfold osrListIdxElision at hok ⊢
+  split at hok
+  · rename_i he; simp [he]
+  · split at hok
+    · rename_i hne hc
+      split
+      · rfl
+      · split
+        · rfl
+        · omega
+    · cases hok
+
+theorem osrListIdxElision_subrange_preserved (lo1 hi1 lo2 hi2 listLen listMutatedLen : Int)
+    (hok : osrListIdxElision lo1 hi1 listLen listMutatedLen = 1)
+    (h1 : lo1 < hi1) (hsubLo : lo1 ≤ lo2) (hsubHi : hi2 ≤ hi1) :
+    osrListIdxElision lo2 hi2 listLen listMutatedLen = 1 := by
+  unfold osrListIdxElision at hok ⊢
+  split at hok
+  · omega
+  · split at hok
+    · split
+      · rfl
+      · split
+        · rfl
+        · omega
+    · cases hok
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_osr_steady_state_preserve`. -/
+def osrSteadyStatePreserve (curTier guardPassed elemFitsUnboxed lenUnchanged : Nat) : Nat :=
+  if curTier = 1 ∧ guardPassed = 1 ∧ elemFitsUnboxed = 1 ∧ lenUnchanged = 1 then 1 else 0
+
+theorem osrSteadyState_zero_deopt (curTier guardPassed elemFitsUnboxed lenUnchanged deoptCnt maxDeopts : Nat)
+    (hs : osrSteadyStatePreserve curTier guardPassed elemFitsUnboxed lenUnchanged = 1) :
+    curTier = 1 ∧ osrHeaderNextTier curTier 1 1 deoptCnt maxDeopts = 1 := by
+  unfold osrSteadyStatePreserve at hs
+  split at hs
+  · rename_i hc
+    refine ⟨hc.1, ?_⟩
+    rw [hc.1]
+    simp [osrHeaderNextTier]
+  · cases hs
+
+def osrSteadyRun (n : Nat) (tier deopts maxDeopts : Nat) : Nat × Nat :=
+  match n with
+  | 0     => (tier, deopts)
+  | k + 1 =>
+    let nextT := osrHeaderNextTier tier 1 1 deopts maxDeopts
+    osrSteadyRun k nextT deopts maxDeopts
+
+theorem osrSteadyState_multi_iter_zero_deopt (n maxDeopts : Nat) :
+    osrSteadyRun n 1 0 maxDeopts = (1, 0) := by
+  induction n with
+  | zero => rfl
+  | succ k ih =>
+    simp only [osrSteadyRun, osrHeaderNextTier]
+    exact ih
+
+theorem osrSteadyState_rejects_non_compiled (curTier guardPassed elemFitsUnboxed lenUnchanged : Nat)
+    (hnc : curTier ≠ 1) :
+    osrSteadyStatePreserve curTier guardPassed elemFitsUnboxed lenUnchanged = 0 := by
+  unfold osrSteadyStatePreserve
+  split <;> omega
+
+theorem osrSteadyState_rejects_guard_fail (curTier elemFitsUnboxed lenUnchanged : Nat) :
+    osrSteadyStatePreserve curTier 0 elemFitsUnboxed lenUnchanged = 0 := by
+  simp [osrSteadyStatePreserve]
+
+theorem osrSteadyState_rejects_box_overflow (curTier guardPassed lenUnchanged : Nat) :
+    osrSteadyStatePreserve curTier guardPassed 0 lenUnchanged = 0 := by
+  simp [osrSteadyStatePreserve]
+
+theorem osrSteadyState_rejects_len_change (curTier guardPassed elemFitsUnboxed : Nat) :
+    osrSteadyStatePreserve curTier guardPassed elemFitsUnboxed 0 = 0 := by
+  simp [osrSteadyStatePreserve]
+
+theorem osrHeaderNextTier_steady_fixed_point (deoptCnt maxDeopts : Nat) :
+    osrHeaderNextTier 1 1 1 deoptCnt maxDeopts = 1 := by
+  simp [osrHeaderNextTier]
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_osr_unboxed_elem_mem_safe`. -/
+def osrUnboxedElemMemSafe (elemIdx listLen bufBytes isAliased : Int) : Nat :=
+  if elemIdx ≥ 0 ∧ elemIdx < listLen ∧ (elemIdx + 1) * 8 ≤ bufBytes ∧ isAliased = 0 then 1 else 0
+
+theorem osrUnboxedElem_byte_offset_in_bounds (elemIdx listLen bufBytes isAliased : Int)
+    (hok : osrUnboxedElemMemSafe elemIdx listLen bufBytes isAliased = 1) :
+    0 ≤ elemIdx * 8 ∧ elemIdx * 8 + 8 ≤ bufBytes ∧ isAliased = 0 := by
+  unfold osrUnboxedElemMemSafe at hok
+  split at hok <;> omega
+
+theorem osrUnboxedElem_aligned_8 (elemIdx : Int) :
+    (elemIdx * 8) % 8 = 0 := by
+  omega
+
+theorem osrUnboxedElem_distinct_indices_disjoint_bytes (i j : Int) (hne : i ≠ j) :
+    i * 8 + 8 ≤ j * 8 ∨ j * 8 + 8 ≤ i * 8 := by
+  omega
+
+theorem osrUnboxedElem_rejects_alias (elemIdx listLen bufBytes : Int) :
+    osrUnboxedElemMemSafe elemIdx listLen bufBytes 1 = 0 := by
+  simp [osrUnboxedElemMemSafe]
+
+theorem osrUnboxedElem_rejects_neg_idx (elemIdx listLen bufBytes isAliased : Int) (hn : elemIdx < 0) :
+    osrUnboxedElemMemSafe elemIdx listLen bufBytes isAliased = 0 := by
+  unfold osrUnboxedElemMemSafe
+  split <;> omega
+
+theorem osrUnboxedElem_rejects_oob_idx (elemIdx listLen bufBytes isAliased : Int) (ho : elemIdx ≥ listLen) :
+    osrUnboxedElemMemSafe elemIdx listLen bufBytes isAliased = 0 := by
+  unfold osrUnboxedElemMemSafe
+  split <;> omega
+
+theorem osrUnboxedElem_rejects_short_buf (elemIdx listLen bufBytes isAliased : Int)
+    (hs : (elemIdx + 1) * 8 > bufBytes) :
+    osrUnboxedElemMemSafe elemIdx listLen bufBytes isAliased = 0 := by
+  unfold osrUnboxedElemMemSafe
+  split <;> omega
+
+theorem osrUnboxedElem_hiOr_smallInt48_keep (hiOr : Nat) (h : hiOr < 140737488355328) :
+    hiOr / 140737488355328 = 0 := by
+  omega
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_osr_dict_slot_version_ok`. -/
+def osrDictSlotVersionOk (verEntry verCur keyFastHashable tableMask : Nat) : Nat :=
+  if verEntry = verCur ∧ keyFastHashable = 1 ∧ tableMask ≥ 7 then 1 else 0
+
+theorem osrDictSlotVersion_probe_in_bounds (verEntry verCur keyFastHashable tableMask h : Nat)
+    (hok : osrDictSlotVersionOk verEntry verCur keyFastHashable tableMask = 1) :
+    verEntry = verCur ∧ h % (tableMask + 1) ≤ tableMask := by
+  unfold osrDictSlotVersionOk at hok
+  split at hok
+  · rename_i hc
+    have hlt : h % (tableMask + 1) < tableMask + 1 := Nat.mod_lt h (by omega)
+    exact ⟨hc.1, by omega⟩
+  · cases hok
+
+theorem osrDictSlotVersion_rejects_stale_ver (verEntry verCur keyFastHashable tableMask : Nat)
+    (hne : verEntry ≠ verCur) :
+    osrDictSlotVersionOk verEntry verCur keyFastHashable tableMask = 0 := by
+  unfold osrDictSlotVersionOk
+  split <;> omega
+
+theorem osrDictSlotVersion_rejects_unhashable_key (verEntry verCur tableMask : Nat) :
+    osrDictSlotVersionOk verEntry verCur 0 tableMask = 0 := by
+  simp [osrDictSlotVersionOk]
+
+theorem osrDictSlotVersion_rejects_small_mask (verEntry verCur keyFastHashable tableMask : Nat)
+    (hsm : tableMask < 7) :
+    osrDictSlotVersionOk verEntry verCur keyFastHashable tableMask = 0 := by
+  unfold osrDictSlotVersionOk
+  split <;> omega
+
+-- =========================================================================
+-- 22.7. A-11 v2 `.kbc` v2 Proof-Carrying `FACT` Soundness, SHA-256 Sealing,
+--       CFG Dominance, `DEF-295` FP Firewall & Memory Write Invalidation
+-- =========================================================================
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_kbc_v2_header_flags_ok`. -/
+def kbcV2HeaderFlags (ver flags : Int) : Nat :=
+  if flags < 0 then 0
+  else if ver = 1 then
+    if flags ≤ 127 ∧ (((flags / 32) % 2) = 0 ∨ (flags % 2) = 1) then 1 else 0
+  else if ver = 2 then
+    if flags ≤ 255 ∧ (((flags / 32) % 2) = 0 ∨ (flags % 2) = 1) then 1 else 0
+  else 0
+
+theorem kbcV2HeaderFlags_exact (ver flags : Int) :
+    (ver ≠ 1 ∧ ver ≠ 2 → kbcV2HeaderFlags ver flags = 0) ∧
+    (flags < 0 → kbcV2HeaderFlags ver flags = 0) ∧
+    (ver = 1 ∧ flags ≥ 128 → kbcV2HeaderFlags ver flags = 0) ∧
+    (ver = 2 ∧ flags > 255 → kbcV2HeaderFlags ver flags = 0) ∧
+    (((flags / 32) % 2) = 1 ∧ (flags % 2) = 0 → kbcV2HeaderFlags ver flags = 0) := by
+  unfold kbcV2HeaderFlags
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro ⟨h1, h2⟩
+    by_cases hn : flags < 0
+    · simp [hn]
+    · simp [hn, h1, h2]
+  · intro hn; simp [hn]
+  · intro ⟨h1, h2⟩
+    subst h1
+    have hnn : ¬ (flags < 0) := by omega
+    have hgt : ¬ (flags ≤ 127) := by omega
+    simp [hnn, hgt]
+  · intro ⟨h1, h2⟩
+    subst h1
+    have hnn : ¬ (flags < 0) := by omega
+    have hgt : ¬ (flags ≤ 255) := by omega
+    simp [hnn, hgt]
+  · intro ⟨h1, h2⟩
+    split
+    · rfl
+    · split
+      · split <;> omega
+      · split
+        · split <;> omega
+        · rfl
+
+theorem kbcV2HeaderFlags_rejects_v1_has_facts :
+    kbcV2HeaderFlags 1 128 = 0 ∧ kbcV2HeaderFlags 1 129 = 0 := by
+  decide
+
+theorem kbcV2HeaderFlags_accepts_v2_has_facts :
+    kbcV2HeaderFlags 2 128 = 1 ∧ kbcV2HeaderFlags 2 129 = 1 := by
+  decide
+
+theorem kbcV2HeaderFlags_rejects_v2_high_bits (flags : Int) (h : flags ≥ 256) :
+    kbcV2HeaderFlags 2 flags = 0 := by
+  unfold kbcV2HeaderFlags
+  have hnn : ¬ (flags < 0) := by omega
+  have hgt : ¬ (flags ≤ 255) := by omega
+  simp [hnn, hgt]
+
+theorem kbcV2HeaderFlags_rejects_orphan_reloc_ext (ver : Int) :
+    kbcV2HeaderFlags ver 32 = 0 ∧ kbcV2HeaderFlags ver 160 = 0 := by
+  unfold kbcV2HeaderFlags
+  constructor
+  · split; rfl; split; decide; split; decide; rfl
+  · split; rfl; split; decide; split; decide; rfl
+
+theorem kbcV2HeaderFlags_rejects_bad_ver (ver flags : Int) (h1 : ver ≠ 1) (h2 : ver ≠ 2) :
+    kbcV2HeaderFlags ver flags = 0 := by
+  exact (kbcV2HeaderFlags_exact ver flags).1 ⟨h1, h2⟩
+
+theorem kbcV2HeaderFlags_v1_subset_v2 (flags : Int) (h : kbcV2HeaderFlags 1 flags = 1) :
+    kbcV2HeaderFlags 2 flags = 1 := by
+  unfold kbcV2HeaderFlags at h ⊢
+  by_cases hnn : flags < 0
+  · simp [hnn] at h
+  · simp only [hnn, ↓reduceIte] at h ⊢
+    simp only [show (2 : Int) ≠ 1 by decide, ↓reduceIte]
+    split at h
+    · rename_i hc
+      have h255 : flags ≤ 255 ∧ ((flags / 32) % 2 = 0 ∨ flags % 2 = 1) := ⟨by omega, hc.2⟩
+      simp [h255]
+    · cases h
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_kbc_v2_fact_target_match_ok`. -/
+def kbcV2FactTargetMatch (targetKind factKind : Nat) : Nat :=
+  if targetKind = 0 then
+    if factKind ≤ 2 ∨ factKind = 4 then 1 else 0
+  else if targetKind = 1 then
+    if factKind = 3 ∨ factKind = 5 then 1 else 0
+  else 0
+
+theorem kbcV2FactTargetMatch_exact (targetKind factKind : Nat) :
+    (targetKind = 0 ∧ (factKind ≤ 2 ∨ factKind = 4) → kbcV2FactTargetMatch targetKind factKind = 1) ∧
+    (targetKind = 1 ∧ (factKind = 3 ∨ factKind = 5) → kbcV2FactTargetMatch targetKind factKind = 1) ∧
+    (targetKind > 1 ∨ factKind > 5 → kbcV2FactTargetMatch targetKind factKind = 0) := by
+  unfold kbcV2FactTargetMatch
+  refine ⟨?_, ?_, ?_⟩
+  · intro ⟨h1, h2⟩; simp [h1, h2]
+  · intro ⟨h1, h2⟩; simp [h1, h2]
+  · intro h; rcases h with h | h
+    · split; omega; split; omega; rfl
+    · split; split <;> omega; split; split <;> omega; rfl
+
+theorem kbcV2FactTargetMatch_ssa_mem_disjoint (factKind : Nat) :
+    ¬ (kbcV2FactTargetMatch 0 factKind = 1 ∧ kbcV2FactTargetMatch 1 factKind = 1) := by
+  unfold kbcV2FactTargetMatch
+  intro ⟨h0, h1⟩
+  simp at h0 h1
+  omega
+
+theorem kbcV2FactTargetMatch_rejects_ssa_disjoint :
+    kbcV2FactTargetMatch 0 3 = 0 ∧ kbcV2FactTargetMatch 0 5 = 0 := by
+  decide
+
+theorem kbcV2FactTargetMatch_rejects_mem_intrange_ssa :
+    kbcV2FactTargetMatch 1 0 = 0 ∧ kbcV2FactTargetMatch 1 1 = 0 ∧
+    kbcV2FactTargetMatch 1 2 = 0 ∧ kbcV2FactTargetMatch 1 4 = 0 := by
+  decide
+
+theorem kbcV2FactTargetMatch_rejects_invalid_tags (targetKind factKind : Nat)
+    (h : targetKind ≥ 2 ∨ factKind ≥ 6) :
+    kbcV2FactTargetMatch targetKind factKind = 0 := by
+  exact (kbcV2FactTargetMatch_exact targetKind factKind).2.2 (by omega)
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_kbc_v2_fact_bounds_ok`. -/
+def kbcV2FactBounds (kindTag bw : Nat) (val0 val1 memRegion : Int) : Nat :=
+  if kindTag = 0 ∨ kindTag = 5 then
+    if val0 > val1 then 0
+    else if bw = 1 then if val0 ≥ 0 ∧ val1 ≤ 1 then 1 else 0
+    else if bw = 8 then if val0 ≥ -128 ∧ val1 ≤ 127 then 1 else 0
+    else if bw = 16 then if val0 ≥ -32768 ∧ val1 ≤ 32767 then 1 else 0
+    else if bw = 32 then if val0 ≥ -2147483648 ∧ val1 ≤ 2147483647 then 1 else 0
+    else if bw = 64 then 1
+    else 0
+  else if kindTag = 1 ∨ kindTag = 2 then
+    if val0 = 0 ∧ val1 = 0 then 1 else 0
+  else if kindTag = 3 then
+    if memRegion ≥ 0 ∧ val0 ≥ 0 ∧ val0 ≠ memRegion ∧ val1 = 0 then 1 else 0
+  else if kindTag = 4 then
+    if val0 ≥ 0 ∧ val0 ≤ 1000000 ∧ val1 = 0 then 1 else 0
+  else 0
+
+theorem kbcV2FactBounds_exact (kindTag bw : Nat) (val0 val1 memRegion : Int) :
+    (kindTag > 5 → kbcV2FactBounds kindTag bw val0 val1 memRegion = 0) ∧
+    ((kindTag = 0 ∨ kindTag = 5) ∧ val0 > val1 → kbcV2FactBounds kindTag bw val0 val1 memRegion = 0) ∧
+    ((kindTag = 1 ∨ kindTag = 2) → (kbcV2FactBounds kindTag bw val0 val1 memRegion = 1 ↔ val0 = 0 ∧ val1 = 0)) ∧
+    (kindTag = 3 → (kbcV2FactBounds kindTag bw val0 val1 memRegion = 1 ↔
+      memRegion ≥ 0 ∧ val0 ≥ 0 ∧ val0 ≠ memRegion ∧ val1 = 0)) ∧
+    (kindTag = 4 → (kbcV2FactBounds kindTag bw val0 val1 memRegion = 1 ↔
+      val0 ≥ 0 ∧ val0 ≤ 1000000 ∧ val1 = 0)) := by
+  unfold kbcV2FactBounds
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro h; split; omega; split; omega; split; omega; split; omega; rfl
+  · intro ⟨hk, hv⟩; simp [hk, hv]
+  · intro hk
+    have h05 : ¬ (kindTag = 0 ∨ kindTag = 5) := by omega
+    simp [h05, hk]
+  · intro hk; subst hk; simp
+  · intro hk; subst hk; simp
+
+theorem kbcV2FactBounds_rejects_inverted_range (bw : Nat) (lo hi memRegion : Int) (h : lo > hi) :
+    kbcV2FactBounds 0 bw lo hi memRegion = 0 ∧ kbcV2FactBounds 5 bw lo hi memRegion = 0 := by
+  simp [kbcV2FactBounds, h]
+
+theorem kbcV2FactBounds_rejects_i1_oob (lo hi memRegion : Int) (h : lo < 0 ∨ hi > 1) :
+    kbcV2FactBounds 0 1 lo hi memRegion = 0 := by
+  unfold kbcV2FactBounds
+  have hbad : ¬ (lo ≥ 0 ∧ hi ≤ 1) := by omega
+  by_cases hinv : lo > hi <;> simp [hinv, hbad]
+
+theorem kbcV2FactBounds_rejects_i8_oob (lo hi memRegion : Int) (h : lo < -128 ∨ hi > 127) :
+    kbcV2FactBounds 0 8 lo hi memRegion = 0 := by
+  unfold kbcV2FactBounds
+  have hbad : ¬ (lo ≥ -128 ∧ hi ≤ 127) := by omega
+  by_cases hinv : lo > hi <;> simp [hinv, hbad]
+
+theorem kbcV2FactBounds_rejects_i16_oob (lo hi memRegion : Int) (h : lo < -32768 ∨ hi > 32767) :
+    kbcV2FactBounds 0 16 lo hi memRegion = 0 := by
+  unfold kbcV2FactBounds
+  have hbad : ¬ (lo ≥ -32768 ∧ hi ≤ 32767) := by omega
+  by_cases hinv : lo > hi <;> simp [hinv, hbad]
+
+theorem kbcV2FactBounds_rejects_i32_oob (lo hi memRegion : Int) (h : lo < -2147483648 ∨ hi > 2147483647) :
+    kbcV2FactBounds 0 32 lo hi memRegion = 0 := by
+  unfold kbcV2FactBounds
+  have hbad : ¬ (lo ≥ -2147483648 ∧ hi ≤ 2147483647) := by omega
+  by_cases hinv : lo > hi <;> simp [hinv, hbad]
+
+theorem kbcV2FactBounds_rejects_bad_bw (bw : Nat) (lo hi memRegion : Int)
+    (h : bw ≠ 1 ∧ bw ≠ 8 ∧ bw ≠ 16 ∧ bw ≠ 32 ∧ bw ≠ 64) :
+    kbcV2FactBounds 0 bw lo hi memRegion = 0 := by
+  unfold kbcV2FactBounds
+  simp [h.1, h.2.1, h.2.2.1, h.2.2.2.1, h.2.2.2.2]
+
+theorem kbcV2FactBounds_rejects_self_disjoint (bw : Nat) (r : Int) :
+    kbcV2FactBounds 3 bw r 0 r = 0 := by
+  simp [kbcV2FactBounds]
+
+theorem kbcV2FactBounds_disjoint_symmetric (bw : Nat) (r0 r1 : Int) :
+    kbcV2FactBounds 3 bw r1 0 r0 = kbcV2FactBounds 3 bw r0 0 r1 := by
+  unfold kbcV2FactBounds
+  simp
+  by_cases h : r0 ≥ 0 ∧ r1 ≥ 0 ∧ r1 ≠ r0
+  · have h2 : r1 ≥ 0 ∧ r0 ≥ 0 ∧ r0 ≠ r1 := ⟨h.2.1, h.1, h.2.2.symm⟩
+    simp [h, h2]
+  · have h2 : ¬ (r1 ≥ 0 ∧ r0 ≥ 0 ∧ r0 ≠ r1) := by intro ⟨a, b, c⟩; exact h ⟨b, a, c.symm⟩
+    simp [h, h2]
+
+theorem kbcV2FactBounds_rejects_ulp_oob (bw : Nat) (ulp memRegion : Int) (h : ulp < 0 ∨ ulp > 1000000) :
+    kbcV2FactBounds 4 bw ulp 0 memRegion = 0 := by
+  unfold kbcV2FactBounds
+  have hbad : ¬ (ulp ≥ 0 ∧ ulp ≤ 1000000) := by omega
+  simp [hbad]
+
+theorem kbcV2FactBounds_rejects_nonzero_payload_nsw_finite (bw : Nat) (v0 v1 memRegion : Int)
+    (h : v0 ≠ 0 ∨ v1 ≠ 0) :
+    kbcV2FactBounds 1 bw v0 v1 memRegion = 0 ∧ kbcV2FactBounds 2 bw v0 v1 memRegion = 0 := by
+  unfold kbcV2FactBounds
+  have hbad : ¬ (v0 = 0 ∧ v1 = 0) := by omega
+  simp [hbad]
+
+theorem kbcV2FactBounds_smallInt48_valid_i64 :
+    kbcV2FactBounds 0 64 (-140737488355328) 140737488355327 (-1) = 1 := by
+  decide
+
+theorem kbcV2FactBounds_intrange_subinterval_valid (bw : Nat) (lo1 hi1 lo2 hi2 memRegion : Int)
+    (hok : kbcV2FactBounds 0 bw lo1 hi1 memRegion = 1)
+    (hle : lo2 ≤ hi2) (h1 : lo1 ≤ lo2) (h2 : hi2 ≤ hi1) :
+    kbcV2FactBounds 0 bw lo2 hi2 memRegion = 1 := by
+  unfold kbcV2FactBounds at hok ⊢
+  simp only [true_or, ↓reduceIte] at hok ⊢
+  have hnot1 : ¬ (lo1 > hi1) := by omega
+  have hnot2 : ¬ (lo2 > hi2) := by omega
+  simp only [hnot1, ↓reduceIte] at hok
+  simp only [hnot2, ↓reduceIte]
+  by_cases hb1 : bw = 1
+  · subst hb1; simp at hok ⊢; omega
+  · by_cases hb8 : bw = 8
+    · subst hb8; simp at hok ⊢; omega
+    · by_cases hb16 : bw = 16
+      · subst hb16; simp at hok ⊢; omega
+      · by_cases hb32 : bw = 32
+        · subst hb32; simp at hok ⊢; omega
+        · by_cases hb64 : bw = 64
+          · subst hb64; simp
+          · simp [hb1, hb8, hb16, hb32, hb64] at hok
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_kbc_v2_fact_sha256_tag_ok`. -/
+def kbcV2FactSha256Tag (hasPrefix tagLen sepColonOk allHexOk digestEq : Nat) : Nat :=
+  if tagLen = 0 then 0
+  else if hasPrefix = 0 then 1
+  else if tagLen ≥ 82 ∧ sepColonOk = 1 ∧ allHexOk = 1 ∧ digestEq = 1 then 1
+  else 0
+
+theorem kbcV2FactSha256Tag_exact (hasPrefix tagLen sepColonOk allHexOk digestEq : Nat)
+    (_hp : hasPrefix ≤ 1) (_hs : sepColonOk ≤ 1) (_hh : allHexOk ≤ 1) (_hd : digestEq ≤ 1) :
+    (tagLen = 0 → kbcV2FactSha256Tag hasPrefix tagLen sepColonOk allHexOk digestEq = 0) ∧
+    (hasPrefix = 0 ∧ tagLen > 0 → kbcV2FactSha256Tag hasPrefix tagLen sepColonOk allHexOk digestEq = 1) ∧
+    (hasPrefix = 1 → (kbcV2FactSha256Tag hasPrefix tagLen sepColonOk allHexOk digestEq = 1 ↔
+      tagLen ≥ 82 ∧ sepColonOk = 1 ∧ allHexOk = 1 ∧ digestEq = 1)) := by
+  unfold kbcV2FactSha256Tag
+  refine ⟨?_, ?_, ?_⟩
+  · intro h; simp [h]
+  · intro ⟨h1, _h2⟩
+    have hne : tagLen ≠ 0 := by omega
+    simp [hne, h1]
+  · intro hp; subst hp
+    constructor
+    · intro h
+      by_cases h0 : tagLen = 0
+      · simp [h0] at h
+      · simp [h0] at h; exact h
+    · intro h; have hne : tagLen ≠ 0 := by omega
+      simp [hne, h]
+
+theorem kbcV2FactSha256Tag_rejects_empty (hasPrefix sepColonOk allHexOk digestEq : Nat) :
+    kbcV2FactSha256Tag hasPrefix 0 sepColonOk allHexOk digestEq = 0 := by
+  simp [kbcV2FactSha256Tag]
+
+theorem kbcV2FactSha256Tag_rejects_tampered_digest (tagLen sepColonOk allHexOk : Nat) :
+    kbcV2FactSha256Tag 1 tagLen sepColonOk allHexOk 0 = 0 := by
+  unfold kbcV2FactSha256Tag
+  split; rfl; simp
+
+theorem kbcV2FactSha256Tag_rejects_short_tag (tagLen sepColonOk allHexOk digestEq : Nat) (hs : tagLen < 82) :
+    kbcV2FactSha256Tag 1 tagLen sepColonOk allHexOk digestEq = 0 := by
+  unfold kbcV2FactSha256Tag
+  have hbad : ¬ (tagLen ≥ 82) := by omega
+  by_cases h0 : tagLen = 0 <;> simp [h0, hbad]
+
+theorem kbcV2FactSha256Tag_rejects_bad_hex (tagLen sepColonOk digestEq : Nat) :
+    kbcV2FactSha256Tag 1 tagLen sepColonOk 0 digestEq = 0 := by
+  unfold kbcV2FactSha256Tag
+  split; rfl; simp
+
+theorem kbcV2FactSha256Tag_rejects_missing_colon (tagLen allHexOk digestEq : Nat) :
+    kbcV2FactSha256Tag 1 tagLen 0 allHexOk digestEq = 0 := by
+  unfold kbcV2FactSha256Tag
+  split; rfl; simp
+
+theorem kbcV2FactSha256Tag_accepts_valid_sealed (tagLen : Nat) (h : tagLen ≥ 82) :
+    kbcV2FactSha256Tag 1 tagLen 1 1 1 = 1 := by
+  unfold kbcV2FactSha256Tag
+  split; omega; simp [h]
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_kbc_v2_fact_dominance_ok`. -/
+def kbcV2FactDominance (targetIsSsa : Nat) (defBb validBb bbCount : Int) (defDomValid entryDomValid : Nat) : Nat :=
+  if validBb < 0 ∨ validBb ≥ bbCount ∨ entryDomValid = 0 then 0
+  else if targetIsSsa = 1 then
+    if defBb ≥ 0 ∧ defBb < bbCount ∧ defDomValid = 1 then 1 else 0
+  else 1
+
+theorem kbcV2FactDominance_exact (targetIsSsa : Nat) (defBb validBb bbCount : Int)
+    (defDomValid entryDomValid : Nat) (_ht : targetIsSsa ≤ 1) :
+    (validBb < 0 ∨ validBb ≥ bbCount ∨ entryDomValid = 0 →
+      kbcV2FactDominance targetIsSsa defBb validBb bbCount defDomValid entryDomValid = 0) ∧
+    (targetIsSsa = 1 ∧ (defBb < 0 ∨ defBb ≥ bbCount ∨ defDomValid = 0) →
+      kbcV2FactDominance targetIsSsa defBb validBb bbCount defDomValid entryDomValid = 0) ∧
+    (targetIsSsa = 0 ∧ 0 ≤ validBb ∧ validBb < bbCount ∧ entryDomValid = 1 →
+      kbcV2FactDominance targetIsSsa defBb validBb bbCount defDomValid entryDomValid = 1) ∧
+    (targetIsSsa = 1 ∧ 0 ≤ validBb ∧ validBb < bbCount ∧ entryDomValid = 1 ∧
+      0 ≤ defBb ∧ defBb < bbCount ∧ defDomValid = 1 →
+      kbcV2FactDominance targetIsSsa defBb validBb bbCount defDomValid entryDomValid = 1) := by
+  unfold kbcV2FactDominance
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro h; split; rfl; omega
+  · intro ⟨h1, h2⟩
+    have hbad : ¬ (defBb ≥ 0 ∧ defBb < bbCount ∧ defDomValid = 1) := by omega
+    by_cases h0 : validBb < 0 ∨ validBb ≥ bbCount ∨ entryDomValid = 0 <;> simp [h0, h1, hbad]
+  · intro ⟨h1, _h2, _h3, _h4⟩; split; omega; simp [h1]
+  · intro ⟨h1, _h2, _h3, _h4, h5, h6, h7⟩
+    have hno : ¬ (validBb < 0 ∨ validBb ≥ bbCount ∨ entryDomValid = 0) := by omega
+    have hok : defBb ≥ 0 ∧ defBb < bbCount ∧ defDomValid = 1 := ⟨h5, h6, h7⟩
+    simp [hno, h1, hok]
+
+theorem kbcV2FactDominance_rejects_unreachable (targetIsSsa : Nat) (defBb validBb bbCount : Int) (defDomValid : Nat) :
+    kbcV2FactDominance targetIsSsa defBb validBb bbCount defDomValid 0 = 0 := by
+  simp [kbcV2FactDominance]
+
+theorem kbcV2FactDominance_rejects_non_dominating_def (defBb validBb bbCount : Int) (entryDomValid : Nat) :
+    kbcV2FactDominance 1 defBb validBb bbCount 0 entryDomValid = 0 := by
+  unfold kbcV2FactDominance
+  split; rfl; simp
+
+theorem kbcV2FactDominance_rejects_oob_bb (targetIsSsa : Nat) (defBb validBb bbCount : Int)
+    (defDomValid entryDomValid : Nat) (hoob : validBb < 0 ∨ validBb ≥ bbCount) :
+    kbcV2FactDominance targetIsSsa defBb validBb bbCount defDomValid entryDomValid = 0 := by
+  unfold kbcV2FactDominance
+  split; rfl; omega
+
+theorem kbcV2FactDominance_ssa_def_self_valid (bb bbCount : Int) (h0 : 0 ≤ bb) (h1 : bb < bbCount) :
+    kbcV2FactDominance 1 bb bb bbCount 1 1 = 1 := by
+  unfold kbcV2FactDominance
+  have hok : bb ≥ 0 ∧ bb < bbCount := ⟨h0, h1⟩
+  split; omega; simp [hok]
+
+theorem kbcV2FactDominance_mem_entry_valid (bbCount : Int) (hpos : 0 < bbCount) :
+    kbcV2FactDominance 0 (-1) 0 bbCount 0 1 = 1 := by
+  unfold kbcV2FactDominance
+  split; omega; simp
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_kbc_v2_fact_authorizes_fp_relax` (`DEF-295`). -/
+def kbcV2FactAuthorizesFpRelax (_factKind _isFastFpQuery : Nat) : Nat := 0
+
+theorem kbcV2FactAuthorizesFpRelax_always_zero (factKind isFastFpQuery : Nat) :
+    kbcV2FactAuthorizesFpRelax factKind isFastFpQuery = 0 := rfl
+
+theorem kbcV2FiniteFloat_never_fast_fp :
+    kbcV2FactAuthorizesFpRelax 2 1 = 0 := rfl
+
+theorem kbcV2FiniteFloat_never_contract :
+    kbcV2FactAuthorizesFpRelax 2 0 = 0 := rfl
+
+theorem kbcV2ErrorBoundUlp_never_contract :
+    kbcV2FactAuthorizesFpRelax 4 0 = 0 ∧ kbcV2FactAuthorizesFpRelax 4 1 = 0 := ⟨rfl, rfl⟩
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_kbc_v2_fact_nonzero_interval_ok`. -/
+def kbcV2NonZero (lo hi : Int) : Nat :=
+  if lo ≤ hi ∧ (lo ≥ 1 ∨ hi ≤ -1) then 1 else 0
+
+theorem kbcV2NonZero_excludes_zero (lo hi x : Int)
+    (hok : kbcV2NonZero lo hi = 1) (hlo : lo ≤ x) (hhi : x ≤ hi) :
+    x ≠ 0 := by
+  unfold kbcV2NonZero at hok
+  split at hok <;> omega
+
+theorem kbcV2NonZero_rejects_zero_crossing (lo hi : Int) (hlo : lo ≤ 0) (hhi : hi ≥ 0) :
+    kbcV2NonZero lo hi = 0 := by
+  unfold kbcV2NonZero
+  split <;> omega
+
+theorem kbcV2NonZero_rejects_inverted (lo hi : Int) (hinv : lo > hi) :
+    kbcV2NonZero lo hi = 0 := by
+  unfold kbcV2NonZero
+  split <;> omega
+
+theorem kbcV2NonZero_const_sound (c : Int) (hne : c ≠ 0) :
+    kbcV2NonZero c c = 1 := by
+  unfold kbcV2NonZero
+  split
+  · rfl
+  · omega
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_kbc_v2_fact_nsw_emission_ok`. -/
+def kbcV2NswOk (hasNoWrap isSigned isBounded : Nat) : Nat :=
+  if hasNoWrap = 1 ∧ isSigned = 1 ∧ isBounded = 1 then 1 else 0
+
+theorem kbcV2Nsw_requires_bounded_signed (hasNoWrap isSigned isBounded : Nat) :
+    kbcV2NswOk hasNoWrap isSigned isBounded = 1 ↔ (hasNoWrap = 1 ∧ isSigned = 1 ∧ isBounded = 1) := by
+  unfold kbcV2NswOk
+  split <;> simp [*]
+
+theorem kbcV2Nsw_rejects_wrap (isSigned isBounded : Nat) :
+    kbcV2NswOk 0 isSigned isBounded = 0 := by
+  simp [kbcV2NswOk]
+
+theorem kbcV2Nsw_smallInt48_add_no_i64_overflow (a b : Int)
+    (ha0 : -140737488355328 ≤ a) (ha1 : a ≤ 140737488355327)
+    (hb0 : -140737488355328 ≤ b) (hb1 : b ≤ 140737488355327) :
+    -(9223372036854775808 : Int) ≤ a + b ∧ a + b ≤ (9223372036854775807 : Int) ∧
+    -(9223372036854775808 : Int) ≤ a - b ∧ a - b ≤ (9223372036854775807 : Int) := by
+  omega
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_kbc_v2_fact_finite_float_ok`. -/
+def kbcV2FiniteFloatOk (sourceKind expBits maxExp : Nat) : Nat :=
+  if sourceKind = 0 then if expBits < maxExp then 1 else 0
+  else if sourceKind = 1 then 1
+  else 0
+
+theorem kbcV2FiniteFloat_rejects_nan_inf_f64 :
+    kbcV2FiniteFloatOk 0 2047 2047 = 0 := by
+  decide
+
+theorem kbcV2FiniteFloat_rejects_nan_inf_f32 :
+    kbcV2FiniteFloatOk 0 255 255 = 0 := by
+  decide
+
+theorem kbcV2FiniteFloat_rejects_unguarded (expBits maxExp : Nat) :
+    kbcV2FiniteFloatOk 2 expBits maxExp = 0 := by
+  simp [kbcV2FiniteFloatOk]
+
+theorem kbcV2FiniteFloat_accepts_subnormal_and_zero :
+    kbcV2FiniteFloatOk 0 0 2047 = 1 ∧ kbcV2FiniteFloatOk 0 0 255 = 1 ∧
+    kbcV2FiniteFloatOk 0 1023 2047 = 1 := by
+  decide
+
+theorem kbcV2FiniteFloat_accepts_itofp (expBits maxExp : Nat) :
+    kbcV2FiniteFloatOk 1 expBits maxExp = 1 := by
+  simp [kbcV2FiniteFloatOk]
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_kbc_v2_mem_fact_invalidated`. -/
+def kbcV2MemFactInvalidated (factIsMem : Nat) (factReg : Int) (mayWrite : Nat) (writeReg : Int) (provedDisj : Nat) : Nat :=
+  if mayWrite = 0 ∨ factIsMem = 0 then 0
+  else if writeReg < 0 ∨ factReg < 0 ∨ writeReg = factReg ∨ provedDisj = 0 then 1
+  else 0
+
+theorem kbcV2MemFactInvalidated_exact (factIsMem : Nat) (factReg : Int) (mayWrite : Nat) (writeReg : Int) (provedDisj : Nat) :
+    (mayWrite = 0 ∨ factIsMem = 0 → kbcV2MemFactInvalidated factIsMem factReg mayWrite writeReg provedDisj = 0) ∧
+    (mayWrite = 1 ∧ factIsMem = 1 ∧ (writeReg < 0 ∨ factReg < 0 ∨ writeReg = factReg ∨ provedDisj = 0) →
+      kbcV2MemFactInvalidated factIsMem factReg mayWrite writeReg provedDisj = 1) ∧
+    (mayWrite = 1 ∧ factIsMem = 1 ∧ writeReg ≥ 0 ∧ factReg ≥ 0 ∧ writeReg ≠ factReg ∧ provedDisj = 1 →
+      kbcV2MemFactInvalidated factIsMem factReg mayWrite writeReg provedDisj = 0) := by
+  unfold kbcV2MemFactInvalidated
+  refine ⟨?_, ?_, ?_⟩
+  · intro h; split; rfl; omega
+  · intro ⟨h1, h2, h3⟩
+    have hno1 : ¬ (mayWrite = 0 ∨ factIsMem = 0) := by omega
+    simp [hno1, h3]
+  · intro ⟨h1, h2, h3, h4, h5, h6⟩
+    have hno1 : ¬ (mayWrite = 0 ∨ factIsMem = 0) := by omega
+    have hno2 : ¬ (writeReg < 0 ∨ factReg < 0 ∨ writeReg = factReg ∨ provedDisj = 0) := by omega
+    simp [hno1, hno2]
+
+theorem kbcV2MemFactInvalidated_ssa_unaffected (factReg writeReg : Int) (mayWrite provedDisj : Nat) :
+    kbcV2MemFactInvalidated 0 factReg mayWrite writeReg provedDisj = 0 := by
+  simp [kbcV2MemFactInvalidated]
+
+theorem kbcV2MemFactInvalidated_drops_same_region (r : Int) (provedDisj : Nat) :
+    kbcV2MemFactInvalidated 1 r 1 r provedDisj = 1 := by
+  simp [kbcV2MemFactInvalidated]
+
+theorem kbcV2MemFactInvalidated_drops_unknown_write (factReg : Int) (provedDisj : Nat) :
+    kbcV2MemFactInvalidated 1 factReg 1 (-1) provedDisj = 1 := by
+  unfold kbcV2MemFactInvalidated
+  simp
+
+theorem kbcV2MemFactInvalidated_drops_unproved_disjoint (factReg writeReg : Int) :
+    kbcV2MemFactInvalidated 1 factReg 1 writeReg 0 = 1 := by
+  simp [kbcV2MemFactInvalidated]
+
+theorem kbcV2MemFactInvalidated_preserves_proved_disjoint (factReg writeReg : Int)
+    (hf : factReg ≥ 0) (hw : writeReg ≥ 0) (hne : writeReg ≠ factReg) :
+    kbcV2MemFactInvalidated 1 factReg 1 writeReg 1 = 0 := by
+  exact (kbcV2MemFactInvalidated_exact 1 factReg 1 writeReg 1).2.2 ⟨rfl, rfl, hw, hf, hne, rfl⟩
+
+theorem kbcV2MemFactInvalidated_noop_on_read (factIsMem provedDisj : Nat) (factReg writeReg : Int) :
+    kbcV2MemFactInvalidated factIsMem factReg 0 writeReg provedDisj = 0 := by
+  simp [kbcV2MemFactInvalidated]
+
+-- =========================================================================
+-- 22.8. A-11 v2 `TargetCaps` (`OPT-06`), `DEF-296` Independent Bitmanip
+--       & `DEF-295` 4-Way FP Contract Separation
+-- =========================================================================
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_target_x64_bitmanip_native` (`DEF-296`). -/
+def targetX64Bitmanip (opKind hasPopcnt hasLzcnt hasBmi1 : Nat) : Nat :=
+  if opKind = 0 then hasPopcnt
+  else if opKind = 1 then hasLzcnt
+  else hasBmi1
+
+theorem targetX64Bitmanip_exact (opKind hasPopcnt hasLzcnt hasBmi1 : Nat) :
+    (opKind = 0 → targetX64Bitmanip opKind hasPopcnt hasLzcnt hasBmi1 = hasPopcnt) ∧
+    (opKind = 1 → targetX64Bitmanip opKind hasPopcnt hasLzcnt hasBmi1 = hasLzcnt) ∧
+    (opKind = 2 → targetX64Bitmanip opKind hasPopcnt hasLzcnt hasBmi1 = hasBmi1) := by
+  unfold targetX64Bitmanip
+  refine ⟨?_, ?_, ?_⟩ <;> intro h <;> subst h <;> simp
+
+theorem targetX64Bitmanip_popcnt_independent_of_bmi1_lzcnt (hasLzcnt hasBmi1 : Nat) :
+    targetX64Bitmanip 0 0 hasLzcnt hasBmi1 = 0 ∧ targetX64Bitmanip 0 1 hasLzcnt hasBmi1 = 1 := by
+  simp [targetX64Bitmanip]
+
+theorem targetX64Bitmanip_lzcnt_independent_of_popcnt_bmi1 (hasPopcnt hasBmi1 : Nat) :
+    targetX64Bitmanip 1 hasPopcnt 0 hasBmi1 = 0 ∧ targetX64Bitmanip 1 hasPopcnt 1 hasBmi1 = 1 := by
+  simp [targetX64Bitmanip]
+
+theorem targetX64Bitmanip_bmi1_independent_of_popcnt_lzcnt (hasPopcnt hasLzcnt : Nat) :
+    targetX64Bitmanip 2 hasPopcnt hasLzcnt 0 = 0 ∧ targetX64Bitmanip 2 hasPopcnt hasLzcnt 1 = 1 := by
+  simp [targetX64Bitmanip]
+
+theorem targetX64Bitmanip_x64_v1_all_disabled :
+    targetX64Bitmanip 0 0 0 0 = 0 ∧ targetX64Bitmanip 1 0 0 0 = 0 ∧ targetX64Bitmanip 2 0 0 0 = 0 := by
+  decide
+
+theorem targetX64Bitmanip_x64_v2_only_popcnt :
+    targetX64Bitmanip 0 1 0 0 = 1 ∧ targetX64Bitmanip 1 1 0 0 = 0 ∧ targetX64Bitmanip 2 1 0 0 = 0 := by
+  decide
+
+theorem targetX64Bitmanip_x64_v3_all_enabled :
+    targetX64Bitmanip 0 1 1 1 = 1 ∧ targetX64Bitmanip 1 1 1 1 = 1 ∧ targetX64Bitmanip 2 1 1 1 = 1 := by
+  decide
+
+theorem targetFeatBits_def296_pairwise_disjoint :
+    let bmi1   : BitVec 64 := (1#64) <<< 11
+    let popcnt : BitVec 64 := (1#64) <<< 33
+    let lzcnt  : BitVec 64 := (1#64) <<< 34
+    (bmi1 &&& popcnt = 0#64) ∧ (bmi1 &&& lzcnt = 0#64) ∧ (popcnt &&& lzcnt = 0#64) := by
+  decide
+
+theorem targetFeatBits_def296_all_nonzero :
+    let bmi1   : BitVec 64 := (1#64) <<< 11
+    let popcnt : BitVec 64 := (1#64) <<< 33
+    let lzcnt  : BitVec 64 := (1#64) <<< 34
+    bmi1 ≠ 0#64 ∧ popcnt ≠ 0#64 ∧ lzcnt ≠ 0#64 := by
+  decide
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_target_fma_single_round_ok` (`DEF-295`). -/
+def targetFmaSingleRound (archKind hasHwFma isF32 : Nat) : Nat :=
+  if archKind = 0 then hasHwFma
+  else if archKind = 1 then if hasHwFma = 1 ∨ isF32 = 1 then 1 else 0
+  else 0
+
+theorem targetFmaSingleRound_exact (archKind hasHwFma isF32 : Nat) :
+    (archKind = 2 → targetFmaSingleRound archKind hasHwFma isF32 = 0) ∧
+    (archKind = 0 → targetFmaSingleRound archKind hasHwFma isF32 = hasHwFma) ∧
+    (archKind = 1 ∧ hasHwFma = 0 ∧ isF32 = 0 → targetFmaSingleRound archKind hasHwFma isF32 = 0) ∧
+    (archKind = 1 ∧ (hasHwFma = 1 ∨ isF32 = 1) → targetFmaSingleRound archKind hasHwFma isF32 = 1) := by
+  unfold targetFmaSingleRound
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro h; subst h; simp
+  · intro h; subst h; simp
+  · intro ⟨h1, h2, h3⟩; subst h1; simp [h2, h3]
+  · intro ⟨h1, h2⟩; subst h1; simp [h2]
+
+theorem targetFmaSingleRound_x64_no_hw_rejects_f64 :
+    targetFmaSingleRound 1 0 0 = 0 := by
+  decide
+
+theorem targetFmaSingleRound_x64_hw_accepts_f64 :
+    targetFmaSingleRound 1 1 0 = 1 := by
+  decide
+
+theorem targetFmaSingleRound_wasm_always_rejects (hasHwFma isF32 : Nat) :
+    targetFmaSingleRound 2 hasHwFma isF32 = 0 := by
+  simp [targetFmaSingleRound]
+
+theorem targetFmaSingleRound_a64_requires_hw_fma :
+    targetFmaSingleRound 0 0 0 = 0 ∧ targetFmaSingleRound 0 1 0 = 1 := by
+  decide
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_target_fp_contract_allowed` (`DEF-295`). -/
+def targetFpContractAllowed (mode hasHwFma : Nat) : Nat :=
+  if mode = 1 then hasHwFma else 0
+
+theorem targetFpContractAllowed_exact (mode hasHwFma : Nat) :
+    (mode = 1 → targetFpContractAllowed mode hasHwFma = hasHwFma) ∧
+    (mode ≠ 1 → targetFpContractAllowed mode hasHwFma = 0) := by
+  unfold targetFpContractAllowed
+  constructor
+  · intro h; simp [h]
+  · intro h; simp [h]
+
+theorem targetFpContract_strictFma_never_contracts (hasHwFma : Nat) :
+    targetFpContractAllowed 0 hasHwFma = 0 := by
+  simp [targetFpContractAllowed]
+
+theorem targetFpContract_finiteOnly_never_contracts (hasHwFma : Nat) :
+    targetFpContractAllowed 2 hasHwFma = 0 := by
+  simp [targetFpContractAllowed]
+
+theorem targetFpContract_errorBound_never_contracts (hasHwFma : Nat) :
+    targetFpContractAllowed 3 hasHwFma = 0 := by
+  simp [targetFpContractAllowed]
+
+theorem targetFpContract_requires_hw_fma (mode : Nat) :
+    targetFpContractAllowed mode 0 = 0 := by
+  unfold targetFpContractAllowed
+  split <;> rfl
+
+theorem targetFpContract_contractAllowed_with_hw_true :
+    targetFpContractAllowed 1 1 = 1 := by
+  decide
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_target_caps_lowering_path`. -/
+def targetCapsLoweringPath (hasIsa hasPath kirLegal : Nat) : Nat :=
+  if hasIsa = 1 ∧ hasPath = 1 then 0
+  else if kirLegal = 1 then 1
+  else 2
+
+theorem targetCapsLoweringPath_exact (hasIsa hasPath kirLegal : Nat) :
+    (hasIsa = 1 ∧ hasPath = 1 → targetCapsLoweringPath hasIsa hasPath kirLegal = 0) ∧
+    ((hasIsa = 0 ∨ hasPath = 0) ∧ kirLegal = 1 → targetCapsLoweringPath hasIsa hasPath kirLegal = 1) ∧
+    ((hasIsa = 0 ∨ hasPath = 0) ∧ kirLegal = 0 → targetCapsLoweringPath hasIsa hasPath kirLegal = 2) ∧
+    targetCapsLoweringPath hasIsa hasPath kirLegal ≤ 2 := by
+  unfold targetCapsLoweringPath
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro h; simp [h]
+  · intro ⟨_h1, h2⟩
+    have hno : ¬ (hasIsa = 1 ∧ hasPath = 1) := by omega
+    simp [hno, h2]
+  · intro ⟨_h1, h2⟩
+    have hno : ¬ (hasIsa = 1 ∧ hasPath = 1) := by omega
+    simp [hno, h2]
+  · split; omega; split <;> omega
+
+theorem targetCapsLoweringPath_native_priority (kirLegal : Nat) :
+    targetCapsLoweringPath 1 1 kirLegal = 0 := by
+  simp [targetCapsLoweringPath]
+
+theorem targetCapsLoweringPath_legalize_fallback :
+    targetCapsLoweringPath 0 0 1 = 1 ∧ targetCapsLoweringPath 1 0 1 = 1 := by
+  decide
+
+theorem targetCapsLoweringPath_rejects_unlowerable :
+    targetCapsLoweringPath 0 0 0 = 2 ∧ targetCapsLoweringPath 1 0 0 = 2 ∧ targetCapsLoweringPath 0 1 0 = 2 := by
+  decide
+
+/-- Production mirror of `abi/kbc_facts_spec.taut::abi_target_cap_tier`. -/
+def targetCapTier (vecBytes : Nat) : Nat :=
+  if vecBytes ≥ 32 then 2
+  else if vecBytes ≥ 16 then 1
+  else 0
+
+theorem targetCapTier_exact (vecBytes : Nat) :
+    (vecBytes < 16 → targetCapTier vecBytes = 0) ∧
+    (16 ≤ vecBytes ∧ vecBytes < 32 → targetCapTier vecBytes = 1) ∧
+    (32 ≤ vecBytes → targetCapTier vecBytes = 2) ∧
+    targetCapTier vecBytes ≤ 2 := by
+  unfold targetCapTier
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro h
+    have h32 : ¬ (vecBytes ≥ 32) := by omega
+    have h16 : ¬ (vecBytes ≥ 16) := by omega
+    simp [h32, h16]
+  · intro ⟨h1, h2⟩
+    have h32 : ¬ (vecBytes ≥ 32) := by omega
+    have h16 : vecBytes ≥ 16 := by omega
+    simp [h32, h16]
+  · intro h; simp [h]
+  · split; omega; split <;> omega
+
+theorem targetCapTier_monotone (v1 v2 : Nat) (hle : v1 ≤ v2) :
+    targetCapTier v1 ≤ targetCapTier v2 := by
+  unfold targetCapTier
+  by_cases a32 : v1 ≥ 32 <;> by_cases b32 : v2 ≥ 32 <;>
+    by_cases a16 : v1 ≥ 16 <;> by_cases b16 : v2 ≥ 16 <;>
+    simp [a32, b32, a16, b16] <;> omega
+
+theorem targetCapTier_v128_requires_16b (vecBytes : Nat) :
+    targetCapTier vecBytes ≥ 1 ↔ vecBytes ≥ 16 := by
+  unfold targetCapTier
+  by_cases h32 : vecBytes ≥ 32 <;> by_cases h16 : vecBytes ≥ 16 <;> simp [h32, h16] <;> omega
+
+theorem targetCapTier_v256_requires_32b (vecBytes : Nat) :
+    targetCapTier vecBytes = 2 ↔ vecBytes ≥ 32 := by
+  unfold targetCapTier
+  by_cases h32 : vecBytes ≥ 32 <;> by_cases h16 : vecBytes ≥ 16 <;> simp [h32, h16] <;> omega
+
+-- =========================================================================
+-- 22.9. OSR & Tier-2 JIT Guard/Deopt Rollback, Integer Overflow to `PyInt`,
+--       `range(len(xs))` BCE, Float-List Stores, `min`/`max` & Borrowed-Local RC
+-- =========================================================================
+
+/-- Production mirror of `abi/osr_jit_spec.taut::abi_osr_frame_writeback_ok`. -/
+def osrFrameWritebackOk (isMod allowUnb wasWritten isIterTarget didIter : Nat) : Nat :=
+  if isMod = 0 then 0
+  else if allowUnb = 1 ∧ wasWritten = 0 then 0
+  else if isIterTarget = 1 ∧ didIter = 0 then 0
+  else 1
+
+theorem osrFrameWriteback_exact (isMod allowUnb wasWritten isIterTarget didIter : Nat)
+    (_hm : isMod ≤ 1) (_ha : allowUnb ≤ 1) (_hw : wasWritten ≤ 1)
+    (_ht : isIterTarget ≤ 1) (_hd : didIter ≤ 1) :
+    (isMod = 0 → osrFrameWritebackOk isMod allowUnb wasWritten isIterTarget didIter = 0) ∧
+    (allowUnb = 1 ∧ wasWritten = 0 → osrFrameWritebackOk isMod allowUnb wasWritten isIterTarget didIter = 0) ∧
+    (isIterTarget = 1 ∧ didIter = 0 → osrFrameWritebackOk isMod allowUnb wasWritten isIterTarget didIter = 0) ∧
+    (isMod = 1 ∧ (allowUnb = 0 ∨ wasWritten = 1) ∧ (isIterTarget = 0 ∨ didIter = 1) →
+      osrFrameWritebackOk isMod allowUnb wasWritten isIterTarget didIter = 1) ∧
+    osrFrameWritebackOk isMod allowUnb wasWritten isIterTarget didIter ≤ 1 := by
+  unfold osrFrameWritebackOk
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro h; simp [h]
+  · intro ⟨h1, h2⟩; by_cases hm0 : isMod = 0 <;> simp [hm0, h1, h2]
+  · intro ⟨h1, h2⟩
+    by_cases hm0 : isMod = 0
+    · simp [hm0]
+    · by_cases hau : allowUnb = 1 ∧ wasWritten = 0 <;> simp [hm0, hau, h1, h2]
+  · intro ⟨h1, h2, h3⟩
+    have hm0 : isMod ≠ 0 := by omega
+    have hau : ¬ (allowUnb = 1 ∧ wasWritten = 0) := by omega
+    have hit : ¬ (isIterTarget = 1 ∧ didIter = 0) := by omega
+    simp [hm0, hau, hit]
+  · split; omega; split; omega; split <;> omega
+
+theorem osrFrameWriteback_skips_unmodified (allowUnb wasWritten isIterTarget didIter : Nat) :
+    osrFrameWritebackOk 0 allowUnb wasWritten isIterTarget didIter = 0 := by
+  simp [osrFrameWritebackOk]
+
+theorem osrFrameWriteback_skips_unwritten_allow_unb (isMod isIterTarget didIter : Nat) :
+    osrFrameWritebackOk isMod 1 0 isIterTarget didIter = 0 := by
+  unfold osrFrameWritebackOk
+  by_cases hm0 : isMod = 0 <;> simp [hm0]
+
+theorem osrFrameWriteback_skips_zero_trip_iter_target (isMod allowUnb wasWritten : Nat) :
+    osrFrameWritebackOk isMod allowUnb wasWritten 1 0 = 0 := by
+  unfold osrFrameWritebackOk
+  by_cases hm0 : isMod = 0
+  · simp [hm0]
+  · by_cases hau : allowUnb = 1 ∧ wasWritten = 0 <;> simp [hm0, hau]
+
+theorem osrFrameWriteback_commits_written_var :
+    osrFrameWritebackOk 1 1 1 0 0 = 1 ∧ osrFrameWritebackOk 1 0 0 1 1 = 1 := by
+  decide
+
+/-- Frame variable kinds supported across Pivot's OSR entry/exit bridge (`dict`, `list`, `float`, `int`). -/
+inductive OsrVarKind where
+  | dictKind
+  | listKind
+  | floatKind
+  | intKind
+  deriving DecidableEq
+
+/-- Abstract VM frame slot with OSR writeback metadata. -/
+structure OsrFrameSlot where
+  kind         : OsrVarKind
+  entryVal     : Int
+  osrVal       : Int
+  isMod        : Bool
+  allowUnb     : Bool
+  wasWritten   : Bool
+  isIterTarget : Bool
+  deriving DecidableEq
+
+def applyOsrSlotWriteback (s : OsrFrameSlot) (didIter : Bool) : Int :=
+  if osrFrameWritebackOk
+      (if s.isMod then 1 else 0)
+      (if s.allowUnb then 1 else 0)
+      (if s.wasWritten then 1 else 0)
+      (if s.isIterTarget then 1 else 0)
+      (if didIter then 1 else 0) = 1
+  then s.osrVal
+  else s.entryVal
+
+theorem osrFrameWriteback_zero_trip_preserves_iter_binding (s : OsrFrameSlot) (ht : s.isIterTarget = true) :
+    applyOsrSlotWriteback s false = s.entryVal := by
+  unfold applyOsrSlotWriteback
+  rw [ht]
+  simp [osrFrameWriteback_skips_zero_trip_iter_target]
+
+theorem osrFrameWriteback_unmodified_preserves_entry (s : OsrFrameSlot) (didIter : Bool) (hm : s.isMod = false) :
+    applyOsrSlotWriteback s didIter = s.entryVal := by
+  unfold applyOsrSlotWriteback
+  rw [hm]
+  simp [osrFrameWriteback_skips_unmodified]
+
+theorem osrFrameWriteback_unwritten_unbound_preserves_entry (s : OsrFrameSlot) (didIter : Bool)
+    (ha : s.allowUnb = true) (hw : s.wasWritten = false) :
+    applyOsrSlotWriteback s didIter = s.entryVal := by
+  unfold applyOsrSlotWriteback
+  rw [ha, hw]
+  simp [osrFrameWriteback_skips_unwritten_allow_unb]
+
+theorem osrFrameWriteback_all_four_kinds_commit (k : OsrVarKind) (ev ov : Int) :
+    applyOsrSlotWriteback
+      { kind := k, entryVal := ev, osrVal := ov, isMod := true, allowUnb := false, wasWritten := true, isIterTarget := false }
+      true = ov := by
+  cases k <;> simp [applyOsrSlotWriteback, osrFrameWritebackOk]
+
+/-- Production mirror of `abi/osr_jit_spec.taut::abi_jit_deopt_rollback_sound`. -/
+def jitDeoptRollbackSound (guardPassed mutatedBefore ioBefore : Nat) (rcDelta : Int) : Nat :=
+  if guardPassed = 0 ∧ mutatedBefore = 0 ∧ ioBefore = 0 ∧ rcDelta = 0 then 1 else 0
+
+theorem jitDeoptRollback_exact (guardPassed mutatedBefore ioBefore : Nat) (rcDelta : Int)
+    (_hg : guardPassed ≤ 1) (_hm : mutatedBefore ≤ 1) (_hi : ioBefore ≤ 1) :
+    (guardPassed = 1 → jitDeoptRollbackSound guardPassed mutatedBefore ioBefore rcDelta = 0) ∧
+    (mutatedBefore = 1 ∨ ioBefore = 1 ∨ rcDelta ≠ 0 →
+      jitDeoptRollbackSound guardPassed mutatedBefore ioBefore rcDelta = 0) ∧
+    (guardPassed = 0 ∧ mutatedBefore = 0 ∧ ioBefore = 0 ∧ rcDelta = 0 →
+      jitDeoptRollbackSound guardPassed mutatedBefore ioBefore rcDelta = 1) ∧
+    jitDeoptRollbackSound guardPassed mutatedBefore ioBefore rcDelta ≤ 1 := by
+  unfold jitDeoptRollbackSound
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro h; simp [h]
+  · intro h
+    split
+    · omega
+    · rfl
+  · intro h; simp [h]
+  · split <;> omega
+
+theorem jitDeoptRollback_rejects_passed_guard (mutatedBefore ioBefore : Nat) (rcDelta : Int) :
+    jitDeoptRollbackSound 1 mutatedBefore ioBefore rcDelta = 0 := by
+  simp [jitDeoptRollbackSound]
+
+theorem jitDeoptRollback_rejects_postmut (guardPassed ioBefore : Nat) (rcDelta : Int) :
+    jitDeoptRollbackSound guardPassed 1 ioBefore rcDelta = 0 := by
+  simp [jitDeoptRollbackSound]
+
+theorem jitDeoptRollback_rejects_post_io (guardPassed mutatedBefore : Nat) (rcDelta : Int) :
+    jitDeoptRollbackSound guardPassed mutatedBefore 1 rcDelta = 0 := by
+  simp [jitDeoptRollbackSound]
+
+theorem jitDeoptRollback_rejects_rc_leak (guardPassed mutatedBefore ioBefore : Nat) :
+    jitDeoptRollbackSound guardPassed mutatedBefore ioBefore 1 = 0 ∧
+    jitDeoptRollbackSound guardPassed mutatedBefore ioBefore (-1) = 0 := by
+  simp [jitDeoptRollbackSound]
+
+/-- Observable side-effect state for speculative Tier-2 guard rollback proofs. -/
+structure DeoptObsState where
+  heap  : List Int
+  ioLog : List Nat
+  rcSum : Int
+  deriving DecidableEq
+
+def applyGuardedPrefix (s : DeoptObsState) (mutHeap : Option (List Int)) (ioEv : Option Nat) (rcDelta : Int) :
+    DeoptObsState :=
+  { heap := mutHeap.getD s.heap,
+    ioLog := match ioEv with | some e => s.ioLog ++ [e] | none => s.ioLog,
+    rcSum := s.rcSum + rcDelta }
+
+theorem jitDeoptRollback_zero_observable_leak
+    (s : DeoptObsState) (mutHeap : Option (List Int)) (ioEv : Option Nat) (rcDelta : Int)
+    (hok : jitDeoptRollbackSound 0 (if mutHeap.isSome then 1 else 0) (if ioEv.isSome then 1 else 0) rcDelta = 1) :
+    applyGuardedPrefix s mutHeap ioEv rcDelta = s := by
+  cases mutHeap with
+  | some _ => simp [jitDeoptRollbackSound] at hok
+  | none =>
+    cases ioEv with
+    | some _ => simp [jitDeoptRollbackSound] at hok
+    | none =>
+      unfold jitDeoptRollbackSound at hok
+      simp only [Option.isSome_none, Bool.false_eq_true, ↓reduceIte, true_and] at hok
+      have hrc : rcDelta = 0 := by split at hok <;> omega
+      subst hrc
+      simp [applyGuardedPrefix]
+
+theorem jitDeoptRollback_postmut_counterexample :
+    let s : DeoptObsState := { heap := [1, 2], ioLog := [], rcSum := 4 }
+    applyGuardedPrefix s (some [99, 2]) none 0 ≠ s ∧
+    jitDeoptRollbackSound 0 1 0 0 = 0 := by
+  decide
+
+theorem jitDeoptRollback_postio_counterexample :
+    let s : DeoptObsState := { heap := [1, 2], ioLog := [], rcSum := 4 }
+    applyGuardedPrefix s none (some 42) 0 ≠ s ∧
+    jitDeoptRollbackSound 0 0 1 0 = 0 := by
+  decide
+
+/-- Production mirror of `abi/osr_jit_spec.taut::abi_jit_int_overflow_deopt_plan`. -/
+def jitIntOverflowDeoptPlan (fitsI64 needBox48 fitsSmall48 : Nat) : Nat :=
+  if fitsI64 = 0 then 2
+  else if needBox48 = 1 then
+    if fitsSmall48 = 1 then 1 else 2
+  else 0
+
+theorem jitIntOverflowDeopt_exact (fitsI64 needBox48 fitsSmall48 : Nat)
+    (_hf : fitsI64 ≤ 1) (_hn : needBox48 ≤ 1) (_hs : fitsSmall48 ≤ 1) :
+    (fitsI64 = 0 → jitIntOverflowDeoptPlan fitsI64 needBox48 fitsSmall48 = 2) ∧
+    (fitsI64 = 1 ∧ needBox48 = 1 ∧ fitsSmall48 = 0 → jitIntOverflowDeoptPlan fitsI64 needBox48 fitsSmall48 = 2) ∧
+    (fitsI64 = 1 ∧ needBox48 = 1 ∧ fitsSmall48 = 1 → jitIntOverflowDeoptPlan fitsI64 needBox48 fitsSmall48 = 1) ∧
+    (fitsI64 = 1 ∧ needBox48 = 0 → jitIntOverflowDeoptPlan fitsI64 needBox48 fitsSmall48 = 0) ∧
+    jitIntOverflowDeoptPlan fitsI64 needBox48 fitsSmall48 ≤ 2 := by
+  unfold jitIntOverflowDeoptPlan
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro h; simp [h]
+  · intro ⟨h1, h2, h3⟩; simp [h1, h2, h3]
+  · intro ⟨h1, h2, h3⟩; simp [h1, h2, h3]
+  · intro ⟨h1, h2⟩; simp [h1, h2]
+  · split; omega; split; (split <;> omega); omega
+
+theorem jitIntOverflowDeopt_i64_ovf_always_deopts (needBox48 fitsSmall48 : Nat) :
+    jitIntOverflowDeoptPlan 0 needBox48 fitsSmall48 = 2 := by
+  simp [jitIntOverflowDeoptPlan]
+
+theorem jitIntOverflowDeopt_big_small48_deopts :
+    jitIntOverflowDeoptPlan 1 1 0 = 2 := by
+  decide
+
+theorem jitIntOverflowDeopt_small48_boxes :
+    jitIntOverflowDeoptPlan 1 1 1 = 1 := by
+  decide
+
+theorem jitIntOverflowDeopt_unboxed_stays_i64 (fitsSmall48 : Nat) :
+    jitIntOverflowDeoptPlan 1 0 fitsSmall48 = 0 := by
+  simp [jitIntOverflowDeoptPlan]
+
+/-- Production mirror of `abi/osr_jit_spec.taut::abi_jit_i64_add_no_overflow`. -/
+def jitI64AddNoOverflow (a b : Int) : Nat :=
+  if b > 0 then
+    if a ≤ 9223372036854775807 - b then 1 else 0
+  else if b < 0 then
+    if a ≥ -9223372036854775808 - b then 1 else 0
+  else 1
+
+theorem jitI64AddNoOverflow_exact (a b : Int)
+    (haLo : -9223372036854775808 ≤ a) (haHi : a ≤ 9223372036854775807)
+    (hbLo : -9223372036854775808 ≤ b) (hbHi : b ≤ 9223372036854775807) :
+    jitI64AddNoOverflow a b = 1 ↔ (-9223372036854775808 ≤ a + b ∧ a + b ≤ 9223372036854775807) := by
+  unfold jitI64AddNoOverflow
+  split
+  · split <;> omega
+  · split
+    · split <;> omega
+    · omega
+
+theorem jitI64AddNoOverflow_rejects_i64Max_plus_1 :
+    jitI64AddNoOverflow 9223372036854775807 1 = 0 := by
+  decide
+
+theorem jitI64AddNoOverflow_rejects_i64Min_minus_1 :
+    jitI64AddNoOverflow (-9223372036854775808) (-1) = 0 ∧
+    jitI64AddNoOverflow (-9223372036854775807) (-2) = 0 := by
+  decide
+
+theorem jitI64AddNoOverflow_zero_always_safe (a : Int)
+    (haLo : -9223372036854775808 ≤ a) (haHi : a ≤ 9223372036854775807) :
+    jitI64AddNoOverflow a 0 = 1 ∧ jitI64AddNoOverflow 0 a = 1 := by
+  unfold jitI64AddNoOverflow
+  constructor
+  · simp
+  · split
+    · split <;> omega
+    · split
+      · split <;> omega
+      · rfl
+
+theorem jitI64AddNoOverflow_symmetric (a b : Int)
+    (haLo : -9223372036854775808 ≤ a) (haHi : a ≤ 9223372036854775807)
+    (hbLo : -9223372036854775808 ≤ b) (hbHi : b ≤ 9223372036854775807) :
+    jitI64AddNoOverflow a b = jitI64AddNoOverflow b a := by
+  have h1 := jitI64AddNoOverflow_exact a b haLo haHi hbLo hbHi
+  have h2 := jitI64AddNoOverflow_exact b a hbLo hbHi haLo haHi
+  have hval : ∀ x y : Int, jitI64AddNoOverflow x y = 0 ∨ jitI64AddNoOverflow x y = 1 := by
+    intro x y; unfold jitI64AddNoOverflow
+    split; (split <;> simp); split; (split <;> simp); simp
+  rcases hval a b with ha0 | ha1 <;> rcases hval b a with hb0 | hb1 <;> omega
+
+theorem jitSmallInt48_exact_boundaries :
+    let fits48 := fun (v : Int) => -140737488355328 ≤ v ∧ v ≤ 140737488355327
+    fits48 140737488355327 ∧ fits48 (-140737488355328) ∧
+    ¬ fits48 140737488355328 ∧ ¬ fits48 (-140737488355329) := by
+  decide
+
+theorem jitIntNeg_i64Min_overflows_to_pyint :
+    -(-9223372036854775808 : Int) > 9223372036854775807 ∧
+    jitIntOverflowDeoptPlan 0 0 0 = 2 := by
+  decide
+
+/-- Widened OSR `k=3` accumulator bound (`[-2^50, 2^50]` entry guard, `rem ≤ 2^24`, `|delta| ≤ 2^37`)
+    provably stays strictly within signed 64-bit `[-2^63, 2^63 - 1]` (zero i64 overflow!). -/
+theorem osrIntListAccum_no_i64_overflow (k : Nat) (acc0 delta : Int)
+    (hk : k ≤ 16777216)
+    (haLo : -1125899906842624 ≤ acc0) (haHi : acc0 ≤ 1125899906842624)
+    (hdLo : -137438953472 ≤ delta) (hdHi : delta ≤ 137438953472) :
+    -9223372036854775808 ≤ acc0 + (k : Int) * delta ∧
+    acc0 + (k : Int) * delta ≤ 9223372036854775807 := by
+  have hk_int : (k : Int) ≤ 16777216 := Int.ofNat_le.mpr hk
+  have hmul_hi : (k : Int) * delta ≤ (k : Int) * 137438953472 :=
+    Int.mul_le_mul_of_nonneg_left hdHi (Int.natCast_nonneg k)
+  have hmul_lo : (k : Int) * (-137438953472 : Int) ≤ (k : Int) * delta :=
+    Int.mul_le_mul_of_nonneg_left hdLo (Int.natCast_nonneg k)
+  omega
+
+/-- Production mirror of `abi/osr_jit_spec.taut::abi_osr_range_len_bce_ok`. -/
+def osrRangeLenBceOk (cur stop step listLen : Int) (lenMutated : Nat) : Nat :=
+  if cur ≥ 0 ∧ step ≥ 1 ∧ step ≤ 536870912 ∧ stop ≥ 0 ∧ stop ≤ listLen ∧ stop ≤ 536870912 ∧ lenMutated = 0 then 1
+  else 0
+
+theorem osrRangeLenBce_elem_safe (cur stop step listLen : Int) (lenMutated k : Nat)
+    (hok : osrRangeLenBceOk cur stop step listLen lenMutated = 1)
+    (hlt : cur + (k : Int) * step < stop) :
+    0 ≤ cur + (k : Int) * step ∧
+    cur + (k : Int) * step < listLen ∧
+    cur + ((k + 1 : Nat) : Int) * step ≤ 1073741824 ∧
+    lenMutated = 0 := by
+  unfold osrRangeLenBceOk at hok
+  split at hok
+  · rename_i hc
+    have hmul_nonneg : 0 ≤ (k : Int) * step := Int.mul_nonneg (Int.natCast_nonneg k) (by omega)
+    have hnext : cur + ((k + 1 : Nat) : Int) * step = (cur + (k : Int) * step) + step := by
+      push_cast; rw [Int.add_mul]; omega
+    omega
+  · cases hok
+
+theorem osrRangeLenBce_first_iter_safe (cur stop step listLen : Int) (lenMutated : Nat)
+    (hok : osrRangeLenBceOk cur stop step listLen lenMutated = 1) (hlt : cur < stop) :
+    0 ≤ cur ∧ cur < listLen := by
+  have h := osrRangeLenBce_elem_safe cur stop step listLen lenMutated 0 hok (by simpa using hlt)
+  have h0 : cur + (0 : Int) * step = cur := by omega
+  exact ⟨by omega, by omega⟩
+
+theorem osrRangeLenBce_rejects_mutated_len (cur stop step listLen : Int) :
+    osrRangeLenBceOk cur stop step listLen 1 = 0 := by
+  simp [osrRangeLenBceOk]
+
+theorem osrRangeLenBce_rejects_neg_start (cur stop step listLen : Int) (lenMutated : Nat) (hneg : cur < 0) :
+    osrRangeLenBceOk cur stop step listLen lenMutated = 0 := by
+  unfold osrRangeLenBceOk
+  split
+  · omega
+  · rfl
+
+theorem osrRangeLenBce_rejects_zero_step (cur stop listLen : Int) (lenMutated : Nat) :
+    osrRangeLenBceOk cur stop 0 listLen lenMutated = 0 := by
+  simp [osrRangeLenBceOk]
+
+theorem osrRangeLenBce_rejects_neg_step (cur stop step listLen : Int) (lenMutated : Nat) (hneg : step < 0) :
+    osrRangeLenBceOk cur stop step listLen lenMutated = 0 := by
+  unfold osrRangeLenBceOk
+  split
+  · omega
+  · rfl
+
+theorem osrRangeLenBce_rejects_stop_gt_len (cur stop step listLen : Int) (lenMutated : Nat) (hoob : stop > listLen) :
+    osrRangeLenBceOk cur stop step listLen lenMutated = 0 := by
+  unfold osrRangeLenBceOk
+  split
+  · omega
+  · rfl
+
+theorem osrRangeLenBce_rejects_overflow_stop (cur stop step listLen : Int) (lenMutated : Nat)
+    (hov : stop > 536870912) :
+    osrRangeLenBceOk cur stop step listLen lenMutated = 0 := by
+  unfold osrRangeLenBceOk
+  split
+  · omega
+  · rfl
+
+theorem osrRangeLenBce_rejects_overflow_step (cur stop step listLen : Int) (lenMutated : Nat)
+    (hov : step > 536870912) :
+    osrRangeLenBceOk cur stop step listLen lenMutated = 0 := by
+  unfold osrRangeLenBceOk
+  split
+  · omega
+  · rfl
+
+theorem osrRangeLenBce_monotone_len (cur stop step len1 len2 : Int) (lenMutated : Nat)
+    (hok : osrRangeLenBceOk cur stop step len1 lenMutated = 1) (hle : len1 ≤ len2) :
+    osrRangeLenBceOk cur stop step len2 lenMutated = 1 := by
+  unfold osrRangeLenBceOk at hok ⊢
+  split at hok
+  · split
+    · rfl
+    · omega
+  · cases hok
+
+theorem osrRangeLenBce_range_len_canonical (n : Int) (h0 : 0 ≤ n) (hlim : n ≤ 536870912) :
+    osrRangeLenBceOk 0 n 1 n 0 = 1 := by
+  unfold osrRangeLenBceOk
+  split
+  · rfl
+  · omega
+
+/-- Production mirror of `abi/osr_jit_spec.taut::abi_osr_float_list_store_safe`. -/
+def osrFloatListStoreSafe (allFloat nanCanon inBounds singleThread : Nat) : Nat :=
+  if allFloat = 1 ∧ nanCanon = 1 ∧ inBounds = 1 ∧ singleThread = 1 then 1 else 0
+
+theorem osrFloatListStoreSafe_exact (allFloat nanCanon inBounds singleThread : Nat)
+    (_hf : allFloat ≤ 1) (_hn : nanCanon ≤ 1) (_hb : inBounds ≤ 1) (_hs : singleThread ≤ 1) :
+    (allFloat = 1 ∧ nanCanon = 1 ∧ inBounds = 1 ∧ singleThread = 1 →
+      osrFloatListStoreSafe allFloat nanCanon inBounds singleThread = 1) ∧
+    (allFloat = 0 ∨ nanCanon = 0 ∨ inBounds = 0 ∨ singleThread = 0 →
+      osrFloatListStoreSafe allFloat nanCanon inBounds singleThread = 0) := by
+  unfold osrFloatListStoreSafe
+  constructor
+  · intro h; simp [h]
+  · intro h; split; omega; rfl
+
+theorem osrFloatListStore_rejects_mixed_list (nanCanon inBounds singleThread : Nat) :
+    osrFloatListStoreSafe 0 nanCanon inBounds singleThread = 0 := by
+  simp [osrFloatListStoreSafe]
+
+theorem osrFloatListStore_rejects_raw_nan (allFloat inBounds singleThread : Nat) :
+    osrFloatListStoreSafe allFloat 0 inBounds singleThread = 0 := by
+  simp [osrFloatListStoreSafe]
+
+theorem osrFloatListStore_rejects_oob (allFloat nanCanon singleThread : Nat) :
+    osrFloatListStoreSafe allFloat nanCanon 0 singleThread = 0 := by
+  simp [osrFloatListStoreSafe]
+
+theorem osrFloatListStore_rejects_multithread (allFloat nanCanon inBounds : Nat) :
+    osrFloatListStoreSafe allFloat nanCanon inBounds 0 = 0 := by
+  simp [osrFloatListStoreSafe]
+
+theorem osrFloatListStore_canonNan_preserves_float_tag :
+    tagClass 0x7FF8 = 0 ∧ 0x7FF8 < 0xFFF8 := by
+  decide
+
+/-- Production mirror of `abi/osr_jit_spec.taut::abi_jit_py_minmax_select_rhs`. -/
+def jitPyMinMaxSelectRhs (isMin bLtA bGtA : Nat) : Nat :=
+  if isMin = 1 then bLtA else bGtA
+
+theorem jitPyMinMaxSelect_exact (isMin bLtA bGtA : Nat)
+    (_hm : isMin ≤ 1) (_hl : bLtA ≤ 1) (_hg : bGtA ≤ 1) :
+    (isMin = 1 → jitPyMinMaxSelectRhs isMin bLtA bGtA = bLtA) ∧
+    (isMin = 0 → jitPyMinMaxSelectRhs isMin bLtA bGtA = bGtA) ∧
+    jitPyMinMaxSelectRhs isMin bLtA bGtA ≤ 1 := by
+  unfold jitPyMinMaxSelectRhs
+  refine ⟨?_, ?_, ?_⟩
+  · intro h; simp [h]
+  · intro h; simp [h]
+  · split <;> omega
+
+/-- Abstract IEEE-754 total 4-way comparison relation between `(b, a)`. -/
+inductive IeeeOrdPair where
+  | bLtA
+  | bEqA
+  | bGtA
+  | unordNan
+  deriving DecidableEq
+
+def ieeeSelectMinMax (isMin : Bool) (ord : IeeeOrdPair) : Nat :=
+  jitPyMinMaxSelectRhs
+    (if isMin then 1 else 0)
+    (if ord == .bLtA then 1 else 0)
+    (if ord == .bGtA then 1 else 0)
+
+theorem jitPyMinMax_nan_left_bias :
+    ieeeSelectMinMax true .unordNan = 0 ∧ ieeeSelectMinMax false .unordNan = 0 := by
+  decide
+
+theorem jitPyMinMax_zero_eq_left_bias :
+    ieeeSelectMinMax true .bEqA = 0 ∧ ieeeSelectMinMax false .bEqA = 0 := by
+  decide
+
+theorem jitPyMinMax_strict_order_selects_rhs :
+    ieeeSelectMinMax true .bLtA = 1 ∧ ieeeSelectMinMax true .bGtA = 0 ∧
+    ieeeSelectMinMax false .bGtA = 1 ∧ ieeeSelectMinMax false .bLtA = 0 := by
+  decide
+
+/-- Production mirror of `abi/osr_jit_spec.taut::abi_oop_borrow_local_rc_safe`. -/
+def oopBorrowLocalRcSafe (ncells matStore matEscape : Nat) : Nat :=
+  if ncells = 0 ∧ matStore = 1 ∧ matEscape = 1 then 1 else 0
+
+theorem oopBorrowLocalRc_exact (ncells matStore matEscape : Nat)
+    (_ms : matStore ≤ 1) (_me : matEscape ≤ 1) :
+    (ncells = 0 ∧ matStore = 1 ∧ matEscape = 1 → oopBorrowLocalRcSafe ncells matStore matEscape = 1) ∧
+    (ncells ≠ 0 ∨ matStore = 0 ∨ matEscape = 0 → oopBorrowLocalRcSafe ncells matStore matEscape = 0) := by
+  unfold oopBorrowLocalRcSafe
+  constructor
+  · intro h; simp [h]
+  · intro h; split; omega; rfl
+
+theorem oopBorrowLocalRc_rejects_cells (ncells matStore matEscape : Nat) (hpos : ncells > 0) :
+    oopBorrowLocalRcSafe ncells matStore matEscape = 0 := by
+  unfold oopBorrowLocalRcSafe
+  split; omega; rfl
+
+theorem oopBorrowLocalRc_rejects_unmaterialized_store (ncells matEscape : Nat) :
+    oopBorrowLocalRcSafe ncells 0 matEscape = 0 := by
+  simp [oopBorrowLocalRcSafe]
+
+theorem oopBorrowLocalRc_rejects_unmaterialized_escape (ncells matStore : Nat) :
+    oopBorrowLocalRcSafe ncells matStore 0 = 0 := by
+  simp [oopBorrowLocalRcSafe]
+
+/-- Operational model of Polymorphic OOP borrowed-local RC safety on `x = f(x, x)`. -/
+structure OopBorrowState where
+  localRc    : Nat
+  borrowCnt  : Nat
+  ownedOnStk : Nat
+  deriving DecidableEq
+
+def oopBorrowLoad (s : OopBorrowState) : OopBorrowState :=
+  { s with borrowCnt := s.borrowCnt + 1 }
+
+def oopMaterializeBorrows (s : OopBorrowState) : OopBorrowState :=
+  { localRc := s.localRc + s.borrowCnt, borrowCnt := 0, ownedOnStk := s.ownedOnStk + s.borrowCnt }
+
+def oopOverwriteLocal (s : OopBorrowState) : OopBorrowState :=
+  { s with localRc := s.localRc - 1 }
+
+theorem oopBorrowLoad_zero_rc_delta (s : OopBorrowState) :
+    (oopBorrowLoad s).localRc = s.localRc := by
+  rfl
+
+theorem oopMaterializeOverwrite_preserves_live_rc (s : OopBorrowState)
+    (hlive : s.localRc ≥ 1) (hb : s.borrowCnt ≥ 1) :
+    let s1 := oopOverwriteLocal (oopMaterializeBorrows s)
+    s1.localRc ≥ s.borrowCnt ∧ s1.borrowCnt = 0 ∧ s1.ownedOnStk = s.ownedOnStk + s.borrowCnt := by
+  simp [oopOverwriteLocal, oopMaterializeBorrows]
+  omega
+
+theorem oopUnmaterializedOverwrite_uaf_counterexample :
+    let s : OopBorrowState := { localRc := 1, borrowCnt := 1, ownedOnStk := 0 }
+    (oopOverwriteLocal s).localRc = 0 ∧ (oopOverwriteLocal s).borrowCnt = 1 := by
+  decide
+
+/-- Production mirror of `abi/osr_jit_spec.taut::abi_osr_inst_method_arg_safe`. -/
+def osrInstMethodArgSafe (shapeDescOk hasPyval shapeMatches singleThread : Nat) : Nat :=
+  if shapeDescOk = 1 ∧ hasPyval = 1 ∧ shapeMatches = 1 ∧ singleThread = 1 then 1 else 0
+
+theorem osrInstMethodArg_exact (shapeDescOk hasPyval shapeMatches singleThread : Nat)
+    (_hd : shapeDescOk ≤ 1) (_hp : hasPyval ≤ 1) (_hm : shapeMatches ≤ 1) (_hs : singleThread ≤ 1) :
+    (shapeDescOk = 1 ∧ hasPyval = 1 ∧ shapeMatches = 1 ∧ singleThread = 1 →
+      osrInstMethodArgSafe shapeDescOk hasPyval shapeMatches singleThread = 1) ∧
+    (shapeDescOk = 0 ∨ hasPyval = 0 ∨ shapeMatches = 0 ∨ singleThread = 0 →
+      osrInstMethodArgSafe shapeDescOk hasPyval shapeMatches singleThread = 0) := by
+  unfold osrInstMethodArgSafe
+  constructor
+  · intro h; simp [h]
+  · intro h; split; omega; rfl
+
+theorem osrInstMethodArg_rejects_missing_guard (a b c : Nat) :
+    osrInstMethodArgSafe 0 a b c = 0 ∧
+    osrInstMethodArgSafe a 0 b c = 0 ∧
+    osrInstMethodArgSafe a b 0 c = 0 ∧
+    osrInstMethodArgSafe a b c 0 = 0 := by
+  simp [osrInstMethodArgSafe]
+
+-- =========================================================================
+-- 22.10. Python 3.14 Object Model & Collection Semantics:
+--        `dict` Probe Termination & Rehash Bijection, `list`/`slice.indices`,
+--        UTF-8 `str`/`bytes` Bounds & `DEF-284` JSON Cycle Termination
+-- =========================================================================
+
+/-- Production mirror of `abi/py314_collection_spec.taut::abi_dict_probe_next_slot`. -/
+def dictProbeNextSlot (slot bcap : Nat) : Nat :=
+  if slot + 1 < bcap then slot + 1 else 0
+
+theorem dictProbeNextSlot_exact (slot bcap : Nat) (hcap : 8 ≤ bcap) (hslot : slot < bcap) :
+    dictProbeNextSlot slot bcap < bcap ∧
+    dictProbeNextSlot slot bcap = (slot + 1) % bcap := by
+  unfold dictProbeNextSlot
+  split
+  · rename_i hlt
+    exact ⟨hlt, (Nat.mod_eq_of_lt hlt).symm⟩
+  · rename_i hge
+    have heq : slot + 1 = bcap := by omega
+    rw [heq, Nat.mod_self]
+    omega
+
+/-- `k`-step linear probe index `(slot + k) % bcap`. -/
+def dictProbeIter (k slot bcap : Nat) : Nat :=
+  (slot + k) % bcap
+
+theorem dictProbeIter_step_eq (k slot bcap : Nat) (hcap : 8 ≤ bcap) :
+    dictProbeNextSlot (dictProbeIter k slot bcap) bcap = dictProbeIter (k + 1) slot bcap := by
+  have hlt : dictProbeIter k slot bcap < bcap := Nat.mod_lt _ (by omega)
+  have hex := (dictProbeNextSlot_exact (dictProbeIter k slot bcap) bcap hcap hlt).2
+  rw [hex]
+  unfold dictProbeIter
+  have hadd : slot + (k + 1) = (slot + k) + 1 := by omega
+  rw [hadd, Nat.add_mod, Nat.mod_mod, ← Nat.add_mod]
+
+theorem dictProbeIter_in_bounds (k slot bcap : Nat) (hcap : 0 < bcap) :
+    dictProbeIter k slot bcap < bcap := by
+  exact Nat.mod_lt _ hcap
+
+theorem dictProbeIter_injective_on_period (slot bcap j k : Nat)
+    (_hcap : 0 < bcap) (hj : j < k) (hk : k < bcap) :
+    dictProbeIter j slot bcap ≠ dictProbeIter k slot bcap := by
+  unfold dictProbeIter
+  intro heq
+  have h1 := Nat.div_add_mod (slot + j) bcap
+  have h2 := Nat.div_add_mod (slot + k) bcap
+  have hq : (slot + j) / bcap < (slot + k) / bcap := by
+    by_cases hlt : (slot + j) / bcap < (slot + k) / bcap
+    · exact hlt
+    · have hge : (slot + k) / bcap ≤ (slot + j) / bcap := by omega
+      have hmul : bcap * ((slot + k) / bcap) ≤ bcap * ((slot + j) / bcap) := Nat.mul_le_mul_left bcap hge
+      omega
+  have hq1 : (slot + j) / bcap + 1 ≤ (slot + k) / bcap := by omega
+  have hmul2 : bcap * ((slot + j) / bcap + 1) ≤ bcap * ((slot + k) / bcap) := Nat.mul_le_mul_left bcap hq1
+  rw [Nat.mul_add, Nat.mul_one] at hmul2
+  omega
+
+theorem dictProbeIter_surjective (slot t bcap : Nat) (hslot : slot < bcap) (ht : t < bcap) :
+    ∃ k, k < bcap ∧ dictProbeIter k slot bcap = t := by
+  by_cases hle : slot ≤ t
+  · refine ⟨t - slot, by omega, ?_⟩
+    unfold dictProbeIter
+    have hsum : slot + (t - slot) = t := by omega
+    rw [hsum, Nat.mod_eq_of_lt ht]
+  · refine ⟨bcap + t - slot, by omega, ?_⟩
+    unfold dictProbeIter
+    have hsum : slot + (bcap + t - slot) = bcap + t := by omega
+    rw [hsum, Nat.add_mod_left, Nat.mod_eq_of_lt ht]
+
+/-- Linear probing over an open-addressing table with at least one empty slot terminates in `< bcap` steps. -/
+theorem dictProbe_terminates_with_empty_slot
+    (isEmpty : Nat → Bool) (slot e bcap : Nat)
+    (hslot : slot < bcap) (he : e < bcap) (hempty : isEmpty e = true) :
+    ∃ k, k < bcap ∧ isEmpty (dictProbeIter k slot bcap) = true := by
+  rcases dictProbeIter_surjective slot e bcap hslot he with ⟨k, hk, heq⟩
+  exact ⟨k, hk, by rw [heq]; exact hempty⟩
+
+/-- Production mirror of `abi/py314_collection_spec.taut::abi_dict_resize_next_cap`. -/
+def dictResizeNextCap (live bcap : Nat) : Nat :=
+  if live * 2 ≥ bcap then bcap * 2 else bcap
+
+theorem dictResizeNextCap_exact (live bcap : Nat) (hcap : 8 ≤ bcap) (hlive : live ≤ bcap) :
+    dictResizeNextCap live bcap ≥ bcap ∧
+    live * 2 ≤ dictResizeNextCap live bcap ∧
+    (live * 2 ≥ bcap → dictResizeNextCap live bcap = bcap * 2) ∧
+    (live * 2 < bcap → dictResizeNextCap live bcap = bcap) := by
+  unfold dictResizeNextCap
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · split <;> omega
+  · split <;> omega
+  · intro h; simp [h]
+  · intro h
+    have hnot : ¬ (live * 2 ≥ bcap) := by omega
+    simp [hnot]
+
+theorem dictResizeNextCap_leaves_empty_slot (live bcap : Nat) (hcap : 8 ≤ bcap) (hlive : live ≤ bcap) :
+    live < dictResizeNextCap live bcap := by
+  have h := (dictResizeNextCap_exact live bcap hcap hlive).2.1
+  have hge := (dictResizeNextCap_exact live bcap hcap hlive).1
+  omega
+
+theorem dictResizeNextCap_preserves_pow2 (live p : Nat) (_hp : 3 ≤ p) :
+    dictResizeNextCap live (2 ^ p) = 2 ^ p ∨ dictResizeNextCap live (2 ^ p) = 2 ^ (p + 1) := by
+  unfold dictResizeNextCap
+  split
+  · right; rw [Nat.pow_succ]
+  · left; rfl
+
+/-- Production mirror of `abi/py314_collection_spec.taut::abi_dict_insert_order_ok`. -/
+def dictInsertOrderOk (isExisting oldUsed : Nat) (oldPos : Int) (newPos newUsed : Nat) : Nat :=
+  if isExisting = 1 then
+    if oldPos ≥ 0 ∧ oldPos < (oldUsed : Int) ∧ (newPos : Int) = oldPos ∧ newUsed = oldUsed then 1 else 0
+  else
+    if newPos = oldUsed ∧ newUsed = oldUsed + 1 then 1 else 0
+
+theorem dictInsertOrderPreserved_exact (isExisting oldUsed : Nat) (oldPos : Int) (newPos newUsed : Nat)
+    (_he : isExisting ≤ 1) :
+    (isExisting = 1 ∧ 0 ≤ oldPos ∧ oldPos < (oldUsed : Int) ∧ (newPos : Int) = oldPos ∧ newUsed = oldUsed →
+      dictInsertOrderOk isExisting oldUsed oldPos newPos newUsed = 1) ∧
+    (isExisting = 1 ∧ (oldPos < 0 ∨ oldPos ≥ (oldUsed : Int) ∨ (newPos : Int) ≠ oldPos ∨ newUsed ≠ oldUsed) →
+      dictInsertOrderOk isExisting oldUsed oldPos newPos newUsed = 0) ∧
+    (isExisting = 0 ∧ newPos = oldUsed ∧ newUsed = oldUsed + 1 →
+      dictInsertOrderOk isExisting oldUsed oldPos newPos newUsed = 1) ∧
+    (isExisting = 0 ∧ (newPos ≠ oldUsed ∨ newUsed ≠ oldUsed + 1) →
+      dictInsertOrderOk isExisting oldUsed oldPos newPos newUsed = 0) := by
+  unfold dictInsertOrderOk
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro ⟨h1, h2, h3, h4, h5⟩; simp [h1, h2, h3, h4, h5]
+  · intro ⟨h1, hbad⟩
+    simp only [h1, ↓reduceIte]
+    split; omega; rfl
+  · intro ⟨h1, h2, h3⟩; simp [h1, h2, h3]
+  · intro ⟨h1, hbad⟩
+    simp only [h1, Nat.zero_ne_one, ↓reduceIte]
+    split; omega; rfl
+
+theorem dictInsertOrder_rejects_existing_pos_change (oldUsed newPos newUsed : Nat) (oldPos : Int)
+    (hneq : (newPos : Int) ≠ oldPos) :
+    dictInsertOrderOk 1 oldUsed oldPos newPos newUsed = 0 := by
+  unfold dictInsertOrderOk
+  simp only [↓reduceIte]
+  split; omega; rfl
+
+theorem dictInsertOrder_rejects_new_non_tail (oldUsed newPos newUsed : Nat) (oldPos : Int)
+    (hneq : newPos ≠ oldUsed) :
+    dictInsertOrderOk 0 oldUsed oldPos newPos newUsed = 0 := by
+  unfold dictInsertOrderOk
+  simp only [Nat.zero_ne_one, ↓reduceIte]
+  split; omega; rfl
+
+/-- Ordered dense entry model for Python 3.14 `dict` compaction/rehash bijection proofs. -/
+structure DictDenseEntry where
+  key  : Nat
+  val  : Int
+  live : Bool
+  deriving DecidableEq
+
+def compactLiveEntries (es : List DictDenseEntry) : List DictDenseEntry :=
+  es.filter (·.live)
+
+def liveEntryKeys (es : List DictDenseEntry) : List Nat :=
+  (compactLiveEntries es).map (·.key)
+
+theorem dictRehash_preserves_live_keys_exact (es : List DictDenseEntry) :
+    liveEntryKeys (compactLiveEntries es) = liveEntryKeys es := by
+  unfold liveEntryKeys compactLiveEntries
+  induction es with
+  | nil => rfl
+  | cons e rest ih =>
+    cases h : e.live <;> simp [h] <;> exact ih
+
+theorem dictRehash_key_membership_bijection (es : List DictDenseEntry) (k : Nat) :
+    k ∈ liveEntryKeys es ↔ ∃ e ∈ es, e.live = true ∧ e.key = k := by
+  unfold liveEntryKeys compactLiveEntries
+  simp only [List.mem_map, List.mem_filter]
+  constructor
+  · rintro ⟨e, ⟨hmem, hlive⟩, hkey⟩
+    exact ⟨e, hmem, hlive, hkey⟩
+  · rintro ⟨e, hmem, hlive, hkey⟩
+    exact ⟨e, ⟨hmem, hlive⟩, hkey⟩
+
+theorem dictRehash_preserves_live_count (es : List DictDenseEntry) :
+    (compactLiveEntries (compactLiveEntries es)).length = (compactLiveEntries es).length := by
+  have h := congrArg List.length (dictRehash_preserves_live_keys_exact es)
+  simpa [liveEntryKeys] using h
+
+theorem dictInsert_fresh_appends_key_tail (es : List DictDenseEntry) (k : Nat) (v : Int) :
+    liveEntryKeys (es ++ [{ key := k, val := v, live := true }]) = liveEntryKeys es ++ [k] := by
+  unfold liveEntryKeys compactLiveEntries
+  simp [List.filter_append, List.map_append]
+
+def dictUpdateInPlace (es : List DictDenseEntry) (k : Nat) (nv : Int) : List DictDenseEntry :=
+  es.map (fun e => if e.live && e.key == k then { e with val := nv } else e)
+
+theorem dictUpdate_existing_preserves_order (es : List DictDenseEntry) (k : Nat) (nv : Int) :
+    liveEntryKeys (dictUpdateInPlace es k nv) = liveEntryKeys es := by
+  unfold liveEntryKeys compactLiveEntries dictUpdateInPlace
+  induction es with
+  | nil => rfl
+  | cons e rest ih =>
+    cases hl : e.live with
+    | false =>
+      simp only [List.map_cons, List.filter_cons, hl, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+      exact ih
+    | true =>
+      by_cases hk : e.key = k
+      · simp only [List.map_cons, List.filter_cons, hl, hk, beq_self_eq_true, Bool.and_self, ↓reduceIte]
+        rw [ih]
+      · simp only [List.map_cons, List.filter_cons, hl, Bool.true_and, beq_eq_false_iff_ne.mpr hk,
+          Bool.false_eq_true, ↓reduceIte]
+        rw [ih]
+
+/-- Production mirror of `abi/py314_collection_spec.taut::abi_slice_clamp_bound`. -/
+def sliceClampBound (n rawIdx : Int) (hasVal isStop stepPos : Nat) : Int :=
+  if hasVal = 0 then
+    if stepPos = 1 then
+      if isStop = 0 then 0 else n
+    else
+      if isStop = 0 then n - 1 else -1
+  else if stepPos = 1 then
+    if rawIdx < -n then 0
+    else if rawIdx < 0 then rawIdx + n
+    else if rawIdx ≤ n then rawIdx
+    else n
+  else
+    if rawIdx < -n then -1
+    else if rawIdx < 0 then rawIdx + n
+    else if rawIdx < n then rawIdx
+    else n - 1
+
+theorem sliceClampBound_exact (n rawIdx : Int) (hasVal isStop stepPos : Nat)
+    (hn : 0 ≤ n) (_hv : hasVal ≤ 1) (_hs : isStop ≤ 1) (_hp : stepPos ≤ 1) :
+    (stepPos = 1 → 0 ≤ sliceClampBound n rawIdx hasVal isStop stepPos ∧
+      sliceClampBound n rawIdx hasVal isStop stepPos ≤ n) ∧
+    (stepPos = 0 → -1 ≤ sliceClampBound n rawIdx hasVal isStop stepPos ∧
+      sliceClampBound n rawIdx hasVal isStop stepPos ≤ n - 1) := by
+  unfold sliceClampBound
+  constructor
+  · intro hp1
+    simp only [hp1, ↓reduceIte]
+    split
+    · split <;> omega
+    · split; omega; split; omega; split <;> omega
+  · intro hp0
+    simp only [hp0, Nat.zero_ne_one, ↓reduceIte]
+    split
+    · split <;> omega
+    · split; omega; split; omega; split <;> omega
+
+theorem sliceClampBound_pos_none_defaults (n rawIdx : Int) :
+    sliceClampBound n rawIdx 0 0 1 = 0 ∧ sliceClampBound n rawIdx 0 1 1 = n := by
+  simp [sliceClampBound]
+
+theorem sliceClampBound_neg_none_defaults (n rawIdx : Int) :
+    sliceClampBound n rawIdx 0 0 0 = n - 1 ∧ sliceClampBound n rawIdx 0 1 0 = -1 := by
+  simp [sliceClampBound]
+
+theorem sliceClampBound_pos_neg_wrap (n rawIdx : Int) (isStop : Nat)
+    (hlo : -n ≤ rawIdx) (hhi : rawIdx < 0) :
+    sliceClampBound n rawIdx 1 isStop 1 = rawIdx + n := by
+  unfold sliceClampBound
+  have h1 : ¬ (rawIdx < -n) := by omega
+  simp [h1, hhi]
+
+theorem sliceClampBound_pos_underflow_zero (n rawIdx : Int) (isStop : Nat) (hlt : rawIdx < -n) :
+    sliceClampBound n rawIdx 1 isStop 1 = 0 := by
+  simp [sliceClampBound, hlt]
+
+theorem sliceClampBound_pos_overflow_n (n rawIdx : Int) (isStop : Nat) (hn : 0 ≤ n) (hgt : n < rawIdx) :
+    sliceClampBound n rawIdx 1 isStop 1 = n := by
+  unfold sliceClampBound
+  have h1 : ¬ (rawIdx < -n) := by omega
+  have h2 : ¬ (rawIdx < 0) := by omega
+  have h3 : ¬ (rawIdx ≤ n) := by omega
+  simp [h1, h2, h3]
+
+theorem sliceClampBound_neg_underflow_neg1 (n rawIdx : Int) (isStop : Nat) (hlt : rawIdx < -n) :
+    sliceClampBound n rawIdx 1 isStop 0 = -1 := by
+  simp [sliceClampBound, hlt]
+
+theorem sliceClampBound_neg_overflow_n_minus_1 (n rawIdx : Int) (isStop : Nat) (hn : 0 ≤ n) (hge : n ≤ rawIdx) :
+    sliceClampBound n rawIdx 1 isStop 0 = n - 1 := by
+  unfold sliceClampBound
+  have h1 : ¬ (rawIdx < -n) := by omega
+  have h2 : ¬ (rawIdx < 0) := by omega
+  have h3 : ¬ (rawIdx < n) := by omega
+  simp [h1, h2, h3]
+
+/-- Production mirror of `abi/py314_collection_spec.taut::abi_slice_result_span`. -/
+def sliceResultSpan (lo hi step : Int) : Int :=
+  if step = 0 then -1
+  else if step > 0 then
+    if lo ≥ hi then 0 else hi - lo
+  else
+    if lo ≤ hi then 0 else lo - hi
+
+/-- Exact CPython 3.14 `PySlice_AdjustIndices` element count from directional span. -/
+def sliceElemCount (lo hi step : Int) : Nat :=
+  let sp := sliceResultSpan lo hi step
+  if sp ≤ 0 then 0
+  else
+    let absStep := if step > 0 then step.toNat else (-step).toNat
+    (sp.toNat - 1) / absStep + 1
+
+theorem sliceResultLen_exact (lo hi step : Int) :
+    (step = 0 → sliceResultSpan lo hi step = -1 ∧ sliceElemCount lo hi step = 0) ∧
+    (step > 0 ∧ lo ≥ hi → sliceResultSpan lo hi step = 0 ∧ sliceElemCount lo hi step = 0) ∧
+    (step > 0 ∧ lo < hi → sliceResultSpan lo hi step = hi - lo ∧
+      sliceElemCount lo hi step = ((hi - lo).toNat - 1) / step.toNat + 1) ∧
+    (step < 0 ∧ lo ≤ hi → sliceResultSpan lo hi step = 0 ∧ sliceElemCount lo hi step = 0) ∧
+    (step < 0 ∧ lo > hi → sliceResultSpan lo hi step = lo - hi ∧
+      sliceElemCount lo hi step = ((lo - hi).toNat - 1) / (-step).toNat + 1) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro h0; simp [sliceResultSpan, sliceElemCount, h0]
+  · intro ⟨hp, hge⟩
+    have h0 : step ≠ 0 := by omega
+    simp [sliceResultSpan, sliceElemCount, h0, hp, hge]
+  · intro ⟨hp, hlt⟩
+    have h0 : step ≠ 0 := by omega
+    have hng : ¬ (lo ≥ hi) := by omega
+    have hpos : ¬ (hi - lo ≤ 0) := by omega
+    simp [sliceResultSpan, sliceElemCount, h0, hp, hng, hpos]
+  · intro ⟨hn, hle⟩
+    have h0 : step ≠ 0 := by omega
+    have hnp : ¬ (step > 0) := by omega
+    simp [sliceResultSpan, sliceElemCount, h0, hnp, hle]
+  · intro ⟨hn, hgt⟩
+    have h0 : step ≠ 0 := by omega
+    have hnp : ¬ (step > 0) := by omega
+    have hnl : ¬ (lo ≤ hi) := by omega
+    have hpos : ¬ (lo - hi ≤ 0) := by omega
+    simp [sliceResultSpan, sliceElemCount, h0, hnp, hnl, hpos]
+
+theorem sliceResultSpan_rejects_zero_step (lo hi : Int) :
+    sliceResultSpan lo hi 0 = -1 := by
+  simp [sliceResultSpan]
+
+theorem sliceElemCount_step1_exact (lo hi : Int) (hlt : lo < hi) :
+    sliceElemCount lo hi 1 = (hi - lo).toNat := by
+  have h := (sliceResultLen_exact lo hi 1).2.2.1 ⟨by omega, hlt⟩
+  rw [h.2]
+  have hpos : 0 < (hi - lo).toNat := by omega
+  simp only [Int.toNat_one, Nat.div_one]
+  omega
+
+theorem sliceElemCount_neg1_exact (lo hi : Int) (hgt : hi < lo) :
+    sliceElemCount lo hi (-1) = (lo - hi).toNat := by
+  have h := (sliceResultLen_exact lo hi (-1)).2.2.2.2 ⟨by omega, hgt⟩
+  rw [h.2]
+  have hpos : 0 < (lo - hi).toNat := by omega
+  have h1 : (-(-1 : Int)).toNat = 1 := by decide
+  rw [h1, Nat.div_one]
+  omega
+
+theorem sliceElemAt_pos_in_bounds (n lo hi step : Int) (k : Nat)
+    (hstep : 0 < step) (hlo : 0 ≤ lo) (hhi : hi ≤ n)
+    (hk : k < sliceElemCount lo hi step) :
+    0 ≤ lo + (k : Int) * step ∧ lo + (k : Int) * step < hi ∧ lo + (k : Int) * step < n := by
+  by_cases hlt : lo < hi
+  · have hc := ((sliceResultLen_exact lo hi step).2.2.1 ⟨hstep, hlt⟩).2
+    rw [hc] at hk
+    have hle_div : k ≤ ((hi - lo).toNat - 1) / step.toNat := by omega
+    have hmul_nat : k * step.toNat ≤ (hi - lo).toNat - 1 :=
+      Nat.le_trans (Nat.mul_le_mul_right step.toNat hle_div) (Nat.div_mul_le_self _ _)
+    have hcast : ((k * step.toNat : Nat) : Int) = (k : Int) * step := by
+      push_cast
+      have hs : (step.toNat : Int) = step := Int.toNat_of_nonneg (by omega)
+      rw [hs]
+    have hspan_pos : 1 ≤ (hi - lo).toNat := by omega
+    have hspan_int : (((hi - lo).toNat - 1 : Nat) : Int) = hi - lo - 1 := by omega
+    have hmul_int : (k : Int) * step ≤ hi - lo - 1 := by
+      have hm := Int.ofNat_le.mpr hmul_nat
+      rw [hcast, hspan_int] at hm
+      exact hm
+    have hnonneg : 0 ≤ (k : Int) * step := Int.mul_nonneg (Int.natCast_nonneg k) (by omega)
+    omega
+  · have hc := ((sliceResultLen_exact lo hi step).2.1 ⟨hstep, by omega⟩).2
+    rw [hc] at hk
+    omega
+
+theorem sliceElemAt_neg_in_bounds (n lo hi step : Int) (k : Nat)
+    (hstep : step < 0) (hhi : -1 ≤ hi) (hlo : lo < n)
+    (hk : k < sliceElemCount lo hi step) :
+    0 ≤ lo + (k : Int) * step ∧ hi < lo + (k : Int) * step ∧ lo + (k : Int) * step < n := by
+  by_cases hgt : lo > hi
+  · have hc := ((sliceResultLen_exact lo hi step).2.2.2.2 ⟨hstep, hgt⟩).2
+    rw [hc] at hk
+    have hle_div : k ≤ ((lo - hi).toNat - 1) / (-step).toNat := by omega
+    have hmul_nat : k * (-step).toNat ≤ (lo - hi).toNat - 1 :=
+      Nat.le_trans (Nat.mul_le_mul_right (-step).toNat hle_div) (Nat.div_mul_le_self _ _)
+    have hcast : ((k * (-step).toNat : Nat) : Int) = (k : Int) * (-step) := by
+      push_cast
+      have hs : ((-step).toNat : Int) = -step := Int.toNat_of_nonneg (by omega)
+      rw [hs]
+    have hspan_int : (((lo - hi).toNat - 1 : Nat) : Int) = lo - hi - 1 := by omega
+    have hmul_int : (k : Int) * (-step) ≤ lo - hi - 1 := by
+      have hm := Int.ofNat_le.mpr hmul_nat
+      rw [hcast, hspan_int] at hm
+      exact hm
+    have hneg_eq : (k : Int) * (-step) = -((k : Int) * step) := Int.mul_neg (k : Int) step
+    have hnonneg : 0 ≤ (k : Int) * (-step) := Int.mul_nonneg (Int.natCast_nonneg k) (by omega)
+    omega
+  · have hc := ((sliceResultLen_exact lo hi step).2.2.2.1 ⟨hstep, by omega⟩).2
+    rw [hc] at hk
+    omega
+
+theorem sliceElemAt_pos_strictly_increasing (lo step : Int) (j k : Nat) (hstep : 0 < step) (hjk : j < k) :
+    lo + (j : Int) * step < lo + (k : Int) * step := by
+  have hlt : (j : Int) < (k : Int) := Int.ofNat_lt.mpr hjk
+  have hmul : (j : Int) * step < (k : Int) * step := Int.mul_lt_mul_of_pos_right hlt hstep
+  omega
+
+theorem sliceElemAt_neg_strictly_decreasing (lo step : Int) (j k : Nat) (hstep : step < 0) (hjk : j < k) :
+    lo + (k : Int) * step < lo + (j : Int) * step := by
+  have hlt : (j : Int) < (k : Int) := Int.ofNat_lt.mpr hjk
+  have hmul : (j : Int) * (-step) < (k : Int) * (-step) := Int.mul_lt_mul_of_pos_right hlt (by omega)
+  rw [Int.mul_neg, Int.mul_neg] at hmul
+  omega
+
+theorem sliceElemCount_le_len (n lo hi step : Int) (hn : 0 ≤ n)
+    (hbound : (step > 0 ∧ 0 ≤ lo ∧ hi ≤ n) ∨ (step < 0 ∧ -1 ≤ hi ∧ lo ≤ n - 1)) :
+    (sliceElemCount lo hi step : Int) ≤ n := by
+  rcases hbound with ⟨hp, hlo, hhi⟩ | ⟨hng, hhi, hlo⟩
+  · by_cases hlt : lo < hi
+    · have hc := ((sliceResultLen_exact lo hi step).2.2.1 ⟨hp, hlt⟩).2
+      rw [hc]
+      have hdiv : ((hi - lo).toNat - 1) / step.toNat ≤ (hi - lo).toNat - 1 := Nat.div_le_self _ _
+      omega
+    · have hc := ((sliceResultLen_exact lo hi step).2.1 ⟨hp, by omega⟩).2
+      rw [hc]; omega
+  · by_cases hgt : lo > hi
+    · have hc := ((sliceResultLen_exact lo hi step).2.2.2.2 ⟨hng, hgt⟩).2
+      rw [hc]
+      have hdiv : ((lo - hi).toNat - 1) / (-step).toNat ≤ (lo - hi).toNat - 1 := Nat.div_le_self _ _
+      omega
+    · have hc := ((sliceResultLen_exact lo hi step).2.2.2.1 ⟨hng, by omega⟩).2
+      rw [hc]; omega
+
+/-- Production mirror of `abi/py314_collection_spec.taut::abi_utf8_lead_seq_len`. -/
+def utf8LeadSeqLen (b0 : Nat) : Nat :=
+  if b0 < 128 then 1
+  else if b0 < 192 then 1
+  else if b0 < 224 then 2
+  else if b0 < 240 then 3
+  else if b0 < 248 then 4
+  else 1
+
+theorem utf8LeadSeqLen_exact (b0 : Nat) (_hb : b0 ≤ 255) :
+    1 ≤ utf8LeadSeqLen b0 ∧ utf8LeadSeqLen b0 ≤ 4 ∧
+    (b0 < 128 → utf8LeadSeqLen b0 = 1) ∧
+    (128 ≤ b0 ∧ b0 < 192 → utf8LeadSeqLen b0 = 1) ∧
+    (192 ≤ b0 ∧ b0 < 224 → utf8LeadSeqLen b0 = 2) ∧
+    (224 ≤ b0 ∧ b0 < 240 → utf8LeadSeqLen b0 = 3) ∧
+    (240 ≤ b0 ∧ b0 < 248 → utf8LeadSeqLen b0 = 4) ∧
+    (248 ≤ b0 → utf8LeadSeqLen b0 = 1) := by
+  unfold utf8LeadSeqLen
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · split; omega; split; omega; split; omega; split; omega; split <;> omega
+  · split; omega; split; omega; split; omega; split; omega; split <;> omega
+  · intro h; simp [h]
+  · intro ⟨h1, h2⟩
+    have n1 : ¬ (b0 < 128) := by omega
+    simp [n1, h2]
+  · intro ⟨h1, h2⟩
+    have n1 : ¬ (b0 < 128) := by omega
+    have n2 : ¬ (b0 < 192) := by omega
+    simp [n1, n2, h2]
+  · intro ⟨h1, h2⟩
+    have n1 : ¬ (b0 < 128) := by omega
+    have n2 : ¬ (b0 < 192) := by omega
+    have n3 : ¬ (b0 < 224) := by omega
+    simp [n1, n2, n3, h2]
+  · intro ⟨h1, h2⟩
+    have n1 : ¬ (b0 < 128) := by omega
+    have n2 : ¬ (b0 < 192) := by omega
+    have n3 : ¬ (b0 < 224) := by omega
+    have n4 : ¬ (b0 < 240) := by omega
+    simp [n1, n2, n3, n4, h2]
+  · intro h1
+    have n1 : ¬ (b0 < 128) := by omega
+    have n2 : ¬ (b0 < 192) := by omega
+    have n3 : ¬ (b0 < 224) := by omega
+    have n4 : ¬ (b0 < 240) := by omega
+    have n5 : ¬ (b0 < 248) := by omega
+    simp [n1, n2, n3, n4, n5]
+
+theorem utf8LeadSeqLen_strict_progress (b0 : Nat) (hb : b0 ≤ 255) :
+    utf8LeadSeqLen b0 ≥ 1 :=
+  (utf8LeadSeqLen_exact b0 hb).1
+
+/-- Inductive UTF-8 codepoint counter matching `runtime/utf8_str.taut`. -/
+def utf8CharCount : List Nat → Nat
+  | []      => 0
+  | b :: bs => 1 + utf8CharCount (bs.drop (utf8LeadSeqLen b - 1))
+termination_by bs => bs.length
+decreasing_by
+  simp only [List.length_drop, List.length_cons]
+  omega
+
+theorem utf8CharCount_le_byteLen : ∀ (bs : List Nat), utf8CharCount bs ≤ bs.length
+  | []      => by simp [utf8CharCount]
+  | b :: bs => by
+    rw [utf8CharCount]
+    have ih := utf8CharCount_le_byteLen (bs.drop (utf8LeadSeqLen b - 1))
+    simp only [List.length_drop, List.length_cons] at ih ⊢
+    omega
+termination_by bs => bs.length
+decreasing_by
+  simp only [List.length_drop, List.length_cons]
+  omega
+
+theorem utf8CharCount_ascii_eq_byteLen : ∀ (bs : List Nat), (∀ b ∈ bs, b < 128) → utf8CharCount bs = bs.length
+  | [], _        => by simp [utf8CharCount]
+  | b :: bs, hasc => by
+    have hb : b < 128 := hasc b (List.mem_cons_self)
+    have hlen : utf8LeadSeqLen b = 1 := by simp [utf8LeadSeqLen, hb]
+    rw [utf8CharCount, hlen]
+    simp only [Nat.sub_self, List.drop_zero, List.length_cons]
+    have ih := utf8CharCount_ascii_eq_byteLen bs (fun x hx => hasc x (List.mem_cons_of_mem b hx))
+    omega
+
+/-- Production mirror of `abi/py314_collection_spec.taut::abi_utf8_char_slice_bounds_ok`. -/
+def utf8CharSliceBoundsOk (charLen byteLen blo bhi : Int) : Nat :=
+  if charLen ≤ byteLen ∧ 0 ≤ blo ∧ blo ≤ bhi ∧ bhi ≤ byteLen then 1 else 0
+
+theorem utf8CharSliceBounds_exact (charLen byteLen blo bhi : Int) :
+    (charLen ≤ byteLen ∧ 0 ≤ blo ∧ blo ≤ bhi ∧ bhi ≤ byteLen →
+      utf8CharSliceBoundsOk charLen byteLen blo bhi = 1) ∧
+    (charLen > byteLen ∨ blo < 0 ∨ blo > bhi ∨ bhi > byteLen →
+      utf8CharSliceBoundsOk charLen byteLen blo bhi = 0) := by
+  unfold utf8CharSliceBoundsOk
+  constructor
+  · intro h; simp [h]
+  · intro h; split; omega; rfl
+
+theorem utf8CharSliceBounds_rejects_invalid (charLen byteLen blo bhi : Int) :
+    (charLen > byteLen → utf8CharSliceBoundsOk charLen byteLen blo bhi = 0) ∧
+    (blo < 0 → utf8CharSliceBoundsOk charLen byteLen blo bhi = 0) ∧
+    (blo > bhi → utf8CharSliceBoundsOk charLen byteLen blo bhi = 0) ∧
+    (bhi > byteLen → utf8CharSliceBoundsOk charLen byteLen blo bhi = 0) := by
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> intro h <;> exact (utf8CharSliceBounds_exact charLen byteLen blo bhi).2 (by omega)
+
+theorem utf8CharSliceBounds_subslice_len_le (charLen byteLen blo bhi : Int)
+    (hok : utf8CharSliceBoundsOk charLen byteLen blo bhi = 1) :
+    0 ≤ bhi - blo ∧ bhi - blo ≤ byteLen := by
+  unfold utf8CharSliceBoundsOk at hok
+  split at hok <;> omega
+
+/-- Production mirror of `abi/py314_collection_spec.taut::abi_json_cycle_guard_step`. -/
+def jsonCycleGuardStep (checkCirc alreadyInStack stackDepth totalObjs : Nat) : Nat :=
+  if checkCirc = 0 then 1
+  else if alreadyInStack = 1 ∨ stackDepth ≥ totalObjs then 0
+  else 1
+
+theorem jsonCycleGuard_exact (checkCirc alreadyInStack stackDepth totalObjs : Nat)
+    (_hc : checkCirc ≤ 1) (_ha : alreadyInStack ≤ 1) (_ht : 1 ≤ totalObjs) :
+    (checkCirc = 1 ∧ alreadyInStack = 1 → jsonCycleGuardStep checkCirc alreadyInStack stackDepth totalObjs = 0) ∧
+    (checkCirc = 1 ∧ alreadyInStack = 0 ∧ stackDepth ≥ totalObjs →
+      jsonCycleGuardStep checkCirc alreadyInStack stackDepth totalObjs = 0) ∧
+    (checkCirc = 1 ∧ alreadyInStack = 0 ∧ stackDepth < totalObjs →
+      jsonCycleGuardStep checkCirc alreadyInStack stackDepth totalObjs = 1) ∧
+    (checkCirc = 0 → jsonCycleGuardStep checkCirc alreadyInStack stackDepth totalObjs = 1) := by
+  unfold jsonCycleGuardStep
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro ⟨h1, h2⟩; simp [h1, h2]
+  · intro ⟨h1, h2, h3⟩; simp [h1, h2, h3]
+  · intro ⟨h1, h2, h3⟩
+    have hn : ¬ (alreadyInStack = 1 ∨ stackDepth ≥ totalObjs) := by omega
+    simp [h1, hn]
+  · intro h0; simp [h0]
+
+theorem jsonCycleGuard_rejects_revisited (stackDepth totalObjs : Nat) :
+    jsonCycleGuardStep 1 1 stackDepth totalObjs = 0 := by
+  simp [jsonCycleGuardStep]
+
+theorem jsonCycleGuard_rejects_depth_at_total (alreadyInStack totalObjs : Nat) :
+    jsonCycleGuardStep 1 alreadyInStack totalObjs totalObjs = 0 := by
+  simp [jsonCycleGuardStep]
+
+theorem jsonCycleGuard_remaining_budget_strictly_decreases
+    (stackDepth totalObjs : Nat)
+    (hok : jsonCycleGuardStep 1 0 stackDepth totalObjs = 1) :
+    totalObjs - (stackDepth + 1) < totalObjs - stackDepth := by
+  unfold jsonCycleGuardStep at hok
+  simp only [Nat.one_ne_zero, ↓reduceIte] at hok
+  split at hok
+  · cases hok
+  · omega
+
+theorem jsonCycleGuard_push_preserves_nodup (stk : List Nat) (objId : Nat)
+    (hnd : stk.Nodup) (hnot : objId ∉ stk) :
+    (objId :: stk).Nodup :=
+  List.nodup_cons.mpr ⟨hnot, hnd⟩
+
+theorem jsonCycleGuard_self_and_mutual_cycle_rejected (a b : Nat) (totalObjs : Nat) :
+    a ∈ [a] ∧ a ∈ [b, a] ∧
+    jsonCycleGuardStep 1 1 1 totalObjs = 0 ∧
+    jsonCycleGuardStep 1 1 2 totalObjs = 0 := by
+  simp [jsonCycleGuardStep]
+
+private theorem list_filter_lt_add_eq_len (n : Nat) :
+    ∀ (xs : List Nat), (∀ x ∈ xs, x < n + 1) →
+      xs.length = (xs.filter (fun x => decide (x < n))).length + (xs.filter (fun x => decide (x = n))).length
+  | [], _ => by simp
+  | x :: xs, hall => by
+    have hx : x < n + 1 := hall x List.mem_cons_self
+    have ih := list_filter_lt_add_eq_len n xs (fun y hy => hall y (List.mem_cons_of_mem x hy))
+    by_cases hlt : x < n
+    · have hne : x ≠ n := by omega
+      simp [hlt, hne]
+      omega
+    · have heq : x = n := by omega
+      simp [heq]
+      omega
+
+private theorem list_nodup_filter_eq_le_one (n : Nat) :
+    ∀ (xs : List Nat), xs.Nodup → (xs.filter (fun x => decide (x = n))).length ≤ 1
+  | [], _ => by simp
+  | x :: xs, hnd => by
+    have ⟨hnot, hnd'⟩ := List.nodup_cons.mp hnd
+    by_cases heq : x = n
+    · subst heq
+      have hzero : ∀ (zs : List Nat), x ∉ zs → zs.filter (fun y => decide (y = x)) = [] := by
+        intro zs
+        induction zs with
+        | nil => intro _; rfl
+        | cons y ys ihy =>
+          intro hn
+          have hne : y ≠ x := fun h => hn (h ▸ List.mem_cons_self)
+          have hnot' : x ∉ ys := fun h => hn (List.mem_cons_of_mem y h)
+          simp [hne, ihy hnot']
+      simp [hzero xs hnot]
+    · simp [heq]
+      exact list_nodup_filter_eq_le_one n xs hnd'
+
+/-- Constructive Pigeonhole Principle for `DEF-284` JSON circular-reference detection:
+    any duplicate-free ancestor stack of object IDs `< totalObjs` has length `≤ totalObjs`,
+    guaranteeing finite DFS termination on every finite Python object graph! -/
+theorem jsonCycleGuard_nodup_length_le_bound :
+    ∀ (totalObjs : Nat) (stk : List Nat), stk.Nodup → (∀ x ∈ stk, x < totalObjs) → stk.length ≤ totalObjs
+  | 0, [], _, _ => by simp
+  | 0, x :: _, _, hall => by
+    have hx := hall x List.mem_cons_self
+    omega
+  | n + 1, stk, hnd, hall => by
+    have hsplit := list_filter_lt_add_eq_len n stk hall
+    have hnd_lt : (stk.filter (fun x => decide (x < n))).Nodup := hnd.filter _
+    have hall_lt : ∀ x ∈ stk.filter (fun x => decide (x < n)), x < n := by
+      intro x hx
+      have hp := (List.mem_filter.mp hx).2
+      simpa using hp
+    have ih := jsonCycleGuard_nodup_length_le_bound n (stk.filter (fun x => decide (x < n))) hnd_lt hall_lt
+    have h1 := list_nodup_filter_eq_le_one n stk hnd
+    omega
+
+-- =========================================================================
+-- 22.11. Exception Unwinding Depth Conservation, Generator 4-State Totality,
+--        GC Root-Set Preservation Across `.kbc v2 FACTs` & `libkova` W^X Pinning
+-- =========================================================================
+
+/-- Production mirror of `abi/vm_runtime_safety_spec.taut::abi_exc_unwind_depth_step`. -/
+def excUnwindDepthStep (kind tryDepth withDepth maxDepth : Nat) : Nat :=
+  if kind = 0 then 1
+  else if kind = 1 then (if tryDepth < maxDepth then 1 else 0)
+  else if kind = 2 then (if tryDepth ≥ 1 then 1 else 0)
+  else if kind = 3 then (if withDepth < maxDepth then 1 else 0)
+  else if kind = 4 then (if withDepth ≥ 1 then 1 else 0)
+  else if tryDepth = 0 ∧ withDepth = 0 then 1 else 0
+
+theorem excUnwindDepthStep_exact (kind tryDepth withDepth maxDepth : Nat)
+    (_hk : kind ≤ 5) (_hm : 1 ≤ maxDepth) :
+    (kind = 0 → excUnwindDepthStep kind tryDepth withDepth maxDepth = 1) ∧
+    (kind = 1 → (excUnwindDepthStep kind tryDepth withDepth maxDepth = 1 ↔ tryDepth < maxDepth)) ∧
+    (kind = 2 → (excUnwindDepthStep kind tryDepth withDepth maxDepth = 1 ↔ tryDepth ≥ 1)) ∧
+    (kind = 3 → (excUnwindDepthStep kind tryDepth withDepth maxDepth = 1 ↔ withDepth < maxDepth)) ∧
+    (kind = 4 → (excUnwindDepthStep kind tryDepth withDepth maxDepth = 1 ↔ withDepth ≥ 1)) ∧
+    (kind = 5 → (excUnwindDepthStep kind tryDepth withDepth maxDepth = 1 ↔ tryDepth = 0 ∧ withDepth = 0)) := by
+  unfold excUnwindDepthStep
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro h; simp [h]
+  · intro h; simp only [h, Nat.one_ne_zero, ↓reduceIte]; split <;> omega
+  · intro h; simp only [h, (by decide : 2 ≠ 0), (by decide : 2 ≠ 1), ↓reduceIte]; split <;> omega
+  · intro h; simp only [h, (by decide : 3 ≠ 0), (by decide : 3 ≠ 1), (by decide : 3 ≠ 2), ↓reduceIte]; split <;> omega
+  · intro h
+    simp only [h, (by decide : 4 ≠ 0), (by decide : 4 ≠ 1), (by decide : 4 ≠ 2), (by decide : 4 ≠ 3), ↓reduceIte]
+    split <;> omega
+  · intro h
+    simp only [h, (by decide : 5 ≠ 0), (by decide : 5 ≠ 1), (by decide : 5 ≠ 2), (by decide : 5 ≠ 3),
+      (by decide : 5 ≠ 4), ↓reduceIte]
+    split <;> omega
+
+theorem excUnwindDepthStep_rejects_underflow (maxDepth : Nat) :
+    excUnwindDepthStep 2 0 0 maxDepth = 0 ∧ excUnwindDepthStep 4 0 0 maxDepth = 0 := by
+  simp [excUnwindDepthStep]
+
+theorem excUnwindDepthStep_rejects_overflow (maxDepth : Nat) :
+    excUnwindDepthStep 1 maxDepth 0 maxDepth = 0 ∧ excUnwindDepthStep 3 0 maxDepth maxDepth = 0 := by
+  simp [excUnwindDepthStep]
+
+theorem excUnwindDepthStep_rejects_unclean_return (d maxDepth : Nat) (hpos : d ≥ 1) :
+    excUnwindDepthStep 5 d 0 maxDepth = 0 ∧ excUnwindDepthStep 5 0 d maxDepth = 0 := by
+  unfold excUnwindDepthStep
+  have hne : d ≠ 0 := by omega
+  simp [hne]
+
+/-- Operational handler-stack transition for exception unwinding depth conservation. -/
+def stepExcDepth (kind tryD withD : Nat) : Nat × Nat :=
+  if kind = 1 then (tryD + 1, withD)
+  else if kind = 2 then (tryD - 1, withD)
+  else if kind = 3 then (tryD, withD + 1)
+  else if kind = 4 then (tryD, withD - 1)
+  else (tryD, withD)
+
+theorem excTrace_step_preserves_bounds (kind tryD withD maxD : Nat)
+    (ht : tryD ≤ maxD) (hw : withD ≤ maxD) (hk : kind ≤ 5)
+    (hok : excUnwindDepthStep kind tryD withD maxD = 1) :
+    let p := stepExcDepth kind tryD withD
+    p.1 ≤ maxD ∧ p.2 ≤ maxD := by
+  unfold excUnwindDepthStep at hok
+  unfold stepExcDepth
+  by_cases h0 : kind = 0
+  · subst h0; simp; exact ⟨ht, hw⟩
+  · by_cases h1 : kind = 1
+    · subst h1; simp only [Nat.one_ne_zero, ↓reduceIte] at hok ⊢; split at hok <;> omega
+    · by_cases h2 : kind = 2
+      · subst h2; simp only [h0, h1, ↓reduceIte] at hok ⊢; omega
+      · by_cases h3 : kind = 3
+        · subst h3; simp only [h0, h1, h2, ↓reduceIte] at hok ⊢; split at hok <;> omega
+        · by_cases h4 : kind = 4
+          · subst h4; simp only [h0, h1, h2, h3, ↓reduceIte] at hok ⊢; omega
+          · simp only [h1, h2, h3, h4, ↓reduceIte]; exact ⟨ht, hw⟩
+
+theorem excTrace_matched_try_conserves_depth (tryD withD : Nat) :
+    let p1 := stepExcDepth 1 tryD withD
+    stepExcDepth 2 p1.1 p1.2 = (tryD, withD) := by
+  simp [stepExcDepth]
+
+theorem excTrace_matched_with_conserves_depth (tryD withD : Nat) :
+    let p1 := stepExcDepth 3 tryD withD
+    stepExcDepth 4 p1.1 p1.2 = (tryD, withD) := by
+  simp [stepExcDepth]
+
+/-- Production mirror of `abi/vm_runtime_safety_spec.taut::abi_exc_table_range_match`. -/
+def excTableRangeMatch (errPc startPc endPc : Nat) (handlerPc : Int) (insLen targetSp curSp : Nat) : Nat :=
+  if startPc ≤ errPc ∧ errPc < endPc ∧ 0 ≤ handlerPc ∧ handlerPc < (insLen : Int) ∧ targetSp ≤ curSp then 1
+  else 0
+
+theorem excTableRangeMatch_exact (errPc startPc endPc : Nat) (handlerPc : Int) (insLen targetSp curSp : Nat) :
+    (startPc ≤ errPc ∧ errPc < endPc ∧ 0 ≤ handlerPc ∧ handlerPc < (insLen : Int) ∧ targetSp ≤ curSp →
+      excTableRangeMatch errPc startPc endPc handlerPc insLen targetSp curSp = 1) ∧
+    (errPc < startPc ∨ errPc ≥ endPc ∨ handlerPc < 0 ∨ handlerPc ≥ (insLen : Int) ∨ targetSp > curSp →
+      excTableRangeMatch errPc startPc endPc handlerPc insLen targetSp curSp = 0) := by
+  unfold excTableRangeMatch
+  constructor
+  · intro h; simp [h]
+  · intro h; split; omega; rfl
+
+theorem excTableRangeMatch_rejects_pc_oob (errPc startPc endPc : Nat) (handlerPc : Int) (insLen targetSp curSp : Nat)
+    (hoob : errPc < startPc ∨ errPc ≥ endPc) :
+    excTableRangeMatch errPc startPc endPc handlerPc insLen targetSp curSp = 0 :=
+  (excTableRangeMatch_exact errPc startPc endPc handlerPc insLen targetSp curSp).2 (by omega)
+
+theorem excTableRangeMatch_rejects_bad_handler (errPc startPc endPc : Nat) (handlerPc : Int)
+    (insLen targetSp curSp : Nat) (hbad : handlerPc < 0 ∨ handlerPc ≥ (insLen : Int)) :
+    excTableRangeMatch errPc startPc endPc handlerPc insLen targetSp curSp = 0 :=
+  (excTableRangeMatch_exact errPc startPc endPc handlerPc insLen targetSp curSp).2 (by omega)
+
+theorem excTableRangeMatch_rejects_sp_underflow (errPc startPc endPc : Nat) (handlerPc : Int)
+    (insLen targetSp curSp : Nat) (hbad : targetSp > curSp) :
+    excTableRangeMatch errPc startPc endPc handlerPc insLen targetSp curSp = 0 :=
+  (excTableRangeMatch_exact errPc startPc endPc handlerPc insLen targetSp curSp).2 (by omega)
+
+theorem excUnwindSp_exact_pops (targetSp curSp : Nat) (hle : targetSp ≤ curSp) :
+    curSp - (curSp - targetSp) = targetSp := by
+  omega
+
+/-- Production mirror of `abi/vm_runtime_safety_spec.taut::abi_gen_state_transition`. -/
+def genStateTransition (st ev : Nat) : Int :=
+  if st = 0 then
+    if ev = 0 ∨ ev = 4 then 1
+    else if ev = 1 then -1
+    else if ev = 5 then 3
+    else -3
+  else if st = 1 then
+    if ev = 2 then 2
+    else if ev = 3 then 3
+    else -2
+  else if st = 2 then
+    if ev = 2 ∨ ev = 3 then -3 else 1
+  else
+    if ev = 2 ∨ ev = 3 then -3 else 3
+
+theorem genStateTransition_exact (st ev : Nat) (hs : st ≤ 3) (he : ev ≤ 5) :
+    (-3 ≤ genStateTransition st ev ∧ genStateTransition st ev ≤ 3) ∧
+    (st = 0 ∧ (ev = 0 ∨ ev = 4) → genStateTransition st ev = 1) ∧
+    (st = 0 ∧ ev = 1 → genStateTransition st ev = -1) ∧
+    (st = 0 ∧ ev = 5 → genStateTransition st ev = 3) ∧
+    (st = 1 ∧ (ev = 0 ∨ ev = 1 ∨ ev = 4 ∨ ev = 5) → genStateTransition st ev = -2) ∧
+    (st = 1 ∧ ev = 2 → genStateTransition st ev = 2) ∧
+    (st = 1 ∧ ev = 3 → genStateTransition st ev = 3) ∧
+    (st = 2 ∧ (ev = 0 ∨ ev = 1 ∨ ev = 4 ∨ ev = 5) → genStateTransition st ev = 1) ∧
+    (st = 3 ∧ (ev = 0 ∨ ev = 1 ∨ ev = 4 ∨ ev = 5) → genStateTransition st ev = 3) := by
+  have hst : st = 0 ∨ st = 1 ∨ st = 2 ∨ st = 3 := by omega
+  have hev : ev = 0 ∨ ev = 1 ∨ ev = 2 ∨ ev = 3 ∨ ev = 4 ∨ ev = 5 := by omega
+  rcases hst with rfl | rfl | rfl | rfl <;>
+    rcases hev with rfl | rfl | rfl | rfl | rfl | rfl <;>
+    decide
+
+theorem genStateTransition_rejects_double_resume :
+    genStateTransition 1 0 = -2 := by
+  decide
+
+theorem genStateTransition_rejects_reentrant_send_throw_close :
+    genStateTransition 1 1 = -2 ∧ genStateTransition 1 4 = -2 ∧ genStateTransition 1 5 = -2 := by
+  decide
+
+theorem genStateTransition_rejects_created_send_non_none :
+    genStateTransition 0 1 = -1 := by
+  decide
+
+theorem genStateTransition_created_close_immediate :
+    genStateTransition 0 5 = 3 := by
+  decide
+
+theorem genStateTransition_yield_and_resume :
+    genStateTransition 1 2 = 2 ∧ genStateTransition 2 0 = 1 ∧ genStateTransition 2 1 = 1 := by
+  decide
+
+theorem genStateTransition_non_running_rejects_yield_return (st : Nat) (hs : st ≤ 3) (hneq : st ≠ 1) :
+    genStateTransition st 2 = -3 ∧ genStateTransition st 3 = -3 := by
+  have hst : st = 0 ∨ st = 2 ∨ st = 3 := by omega
+  rcases hst with rfl | rfl | rfl <;> decide
+
+/-- External caller events on a generator (`Next=0`, `SendNonNone=1`, `Throw=4`, `Close=5`). -/
+def isExternalGenEvent (ev : Nat) : Bool :=
+  ev == 0 || ev == 1 || ev == 4 || ev == 5
+
+def genRunExternal : Nat → List Nat → Nat
+  | st, []      => st
+  | st, e :: es =>
+    let nxt := genStateTransition st e
+    let st' := if nxt ≥ 0 then nxt.toNat else st
+    genRunExternal st' es
+
+theorem genRunClosed_absorbing :
+    ∀ (evs : List Nat), (∀ e ∈ evs, isExternalGenEvent e = true) → genRunExternal 3 evs = 3
+  | [], _        => rfl
+  | e :: es, hall => by
+    have he : isExternalGenEvent e = true := hall e List.mem_cons_self
+    have hcases : e = 0 ∨ e = 1 ∨ e = 4 ∨ e = 5 := by
+      unfold isExternalGenEvent at he
+      simp only [Bool.or_eq_true, beq_iff_eq] at he
+      omega
+    have hstep : genStateTransition 3 e = 3 := by
+      rcases hcases with rfl | rfl | rfl | rfl <;> decide
+    simp only [genRunExternal, hstep, (by decide : (3 : Int) ≥ 0), ↓reduceIte, (by decide : (3 : Int).toNat = 3)]
+    exact genRunClosed_absorbing es (fun x hx => hall x (List.mem_cons_of_mem e hx))
+
+/-- Production mirror of `abi/vm_runtime_safety_spec.taut::abi_gc_root_set_preserved`. -/
+def gcRootSetPreserved (framePinned jitConstImmortal libkovaPinned factHeapRefs : Nat) : Nat :=
+  if framePinned = 1 ∧ jitConstImmortal = 1 ∧ libkovaPinned = 1 ∧ factHeapRefs = 0 then 1 else 0
+
+theorem gcRootSetPreserved_exact (framePinned jitConstImmortal libkovaPinned factHeapRefs : Nat)
+    (_hf : framePinned ≤ 1) (_hj : jitConstImmortal ≤ 1) (_hl : libkovaPinned ≤ 1) :
+    (framePinned = 1 ∧ jitConstImmortal = 1 ∧ libkovaPinned = 1 ∧ factHeapRefs = 0 →
+      gcRootSetPreserved framePinned jitConstImmortal libkovaPinned factHeapRefs = 1) ∧
+    (framePinned = 0 ∨ jitConstImmortal = 0 ∨ libkovaPinned = 0 ∨ factHeapRefs ≠ 0 →
+      gcRootSetPreserved framePinned jitConstImmortal libkovaPinned factHeapRefs = 0) := by
+  unfold gcRootSetPreserved
+  constructor
+  · intro h; simp [h]
+  · intro h; split; omega; rfl
+
+theorem gcRootSetPreserved_rejects_unpinned_frame (j l r : Nat) :
+    gcRootSetPreserved 0 j l r = 0 := by
+  simp [gcRootSetPreserved]
+
+theorem gcRootSetPreserved_rejects_non_immortal_const (f l r : Nat) :
+    gcRootSetPreserved f 0 l r = 0 := by
+  simp [gcRootSetPreserved]
+
+theorem gcRootSetPreserved_rejects_unpinned_libkova (f j r : Nat) :
+    gcRootSetPreserved f j 0 r = 0 := by
+  simp [gcRootSetPreserved]
+
+theorem gcRootSetPreserved_rejects_fact_heap_ref (f j l r : Nat) (hpos : r > 0) :
+    gcRootSetPreserved f j l r = 0 := by
+  unfold gcRootSetPreserved
+  split; omega; rfl
+
+theorem kbcV2Facts_zero_gc_root_interference (f j l : Nat) :
+    gcRootSetPreserved f j l 0 = 1 ↔ (f = 1 ∧ j = 1 ∧ l = 1) := by
+  unfold gcRootSetPreserved
+  split <;> simp_all
+
+/-- Production mirror of `abi/vm_runtime_safety_spec.taut::abi_libkova_pin_lifecycle_ok`. -/
+def libkovaPinLifecycleOk (rxPublished wxWritable icacheFlushed codeLen libAbiOk : Nat) : Nat :=
+  if rxPublished = 1 ∧ wxWritable = 0 ∧ icacheFlushed = 1 ∧ codeLen > 0 ∧ libAbiOk = 1 then 1 else 0
+
+theorem libkovaPinLifecycle_exact (rxPublished wxWritable icacheFlushed codeLen libAbiOk : Nat)
+    (_hr : rxPublished ≤ 1) (_hw : wxWritable ≤ 1) (_hi : icacheFlushed ≤ 1) (_ha : libAbiOk ≤ 1) :
+    (rxPublished = 1 ∧ wxWritable = 0 ∧ icacheFlushed = 1 ∧ codeLen > 0 ∧ libAbiOk = 1 →
+      libkovaPinLifecycleOk rxPublished wxWritable icacheFlushed codeLen libAbiOk = 1) ∧
+    (rxPublished = 0 ∨ wxWritable = 1 ∨ icacheFlushed = 0 ∨ codeLen = 0 ∨ libAbiOk = 0 →
+      libkovaPinLifecycleOk rxPublished wxWritable icacheFlushed codeLen libAbiOk = 0) := by
+  unfold libkovaPinLifecycleOk
+  constructor
+  · intro h; simp [h]
+  · intro h; split; omega; rfl
+
+theorem libkovaPin_wx_mutual_exclusion (rxPublished wxWritable icacheFlushed codeLen libAbiOk : Nat)
+    (hok : libkovaPinLifecycleOk rxPublished wxWritable icacheFlushed codeLen libAbiOk = 1) :
+    ¬ (rxPublished = 1 ∧ wxWritable = 1) := by
+  unfold libkovaPinLifecycleOk at hok
+  split at hok <;> omega
+
+theorem libkovaPin_rejects_wx_violation (r i c a : Nat) :
+    libkovaPinLifecycleOk r 1 i c a = 0 := by
+  simp [libkovaPinLifecycleOk]
+
+theorem libkovaPin_rejects_unflushed_icache (r w c a : Nat) :
+    libkovaPinLifecycleOk r w 0 c a = 0 := by
+  simp [libkovaPinLifecycleOk]
+
+theorem libkovaPin_rejects_empty_code (r w i a : Nat) :
+    libkovaPinLifecycleOk r w i 0 a = 0 := by
+  simp [libkovaPinLifecycleOk]
+
+theorem libkovaPin_rejects_bad_abi (r w i c : Nat) :
+    libkovaPinLifecycleOk r w i c 0 = 0 := by
+  simp [libkovaPinLifecycleOk]
+
+/-- Production mirror of `abi/vm_runtime_safety_spec.taut::abi_gc_trial_del_collect_ok`. -/
+def gcTrialDelCollectOk (gcRefs extReachable isImmortal isPinnedRoot : Nat) : Nat :=
+  if gcRefs = 0 ∧ extReachable = 0 ∧ isImmortal = 0 ∧ isPinnedRoot = 0 then 1 else 0
+
+theorem gcTrialDelSound_exact (gcRefs extReachable isImmortal isPinnedRoot : Nat)
+    (_he : extReachable ≤ 1) (_hi : isImmortal ≤ 1) (_hp : isPinnedRoot ≤ 1) :
+    (gcRefs = 0 ∧ extReachable = 0 ∧ isImmortal = 0 ∧ isPinnedRoot = 0 →
+      gcTrialDelCollectOk gcRefs extReachable isImmortal isPinnedRoot = 1) ∧
+    (gcRefs > 0 ∨ extReachable = 1 ∨ isImmortal = 1 ∨ isPinnedRoot = 1 →
+      gcTrialDelCollectOk gcRefs extReachable isImmortal isPinnedRoot = 0) := by
+  unfold gcTrialDelCollectOk
+  constructor
+  · intro h; simp [h]
+  · intro h; split; omega; rfl
+
+theorem gcTrialDel_never_collects_live_refs (gcRefs e i p : Nat) (hpos : gcRefs > 0) :
+    gcTrialDelCollectOk gcRefs e i p = 0 := by
+  unfold gcTrialDelCollectOk
+  split; omega; rfl
+
+theorem gcTrialDel_never_collects_ext_reachable (g i p : Nat) :
+    gcTrialDelCollectOk g 1 i p = 0 := by
+  simp [gcTrialDelCollectOk]
+
+theorem gcTrialDel_never_collects_immortal (g e p : Nat) :
+    gcTrialDelCollectOk g e 1 p = 0 := by
+  simp [gcTrialDelCollectOk]
+
+theorem gcTrialDel_never_collects_pinned_root (g e i : Nat) :
+    gcTrialDelCollectOk g e i 1 = 0 := by
+  simp [gcTrialDelCollectOk]
+
+/-- Production mirror of `abi/vm_runtime_safety_spec.taut::abi_rc_transfer_balance_ok`. -/
+def rcTransferBalanceOk (transferKind : Nat) (deltaRc : Int) : Nat :=
+  if transferKind = 0 ∨ transferKind = 1 then
+    if deltaRc = 0 then 1 else 0
+  else if transferKind = 2 then
+    if deltaRc = 1 then 1 else 0
+  else
+    if deltaRc = -1 then 1 else 0
+
+theorem rcTransferBalance_exact (transferKind : Nat) (deltaRc : Int) (hk : transferKind ≤ 3) :
+    ((transferKind = 0 ∨ transferKind = 1) → (rcTransferBalanceOk transferKind deltaRc = 1 ↔ deltaRc = 0)) ∧
+    (transferKind = 2 → (rcTransferBalanceOk transferKind deltaRc = 1 ↔ deltaRc = 1)) ∧
+    (transferKind = 3 → (rcTransferBalanceOk transferKind deltaRc = 1 ↔ deltaRc = -1)) := by
+  unfold rcTransferBalanceOk
+  refine ⟨?_, ?_, ?_⟩
+  · intro h; simp only [h, ↓reduceIte]; split <;> omega
+  · intro h; subst h; simp only [(by decide : ¬ (2 = 0 ∨ 2 = 1)), ↓reduceIte]; split <;> omega
+  · intro h; subst h; simp only [(by decide : ¬ (3 = 0 ∨ 3 = 1)), (by decide : 3 ≠ 2), ↓reduceIte]; split <;> omega
+
+theorem rcTransferBalance_rejects_mismatched_deltas :
+    rcTransferBalanceOk 0 1 = 0 ∧ rcTransferBalanceOk 1 (-1) = 0 ∧
+    rcTransferBalanceOk 2 0 = 0 ∧ rcTransferBalanceOk 3 0 = 0 := by
+  decide
+
+/-- Inductive RC transfer sequence conservation: net RC delta over valid transfers equals `#Clones - #Drops`. -/
+def rcTransferSeqDelta : List (Nat × Int) → Int
+  | []           => 0
+  | (_, d) :: xs => d + rcTransferSeqDelta xs
+
+def rcTransferSeqExpected : List (Nat × Int) → Int
+  | []           => 0
+  | (k, _) :: xs => (if k = 2 then 1 else if k = 3 then -1 else 0) + rcTransferSeqExpected xs
+
+theorem rcTransferSeq_conserves_balance :
+    ∀ (ts : List (Nat × Int)),
+      (∀ p ∈ ts, p.1 ≤ 3 ∧ rcTransferBalanceOk p.1 p.2 = 1) →
+      rcTransferSeqDelta ts = rcTransferSeqExpected ts
+  | [], _        => rfl
+  | (k, d) :: ts, hall => by
+    have ⟨hk, hok⟩ := hall (k, d) List.mem_cons_self
+    have ih := rcTransferSeq_conserves_balance ts (fun p hp => hall p (List.mem_cons_of_mem _ hp))
+    have hd : d = (if k = 2 then 1 else if k = 3 then -1 else 0) := by
+      have hex := rcTransferBalance_exact k d hk
+      have hcases : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 := by omega
+      rcases hcases with rfl | rfl | rfl | rfl
+      · have := (hex.1 (Or.inl rfl)).mp hok; simp [this]
+      · have := (hex.1 (Or.inr rfl)).mp hok; simp [this]
+      · have := (hex.2.1 rfl).mp hok; simp [this]
+      · have := (hex.2.2 rfl).mp hok; simp [this]
+    simp only [rcTransferSeqDelta, rcTransferSeqExpected, hd, ih]
+
+-- =========================================================================
+-- 22b. NaN-Boxing Tag/Payload Bijections & Overflow-Safe Integer/Float Fast-Path Proofs
+--      (`abi/nanbox_arith_spec.taut`)
+-- =========================================================================
+
+/-- Production mirror of `abi/nanbox_arith_spec.taut::abi_nanbox_canon_f64_hi16`. -/
+def nanboxCanonF64Hi16 (hi : Nat) : Nat :=
+  if hi ≥ 65528 then 32760 else hi
+
+theorem nanboxCanonF64Hi16_exact (hi : Nat) (_h : hi ≤ 65535) :
+    nanboxCanonF64Hi16 hi < 65528 ∧
+    (hi ≥ 65528 → nanboxCanonF64Hi16 hi = 32760) ∧
+    (hi < 65528 → nanboxCanonF64Hi16 hi = hi) := by
+  unfold nanboxCanonF64Hi16
+  split <;> omega
+
+theorem nanboxCanonF64Hi16_always_float_tag (hi : Nat) :
+    nanboxCanonF64Hi16 hi < 65528 := by
+  unfold nanboxCanonF64Hi16; split <;> omega
+
+theorem nanboxCanonF64Hi16_idempotent (hi : Nat) :
+    nanboxCanonF64Hi16 (nanboxCanonF64Hi16 hi) = nanboxCanonF64Hi16 hi := by
+  unfold nanboxCanonF64Hi16
+  by_cases h : hi ≥ 65528 <;> simp [h]
+
+theorem nanboxCanonF64Hi16_bijective_on_floats (h1 h2 : Nat)
+    (hf1 : h1 < 65528) (hf2 : h2 < 65528) (heq : nanboxCanonF64Hi16 h1 = nanboxCanonF64Hi16 h2) :
+    h1 = h2 := by
+  unfold nanboxCanonF64Hi16 at heq
+  split at heq <;> split at heq <;> omega
+
+theorem nanboxCanonF64Hi16_maps_all_tagged_to_qnan (hi : Nat) (ht : hi ≥ 65528) :
+    nanboxCanonF64Hi16 hi = 32760 := by
+  unfold nanboxCanonF64Hi16; simp [ht]
+
+theorem nanboxCanonF64Hi16_disjoint_from_tags (hi : Nat) :
+    nanboxCanonF64Hi16 hi ≠ 65528 ∧ nanboxCanonF64Hi16 hi ≠ 65529 ∧ nanboxCanonF64Hi16 hi ≠ 65530 := by
+  have := nanboxCanonF64Hi16_always_float_tag hi
+  omega
+
+/-- Production mirror of `abi/nanbox_arith_spec.taut::abi_nanbox_ptr48_valid`. -/
+def nanboxPtr48Valid (ptr : Int) : Nat :=
+  if ptr > 0 ∧ ptr < 281474976710656 ∧ ptr % 8 = 0 then 1 else 0
+
+theorem nanboxPtr48Valid_exact (ptr : Int) :
+    (ptr > 0 ∧ ptr < 281474976710656 ∧ ptr % 8 = 0 → nanboxPtr48Valid ptr = 1) ∧
+    (ptr ≤ 0 ∨ ptr ≥ 281474976710656 ∨ ptr % 8 ≠ 0 → nanboxPtr48Valid ptr = 0) := by
+  unfold nanboxPtr48Valid
+  constructor
+  · intro h; simp [h]
+  · intro h; split; omega; rfl
+
+theorem nanboxPtr48Valid_rejects_null :
+    nanboxPtr48Valid 0 = 0 := by
+  decide
+
+theorem nanboxPtr48Valid_rejects_unaligned (ptr : Int) (hu : ptr % 8 ≠ 0) :
+    nanboxPtr48Valid ptr = 0 :=
+  (nanboxPtr48Valid_exact ptr).2 (Or.inr (Or.inr hu))
+
+theorem nanboxPtr48Valid_rejects_high_bits (ptr : Int) (hh : ptr ≥ 281474976710656) :
+    nanboxPtr48Valid ptr = 0 :=
+  (nanboxPtr48Valid_exact ptr).2 (Or.inr (Or.inl hh))
+
+theorem nanboxPtr48Valid_roundtrip_pack_unpack (ptr : Nat) (hv : nanboxPtr48Valid (ptr : Int) = 1) :
+    let word := 65530 * 281474976710656 + ptr
+    word / 281474976710656 = 65530 ∧ word % 281474976710656 = ptr := by
+  unfold nanboxPtr48Valid at hv
+  split at hv
+  · dsimp only; omega
+  · omega
+
+theorem nanboxPtr48Valid_injective (p1 p2 : Nat)
+    (h1 : nanboxPtr48Valid (p1 : Int) = 1) (h2 : nanboxPtr48Valid (p2 : Int) = 1)
+    (heq : 65530 * 281474976710656 + p1 = 65530 * 281474976710656 + p2) :
+    p1 = p2 := by
+  have _ := h1; have _ := h2; omega
+
+/-- Production mirror of `abi/nanbox_arith_spec.taut::abi_nanbox_special_kind`. -/
+def nanboxSpecialKind (lo : Nat) : Int :=
+  if lo ≤ 4 then (lo : Int) else -1
+
+theorem nanboxSpecialKind_exact (lo : Nat) :
+    (-1 ≤ nanboxSpecialKind lo ∧ nanboxSpecialKind lo ≤ 4) ∧
+    (lo ≤ 4 → nanboxSpecialKind lo = (lo : Int)) ∧
+    (lo > 4 → nanboxSpecialKind lo = -1) := by
+  unfold nanboxSpecialKind
+  split <;> omega
+
+theorem nanboxSpecialKind_bijective_on_valid (l1 l2 : Nat) (h1 : l1 ≤ 4) (h2 : l2 ≤ 4)
+    (heq : nanboxSpecialKind l1 = nanboxSpecialKind l2) : l1 = l2 := by
+  unfold nanboxSpecialKind at heq
+  simp [h1, h2] at heq; omega
+
+theorem nanboxSpecialKind_surjective_on_0_to_4 (k : Nat) (hk : k ≤ 4) :
+    ∃ lo : Nat, lo ≤ 4 ∧ nanboxSpecialKind lo = (k : Int) :=
+  ⟨k, hk, by unfold nanboxSpecialKind; simp [hk]⟩
+
+theorem nanboxSpecialKind_rejects_reserved (lo : Nat) (hr : lo ≥ 5) :
+    nanboxSpecialKind lo = -1 := by
+  unfold nanboxSpecialKind; split <;> omega
+
+/-- Production mirror of `abi/nanbox_arith_spec.taut::abi_jit_i64_sub_no_overflow`. -/
+def jitI64SubNoOverflow (a b : Int) : Nat :=
+  if b > 0 then
+    if a ≥ -9223372036854775808 + b then 1 else 0
+  else if b < 0 then
+    if a ≤ 9223372036854775807 + b then 1 else 0
+  else
+    1
+
+theorem jitI64SubNoOverflow_exact (a b : Int)
+    (ha : -9223372036854775808 ≤ a ∧ a ≤ 9223372036854775807)
+    (hb : -9223372036854775808 ≤ b ∧ b ≤ 9223372036854775807) :
+    jitI64SubNoOverflow a b = 1 ↔ (-9223372036854775808 ≤ a - b ∧ a - b ≤ 9223372036854775807) := by
+  unfold jitI64SubNoOverflow
+  split
+  · split <;> omega
+  · split
+    · split <;> omega
+    · omega
+
+theorem jitI64SubNoOverflow_rejects_i64Min_minus_1 :
+    jitI64SubNoOverflow (-9223372036854775808) 1 = 0 := by
+  decide
+
+theorem jitI64SubNoOverflow_rejects_i64Max_minus_neg1 :
+    jitI64SubNoOverflow 9223372036854775807 (-1) = 0 := by
+  decide
+
+theorem jitI64SubNoOverflow_zero_always_safe (a : Int) :
+    jitI64SubNoOverflow a 0 = 1 := by
+  simp [jitI64SubNoOverflow]
+
+theorem jitI64SubNoOverflow_self_always_safe (a : Int)
+    (ha : -9223372036854775808 ≤ a ∧ a ≤ 9223372036854775807) :
+    jitI64SubNoOverflow a a = 1 := by
+  exact (jitI64SubNoOverflow_exact a a ha ha).2 (by omega)
+
+theorem jitI64SubNoOverflow_bounds_diff (a b : Int)
+    (ha : -9223372036854775808 ≤ a ∧ a ≤ 9223372036854775807)
+    (hb : -9223372036854775808 ≤ b ∧ b ≤ 9223372036854775807)
+    (hok : jitI64SubNoOverflow a b = 1) :
+    -9223372036854775808 ≤ a - b ∧ a - b ≤ 9223372036854775807 :=
+  (jitI64SubNoOverflow_exact a b ha hb).1 hok
+
+/-- Production mirror of `abi/nanbox_arith_spec.taut::abi_jit_i64_mul_bound_safe`. -/
+def jitI64MulBoundSafe (a b : Int) : Nat :=
+  if a ≥ -2147483647 ∧ a ≤ 2147483647 ∧ b ≥ -2147483647 ∧ b ≤ 2147483647 then 1 else 0
+
+theorem jitI64MulBoundSafe_exact (a b : Int) :
+    jitI64MulBoundSafe a b = 1 ↔
+      (-2147483647 ≤ a ∧ a ≤ 2147483647 ∧ -2147483647 ≤ b ∧ b ≤ 2147483647) := by
+  unfold jitI64MulBoundSafe
+  split <;> omega
+
+theorem jitI64MulBoundSafe_no_i64_overflow (a b : Int) (hok : jitI64MulBoundSafe a b = 1) :
+    -9223372036854775808 ≤ a * b ∧ a * b ≤ 9223372036854775807 := by
+  have ⟨ha1, ha2, hb1, hb2⟩ := (jitI64MulBoundSafe_exact a b).1 hok
+  have hna : a.natAbs ≤ 2147483647 := by omega
+  have hnb : b.natAbs ≤ 2147483647 := by omega
+  have hmul : a.natAbs * b.natAbs ≤ 2147483647 * 2147483647 := Nat.mul_le_mul hna hnb
+  have hprod : (a * b).natAbs = a.natAbs * b.natAbs := Int.natAbs_mul a b
+  have hbound : (a * b).natAbs ≤ 4611686014132420609 := by omega
+  omega
+
+theorem jitI64MulBoundSafe_symmetric (a b : Int) :
+    jitI64MulBoundSafe a b = jitI64MulBoundSafe b a := by
+  unfold jitI64MulBoundSafe
+  by_cases h1 : a ≥ -2147483647 ∧ a ≤ 2147483647 ∧ b ≥ -2147483647 ∧ b ≤ 2147483647
+  · simp [h1]
+  · have h2 : ¬ (b ≥ -2147483647 ∧ b ≤ 2147483647 ∧ a ≥ -2147483647 ∧ a ≤ 2147483647) := by omega
+    simp [h1, h2]
+
+theorem jitI64MulBoundSafe_rejects_i32Min :
+    jitI64MulBoundSafe (-2147483648) 1 = 0 ∧ jitI64MulBoundSafe 1 (-2147483648) = 0 := by
+  decide
+
+theorem jitI64MulBoundSafe_smallInt_half_closed (a b : Int)
+    (ha : -8388607 ≤ a ∧ a ≤ 8388607) (hb : -8388607 ≤ b ∧ b ≤ 8388607) :
+    jitI64MulBoundSafe a b = 1 :=
+  (jitI64MulBoundSafe_exact a b).2 (by omega)
+
+/-- Production mirror of `abi/nanbox_arith_spec.taut::abi_jit_py_floordiv_safe`. -/
+def jitPyFloordivSafe (aIsMin bIsZero bIsNeg1 : Nat) : Nat :=
+  if bIsZero = 1 then 0
+  else if aIsMin = 1 ∧ bIsNeg1 = 1 then 2
+  else 1
+
+theorem jitPyFloordivSafe_exact (aIsMin bIsZero bIsNeg1 : Nat)
+    (_ha : aIsMin ≤ 1) (_hz : bIsZero ≤ 1) (_hn : bIsNeg1 ≤ 1) :
+    jitPyFloordivSafe aIsMin bIsZero bIsNeg1 ≤ 2 ∧
+    (bIsZero = 1 → jitPyFloordivSafe aIsMin bIsZero bIsNeg1 = 0) ∧
+    (bIsZero = 0 ∧ aIsMin = 1 ∧ bIsNeg1 = 1 → jitPyFloordivSafe aIsMin bIsZero bIsNeg1 = 2) ∧
+    (bIsZero = 0 ∧ (aIsMin = 0 ∨ bIsNeg1 = 0) → jitPyFloordivSafe aIsMin bIsZero bIsNeg1 = 1) := by
+  unfold jitPyFloordivSafe
+  split
+  · omega
+  · split <;> omega
+
+theorem jitPyFloordivSafe_rejects_zero_div (a n : Nat) :
+    jitPyFloordivSafe a 1 n = 0 := by
+  simp [jitPyFloordivSafe]
+
+theorem jitPyFloordivSafe_deopts_i64Min_neg1 :
+    jitPyFloordivSafe 1 0 1 = 2 := by
+  decide
+
+theorem jitPyFloordivSafe_zero_priority_over_min :
+    jitPyFloordivSafe 1 1 1 = 0 := by
+  decide
+
+theorem jitPyFloordiv_exact_euclidean (a b : Int) :
+    b * (a.fdiv b) + a.fmod b = a := by
+  rw [Int.fmod_def]
+  omega
+
+/-- Production mirror of `abi/nanbox_arith_spec.taut::abi_jit_f64_fastpath_ok`. -/
+def jitF64FastpathOk (isFinA isFinB opKind rhsZero lhsNeg : Nat) : Nat :=
+  if isFinA = 0 ∨ isFinB = 0 then 0
+  else if opKind = 0 then 1
+  else if opKind = 1 ∨ opKind = 3 then
+    if rhsZero = 0 then 1 else 0
+  else
+    if lhsNeg = 0 then 1 else 0
+
+theorem jitF64FastpathOk_exact (isFinA isFinB opKind rhsZero lhsNeg : Nat)
+    (ha : isFinA ≤ 1) (hb : isFinB ≤ 1) (ho : opKind ≤ 3) (hz : rhsZero ≤ 1) (hn : lhsNeg ≤ 1) :
+    (isFinA = 0 ∨ isFinB = 0 → jitF64FastpathOk isFinA isFinB opKind rhsZero lhsNeg = 0) ∧
+    (isFinA = 1 ∧ isFinB = 1 ∧ opKind = 0 → jitF64FastpathOk isFinA isFinB opKind rhsZero lhsNeg = 1) ∧
+    (isFinA = 1 ∧ isFinB = 1 ∧ (opKind = 1 ∨ opKind = 3) →
+      (jitF64FastpathOk isFinA isFinB opKind rhsZero lhsNeg = 1 ↔ rhsZero = 0)) ∧
+    (isFinA = 1 ∧ isFinB = 1 ∧ opKind = 2 →
+      (jitF64FastpathOk isFinA isFinB opKind rhsZero lhsNeg = 1 ↔ lhsNeg = 0)) := by
+  have ha' : isFinA = 0 ∨ isFinA = 1 := by omega
+  have hb' : isFinB = 0 ∨ isFinB = 1 := by omega
+  have ho' : opKind = 0 ∨ opKind = 1 ∨ opKind = 2 ∨ opKind = 3 := by omega
+  have hz' : rhsZero = 0 ∨ rhsZero = 1 := by omega
+  have hn' : lhsNeg = 0 ∨ lhsNeg = 1 := by omega
+  rcases ha' with rfl | rfl <;> rcases hb' with rfl | rfl <;>
+    rcases ho' with rfl | rfl | rfl | rfl <;> rcases hz' with rfl | rfl <;>
+    rcases hn' with rfl | rfl <;> decide
+
+theorem jitF64FastpathOk_rejects_nonfinite (opKind rhsZero lhsNeg : Nat) :
+    jitF64FastpathOk 0 1 opKind rhsZero lhsNeg = 0 ∧
+    jitF64FastpathOk 1 0 opKind rhsZero lhsNeg = 0 := by
+  simp [jitF64FastpathOk]
+
+theorem jitF64FastpathOk_rejects_div_zero (a b n : Nat) :
+    jitF64FastpathOk a b 1 1 n = 0 ∧ jitF64FastpathOk a b 3 1 n = 0 := by
+  unfold jitF64FastpathOk
+  constructor <;> (split; rfl; simp)
+
+theorem jitF64FastpathOk_rejects_neg_sqrt (a b z : Nat) :
+    jitF64FastpathOk a b 2 z 1 = 0 := by
+  unfold jitF64FastpathOk
+  split; rfl; simp
+
+theorem jitF64FastpathOk_accepts_finite_add_mul (z n : Nat) :
+    jitF64FastpathOk 1 1 0 z n = 1 := by
+  simp [jitF64FastpathOk]
+
+/-- Production mirror of `abi/nanbox_arith_spec.taut::abi_small_int_arith_closed`. -/
+def smallIntArithClosed (a b : Int) (isSub : Nat) : Nat :=
+  let r := if isSub = 0 then a + b else a - b
+  if r ≥ -140737488355328 ∧ r ≤ 140737488355327 then 1 else 0
+
+theorem smallIntArithClosed_exact (a b : Int) (isSub : Nat) :
+    (isSub = 0 → (smallIntArithClosed a b isSub = 1 ↔ (-140737488355328 ≤ a + b ∧ a + b ≤ 140737488355327))) ∧
+    (isSub ≠ 0 → (smallIntArithClosed a b isSub = 1 ↔ (-140737488355328 ≤ a - b ∧ a - b ≤ 140737488355327))) := by
+  unfold smallIntArithClosed
+  constructor
+  · intro h; subst h; simp only [↓reduceIte]; split <;> omega
+  · intro h; simp only [h, ↓reduceIte]; split <;> omega
+
+theorem smallIntArithClosed_half_range_add_always_closed (a b : Int)
+    (ha : -70368744177664 ≤ a ∧ a ≤ 70368744177663)
+    (hb : -70368744177664 ≤ b ∧ b ≤ 70368744177663) :
+    smallIntArithClosed a b 0 = 1 :=
+  (smallIntArithClosed_exact a b 0).1 rfl |>.2 (by omega)
+
+theorem smallIntArithClosed_half_range_sub_always_closed (a b : Int)
+    (ha : -70368744177663 ≤ a ∧ a ≤ 70368744177663)
+    (hb : -70368744177663 ≤ b ∧ b ≤ 70368744177663) :
+    smallIntArithClosed a b 1 = 1 :=
+  (smallIntArithClosed_exact a b 1).2 (by omega) |>.2 (by omega)
+
+theorem smallIntArithClosed_rejects_max_plus_1 :
+    smallIntArithClosed 140737488355327 1 0 = 0 := by
+  decide
+
+theorem smallIntArithClosed_rejects_min_minus_1 :
+    smallIntArithClosed (-140737488355328) 1 1 = 0 := by
+  decide
+
+-- =========================================================================
+-- 22c. OSR / Tier-2 JIT Type-Feedback Lattice, Guard-to-Deopt Preservation & PIC Proofs
+--      (`abi/jit_lattice_spec.taut`)
+-- =========================================================================
+
+/-- Production mirror of `abi/jit_lattice_spec.taut::abi_jty_lattice_join`. -/
+def jtyLatticeJoin (a b : Nat) : Nat :=
+  if a = 0 then b
+  else if b = 0 then a
+  else if a = b then a
+  else 3
+
+/-- Production mirror of `abi/jit_lattice_spec.taut::abi_jty_lattice_leq`. -/
+def jtyLatticeLeq (a b : Nat) : Nat :=
+  if a = 0 ∨ b = 3 ∨ a = b then 1 else 0
+
+theorem jtyLatticeJoin_exact (a b : Nat) (ha : a ≤ 3) (hb : b ≤ 3) :
+    jtyLatticeJoin a b ≤ 3 ∧
+    (a = 0 → jtyLatticeJoin a b = b) ∧
+    (b = 0 → jtyLatticeJoin a b = a) ∧
+    (a = b → jtyLatticeJoin a b = a) ∧
+    ((a = 3 ∨ b = 3) → jtyLatticeJoin a b = 3) ∧
+    (((a = 1 ∧ b = 2) ∨ (a = 2 ∧ b = 1)) → jtyLatticeJoin a b = 3) := by
+  have ha' : a = 0 ∨ a = 1 ∨ a = 2 ∨ a = 3 := by omega
+  have hb' : b = 0 ∨ b = 1 ∨ b = 2 ∨ b = 3 := by omega
+  rcases ha' with rfl | rfl | rfl | rfl <;> rcases hb' with rfl | rfl | rfl | rfl <;> decide
+
+theorem jtyLatticeJoin_comm (a b : Nat) (ha : a ≤ 3) (hb : b ≤ 3) :
+    jtyLatticeJoin a b = jtyLatticeJoin b a := by
+  have ha' : a = 0 ∨ a = 1 ∨ a = 2 ∨ a = 3 := by omega
+  have hb' : b = 0 ∨ b = 1 ∨ b = 2 ∨ b = 3 := by omega
+  rcases ha' with rfl | rfl | rfl | rfl <;> rcases hb' with rfl | rfl | rfl | rfl <;> decide
+
+theorem jtyLatticeJoin_assoc (a b c : Nat) (ha : a ≤ 3) (hb : b ≤ 3) (hc : c ≤ 3) :
+    jtyLatticeJoin (jtyLatticeJoin a b) c = jtyLatticeJoin a (jtyLatticeJoin b c) := by
+  have ha' : a = 0 ∨ a = 1 ∨ a = 2 ∨ a = 3 := by omega
+  have hb' : b = 0 ∨ b = 1 ∨ b = 2 ∨ b = 3 := by omega
+  have hc' : c = 0 ∨ c = 1 ∨ c = 2 ∨ c = 3 := by omega
+  rcases ha' with rfl | rfl | rfl | rfl <;> rcases hb' with rfl | rfl | rfl | rfl <;>
+    rcases hc' with rfl | rfl | rfl | rfl <;> decide
+
+theorem jtyLatticeJoin_idem (a : Nat) (ha : a ≤ 3) :
+    jtyLatticeJoin a a = a := by
+  have ha' : a = 0 ∨ a = 1 ∨ a = 2 ∨ a = 3 := by omega
+  rcases ha' with rfl | rfl | rfl | rfl <;> decide
+
+theorem jtyLatticeJoin_bot_identity (a : Nat) (ha : a ≤ 3) :
+    jtyLatticeJoin 0 a = a ∧ jtyLatticeJoin a 0 = a := by
+  have ha' : a = 0 ∨ a = 1 ∨ a = 2 ∨ a = 3 := by omega
+  rcases ha' with rfl | rfl | rfl | rfl <;> decide
+
+theorem jtyLatticeJoin_top_absorbing (a : Nat) (ha : a ≤ 3) :
+    jtyLatticeJoin 3 a = 3 ∧ jtyLatticeJoin a 3 = 3 := by
+  have ha' : a = 0 ∨ a = 1 ∨ a = 2 ∨ a = 3 := by omega
+  rcases ha' with rfl | rfl | rfl | rfl <;> decide
+
+theorem jtyLatticeLeq_exact (a b : Nat) (_ha : a ≤ 3) (_hb : b ≤ 3) :
+    jtyLatticeLeq a b = 1 ↔ (a = 0 ∨ b = 3 ∨ a = b) := by
+  unfold jtyLatticeLeq
+  split <;> simp_all
+
+theorem jtyLatticeLeq_iff_join (a b : Nat) (ha : a ≤ 3) (hb : b ≤ 3) :
+    jtyLatticeLeq a b = 1 ↔ jtyLatticeJoin a b = b := by
+  have ha' : a = 0 ∨ a = 1 ∨ a = 2 ∨ a = 3 := by omega
+  have hb' : b = 0 ∨ b = 1 ∨ b = 2 ∨ b = 3 := by omega
+  rcases ha' with rfl | rfl | rfl | rfl <;> rcases hb' with rfl | rfl | rfl | rfl <;> decide
+
+theorem jtyLatticeLeq_refl (a : Nat) :
+    jtyLatticeLeq a a = 1 := by
+  simp [jtyLatticeLeq]
+
+theorem jtyLatticeLeq_antisym (a b : Nat) (ha : a ≤ 3) (hb : b ≤ 3)
+    (h1 : jtyLatticeLeq a b = 1) (h2 : jtyLatticeLeq b a = 1) : a = b := by
+  have ha' : a = 0 ∨ a = 1 ∨ a = 2 ∨ a = 3 := by omega
+  have hb' : b = 0 ∨ b = 1 ∨ b = 2 ∨ b = 3 := by omega
+  rcases ha' with rfl | rfl | rfl | rfl <;> rcases hb' with rfl | rfl | rfl | rfl <;>
+    simp_all [jtyLatticeLeq]
+
+theorem jtyLatticeLeq_trans (a b c : Nat) (ha : a ≤ 3) (hb : b ≤ 3) (hc : c ≤ 3)
+    (h1 : jtyLatticeLeq a b = 1) (h2 : jtyLatticeLeq b c = 1) : jtyLatticeLeq a c = 1 := by
+  have ha' : a = 0 ∨ a = 1 ∨ a = 2 ∨ a = 3 := by omega
+  have hb' : b = 0 ∨ b = 1 ∨ b = 2 ∨ b = 3 := by omega
+  have hc' : c = 0 ∨ c = 1 ∨ c = 2 ∨ c = 3 := by omega
+  rcases ha' with rfl | rfl | rfl | rfl <;> rcases hb' with rfl | rfl | rfl | rfl <;>
+    rcases hc' with rfl | rfl | rfl | rfl <;> simp_all [jtyLatticeLeq]
+
+theorem jtyLatticeJoin_monotone (a1 a2 b1 b2 : Nat)
+    (ha1 : a1 ≤ 3) (ha2 : a2 ≤ 3) (hb1 : b1 ≤ 3) (hb2 : b2 ≤ 3)
+    (h1 : jtyLatticeLeq a1 a2 = 1) (h2 : jtyLatticeLeq b1 b2 = 1) :
+    jtyLatticeLeq (jtyLatticeJoin a1 b1) (jtyLatticeJoin a2 b2) = 1 := by
+  have ha1' : a1 = 0 ∨ a1 = 1 ∨ a1 = 2 ∨ a1 = 3 := by omega
+  have ha2' : a2 = 0 ∨ a2 = 1 ∨ a2 = 2 ∨ a2 = 3 := by omega
+  have hb1' : b1 = 0 ∨ b1 = 1 ∨ b1 = 2 ∨ b1 = 3 := by omega
+  have hb2' : b2 = 0 ∨ b2 = 1 ∨ b2 = 2 ∨ b2 = 3 := by omega
+  rcases ha1' with rfl | rfl | rfl | rfl <;> rcases ha2' with rfl | rfl | rfl | rfl <;>
+    rcases hb1' with rfl | rfl | rfl | rfl <;> rcases hb2' with rfl | rfl | rfl | rfl <;>
+    simp_all [jtyLatticeLeq, jtyLatticeJoin]
+
+theorem jtyLatticeJoin_lub (a b u : Nat) (ha : a ≤ 3) (hb : b ≤ 3) (hu : u ≤ 3) :
+    (jtyLatticeLeq a u = 1 ∧ jtyLatticeLeq b u = 1) ↔ jtyLatticeLeq (jtyLatticeJoin a b) u = 1 := by
+  have ha' : a = 0 ∨ a = 1 ∨ a = 2 ∨ a = 3 := by omega
+  have hb' : b = 0 ∨ b = 1 ∨ b = 2 ∨ b = 3 := by omega
+  have hu' : u = 0 ∨ u = 1 ∨ u = 2 ∨ u = 3 := by omega
+  rcases ha' with rfl | rfl | rfl | rfl <;> rcases hb' with rfl | rfl | rfl | rfl <;>
+    rcases hu' with rfl | rfl | rfl | rfl <;> decide
+
+/-- Finite lattice height (`0=Bot`, `1=Int|Float`, `2=Top`): strictly increases on any non-trivial join. -/
+def jtyLatticeHeight (a : Nat) : Nat :=
+  if a = 0 then 0 else if a = 3 then 2 else 1
+
+theorem jtyLatticeRank_strict_progress (a b : Nat) (ha : a ≤ 3) (hb : b ≤ 3)
+    (hchange : jtyLatticeJoin a b ≠ a) :
+    jtyLatticeHeight a < jtyLatticeHeight (jtyLatticeJoin a b) ∧ jtyLatticeHeight (jtyLatticeJoin a b) ≤ 2 := by
+  have ha' : a = 0 ∨ a = 1 ∨ a = 2 ∨ a = 3 := by omega
+  have hb' : b = 0 ∨ b = 1 ∨ b = 2 ∨ b = 3 := by omega
+  rcases ha' with rfl | rfl | rfl | rfl <;> rcases hb' with rfl | rfl | rfl | rfl <;>
+    simp_all [jtyLatticeJoin, jtyLatticeHeight]
+
+/-- Production mirror of `abi/jit_lattice_spec.taut::abi_jit_guard_elim_sound`. -/
+def jitGuardElimSound (domTy reqTy domOk redefined sideEffect : Nat) : Nat :=
+  if domOk = 1 ∧ redefined = 0 ∧ sideEffect = 0 ∧ (domTy = 1 ∨ domTy = 2) ∧ (domTy = reqTy ∨ reqTy = 3) then
+    1
+  else 0
+
+theorem jitGuardElimSound_exact (domTy reqTy domOk redefined sideEffect : Nat) :
+    jitGuardElimSound domTy reqTy domOk redefined sideEffect = 1 ↔
+      (domOk = 1 ∧ redefined = 0 ∧ sideEffect = 0 ∧ (domTy = 1 ∨ domTy = 2) ∧ (domTy = reqTy ∨ reqTy = 3)) := by
+  unfold jitGuardElimSound
+  split <;> simp_all
+
+theorem jitGuardElimSound_rejects_non_dom (d r rd se : Nat) :
+    jitGuardElimSound d r 0 rd se = 0 := by
+  simp [jitGuardElimSound]
+
+theorem jitGuardElimSound_rejects_redefined (d r dm se : Nat) :
+    jitGuardElimSound d r dm 1 se = 0 := by
+  simp [jitGuardElimSound]
+
+theorem jitGuardElimSound_rejects_side_effect (d r dm rd : Nat) :
+    jitGuardElimSound d r dm rd 1 = 0 := by
+  simp [jitGuardElimSound]
+
+theorem jitGuardElimSound_rejects_bot_or_top_dom (r dm rd se : Nat) :
+    jitGuardElimSound 0 r dm rd se = 0 ∧ jitGuardElimSound 3 r dm rd se = 0 := by
+  simp [jitGuardElimSound]
+
+theorem jitGuardElimSound_rejects_int_vs_float_mismatch (dm rd se : Nat) :
+    jitGuardElimSound 1 2 dm rd se = 0 ∧ jitGuardElimSound 2 1 dm rd se = 0 := by
+  simp [jitGuardElimSound]
+
+theorem jitGuardElimSound_preserves_safety (domTy reqTy domOk redefined sideEffect : Nat)
+    (hok : jitGuardElimSound domTy reqTy domOk redefined sideEffect = 1) :
+    jtyLatticeLeq domTy reqTy = 1 := by
+  have ⟨_, _, _, _, hmatch⟩ := (jitGuardElimSound_exact domTy reqTy domOk redefined sideEffect).1 hok
+  unfold jtyLatticeLeq
+  rcases hmatch with rfl | rfl <;> simp
+
+/-- Production mirror of `abi/jit_lattice_spec.taut::abi_osr_deopt_frame_map_ok`. -/
+def osrDeoptFrameMapOk (nLive nLocals allMapped noDupSlot deoptPc insLen : Nat) : Nat :=
+  if nLive ≤ nLocals ∧ allMapped = 1 ∧ noDupSlot = 1 ∧ deoptPc < insLen then 1 else 0
+
+theorem osrDeoptFrameMap_exact (nLive nLocals allMapped noDupSlot deoptPc insLen : Nat) :
+    osrDeoptFrameMapOk nLive nLocals allMapped noDupSlot deoptPc insLen = 1 ↔
+      (nLive ≤ nLocals ∧ allMapped = 1 ∧ noDupSlot = 1 ∧ deoptPc < insLen) := by
+  unfold osrDeoptFrameMapOk
+  split <;> simp_all
+
+theorem osrDeoptFrameMap_rejects_live_gt_locals (nLive nLocals a d pc len : Nat) (hgt : nLive > nLocals) :
+    osrDeoptFrameMapOk nLive nLocals a d pc len = 0 := by
+  unfold osrDeoptFrameMapOk; split; omega; rfl
+
+theorem osrDeoptFrameMap_rejects_unmapped (l n d pc len : Nat) :
+    osrDeoptFrameMapOk l n 0 d pc len = 0 := by
+  simp [osrDeoptFrameMapOk]
+
+theorem osrDeoptFrameMap_rejects_dup_slot (l n a pc len : Nat) :
+    osrDeoptFrameMapOk l n a 0 pc len = 0 := by
+  simp [osrDeoptFrameMapOk]
+
+theorem osrDeoptFrameMap_rejects_pc_oob (l n a d pc len : Nat) (hoob : pc ≥ len) :
+    osrDeoptFrameMapOk l n a d pc len = 0 := by
+  unfold osrDeoptFrameMapOk; split; omega; rfl
+
+/-- Applying a duplicate-free deopt slot map commits every live `(slot, val)` entry exactly once. -/
+def applyDeoptMap (frame : Nat → Int) : List (Nat × Int) → Nat → Int
+  | [],            k => frame k
+  | (s, v) :: rem, k => applyDeoptMap (fun i => if i = s then v else frame i) rem k
+
+theorem applyDeoptMap_preserves_unmentioned (s : Nat) (v : Int) :
+    ∀ (rest : List (Nat × Int)) (f : Nat → Int),
+      f s = v → (∀ p ∈ rest, p.1 ≠ s) → applyDeoptMap f rest s = v
+  | [],            f, hf, _      => hf
+  | (s', v') :: xs, f, hf, hnodup => by
+    have hne : s' ≠ s := hnodup (s', v') List.mem_cons_self
+    have hrem : ∀ p ∈ xs, p.1 ≠ s := fun p hp => hnodup p (List.mem_cons_of_mem _ hp)
+    simp only [applyDeoptMap]
+    exact applyDeoptMap_preserves_unmentioned s v xs (fun i => if i = s' then v' else f i)
+      (by simp [Ne.symm hne, hf]) hrem
+
+theorem osrDeoptFrameMap_bijective_writeback (frame : Nat → Int) (s : Nat) (v : Int)
+    (rest : List (Nat × Int)) (hnodup : ∀ p ∈ rest, p.1 ≠ s) :
+    applyDeoptMap frame ((s, v) :: rest) s = v := by
+  simp only [applyDeoptMap]
+  exact applyDeoptMap_preserves_unmentioned s v rest (fun i => if i = s then v else frame i) (by simp) hnodup
+
+/-- Production mirror of `abi/jit_lattice_spec.taut::abi_jit_pic_state_next`. -/
+def jitPicStateNext (curSt cacheHit waysUsed : Nat) : Nat :=
+  if curSt = 3 then 3
+  else if curSt = 0 then 1
+  else if cacheHit = 1 then curSt
+  else if waysUsed ≥ 4 then 3
+  else 2
+
+theorem jitPicStateNext_exact (curSt cacheHit waysUsed : Nat)
+    (hs : curSt ≤ 3) (hh : cacheHit ≤ 1) (hw : waysUsed ≤ 4) :
+    curSt ≤ jitPicStateNext curSt cacheHit waysUsed ∧
+    jitPicStateNext curSt cacheHit waysUsed ≤ 3 ∧
+    (curSt = 3 → jitPicStateNext curSt cacheHit waysUsed = 3) ∧
+    (curSt = 0 → jitPicStateNext curSt cacheHit waysUsed = 1) ∧
+    (curSt = 1 ∧ cacheHit = 1 → jitPicStateNext curSt cacheHit waysUsed = 1) ∧
+    (curSt = 1 ∧ cacheHit = 0 ∧ waysUsed < 4 → jitPicStateNext curSt cacheHit waysUsed = 2) ∧
+    (curSt ≥ 1 ∧ cacheHit = 0 ∧ waysUsed ≥ 4 → jitPicStateNext curSt cacheHit waysUsed = 3) := by
+  have hs' : curSt = 0 ∨ curSt = 1 ∨ curSt = 2 ∨ curSt = 3 := by omega
+  have hh' : cacheHit = 0 ∨ cacheHit = 1 := by omega
+  have hw' : waysUsed = 0 ∨ waysUsed = 1 ∨ waysUsed = 2 ∨ waysUsed = 3 ∨ waysUsed = 4 := by omega
+  rcases hs' with rfl | rfl | rfl | rfl <;> rcases hh' with rfl | rfl <;>
+    rcases hw' with rfl | rfl | rfl | rfl | rfl <;> decide
+
+theorem jitPicStateNext_monotone (curSt cacheHit waysUsed : Nat) (hs : curSt ≤ 3) :
+    curSt ≤ jitPicStateNext curSt cacheHit waysUsed ∧ jitPicStateNext curSt cacheHit waysUsed ≤ 3 := by
+  unfold jitPicStateNext
+  by_cases h3 : curSt = 3
+  · simp [h3]
+  · by_cases h0 : curSt = 0
+    · simp [h0]
+    · by_cases hh : cacheHit = 1
+      · simp [h3, h0, hh]; omega
+      · by_cases hw : waysUsed ≥ 4
+        · simp [h3, h0, hh, hw]; omega
+        · simp [h3, h0, hh, hw]; omega
+
+theorem jitPicStateNext_mega_absorbing (h w : Nat) :
+    jitPicStateNext 3 h w = 3 := by
+  simp [jitPicStateNext]
+
+theorem jitPicStateNext_hit_preserves_settled (s w : Nat) (hge : s ≥ 1) (hle : s ≤ 3) :
+    jitPicStateNext s 1 w = s := by
+  unfold jitPicStateNext
+  split; omega; split; omega; rfl
+
+def jitPicRun : Nat → List (Nat × Nat) → Nat
+  | st, []           => st
+  | st, (h, w) :: xs => jitPicRun (jitPicStateNext st h w) xs
+
+theorem jitPicRun_monotone :
+    ∀ (evs : List (Nat × Nat)) (st : Nat), st ≤ 3 → st ≤ jitPicRun st evs ∧ jitPicRun st evs ≤ 3
+  | [],           st, hs => ⟨Nat.le_refl st, hs⟩
+  | (h, w) :: xs, st, hs => by
+    have ⟨hge, hle⟩ := jitPicStateNext_monotone st h w hs
+    have ⟨hge2, hle2⟩ := jitPicRun_monotone xs (jitPicStateNext st h w) hle
+    exact ⟨Nat.le_trans hge hge2, hle2⟩
+
+theorem jitPicRun_mega_absorbing :
+    ∀ (evs : List (Nat × Nat)), jitPicRun 3 evs = 3
+  | []           => rfl
+  | (h, w) :: xs => by
+    simp only [jitPicRun, jitPicStateNext_mega_absorbing]
+    exact jitPicRun_mega_absorbing xs
+
+def jitPicPromotions : Nat → List (Nat × Nat) → Nat
+  | _,  []           => 0
+  | st, (h, w) :: xs =>
+    let nxt := jitPicStateNext st h w
+    (if nxt > st then 1 else 0) + jitPicPromotions nxt xs
+
+theorem jitPicStateNext_strict_promotions_bounded :
+    ∀ (evs : List (Nat × Nat)) (st : Nat), st ≤ 3 → st + jitPicPromotions st evs ≤ 3
+  | [],           st, hs => by simp [jitPicPromotions]; omega
+  | (h, w) :: xs, st, hs => by
+    have ⟨hge, hle⟩ := jitPicStateNext_monotone st h w hs
+    have ih := jitPicStateNext_strict_promotions_bounded xs (jitPicStateNext st h w) hle
+    simp only [jitPicPromotions]
+    split <;> omega
+
+/-- Production mirror of `abi/jit_lattice_spec.taut::abi_jit_dep_version_valid`. -/
+def jitDepVersionValid (curVer snapVer depKind stOrLocked : Nat) : Nat :=
+  if depKind ≤ 3 ∧ curVer = snapVer ∧ stOrLocked = 1 then 1 else 0
+
+theorem jitDepVersionValid_exact (curVer snapVer depKind stOrLocked : Nat) :
+    jitDepVersionValid curVer snapVer depKind stOrLocked = 1 ↔
+      (depKind ≤ 3 ∧ curVer = snapVer ∧ stOrLocked = 1) := by
+  unfold jitDepVersionValid
+  split <;> simp_all
+
+theorem jitDepVersionValid_rejects_stale_ver (c s k l : Nat) (hne : c ≠ s) :
+    jitDepVersionValid c s k l = 0 := by
+  unfold jitDepVersionValid; split; omega; rfl
+
+theorem jitDepVersionValid_rejects_bad_kind (c s k l : Nat) (hbad : k ≥ 4) :
+    jitDepVersionValid c s k l = 0 := by
+  unfold jitDepVersionValid; split; omega; rfl
+
+theorem jitDepVersionValid_rejects_unlocked_mt (c s k : Nat) :
+    jitDepVersionValid c s k 0 = 0 := by
+  simp [jitDepVersionValid]
+
+/-- Production mirror of `abi/jit_lattice_spec.taut::abi_osr_loop_backedge_safe`. -/
+def osrLoopBackedgeSafe (tripCnt threshold curTier blacklisted excDepth : Nat) : Nat :=
+  if tripCnt ≥ threshold ∧ curTier = 0 ∧ blacklisted = 0 ∧ excDepth = 0 then 1 else 0
+
+theorem osrLoopBackedgeSafe_exact (tripCnt threshold curTier blacklisted excDepth : Nat) :
+    osrLoopBackedgeSafe tripCnt threshold curTier blacklisted excDepth = 1 ↔
+      (tripCnt ≥ threshold ∧ curTier = 0 ∧ blacklisted = 0 ∧ excDepth = 0) := by
+  unfold osrLoopBackedgeSafe
+  split <;> simp_all
+
+theorem osrLoopBackedgeSafe_rejects_cold_loop (tc th t b e : Nat) (hcold : tc < th) :
+    osrLoopBackedgeSafe tc th t b e = 0 := by
+  unfold osrLoopBackedgeSafe; split; omega; rfl
+
+theorem osrLoopBackedgeSafe_rejects_blacklisted (tc th t e : Nat) :
+    osrLoopBackedgeSafe tc th t 1 e = 0 := by
+  simp [osrLoopBackedgeSafe]
+
+theorem osrLoopBackedgeSafe_rejects_active_exc (tc th t b e : Nat) (he : e > 0) :
+    osrLoopBackedgeSafe tc th t b e = 0 := by
+  unfold osrLoopBackedgeSafe; split; omega; rfl
+
+/-- Production mirror of `abi/jit_lattice_spec.taut::abi_jit_speculative_narrow_ok`. -/
+def jitSpeculativeNarrowOk (fromTy toTy guardEmitted mutsBefore : Nat) : Nat :=
+  if fromTy = 3 ∧ (toTy = 1 ∨ toTy = 2) ∧ guardEmitted = 1 ∧ mutsBefore = 0 then 1 else 0
+
+theorem jitSpeculativeNarrow_exact (fromTy toTy guardEmitted mutsBefore : Nat) :
+    jitSpeculativeNarrowOk fromTy toTy guardEmitted mutsBefore = 1 ↔
+      (fromTy = 3 ∧ (toTy = 1 ∨ toTy = 2) ∧ guardEmitted = 1 ∧ mutsBefore = 0) := by
+  unfold jitSpeculativeNarrowOk
+  split <;> simp_all
+
+theorem jitSpeculativeNarrow_rejects_unguarded (f t m : Nat) :
+    jitSpeculativeNarrowOk f t 0 m = 0 := by
+  simp [jitSpeculativeNarrowOk]
+
+theorem jitSpeculativeNarrow_rejects_postmut (f t g : Nat) :
+    jitSpeculativeNarrowOk f t g 1 = 0 := by
+  simp [jitSpeculativeNarrowOk]
+
+theorem jitSpeculativeNarrow_rejects_non_top_source (f t g m : Nat) (hne : f ≠ 3) :
+    jitSpeculativeNarrowOk f t g m = 0 := by
+  unfold jitSpeculativeNarrowOk; split; omega; rfl
+
+-- =========================================================================
+-- 22d. Reference-Counting, Cyclic GC, `rt_mem` & Universal Lock-Held Non-Reentrancy
+--      (`abi/rc_gc_lock_spec.taut`)
+-- =========================================================================
+
+/-- Production mirror of `abi/rc_gc_lock_spec.taut::abi_lock_held_call_allowed`. -/
+def lockHeldCallAllowed (lockDepth calleeColor calleeReentrant calleeGcSp calleeRaises : Nat) : Nat :=
+  if lockDepth = 0 then 1
+  else if calleeColor ≤ 1 ∧ calleeReentrant = 0 ∧ calleeGcSp = 0 ∧ calleeRaises = 0 then 1
+  else 0
+
+theorem lockHeldCallAllowed_exact (lockDepth calleeColor calleeReentrant calleeGcSp calleeRaises : Nat) :
+    (lockDepth = 0 → lockHeldCallAllowed lockDepth calleeColor calleeReentrant calleeGcSp calleeRaises = 1) ∧
+    (lockDepth > 0 → (lockHeldCallAllowed lockDepth calleeColor calleeReentrant calleeGcSp calleeRaises = 1 ↔
+      (calleeColor ≤ 1 ∧ calleeReentrant = 0 ∧ calleeGcSp = 0 ∧ calleeRaises = 0))) := by
+  unfold lockHeldCallAllowed
+  constructor
+  · intro h; simp [h]
+  · intro h
+    have hne : lockDepth ≠ 0 := by omega
+    simp only [hne, ↓reduceIte]
+    split <;> simp_all
+
+theorem lockHeldCallAllowed_unlocked_permissive (c r g e : Nat) :
+    lockHeldCallAllowed 0 c r g e = 1 := by
+  simp [lockHeldCallAllowed]
+
+theorem lockHeldCallAllowed_rejects_reentrant_under_lock (d c g e : Nat) (hd : d > 0) :
+    lockHeldCallAllowed d c 1 g e = 0 := by
+  unfold lockHeldCallAllowed
+  have hne : d ≠ 0 := by omega
+  simp [hne]
+
+theorem lockHeldCallAllowed_rejects_gc_sp_under_lock (d c r e : Nat) (hd : d > 0) :
+    lockHeldCallAllowed d c r 1 e = 0 := by
+  unfold lockHeldCallAllowed
+  have hne : d ≠ 0 := by omega
+  simp [hne]
+
+theorem lockHeldCallAllowed_rejects_raise_under_lock (d c r g : Nat) (hd : d > 0) :
+    lockHeldCallAllowed d c r g 1 = 0 := by
+  unfold lockHeldCallAllowed
+  have hne : d ≠ 0 := by omega
+  simp [hne]
+
+theorem lockHeldCallAllowed_rejects_high_color_under_lock (d c r g e : Nat) (hd : d > 0) (hc : c ≥ 2) :
+    lockHeldCallAllowed d c r g e = 0 := by
+  unfold lockHeldCallAllowed
+  split; omega; split; omega; rfl
+
+theorem lockHeldCallAllowed_monotone_in_depth (d1 d2 c r g e : Nat) (h1 : d1 > 0) (h2 : d2 > 0) :
+    lockHeldCallAllowed d1 c r g e = lockHeldCallAllowed d2 c r g e := by
+  unfold lockHeldCallAllowed
+  have hne1 : d1 ≠ 0 := by omega
+  have hne2 : d2 ≠ 0 := by omega
+  simp [hne1, hne2]
+
+/-- Production mirror of `abi/rc_gc_lock_spec.taut::abi_lock_depth_step`. -/
+def lockDepthStep (op depth maxDepth : Nat) : Int :=
+  if op = 0 then
+    if depth < maxDepth then (depth + 1 : Int) else -1
+  else if op = 1 then
+    if depth ≥ 1 then (depth - 1 : Int) else -1
+  else
+    if depth = 0 then 0 else -1
+
+theorem lockDepthStep_exact (op depth maxDepth : Nat) (hop : op ≤ 2) (hle : depth ≤ maxDepth) :
+    (-1 ≤ lockDepthStep op depth maxDepth ∧ lockDepthStep op depth maxDepth ≤ (maxDepth : Int)) ∧
+    (op = 0 ∧ depth < maxDepth → lockDepthStep op depth maxDepth = (depth + 1 : Int)) ∧
+    (op = 0 ∧ depth ≥ maxDepth → lockDepthStep op depth maxDepth = -1) ∧
+    (op = 1 ∧ depth ≥ 1 → lockDepthStep op depth maxDepth = (depth - 1 : Int)) ∧
+    (op = 1 ∧ depth = 0 → lockDepthStep op depth maxDepth = -1) ∧
+    (op = 2 ∧ depth = 0 → lockDepthStep op depth maxDepth = 0) ∧
+    (op = 2 ∧ depth > 0 → lockDepthStep op depth maxDepth = -1) := by
+  unfold lockDepthStep
+  have hcases : op = 0 ∨ op = 1 ∨ op = 2 := by omega
+  rcases hcases with rfl | rfl | rfl <;> (simp only [↓reduceIte]; split <;> omega)
+
+theorem lockDepthStep_rejects_double_unlock (maxD : Nat) :
+    lockDepthStep 1 0 maxD = -1 := by
+  simp [lockDepthStep]
+
+theorem lockDepthStep_rejects_overflow (maxD : Nat) :
+    lockDepthStep 0 maxD maxD = -1 := by
+  simp [lockDepthStep]
+
+theorem lockDepthStep_rejects_leaked_lock_on_exit (d maxD : Nat) (hpos : d > 0) :
+    lockDepthStep 2 d maxD = -1 := by
+  unfold lockDepthStep
+  have hne : d ≠ 0 := by omega
+  simp [hne]
+
+theorem lockDepthStep_acq_rel_roundtrip (d maxD : Nat) (hlt : d < maxD) :
+    lockDepthStep 1 (lockDepthStep 0 d maxD).toNat maxD = (d : Int) := by
+  unfold lockDepthStep
+  simp only [↓reduceIte, hlt]
+  have h1 : (d + 1 : Int).toNat = d + 1 := by omega
+  rw [h1]
+  simp only [Nat.succ_pos, Nat.succ_le_iff, ↓reduceIte]
+  omega
+
+def lockDepthRun (maxD : Nat) : Nat → List Nat → Option Nat
+  | d, []       => some d
+  | d, op :: os =>
+    let nxt := lockDepthStep op d maxD
+    if nxt ≥ 0 then lockDepthRun maxD nxt.toNat os else none
+
+theorem lockDepthTrace_balanced_exits_clean (maxD : Nat) :
+    ∀ (ops : List Nat) (d d' : Nat),
+      d ≤ maxD → lockDepthRun maxD d ops = some d' → d' ≤ maxD
+  | [],       d, d', hle, heq => by simp [lockDepthRun] at heq; subst heq; exact hle
+  | op :: os, d, d', hle, heq => by
+    simp only [lockDepthRun] at heq
+    split at heq
+    · rename_i hge
+      have hnxt_le : (lockDepthStep op d maxD).toNat ≤ maxD := by
+        unfold lockDepthStep at hge ⊢
+        by_cases h0 : op = 0
+        · simp only [h0, ↓reduceIte] at hge ⊢; split at hge <;> omega
+        · by_cases h1 : op = 1
+          · simp only [h1, ↓reduceIte] at hge ⊢; split at hge <;> omega
+          · simp only [h0, h1, ↓reduceIte] at hge ⊢; split at hge <;> omega
+      exact lockDepthTrace_balanced_exits_clean maxD os _ d' hnxt_le heq
+    · cases heq
+
+/-- Production mirror of `abi/rc_gc_lock_spec.taut::abi_rt_mem_bounds_ok`. -/
+def rtMemBoundsOk (ptrNonNull : Nat) (off accessLen bufCap : Int) : Nat :=
+  if ptrNonNull = 1 ∧ off ≥ 0 ∧ accessLen ≥ 0 ∧ off ≤ bufCap ∧ accessLen ≤ bufCap - off then 1 else 0
+
+theorem rtMemBoundsOk_exact (ptrNonNull : Nat) (off accessLen bufCap : Int) :
+    rtMemBoundsOk ptrNonNull off accessLen bufCap = 1 ↔
+      (ptrNonNull = 1 ∧ off ≥ 0 ∧ accessLen ≥ 0 ∧ off + accessLen ≤ bufCap) := by
+  unfold rtMemBoundsOk
+  split <;> omega
+
+theorem rtMemBoundsOk_rejects_null_ptr (off accessLen bufCap : Int) :
+    rtMemBoundsOk 0 off accessLen bufCap = 0 := by
+  simp [rtMemBoundsOk]
+
+theorem rtMemBoundsOk_rejects_neg_off (p off accessLen bufCap : Int) (hneg : off < 0) :
+    rtMemBoundsOk p.toNat off accessLen bufCap = 0 := by
+  unfold rtMemBoundsOk; split; omega; rfl
+
+theorem rtMemBoundsOk_rejects_overflow_span (off accessLen bufCap : Int) (hov : off + accessLen > bufCap) :
+    rtMemBoundsOk 1 off accessLen bufCap = 0 := by
+  unfold rtMemBoundsOk; split; omega; rfl
+
+theorem rtMemBoundsOk_elem_in_bounds (off accessLen bufCap k : Int)
+    (hok : rtMemBoundsOk 1 off accessLen bufCap = 1) (hk : 0 ≤ k ∧ k < accessLen) :
+    0 ≤ off + k ∧ off + k < bufCap := by
+  have ⟨_, _, _, hsum⟩ := (rtMemBoundsOk_exact 1 off accessLen bufCap).1 hok
+  omega
+
+theorem rtMemBoundsOk_subslice_preserved (off accessLen subOff subLen bufCap : Int)
+    (hok : rtMemBoundsOk 1 off accessLen bufCap = 1)
+    (hsub : rtMemBoundsOk 1 subOff subLen accessLen = 1) :
+    rtMemBoundsOk 1 (off + subOff) subLen bufCap = 1 := by
+  have ⟨_, h1, h2, h3⟩ := (rtMemBoundsOk_exact 1 off accessLen bufCap).1 hok
+  have ⟨_, h4, h5, h6⟩ := (rtMemBoundsOk_exact 1 subOff subLen accessLen).1 hsub
+  exact (rtMemBoundsOk_exact 1 (off + subOff) subLen bufCap).2 (by omega)
+
+/-- Production mirror of `abi/rc_gc_lock_spec.taut::abi_rt_tls_pool_depth_step`. -/
+def rtTlsPoolDepthStep (isPush curCnt maxDepth : Nat) : Int :=
+  if isPush = 1 then
+    if curCnt < maxDepth then (curCnt + 1 : Int) else -1
+  else
+    if curCnt > 0 then (curCnt - 1 : Int) else -1
+
+theorem rtTlsPoolDepthStep_exact (isPush curCnt maxDepth : Nat) (hle : curCnt ≤ maxDepth) :
+    (-1 ≤ rtTlsPoolDepthStep isPush curCnt maxDepth ∧ rtTlsPoolDepthStep isPush curCnt maxDepth ≤ (maxDepth : Int)) ∧
+    (isPush = 1 ∧ curCnt < maxDepth → rtTlsPoolDepthStep isPush curCnt maxDepth = (curCnt + 1 : Int)) ∧
+    (isPush = 1 ∧ curCnt ≥ maxDepth → rtTlsPoolDepthStep isPush curCnt maxDepth = -1) ∧
+    (isPush = 0 ∧ curCnt > 0 → rtTlsPoolDepthStep isPush curCnt maxDepth = (curCnt - 1 : Int)) ∧
+    (isPush = 0 ∧ curCnt = 0 → rtTlsPoolDepthStep isPush curCnt maxDepth = -1) := by
+  unfold rtTlsPoolDepthStep
+  split <;> split <;> omega
+
+theorem rtTlsPoolDepthStep_push_pop_roundtrip (c maxD : Nat) (hlt : c < maxD) :
+    rtTlsPoolDepthStep 0 (rtTlsPoolDepthStep 1 c maxD).toNat maxD = (c : Int) := by
+  unfold rtTlsPoolDepthStep
+  simp only [↓reduceIte, hlt]
+  have h1 : (c + 1 : Int).toNat = c + 1 := by omega
+  rw [h1]
+  simp only [Nat.succ_pos, ↓reduceIte]
+  omega
+
+theorem rtTlsPoolDepthStep_rejects_full_push (maxD : Nat) :
+    rtTlsPoolDepthStep 1 maxD maxD = -1 := by
+  simp [rtTlsPoolDepthStep]
+
+theorem rtTlsPoolDepthStep_rejects_empty_pop (maxD : Nat) :
+    rtTlsPoolDepthStep 0 0 maxD = -1 := by
+  simp [rtTlsPoolDepthStep]
+
+def rtTlsPoolRun (maxD : Nat) : Nat → List Nat → Nat
+  | c, []      => c
+  | c, p :: ps =>
+    let nxt := rtTlsPoolDepthStep p c maxD
+    rtTlsPoolRun maxD (if nxt ≥ 0 then nxt.toNat else c) ps
+
+theorem rtTlsPoolTrace_stays_bounded (maxD : Nat) :
+    ∀ (ops : List Nat) (c : Nat), c ≤ maxD → rtTlsPoolRun maxD c ops ≤ maxD
+  | [],      c, hle => hle
+  | p :: ps, c, hle => by
+    simp only [rtTlsPoolRun]
+    have hstep : (if rtTlsPoolDepthStep p c maxD ≥ 0 then (rtTlsPoolDepthStep p c maxD).toNat else c) ≤ maxD := by
+      split
+      · rename_i hge
+        unfold rtTlsPoolDepthStep at hge ⊢
+        split at hge <;> split at hge <;> omega
+      · exact hle
+    exact rtTlsPoolTrace_stays_bounded maxD ps _ hstep
+
+/-- Production mirror of `abi/rc_gc_lock_spec.taut::abi_biased_rc_owner_step`. -/
+def biasedRcOwnerStep (isImmortal isOwner isMerged : Nat) : Nat :=
+  if isImmortal = 1 then 0
+  else if isOwner = 1 ∧ isMerged = 0 then 1
+  else 2
+
+theorem biasedRcOwnerStep_exact (isImmortal isOwner isMerged : Nat)
+    (_hi : isImmortal ≤ 1) (_ho : isOwner ≤ 1) (_hm : isMerged ≤ 1) :
+    biasedRcOwnerStep isImmortal isOwner isMerged ≤ 2 ∧
+    (isImmortal = 1 → biasedRcOwnerStep isImmortal isOwner isMerged = 0) ∧
+    (isImmortal = 0 ∧ isOwner = 1 ∧ isMerged = 0 → biasedRcOwnerStep isImmortal isOwner isMerged = 1) ∧
+    (isImmortal = 0 ∧ (isOwner = 0 ∨ isMerged = 1) → biasedRcOwnerStep isImmortal isOwner isMerged = 2) := by
+  unfold biasedRcOwnerStep
+  split
+  · omega
+  · split <;> omega
+
+theorem biasedRcOwnerStep_immortal_never_mutates (o m : Nat) :
+    biasedRcOwnerStep 1 o m = 0 := by
+  simp [biasedRcOwnerStep]
+
+theorem biasedRcOwnerStep_non_owner_always_atomic (m : Nat) :
+    biasedRcOwnerStep 0 0 m = 2 := by
+  simp [biasedRcOwnerStep]
+
+theorem biasedRcOwnerStep_merged_always_atomic (o : Nat) :
+    biasedRcOwnerStep 0 o 1 = 2 := by
+  simp [biasedRcOwnerStep]
+
+theorem biasedRcOwnerStep_local_fast_unique_owner (i o m : Nat) (hi : i ≤ 1) (_ho : o ≤ 1) (_hm : m ≤ 1)
+    (hfast : biasedRcOwnerStep i o m = 1) :
+    i = 0 ∧ o = 1 ∧ m = 0 := by
+  unfold biasedRcOwnerStep at hfast
+  split at hfast; omega; split at hfast <;> omega
+
+/-- Production mirror of `abi/rc_gc_lock_spec.taut::abi_gc_tricolor_edge_ok`. -/
+def gcTricolorEdgeOk (srcColor dstColor barrierRequeued : Nat) : Nat :=
+  if srcColor = 2 ∧ dstColor = 0 ∧ barrierRequeued = 0 then 0 else 1
+
+theorem gcTricolorEdgeOk_exact (srcColor dstColor barrierRequeued : Nat) :
+    gcTricolorEdgeOk srcColor dstColor barrierRequeued = 0 ↔
+      (srcColor = 2 ∧ dstColor = 0 ∧ barrierRequeued = 0) := by
+  unfold gcTricolorEdgeOk
+  split <;> simp_all
+
+theorem gcTricolorEdgeOk_forbids_unbarriered_black_to_white :
+    gcTricolorEdgeOk 2 0 0 = 0 := by
+  decide
+
+theorem gcTricolorEdgeOk_barrier_restores_invariant (s d : Nat) :
+    gcTricolorEdgeOk s d 1 = 1 := by
+  simp [gcTricolorEdgeOk]
+
+theorem gcTricolorEdgeOk_gray_or_white_src_always_safe (s d b : Nat) (hs : s ≤ 1) :
+    gcTricolorEdgeOk s d b = 1 := by
+  unfold gcTricolorEdgeOk; split; omega; rfl
+
+/-- Production mirror of `abi/rc_gc_lock_spec.taut::abi_qsbr_epoch_advance_safe`. -/
+def qsbrEpochAdvanceSafe (curEp retireEp minActiveEp hasActive lockHeld : Nat) : Nat :=
+  if lockHeld = 0 ∧ retireEp ≤ curEp ∧ (hasActive = 0 ∨ retireEp < minActiveEp) then 1 else 0
+
+theorem qsbrEpochAdvanceSafe_exact (curEp retireEp minActiveEp hasActive lockHeld : Nat) :
+    qsbrEpochAdvanceSafe curEp retireEp minActiveEp hasActive lockHeld = 1 ↔
+      (lockHeld = 0 ∧ retireEp ≤ curEp ∧ (hasActive = 0 ∨ retireEp < minActiveEp)) := by
+  unfold qsbrEpochAdvanceSafe
+  split <;> simp_all
+
+theorem qsbrEpochAdvanceSafe_rejects_held_lock (c r m a : Nat) :
+    qsbrEpochAdvanceSafe c r m a 1 = 0 := by
+  simp [qsbrEpochAdvanceSafe]
+
+theorem qsbrEpochAdvanceSafe_rejects_active_old_reader (c r m l : Nat) (hold : r ≥ m) :
+    qsbrEpochAdvanceSafe c r m 1 l = 0 := by
+  unfold qsbrEpochAdvanceSafe; split; omega; rfl
+
+theorem qsbrEpochAdvanceSafe_rejects_future_retire (c r m a l : Nat) (hfut : r > c) :
+    qsbrEpochAdvanceSafe c r m a l = 0 := by
+  unfold qsbrEpochAdvanceSafe; split; omega; rfl
+
+theorem qsbrEpochAdvanceSafe_no_active_reader_unlocked_safe (c r m : Nat) (hle : r ≤ c) :
+    qsbrEpochAdvanceSafe c r m 0 0 = 1 := by
+  unfold qsbrEpochAdvanceSafe; simp [hle]
+
+/-- Production mirror of `abi/rc_gc_lock_spec.taut::abi_weakref_invalidate_before_free`. -/
+def weakrefInvalidateBeforeFree (hasWeakref cleared : Nat) (rcTotal : Int) : Nat :=
+  if rcTotal ≤ 0 ∧ (hasWeakref = 0 ∨ cleared = 1) then 1 else 0
+
+theorem weakrefInvalidateBeforeFree_exact (hasWeakref cleared : Nat) (rcTotal : Int) :
+    weakrefInvalidateBeforeFree hasWeakref cleared rcTotal = 1 ↔
+      (rcTotal ≤ 0 ∧ (hasWeakref = 0 ∨ cleared = 1)) := by
+  unfold weakrefInvalidateBeforeFree
+  split <;> simp_all
+
+theorem weakrefInvalidateBeforeFree_rejects_dangling_weakref (rc : Int) :
+    weakrefInvalidateBeforeFree 1 0 rc = 0 := by
+  simp [weakrefInvalidateBeforeFree]
+
+theorem weakrefInvalidateBeforeFree_rejects_live_rc (hw cl : Nat) (rc : Int) (hlive : rc > 0) :
+    weakrefInvalidateBeforeFree hw cl rc = 0 := by
+  unfold weakrefInvalidateBeforeFree; split; omega; rfl
+
+theorem weakrefInvalidateBeforeFree_cleared_zero_rc_safe (hw : Nat) :
+    weakrefInvalidateBeforeFree hw 1 0 = 1 := by
+  simp [weakrefInvalidateBeforeFree]
+
+-- =========================================================================
+-- 22e. Bytecode/SSA Verifier & `.kbc v2 FACT` Join/Rebind/Strip/CFG Soundness
+--      (`abi/bytecode_ssa_spec.taut`)
+-- =========================================================================
+
+/-- Production mirror of `abi/bytecode_ssa_spec.taut::abi_bc_stack_depth_step`. -/
+def bcStackDepthStep (curSp pops pushes maxStack : Nat) : Int :=
+  if curSp < pops then -1
+  else if curSp - pops + pushes > maxStack then -1
+  else ((curSp - pops + pushes : Nat) : Int)
+
+theorem bcStackDepthStep_exact (curSp pops pushes maxStack : Nat) :
+    (-1 ≤ bcStackDepthStep curSp pops pushes maxStack ∧
+      bcStackDepthStep curSp pops pushes maxStack ≤ (maxStack : Int)) ∧
+    (curSp < pops ∨ curSp - pops + pushes > maxStack → bcStackDepthStep curSp pops pushes maxStack = -1) ∧
+    (curSp ≥ pops ∧ curSp - pops + pushes ≤ maxStack →
+      bcStackDepthStep curSp pops pushes maxStack = ((curSp - pops + pushes : Nat) : Int)) := by
+  unfold bcStackDepthStep
+  split
+  · exact ⟨by omega, fun _ => rfl, fun h => by omega⟩
+  · split
+    · exact ⟨by omega, fun _ => rfl, fun h => by omega⟩
+    · exact ⟨by omega, fun h => by omega, fun _ => rfl⟩
+
+theorem bcStackDepthStep_rejects_underflow (curSp pops pushes maxStack : Nat) (hu : curSp < pops) :
+    bcStackDepthStep curSp pops pushes maxStack = -1 := by
+  unfold bcStackDepthStep; simp [hu]
+
+theorem bcStackDepthStep_rejects_overflow (curSp pops pushes maxStack : Nat)
+    (hov : curSp - pops + pushes > maxStack) :
+    bcStackDepthStep curSp pops pushes maxStack = -1 := by
+  unfold bcStackDepthStep
+  split <;> rfl
+
+theorem bcStackDepthStep_preserves_bounds (curSp pops pushes maxStack : Nat)
+    (hok : bcStackDepthStep curSp pops pushes maxStack ≥ 0) :
+    (bcStackDepthStep curSp pops pushes maxStack).toNat ≤ maxStack := by
+  unfold bcStackDepthStep at hok ⊢
+  split at hok; omega; split at hok <;> omega
+
+def bcStackRun (maxStack : Nat) : Nat → List (Nat × Nat) → Option Nat
+  | sp, []           => some sp
+  | sp, (po, pu) :: xs =>
+    let nxt := bcStackDepthStep sp po pu maxStack
+    if nxt ≥ 0 then bcStackRun maxStack nxt.toNat xs else none
+
+theorem bcStackTrace_valid_bounded (maxStack : Nat) :
+    ∀ (ops : List (Nat × Nat)) (sp sp' : Nat),
+      sp ≤ maxStack → bcStackRun maxStack sp ops = some sp' → sp' ≤ maxStack
+  | [],           sp, sp', hle, heq => by simp [bcStackRun] at heq; subst heq; exact hle
+  | (po, pu) :: xs, sp, sp', hle, heq => by
+    simp only [bcStackRun] at heq
+    split at heq
+    · rename_i hge
+      have hnxt := bcStackDepthStep_preserves_bounds sp po pu maxStack hge
+      exact bcStackTrace_valid_bounded maxStack xs _ sp' hnxt heq
+    · cases heq
+
+/-- Production mirror of `abi/bytecode_ssa_spec.taut::abi_bc_cell_fast_disjoint`. -/
+def bcCellFastDisjoint (isCellLocal isFastOp : Nat) : Nat :=
+  if isCellLocal = 1 ∧ isFastOp = 1 then 0 else 1
+
+theorem bcCellFastDisjoint_exact (isCellLocal isFastOp : Nat) :
+    bcCellFastDisjoint isCellLocal isFastOp = 0 ↔ (isCellLocal = 1 ∧ isFastOp = 1) := by
+  unfold bcCellFastDisjoint
+  split <;> simp_all
+
+theorem bcCellFastDisjoint_rejects_p0_10_violation :
+    bcCellFastDisjoint 1 1 = 0 := by
+  decide
+
+theorem bcCellFastDisjoint_allows_deref_on_cell :
+    bcCellFastDisjoint 1 0 = 1 := by
+  decide
+
+/-- Production mirror of `abi/bytecode_ssa_spec.taut::abi_bc_table_idx_bounds`. -/
+def bcTableIdxBounds (idx : Int) (tblLen : Nat) : Nat :=
+  if idx ≥ 0 ∧ idx < (tblLen : Int) then 1 else 0
+
+theorem bcTableIdxBounds_exact (idx : Int) (tblLen : Nat) :
+    bcTableIdxBounds idx tblLen = 1 ↔ (0 ≤ idx ∧ idx < (tblLen : Int)) := by
+  unfold bcTableIdxBounds
+  split <;> omega
+
+theorem bcTableIdxBounds_rejects_neg (idx : Int) (tblLen : Nat) (hn : idx < 0) :
+    bcTableIdxBounds idx tblLen = 0 := by
+  unfold bcTableIdxBounds; split; omega; rfl
+
+theorem bcTableIdxBounds_rejects_oob (idx : Int) (tblLen : Nat) (ho : idx ≥ (tblLen : Int)) :
+    bcTableIdxBounds idx tblLen = 0 := by
+  unfold bcTableIdxBounds; split; omega; rfl
+
+theorem bcTableIdxBounds_empty_table_always_rejects (idx : Int) :
+    bcTableIdxBounds idx 0 = 0 := by
+  unfold bcTableIdxBounds; split; omega; rfl
+
+/-- Production mirror of `abi/bytecode_ssa_spec.taut::abi_ssa_use_dom_def_ok`. -/
+def ssaUseDomDefOk (defBb useBb defPos usePos : Int) (defDomUse : Nat) : Nat :=
+  if defBb < 0 ∨ useBb < 0 ∨ defPos < 0 ∨ usePos < 0 then 0
+  else if defBb = useBb then
+    if defPos < usePos then 1 else 0
+  else
+    defDomUse
+
+theorem ssaUseDomDefOk_exact (defBb useBb defPos usePos : Int) (defDomUse : Nat) (_hd : defDomUse ≤ 1) :
+    (defBb < 0 ∨ useBb < 0 ∨ defPos < 0 ∨ usePos < 0 →
+      ssaUseDomDefOk defBb useBb defPos usePos defDomUse = 0) ∧
+    (defBb ≥ 0 ∧ useBb ≥ 0 ∧ defPos ≥ 0 ∧ usePos ≥ 0 ∧ defBb = useBb →
+      (ssaUseDomDefOk defBb useBb defPos usePos defDomUse = 1 ↔ defPos < usePos)) ∧
+    (defBb ≥ 0 ∧ useBb ≥ 0 ∧ defPos ≥ 0 ∧ usePos ≥ 0 ∧ defBb ≠ useBb →
+      ssaUseDomDefOk defBb useBb defPos usePos defDomUse = defDomUse) := by
+  unfold ssaUseDomDefOk
+  refine ⟨?_, ?_, ?_⟩
+  · intro h; simp [h]
+  · intro ⟨h1, h2, h3, h4, heq⟩
+    split
+    · omega
+    · split
+      · rename_i hlt; exact ⟨fun _ => hlt, fun _ => rfl⟩
+      · rename_i hlt; exact ⟨fun h => by omega, fun h => absurd h hlt⟩
+  · intro ⟨h1, h2, h3, h4, hne⟩
+    split
+    · omega
+    · rfl
+
+theorem ssaUseDomDefOk_rejects_undef_bb (u dp up dm : Int) :
+    ssaUseDomDefOk (-1) u dp up dm.toNat = 0 := by
+  simp [ssaUseDomDefOk]
+
+theorem ssaUseDomDefOk_rejects_same_bb_use_before_def (bb dp up : Int) (dm : Nat) (hge : dp ≥ up) :
+    ssaUseDomDefOk bb bb dp up dm = 0 := by
+  unfold ssaUseDomDefOk
+  split; rfl; simp only [↓reduceIte]; split; omega; rfl
+
+theorem ssaUseDomDefOk_rejects_same_bb_self_use (bb p : Int) (dm : Nat) :
+    ssaUseDomDefOk bb bb p p dm = 0 :=
+  ssaUseDomDefOk_rejects_same_bb_use_before_def bb p p dm (Int.le_refl p)
+
+theorem ssaUseDomDefOk_rejects_non_dominating_cross_bb (db ub dp up : Int) (hne : db ≠ ub) :
+    ssaUseDomDefOk db ub dp up 0 = 0 := by
+  unfold ssaUseDomDefOk
+  split <;> rfl
+
+theorem ssaUseDomDefOk_accepts_dominating_cross_bb (db ub dp up : Int)
+    (h1 : db ≥ 0) (h2 : ub ≥ 0) (h3 : dp ≥ 0) (h4 : up ≥ 0) (hne : db ≠ ub) :
+    ssaUseDomDefOk db ub dp up 1 = 1 :=
+  (ssaUseDomDefOk_exact db ub dp up 1 (by omega)).2.2 ⟨h1, h2, h3, h4, hne⟩
+
+/-- Production mirror of `abi/bytecode_ssa_spec.taut::abi_kbc_v2_fact_join_ok`. -/
+def kbcV2FactJoinOk (validL validR : Nat) (loL hiL loR hiR : Int) : Nat :=
+  if validL = 1 ∧ validR = 1 ∧ loL ≤ hiL ∧ loR ≤ hiR then 1 else 0
+
+def kbcV2FactJoinHull (loL hiL loR hiR : Int) : Int × Int :=
+  (min loL loR, max hiL hiR)
+
+theorem kbcV2FactJoinOk_exact (validL validR : Nat) (loL hiL loR hiR : Int) :
+    kbcV2FactJoinOk validL validR loL hiL loR hiR = 1 ↔
+      (validL = 1 ∧ validR = 1 ∧ loL ≤ hiL ∧ loR ≤ hiR) := by
+  unfold kbcV2FactJoinOk
+  split <;> simp_all
+
+theorem kbcV2FactJoinOk_rejects_missing_branch (loL hiL loR hiR : Int) :
+    kbcV2FactJoinOk 0 1 loL hiL loR hiR = 0 ∧ kbcV2FactJoinOk 1 0 loL hiL loR hiR = 0 := by
+  simp [kbcV2FactJoinOk]
+
+theorem kbcV2FactJoinOk_rejects_inverted_interval (loL hiL loR hiR : Int) (hinv : loL > hiL ∨ loR > hiR) :
+    kbcV2FactJoinOk 1 1 loL hiL loR hiR = 0 := by
+  unfold kbcV2FactJoinOk; split; omega; rfl
+
+theorem kbcV2FactJoinHull_overapprox_left (loL hiL loR hiR x : Int)
+    (hx : loL ≤ x ∧ x ≤ hiL) :
+    let h := kbcV2FactJoinHull loL hiL loR hiR
+    h.1 ≤ x ∧ x ≤ h.2 := by
+  simp only [kbcV2FactJoinHull]; omega
+
+theorem kbcV2FactJoinHull_overapprox_right (loL hiL loR hiR x : Int)
+    (hx : loR ≤ x ∧ x ≤ hiR) :
+    let h := kbcV2FactJoinHull loL hiL loR hiR
+    h.1 ≤ x ∧ x ≤ h.2 := by
+  simp only [kbcV2FactJoinHull]; omega
+
+theorem kbcV2FactJoinHull_nonempty (loL hiL loR hiR : Int)
+    (hok : kbcV2FactJoinOk 1 1 loL hiL loR hiR = 1) :
+    let h := kbcV2FactJoinHull loL hiL loR hiR
+    h.1 ≤ h.2 := by
+  have ⟨_, _, h1, h2⟩ := (kbcV2FactJoinOk_exact 1 1 loL hiL loR hiR).1 hok
+  simp only [kbcV2FactJoinHull]; omega
+
+theorem kbcV2FactJoinHull_comm (loL hiL loR hiR : Int) :
+    kbcV2FactJoinHull loL hiL loR hiR = kbcV2FactJoinHull loR hiR loL hiL := by
+  simp only [kbcV2FactJoinHull, Prod.mk.injEq]
+  omega
+
+/-- Production mirror of `abi/bytecode_ssa_spec.taut::abi_kbc_v2_fact_rebind_ok`. -/
+def kbcV2FactRebindOk (inlinedSsa inlinedBb : Int) (remappedDomOk memVerOk : Nat) : Nat :=
+  if inlinedSsa ≥ 0 ∧ inlinedBb ≥ 0 ∧ remappedDomOk = 1 ∧ memVerOk = 1 then 1 else 0
+
+theorem kbcV2FactRebindOk_exact (inlinedSsa inlinedBb : Int) (remappedDomOk memVerOk : Nat) :
+    kbcV2FactRebindOk inlinedSsa inlinedBb remappedDomOk memVerOk = 1 ↔
+      (inlinedSsa ≥ 0 ∧ inlinedBb ≥ 0 ∧ remappedDomOk = 1 ∧ memVerOk = 1) := by
+  unfold kbcV2FactRebindOk
+  split <;> simp_all
+
+theorem kbcV2FactRebindOk_rejects_neg_ssa (bb : Int) (d m : Nat) :
+    kbcV2FactRebindOk (-1) bb d m = 0 := by
+  simp [kbcV2FactRebindOk]
+
+theorem kbcV2FactRebindOk_rejects_broken_dom (s b : Int) (m : Nat) :
+    kbcV2FactRebindOk s b 0 m = 0 := by
+  simp [kbcV2FactRebindOk]
+
+theorem kbcV2FactRebindOk_rejects_stale_mem_ver (s b : Int) (d : Nat) :
+    kbcV2FactRebindOk s b d 0 = 0 := by
+  simp [kbcV2FactRebindOk]
+
+/-- Production mirror of `abi/bytecode_ssa_spec.taut::abi_kbc_v2_fact_strip_preserve`. -/
+def kbcV2FactStripPreserve (ver flags codeBytesEq dataBytesEq : Nat) : Nat :=
+  if (ver = 2 ∨ flags ≤ 127) ∧ ((flags / 32) % 2 = 0 ∨ flags % 2 = 1) ∧ codeBytesEq = 1 ∧ dataBytesEq = 1 then
+    1
+  else 0
+
+theorem kbcV2FactStripPreserve_exact (ver flags codeBytesEq dataBytesEq : Nat) :
+    kbcV2FactStripPreserve ver flags codeBytesEq dataBytesEq = 1 ↔
+      ((ver = 2 ∨ flags ≤ 127) ∧ ((flags / 32) % 2 = 0 ∨ flags % 2 = 1) ∧ codeBytesEq = 1 ∧ dataBytesEq = 1) := by
+  unfold kbcV2FactStripPreserve
+  split <;> simp_all
+
+theorem kbcV2FactStripPreserve_stripped_flags_valid_v1 (ver flags : Nat)
+    (_hver : ver = 1 ∨ ver = 2) (_hfl : flags ≤ 255)
+    (hok : kbcV2FactStripPreserve ver flags 1 1 = 1) :
+    kbcV2HeaderFlags 1 ((flags % 128 : Nat) : Int) = 1 := by
+  have ⟨_, hrel, _, _⟩ := (kbcV2FactStripPreserve_exact ver flags 1 1).1 hok
+  unfold kbcV2HeaderFlags
+  have h0 : ¬ (((flags % 128 : Nat) : Int) < 0) := by omega
+  have h1 : ((flags % 128 : Nat) : Int) ≤ 127 := by omega
+  have h2 : (((((flags % 128 : Nat) : Int) / 32) % 2 = 0) ∨ (((flags % 128 : Nat) : Int) % 2 = 1)) := by omega
+  simp only [h0, ↓reduceIte, h1, h2, and_self]
+
+theorem kbcV2FactStripPreserve_rejects_code_drift (v f d : Nat) :
+    kbcV2FactStripPreserve v f 0 d = 0 := by
+  simp [kbcV2FactStripPreserve]
+
+theorem kbcV2FactStripPreserve_rejects_data_drift (v f c : Nat) :
+    kbcV2FactStripPreserve v f c 0 = 0 := by
+  simp [kbcV2FactStripPreserve]
+
+theorem kbcV2FactStripPreserve_rejects_orphan_reloc_ext (v : Nat) :
+    kbcV2FactStripPreserve v 32 1 1 = 0 ∧ kbcV2FactStripPreserve v 160 1 1 = 0 := by
+  unfold kbcV2FactStripPreserve; simp
+
+/-- Production mirror of `abi/bytecode_ssa_spec.taut::abi_jit_ir_cfg_edge_ok`. -/
+def jitIrCfgEdgeOk (targetBb : Int) (nb : Nat) (edgeArgc : Int) (targetParamCnt : Nat) : Nat :=
+  if targetBb ≥ 0 ∧ targetBb < (nb : Int) ∧ edgeArgc = (targetParamCnt : Int) then 1 else 0
+
+theorem jitIrCfgEdgeOk_exact (targetBb : Int) (nb : Nat) (edgeArgc : Int) (targetParamCnt : Nat) :
+    jitIrCfgEdgeOk targetBb nb edgeArgc targetParamCnt = 1 ↔
+      (0 ≤ targetBb ∧ targetBb < (nb : Int) ∧ edgeArgc = (targetParamCnt : Int)) := by
+  unfold jitIrCfgEdgeOk
+  split <;> omega
+
+theorem jitIrCfgEdgeOk_rejects_oob_bb (targetBb : Int) (nb : Nat) (ea : Int) (pc : Nat)
+    (hoob : targetBb < 0 ∨ targetBb ≥ (nb : Int)) :
+    jitIrCfgEdgeOk targetBb nb ea pc = 0 := by
+  unfold jitIrCfgEdgeOk; split; omega; rfl
+
+theorem jitIrCfgEdgeOk_rejects_arity_mismatch (targetBb : Int) (nb : Nat) (ea : Int) (pc : Nat)
+    (hne : ea ≠ (pc : Int)) :
+    jitIrCfgEdgeOk targetBb nb ea pc = 0 := by
+  unfold jitIrCfgEdgeOk; split; omega; rfl
+
+theorem jitIrCfgEdgeOk_zero_param_edge_valid (targetBb : Int) (nb : Nat)
+    (hin : 0 ≤ targetBb ∧ targetBb < (nb : Int)) :
+    jitIrCfgEdgeOk targetBb nb 0 0 = 1 :=
+  (jitIrCfgEdgeOk_exact targetBb nb 0 0).2 ⟨hin.1, hin.2, rfl⟩
+
+-- =========================================================================
 -- 23. Axiom Audit (`#print axioms` for every theorem — parsed by `tools/verify_lean4`)
 -- =========================================================================
 
@@ -3780,5 +8050,472 @@ theorem byteStoreRangeGuard_exact (v : Int) :
 #print axioms rtColorEdgeAllowed_transitive_noninterference
 #print axioms osrWhileMonotone_bounds_and_no_overflow
 #print axioms byteStoreRangeGuard_exact
+#print axioms jitFpExcClassify_exact
+#print axioms jitSqrtDomainSafe_exact
+#print axioms jitSqrtOltZero_matches_domain
+#print axioms jitRoundIntRoute_exact
+#print axioms jitRoundIntRoute_never_fptosi_on_nan_or_inf
+#print axioms jitFmaHwAllowed_single_round_only
+#print axioms jitFmaSingleRound_def295_witness
+#print axioms jitBitLengthFromClz_exact
+#print axioms intAbsU64_eq_natAbs
+#print axioms natBitLength_le_of_lt_pow2
+#print axioms intBitCount_absU64_exact
+#print axioms intBitLength_clz64_exact
+#print axioms intBitManip_edge_cases
+#print axioms osrStepAdvance_strict_progress
+#print axioms osrStepAdvance_rejects_zero
+#print axioms osrNestedInt32Safe_fits_smallint48
+#print axioms osrNestedInt32Safe_rejects_alias_or_overflow
+#print axioms osrHeaderNextTier_bounded_and_absorbing
+#print axioms osrHeaderNextTier_exhausted_disables
+#print axioms osrContainerGuard_exact
+#print axioms osrContainerGuard_rejects_kind_mismatch
+#print axioms osrContainerGuard_rejects_shape_mismatch
+#print axioms osrContainerGuard_rejects_version_drift
+#print axioms osrContainerGuard_rejects_multithread_st
+#print axioms osrDeoptCommitPlan_exact
+#print axioms osrDeoptCommitPlan_rejects_postmut_deopt
+#print axioms osrDeoptCommitPlan_clean_deopt_premut_only
+#print axioms osrDeoptCommitPlan_exc_never_replays
+#print axioms osrDeoptCommitPlan_normal_zero_deopt
+#print axioms osrCleanDeopt_preserves_mem
+#print axioms osrCleanDeopt_preserves_cursor
+#print axioms osrNormalStep_eq_vmStep
+#print axioms osrNormalLoop_eq_vmLoop
+#print axioms osrExcStep_commits_exact_prefix
+#print axioms osrPostMutDeopt_forbidden_by_plan
+#print axioms osrListIdxElision_elem_safe
+#print axioms osrListIdxElision_empty_vacuous
+#print axioms osrListIdxElision_rejects_len_mutation
+#print axioms osrListIdxElision_rejects_neg_lo
+#print axioms osrListIdxElision_rejects_oob_hi
+#print axioms osrListIdxElision_monotone_len
+#print axioms osrListIdxElision_subrange_preserved
+#print axioms osrSteadyState_zero_deopt
+#print axioms osrSteadyState_multi_iter_zero_deopt
+#print axioms osrSteadyState_rejects_non_compiled
+#print axioms osrSteadyState_rejects_guard_fail
+#print axioms osrSteadyState_rejects_box_overflow
+#print axioms osrSteadyState_rejects_len_change
+#print axioms osrHeaderNextTier_steady_fixed_point
+#print axioms osrUnboxedElem_byte_offset_in_bounds
+#print axioms osrUnboxedElem_aligned_8
+#print axioms osrUnboxedElem_distinct_indices_disjoint_bytes
+#print axioms osrUnboxedElem_rejects_alias
+#print axioms osrUnboxedElem_rejects_neg_idx
+#print axioms osrUnboxedElem_rejects_oob_idx
+#print axioms osrUnboxedElem_rejects_short_buf
+#print axioms osrUnboxedElem_hiOr_smallInt48_keep
+#print axioms osrDictSlotVersion_probe_in_bounds
+#print axioms osrDictSlotVersion_rejects_stale_ver
+#print axioms osrDictSlotVersion_rejects_unhashable_key
+#print axioms osrDictSlotVersion_rejects_small_mask
+#print axioms kbcV2HeaderFlags_exact
+#print axioms kbcV2HeaderFlags_rejects_v1_has_facts
+#print axioms kbcV2HeaderFlags_accepts_v2_has_facts
+#print axioms kbcV2HeaderFlags_rejects_v2_high_bits
+#print axioms kbcV2HeaderFlags_rejects_orphan_reloc_ext
+#print axioms kbcV2HeaderFlags_rejects_bad_ver
+#print axioms kbcV2HeaderFlags_v1_subset_v2
+#print axioms kbcV2FactTargetMatch_exact
+#print axioms kbcV2FactTargetMatch_ssa_mem_disjoint
+#print axioms kbcV2FactTargetMatch_rejects_ssa_disjoint
+#print axioms kbcV2FactTargetMatch_rejects_mem_intrange_ssa
+#print axioms kbcV2FactTargetMatch_rejects_invalid_tags
+#print axioms kbcV2FactBounds_exact
+#print axioms kbcV2FactBounds_rejects_inverted_range
+#print axioms kbcV2FactBounds_rejects_i1_oob
+#print axioms kbcV2FactBounds_rejects_i8_oob
+#print axioms kbcV2FactBounds_rejects_i16_oob
+#print axioms kbcV2FactBounds_rejects_i32_oob
+#print axioms kbcV2FactBounds_rejects_bad_bw
+#print axioms kbcV2FactBounds_rejects_self_disjoint
+#print axioms kbcV2FactBounds_disjoint_symmetric
+#print axioms kbcV2FactBounds_rejects_ulp_oob
+#print axioms kbcV2FactBounds_rejects_nonzero_payload_nsw_finite
+#print axioms kbcV2FactBounds_smallInt48_valid_i64
+#print axioms kbcV2FactBounds_intrange_subinterval_valid
+#print axioms kbcV2FactSha256Tag_exact
+#print axioms kbcV2FactSha256Tag_rejects_empty
+#print axioms kbcV2FactSha256Tag_rejects_tampered_digest
+#print axioms kbcV2FactSha256Tag_rejects_short_tag
+#print axioms kbcV2FactSha256Tag_rejects_bad_hex
+#print axioms kbcV2FactSha256Tag_rejects_missing_colon
+#print axioms kbcV2FactSha256Tag_accepts_valid_sealed
+#print axioms kbcV2FactDominance_exact
+#print axioms kbcV2FactDominance_rejects_unreachable
+#print axioms kbcV2FactDominance_rejects_non_dominating_def
+#print axioms kbcV2FactDominance_rejects_oob_bb
+#print axioms kbcV2FactDominance_ssa_def_self_valid
+#print axioms kbcV2FactDominance_mem_entry_valid
+#print axioms kbcV2FactAuthorizesFpRelax_always_zero
+#print axioms kbcV2FiniteFloat_never_fast_fp
+#print axioms kbcV2FiniteFloat_never_contract
+#print axioms kbcV2ErrorBoundUlp_never_contract
+#print axioms kbcV2NonZero_excludes_zero
+#print axioms kbcV2NonZero_rejects_zero_crossing
+#print axioms kbcV2NonZero_rejects_inverted
+#print axioms kbcV2NonZero_const_sound
+#print axioms kbcV2Nsw_requires_bounded_signed
+#print axioms kbcV2Nsw_rejects_wrap
+#print axioms kbcV2Nsw_smallInt48_add_no_i64_overflow
+#print axioms kbcV2FiniteFloat_rejects_nan_inf_f64
+#print axioms kbcV2FiniteFloat_rejects_nan_inf_f32
+#print axioms kbcV2FiniteFloat_rejects_unguarded
+#print axioms kbcV2FiniteFloat_accepts_subnormal_and_zero
+#print axioms kbcV2FiniteFloat_accepts_itofp
+#print axioms kbcV2MemFactInvalidated_exact
+#print axioms kbcV2MemFactInvalidated_ssa_unaffected
+#print axioms kbcV2MemFactInvalidated_drops_same_region
+#print axioms kbcV2MemFactInvalidated_drops_unknown_write
+#print axioms kbcV2MemFactInvalidated_drops_unproved_disjoint
+#print axioms kbcV2MemFactInvalidated_preserves_proved_disjoint
+#print axioms kbcV2MemFactInvalidated_noop_on_read
+#print axioms targetX64Bitmanip_exact
+#print axioms targetX64Bitmanip_popcnt_independent_of_bmi1_lzcnt
+#print axioms targetX64Bitmanip_lzcnt_independent_of_popcnt_bmi1
+#print axioms targetX64Bitmanip_bmi1_independent_of_popcnt_lzcnt
+#print axioms targetX64Bitmanip_x64_v1_all_disabled
+#print axioms targetX64Bitmanip_x64_v2_only_popcnt
+#print axioms targetX64Bitmanip_x64_v3_all_enabled
+#print axioms targetFeatBits_def296_pairwise_disjoint
+#print axioms targetFeatBits_def296_all_nonzero
+#print axioms targetFmaSingleRound_exact
+#print axioms targetFmaSingleRound_x64_no_hw_rejects_f64
+#print axioms targetFmaSingleRound_x64_hw_accepts_f64
+#print axioms targetFmaSingleRound_wasm_always_rejects
+#print axioms targetFmaSingleRound_a64_requires_hw_fma
+#print axioms targetFpContractAllowed_exact
+#print axioms targetFpContract_strictFma_never_contracts
+#print axioms targetFpContract_finiteOnly_never_contracts
+#print axioms targetFpContract_errorBound_never_contracts
+#print axioms targetFpContract_requires_hw_fma
+#print axioms targetFpContract_contractAllowed_with_hw_true
+#print axioms targetCapsLoweringPath_exact
+#print axioms targetCapsLoweringPath_native_priority
+#print axioms targetCapsLoweringPath_legalize_fallback
+#print axioms targetCapsLoweringPath_rejects_unlowerable
+#print axioms targetCapTier_exact
+#print axioms targetCapTier_monotone
+#print axioms targetCapTier_v128_requires_16b
+#print axioms targetCapTier_v256_requires_32b
+#print axioms osrFrameWriteback_exact
+#print axioms osrFrameWriteback_skips_unmodified
+#print axioms osrFrameWriteback_skips_unwritten_allow_unb
+#print axioms osrFrameWriteback_skips_zero_trip_iter_target
+#print axioms osrFrameWriteback_commits_written_var
+#print axioms osrFrameWriteback_zero_trip_preserves_iter_binding
+#print axioms osrFrameWriteback_unmodified_preserves_entry
+#print axioms osrFrameWriteback_unwritten_unbound_preserves_entry
+#print axioms osrFrameWriteback_all_four_kinds_commit
+#print axioms jitDeoptRollback_exact
+#print axioms jitDeoptRollback_rejects_passed_guard
+#print axioms jitDeoptRollback_rejects_postmut
+#print axioms jitDeoptRollback_rejects_post_io
+#print axioms jitDeoptRollback_rejects_rc_leak
+#print axioms jitDeoptRollback_zero_observable_leak
+#print axioms jitDeoptRollback_postmut_counterexample
+#print axioms jitDeoptRollback_postio_counterexample
+#print axioms jitIntOverflowDeopt_exact
+#print axioms jitIntOverflowDeopt_i64_ovf_always_deopts
+#print axioms jitIntOverflowDeopt_big_small48_deopts
+#print axioms jitIntOverflowDeopt_small48_boxes
+#print axioms jitIntOverflowDeopt_unboxed_stays_i64
+#print axioms jitI64AddNoOverflow_exact
+#print axioms jitI64AddNoOverflow_rejects_i64Max_plus_1
+#print axioms jitI64AddNoOverflow_rejects_i64Min_minus_1
+#print axioms jitI64AddNoOverflow_zero_always_safe
+#print axioms jitI64AddNoOverflow_symmetric
+#print axioms jitSmallInt48_exact_boundaries
+#print axioms jitIntNeg_i64Min_overflows_to_pyint
+#print axioms osrIntListAccum_no_i64_overflow
+#print axioms osrRangeLenBce_elem_safe
+#print axioms osrRangeLenBce_first_iter_safe
+#print axioms osrRangeLenBce_rejects_mutated_len
+#print axioms osrRangeLenBce_rejects_neg_start
+#print axioms osrRangeLenBce_rejects_zero_step
+#print axioms osrRangeLenBce_rejects_neg_step
+#print axioms osrRangeLenBce_rejects_stop_gt_len
+#print axioms osrRangeLenBce_rejects_overflow_stop
+#print axioms osrRangeLenBce_rejects_overflow_step
+#print axioms osrRangeLenBce_monotone_len
+#print axioms osrRangeLenBce_range_len_canonical
+#print axioms osrFloatListStoreSafe_exact
+#print axioms osrFloatListStore_rejects_mixed_list
+#print axioms osrFloatListStore_rejects_raw_nan
+#print axioms osrFloatListStore_rejects_oob
+#print axioms osrFloatListStore_rejects_multithread
+#print axioms osrFloatListStore_canonNan_preserves_float_tag
+#print axioms jitPyMinMaxSelect_exact
+#print axioms jitPyMinMax_nan_left_bias
+#print axioms jitPyMinMax_zero_eq_left_bias
+#print axioms jitPyMinMax_strict_order_selects_rhs
+#print axioms oopBorrowLocalRc_exact
+#print axioms oopBorrowLocalRc_rejects_cells
+#print axioms oopBorrowLocalRc_rejects_unmaterialized_store
+#print axioms oopBorrowLocalRc_rejects_unmaterialized_escape
+#print axioms oopBorrowLoad_zero_rc_delta
+#print axioms oopMaterializeOverwrite_preserves_live_rc
+#print axioms oopUnmaterializedOverwrite_uaf_counterexample
+#print axioms osrInstMethodArg_exact
+#print axioms osrInstMethodArg_rejects_missing_guard
+#print axioms dictProbeNextSlot_exact
+#print axioms dictProbeIter_step_eq
+#print axioms dictProbeIter_in_bounds
+#print axioms dictProbeIter_injective_on_period
+#print axioms dictProbeIter_surjective
+#print axioms dictProbe_terminates_with_empty_slot
+#print axioms dictResizeNextCap_exact
+#print axioms dictResizeNextCap_leaves_empty_slot
+#print axioms dictResizeNextCap_preserves_pow2
+#print axioms dictInsertOrderPreserved_exact
+#print axioms dictInsertOrder_rejects_existing_pos_change
+#print axioms dictInsertOrder_rejects_new_non_tail
+#print axioms dictRehash_preserves_live_keys_exact
+#print axioms dictRehash_key_membership_bijection
+#print axioms dictRehash_preserves_live_count
+#print axioms dictInsert_fresh_appends_key_tail
+#print axioms dictUpdate_existing_preserves_order
+#print axioms sliceClampBound_exact
+#print axioms sliceClampBound_pos_none_defaults
+#print axioms sliceClampBound_neg_none_defaults
+#print axioms sliceClampBound_pos_neg_wrap
+#print axioms sliceClampBound_pos_underflow_zero
+#print axioms sliceClampBound_pos_overflow_n
+#print axioms sliceClampBound_neg_underflow_neg1
+#print axioms sliceClampBound_neg_overflow_n_minus_1
+#print axioms sliceResultLen_exact
+#print axioms sliceResultSpan_rejects_zero_step
+#print axioms sliceElemCount_step1_exact
+#print axioms sliceElemCount_neg1_exact
+#print axioms sliceElemAt_pos_in_bounds
+#print axioms sliceElemAt_neg_in_bounds
+#print axioms sliceElemAt_pos_strictly_increasing
+#print axioms sliceElemAt_neg_strictly_decreasing
+#print axioms sliceElemCount_le_len
+#print axioms utf8LeadSeqLen_exact
+#print axioms utf8LeadSeqLen_strict_progress
+#print axioms utf8CharCount_le_byteLen
+#print axioms utf8CharCount_ascii_eq_byteLen
+#print axioms utf8CharSliceBounds_exact
+#print axioms utf8CharSliceBounds_rejects_invalid
+#print axioms utf8CharSliceBounds_subslice_len_le
+#print axioms jsonCycleGuard_exact
+#print axioms jsonCycleGuard_rejects_revisited
+#print axioms jsonCycleGuard_rejects_depth_at_total
+#print axioms jsonCycleGuard_remaining_budget_strictly_decreases
+#print axioms jsonCycleGuard_push_preserves_nodup
+#print axioms jsonCycleGuard_self_and_mutual_cycle_rejected
+#print axioms jsonCycleGuard_nodup_length_le_bound
+#print axioms excUnwindDepthStep_exact
+#print axioms excUnwindDepthStep_rejects_underflow
+#print axioms excUnwindDepthStep_rejects_overflow
+#print axioms excUnwindDepthStep_rejects_unclean_return
+#print axioms excTrace_step_preserves_bounds
+#print axioms excTrace_matched_try_conserves_depth
+#print axioms excTrace_matched_with_conserves_depth
+#print axioms excTableRangeMatch_exact
+#print axioms excTableRangeMatch_rejects_pc_oob
+#print axioms excTableRangeMatch_rejects_bad_handler
+#print axioms excTableRangeMatch_rejects_sp_underflow
+#print axioms excUnwindSp_exact_pops
+#print axioms genStateTransition_exact
+#print axioms genStateTransition_rejects_double_resume
+#print axioms genStateTransition_rejects_reentrant_send_throw_close
+#print axioms genStateTransition_rejects_created_send_non_none
+#print axioms genStateTransition_created_close_immediate
+#print axioms genStateTransition_yield_and_resume
+#print axioms genStateTransition_non_running_rejects_yield_return
+#print axioms genRunClosed_absorbing
+#print axioms gcRootSetPreserved_exact
+#print axioms gcRootSetPreserved_rejects_unpinned_frame
+#print axioms gcRootSetPreserved_rejects_non_immortal_const
+#print axioms gcRootSetPreserved_rejects_unpinned_libkova
+#print axioms gcRootSetPreserved_rejects_fact_heap_ref
+#print axioms kbcV2Facts_zero_gc_root_interference
+#print axioms libkovaPinLifecycle_exact
+#print axioms libkovaPin_wx_mutual_exclusion
+#print axioms libkovaPin_rejects_wx_violation
+#print axioms libkovaPin_rejects_unflushed_icache
+#print axioms libkovaPin_rejects_empty_code
+#print axioms libkovaPin_rejects_bad_abi
+#print axioms gcTrialDelSound_exact
+#print axioms gcTrialDel_never_collects_live_refs
+#print axioms gcTrialDel_never_collects_ext_reachable
+#print axioms gcTrialDel_never_collects_immortal
+#print axioms gcTrialDel_never_collects_pinned_root
+#print axioms rcTransferBalance_exact
+#print axioms rcTransferBalance_rejects_mismatched_deltas
+#print axioms rcTransferSeq_conserves_balance
+#print axioms nanboxCanonF64Hi16_exact
+#print axioms nanboxCanonF64Hi16_always_float_tag
+#print axioms nanboxCanonF64Hi16_idempotent
+#print axioms nanboxCanonF64Hi16_bijective_on_floats
+#print axioms nanboxCanonF64Hi16_maps_all_tagged_to_qnan
+#print axioms nanboxCanonF64Hi16_disjoint_from_tags
+#print axioms nanboxPtr48Valid_exact
+#print axioms nanboxPtr48Valid_rejects_null
+#print axioms nanboxPtr48Valid_rejects_unaligned
+#print axioms nanboxPtr48Valid_rejects_high_bits
+#print axioms nanboxPtr48Valid_roundtrip_pack_unpack
+#print axioms nanboxPtr48Valid_injective
+#print axioms nanboxSpecialKind_exact
+#print axioms nanboxSpecialKind_bijective_on_valid
+#print axioms nanboxSpecialKind_surjective_on_0_to_4
+#print axioms nanboxSpecialKind_rejects_reserved
+#print axioms jitI64SubNoOverflow_exact
+#print axioms jitI64SubNoOverflow_rejects_i64Min_minus_1
+#print axioms jitI64SubNoOverflow_rejects_i64Max_minus_neg1
+#print axioms jitI64SubNoOverflow_zero_always_safe
+#print axioms jitI64SubNoOverflow_self_always_safe
+#print axioms jitI64SubNoOverflow_bounds_diff
+#print axioms jitI64MulBoundSafe_exact
+#print axioms jitI64MulBoundSafe_no_i64_overflow
+#print axioms jitI64MulBoundSafe_symmetric
+#print axioms jitI64MulBoundSafe_rejects_i32Min
+#print axioms jitI64MulBoundSafe_smallInt_half_closed
+#print axioms jitPyFloordivSafe_exact
+#print axioms jitPyFloordivSafe_rejects_zero_div
+#print axioms jitPyFloordivSafe_deopts_i64Min_neg1
+#print axioms jitPyFloordivSafe_zero_priority_over_min
+#print axioms jitPyFloordiv_exact_euclidean
+#print axioms jitF64FastpathOk_exact
+#print axioms jitF64FastpathOk_rejects_nonfinite
+#print axioms jitF64FastpathOk_rejects_div_zero
+#print axioms jitF64FastpathOk_rejects_neg_sqrt
+#print axioms jitF64FastpathOk_accepts_finite_add_mul
+#print axioms smallIntArithClosed_exact
+#print axioms smallIntArithClosed_half_range_add_always_closed
+#print axioms smallIntArithClosed_half_range_sub_always_closed
+#print axioms smallIntArithClosed_rejects_max_plus_1
+#print axioms smallIntArithClosed_rejects_min_minus_1
+#print axioms jtyLatticeJoin_exact
+#print axioms jtyLatticeJoin_comm
+#print axioms jtyLatticeJoin_assoc
+#print axioms jtyLatticeJoin_idem
+#print axioms jtyLatticeJoin_bot_identity
+#print axioms jtyLatticeJoin_top_absorbing
+#print axioms jtyLatticeLeq_exact
+#print axioms jtyLatticeLeq_iff_join
+#print axioms jtyLatticeLeq_refl
+#print axioms jtyLatticeLeq_antisym
+#print axioms jtyLatticeLeq_trans
+#print axioms jtyLatticeJoin_monotone
+#print axioms jtyLatticeJoin_lub
+#print axioms jtyLatticeRank_strict_progress
+#print axioms jitGuardElimSound_exact
+#print axioms jitGuardElimSound_rejects_non_dom
+#print axioms jitGuardElimSound_rejects_redefined
+#print axioms jitGuardElimSound_rejects_side_effect
+#print axioms jitGuardElimSound_rejects_bot_or_top_dom
+#print axioms jitGuardElimSound_rejects_int_vs_float_mismatch
+#print axioms jitGuardElimSound_preserves_safety
+#print axioms osrDeoptFrameMap_exact
+#print axioms osrDeoptFrameMap_rejects_live_gt_locals
+#print axioms osrDeoptFrameMap_rejects_unmapped
+#print axioms osrDeoptFrameMap_rejects_dup_slot
+#print axioms osrDeoptFrameMap_rejects_pc_oob
+#print axioms applyDeoptMap_preserves_unmentioned
+#print axioms osrDeoptFrameMap_bijective_writeback
+#print axioms jitPicStateNext_exact
+#print axioms jitPicStateNext_monotone
+#print axioms jitPicStateNext_mega_absorbing
+#print axioms jitPicStateNext_hit_preserves_settled
+#print axioms jitPicRun_monotone
+#print axioms jitPicRun_mega_absorbing
+#print axioms jitPicStateNext_strict_promotions_bounded
+#print axioms jitDepVersionValid_exact
+#print axioms jitDepVersionValid_rejects_stale_ver
+#print axioms jitDepVersionValid_rejects_bad_kind
+#print axioms jitDepVersionValid_rejects_unlocked_mt
+#print axioms osrLoopBackedgeSafe_exact
+#print axioms osrLoopBackedgeSafe_rejects_cold_loop
+#print axioms osrLoopBackedgeSafe_rejects_blacklisted
+#print axioms osrLoopBackedgeSafe_rejects_active_exc
+#print axioms jitSpeculativeNarrow_exact
+#print axioms jitSpeculativeNarrow_rejects_unguarded
+#print axioms jitSpeculativeNarrow_rejects_postmut
+#print axioms jitSpeculativeNarrow_rejects_non_top_source
+#print axioms lockHeldCallAllowed_exact
+#print axioms lockHeldCallAllowed_unlocked_permissive
+#print axioms lockHeldCallAllowed_rejects_reentrant_under_lock
+#print axioms lockHeldCallAllowed_rejects_gc_sp_under_lock
+#print axioms lockHeldCallAllowed_rejects_raise_under_lock
+#print axioms lockHeldCallAllowed_rejects_high_color_under_lock
+#print axioms lockHeldCallAllowed_monotone_in_depth
+#print axioms lockDepthStep_exact
+#print axioms lockDepthStep_rejects_double_unlock
+#print axioms lockDepthStep_rejects_overflow
+#print axioms lockDepthStep_rejects_leaked_lock_on_exit
+#print axioms lockDepthStep_acq_rel_roundtrip
+#print axioms lockDepthTrace_balanced_exits_clean
+#print axioms rtMemBoundsOk_exact
+#print axioms rtMemBoundsOk_rejects_null_ptr
+#print axioms rtMemBoundsOk_rejects_neg_off
+#print axioms rtMemBoundsOk_rejects_overflow_span
+#print axioms rtMemBoundsOk_elem_in_bounds
+#print axioms rtMemBoundsOk_subslice_preserved
+#print axioms rtTlsPoolDepthStep_exact
+#print axioms rtTlsPoolDepthStep_push_pop_roundtrip
+#print axioms rtTlsPoolDepthStep_rejects_full_push
+#print axioms rtTlsPoolDepthStep_rejects_empty_pop
+#print axioms rtTlsPoolTrace_stays_bounded
+#print axioms biasedRcOwnerStep_exact
+#print axioms biasedRcOwnerStep_immortal_never_mutates
+#print axioms biasedRcOwnerStep_non_owner_always_atomic
+#print axioms biasedRcOwnerStep_merged_always_atomic
+#print axioms biasedRcOwnerStep_local_fast_unique_owner
+#print axioms gcTricolorEdgeOk_exact
+#print axioms gcTricolorEdgeOk_forbids_unbarriered_black_to_white
+#print axioms gcTricolorEdgeOk_barrier_restores_invariant
+#print axioms gcTricolorEdgeOk_gray_or_white_src_always_safe
+#print axioms qsbrEpochAdvanceSafe_exact
+#print axioms qsbrEpochAdvanceSafe_rejects_held_lock
+#print axioms qsbrEpochAdvanceSafe_rejects_active_old_reader
+#print axioms qsbrEpochAdvanceSafe_rejects_future_retire
+#print axioms qsbrEpochAdvanceSafe_no_active_reader_unlocked_safe
+#print axioms weakrefInvalidateBeforeFree_exact
+#print axioms weakrefInvalidateBeforeFree_rejects_dangling_weakref
+#print axioms weakrefInvalidateBeforeFree_rejects_live_rc
+#print axioms weakrefInvalidateBeforeFree_cleared_zero_rc_safe
+#print axioms bcStackDepthStep_exact
+#print axioms bcStackDepthStep_rejects_underflow
+#print axioms bcStackDepthStep_rejects_overflow
+#print axioms bcStackDepthStep_preserves_bounds
+#print axioms bcStackTrace_valid_bounded
+#print axioms bcCellFastDisjoint_exact
+#print axioms bcCellFastDisjoint_rejects_p0_10_violation
+#print axioms bcCellFastDisjoint_allows_deref_on_cell
+#print axioms bcTableIdxBounds_exact
+#print axioms bcTableIdxBounds_rejects_neg
+#print axioms bcTableIdxBounds_rejects_oob
+#print axioms bcTableIdxBounds_empty_table_always_rejects
+#print axioms ssaUseDomDefOk_exact
+#print axioms ssaUseDomDefOk_rejects_undef_bb
+#print axioms ssaUseDomDefOk_rejects_same_bb_use_before_def
+#print axioms ssaUseDomDefOk_rejects_same_bb_self_use
+#print axioms ssaUseDomDefOk_rejects_non_dominating_cross_bb
+#print axioms ssaUseDomDefOk_accepts_dominating_cross_bb
+#print axioms kbcV2FactJoinOk_exact
+#print axioms kbcV2FactJoinOk_rejects_missing_branch
+#print axioms kbcV2FactJoinOk_rejects_inverted_interval
+#print axioms kbcV2FactJoinHull_overapprox_left
+#print axioms kbcV2FactJoinHull_overapprox_right
+#print axioms kbcV2FactJoinHull_nonempty
+#print axioms kbcV2FactJoinHull_comm
+#print axioms kbcV2FactRebindOk_exact
+#print axioms kbcV2FactRebindOk_rejects_neg_ssa
+#print axioms kbcV2FactRebindOk_rejects_broken_dom
+#print axioms kbcV2FactRebindOk_rejects_stale_mem_ver
+#print axioms kbcV2FactStripPreserve_exact
+#print axioms kbcV2FactStripPreserve_stripped_flags_valid_v1
+#print axioms kbcV2FactStripPreserve_rejects_code_drift
+#print axioms kbcV2FactStripPreserve_rejects_data_drift
+#print axioms kbcV2FactStripPreserve_rejects_orphan_reloc_ext
+#print axioms jitIrCfgEdgeOk_exact
+#print axioms jitIrCfgEdgeOk_rejects_oob_bb
+#print axioms jitIrCfgEdgeOk_rejects_arity_mismatch
+#print axioms jitIrCfgEdgeOk_zero_param_edge_valid
 
 end PivotMetatheory

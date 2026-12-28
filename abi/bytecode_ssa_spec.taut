@@ -1,0 +1,234 @@
+// abi/bytecode_ssa_spec.taut — Formally Verified Bytecode Structural Verifier,
+// SSA Dominance, `.kbc v2 FACT` Join/Rebind/Strip & KIR CFG Edge-Arity ABI Kernels
+//
+// Zero external imports, zero top-level numeric `const`s (cold-verify discipline).
+// Verified directly under unified D-08 (`taut check --audit-specs --require-unique-or-spec abi/core.taut`),
+// Lean 4.36.0 direct export (`tools/verify_lean4`), `--strict-wired` (`verify/attr_pins.txt`),
+// and Marmot-style source token-hash pins (`verify/pins.txt`).
+
+import std.verify
+
+// =========================================================================
+// 1. Bytecode Operand Stack Depth, Cell/Fast Disjointness & Table Index Bounds
+// =========================================================================
+
+/// Exact bytecode operand-stack depth transition check:
+/// rejects stack underflow (`cur_sp < pops`) or overflow (`cur_sp - pops + pushes > max_stack`) fail-closed (`-1`),
+/// otherwise returns the exact post-instruction stack depth `cur_sp - pops + pushes in [0, max_stack]`.
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/PivotMetatheory.lean#bcStackDepthStep_exact")
+pub pure fn abi_bc_stack_depth_step(
+    cur_sp Int where 0 <= self && self <= 65536,
+    pops Int where 0 <= self && self <= 1024,
+    pushes Int where 0 <= self && self <= 1024,
+    max_stack Int where 1 <= self && self <= 65536,
+) Int
+    ensures result >= -1 && result <= max_stack
+    ensures !(cur_sp < pops || cur_sp - pops + pushes > max_stack) || result == -1
+    ensures !(cur_sp >= pops && cur_sp - pops + pushes <= max_stack) || result == cur_sp - pops + pushes
+{
+    if cur_sp < pops {
+        -1
+    } else if cur_sp - pops + pushes > max_stack {
+        -1
+    } else {
+        cur_sp - pops + pushes
+    }
+}
+
+/// P0-10 / P1-13 cellvar vs fast-local disjointness gate:
+/// forbids any fast-local opcode (`LOAD_FAST`/`STORE_FAST`/`DELETE_FAST`) accessing a slot
+/// that was promoted to a closure cellvar (`is_cell_local == 1 && fast_op_flag == 1 -> 0`).
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/PivotMetatheory.lean#bcCellFastDisjoint_exact")
+pub pure fn abi_bc_cell_fast_disjoint(
+    is_cell_local Int where 0 <= self && self <= 1,
+    fast_op_flag Int where 0 <= self && self <= 1,
+) Int
+    ensures result == 0 || result == 1
+    ensures !(is_cell_local == 1 && fast_op_flag == 1) || result == 0
+    ensures !(is_cell_local == 0 || fast_op_flag == 0) || result == 1
+{
+    if is_cell_local == 1 && fast_op_flag == 1 { 0 } else { 1 }
+}
+
+/// Unified bytecode constant/local/name/cell/IC table index bounds predicate (`0 <= idx < tbl_len`).
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/PivotMetatheory.lean#bcTableIdxBounds_exact")
+pub pure fn abi_bc_table_idx_bounds(
+    idx Int where -1048576 <= self && self <= 1048576,
+    tbl_len Int where 0 <= self && self <= 1048576,
+) Int
+    ensures result == 0 || result == 1
+    ensures !(idx >= 0 && idx < tbl_len) || result == 1
+    ensures !(idx < 0 || idx >= tbl_len) || result == 0
+{
+    if idx >= 0 && idx < tbl_len { 1 } else { 0 }
+}
+
+// =========================================================================
+// 2. SSA Def-Before-Use Dominance, KIR CFG Edge Arity & `.kbc v2 FACT` Algebra
+// =========================================================================
+
+/// Exact SSA def-dominates-use admissibility predicate (`jit/verify_ir_cfg.taut`):
+///   - Undefined or negative block/position indices fail closed (`0`)
+///   - Same-block use (`def_bb == use_bb`): requires strict intra-block ordering `def_pos < use_pos`
+///   - Cross-block use (`def_bb != use_bb`): requires CFG dominance `def_dom_use == 1`.
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/PivotMetatheory.lean#ssaUseDomDefOk_exact")
+pub pure fn abi_ssa_use_dom_def_ok(
+    def_bb Int where -1 <= self && self <= 65536,
+    use_bb Int where -1 <= self && self <= 65536,
+    def_pos Int where -1 <= self && self <= 1048576,
+    use_pos Int where -1 <= self && self <= 1048576,
+    def_dom_use Int where 0 <= self && self <= 1,
+) Int
+    ensures result == 0 || result == 1
+    ensures !(def_bb < 0 || use_bb < 0 || def_pos < 0 || use_pos < 0) || result == 0
+    ensures !(def_bb >= 0 && use_bb >= 0 && def_pos >= 0 && use_pos >= 0 && def_bb == use_bb && def_pos < use_pos)
+    || result == 1
+    ensures !(def_bb >= 0 && use_bb >= 0 && def_pos >= 0 && use_pos >= 0 && def_bb == use_bb && def_pos >= use_pos)
+    || result == 0
+    ensures !(def_bb >= 0 && use_bb >= 0 && def_pos >= 0 && use_pos >= 0 && def_bb != use_bb)
+    || result == def_dom_use
+{
+    if def_bb < 0 || use_bb < 0 || def_pos < 0 || use_pos < 0 {
+        0
+    } else if def_bb == use_bb {
+        if def_pos < use_pos { 1 } else { 0 }
+    } else {
+        def_dom_use
+    }
+}
+
+/// Fail-closed CFG join-point `.kbc v2 FACT` interval-merge gate:
+/// authorizes keeping a merged `IntRange` hull `[min(lo_l, lo_r), max(hi_l, hi_r)]` (`1`)
+/// ONLY when BOTH incoming edges carry valid non-empty intervals (`valid_l == 1 && valid_r == 1 && lo_l <= hi_l && lo_r <= hi_r`).
+/// If either incoming edge lacks a proven fact, returns `0` (MUST drop fact fail-closed!).
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/PivotMetatheory.lean#kbcV2FactJoinOk_exact")
+pub pure fn abi_kbc_v2_fact_join_ok(
+    valid_l Int where 0 <= self && self <= 1,
+    valid_r Int where 0 <= self && self <= 1,
+    lo_l Int,
+    hi_l Int,
+    lo_r Int,
+    hi_r Int,
+) Int
+    ensures result == 0 || result == 1
+    ensures !(valid_l == 1 && valid_r == 1 && lo_l <= hi_l && lo_r <= hi_r) || result == 1
+    ensures !(valid_l == 0 || valid_r == 0 || lo_l > hi_l || lo_r > hi_r) || result == 0
+{
+    if valid_l == 1 && valid_r == 1 && lo_l <= hi_l && lo_r <= hi_r { 1 } else { 0 }
+}
+
+/// Fail-closed `.kbc v2 FACT` function-inlining rebind gate:
+/// authorizes rebinding a callee fact into the caller (`1`) ONLY when the remapped SSA value
+/// and block ID are non-negative, remapped dominance holds (`remapped_dom_ok == 1`), and
+/// memory-version ordering is preserved (`mem_ver_ok == 1`).
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/PivotMetatheory.lean#kbcV2FactRebindOk_exact")
+pub pure fn abi_kbc_v2_fact_rebind_ok(
+    inlined_ssa Int where -1 <= self && self <= 1048576,
+    inlined_bb Int where -1 <= self && self <= 65536,
+    remapped_dom_ok Int where 0 <= self && self <= 1,
+    mem_ver_ok Int where 0 <= self && self <= 1,
+) Int
+    ensures result == 0 || result == 1
+    ensures !(inlined_ssa >= 0 && inlined_bb >= 0 && remapped_dom_ok == 1 && mem_ver_ok == 1) || result == 1
+    ensures !(inlined_ssa < 0 || inlined_bb < 0 || remapped_dom_ok == 0 || mem_ver_ok == 0) || result == 0
+{
+    if inlined_ssa >= 0 && inlined_bb >= 0 && remapped_dom_ok == 1 && mem_ver_ok == 1 { 1 } else { 0 }
+}
+
+/// Fail-closed `.kbc v2 FACT` strip-to-v1 semantic preservation gate:
+/// verifies that stripping the `HAS_FACTS` trailer (`bit 7 = 128`) leaves valid v1 header flags
+/// (no orphan `DATA_RELOC_EXT` without `EXT_META`) and byte-exact code & data sections (`code_bytes_eq == 1 && data_bytes_eq == 1`).
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/PivotMetatheory.lean#kbcV2FactStripPreserve_exact")
+pub pure fn abi_kbc_v2_fact_strip_preserve(
+    ver Int where 1 <= self && self <= 2,
+    flags Int where 0 <= self && self <= 255,
+    code_bytes_eq Int where 0 <= self && self <= 1,
+    data_bytes_eq Int where 0 <= self && self <= 1,
+) Int
+    ensures result == 0 || result == 1
+    ensures !((ver == 2 || flags <= 127) && (((flags / 32) % 2) == 0 || (flags % 2) == 1)
+    && code_bytes_eq == 1 && data_bytes_eq == 1) || result == 1
+ensures !((ver == 1 && flags >= 128) || ((((flags / 32) % 2) == 1) && (flags % 2) == 0)
+    || code_bytes_eq == 0 || data_bytes_eq == 0) || result == 0
+{
+    if (ver == 2 || flags <= 127) && (((flags / 32) % 2) == 0 || (flags % 2) == 1)
+        && code_bytes_eq == 1 && data_bytes_eq == 1 {
+        1
+    } else {
+        0
+    }
+}
+
+/// KIR CFG edge target-block bounds and block-parameter arity matching gate:
+/// returns `1` iff `0 <= target_bb < nb` AND `edge_argc == target_param_cnt`.
+@verify.checkfree
+@verify.unique_result
+@verify.lean("proofs/lean4/PivotMetatheory.lean#jitIrCfgEdgeOk_exact")
+pub pure fn abi_jit_ir_cfg_edge_ok(
+    target_bb Int where -1 <= self && self <= 65536,
+    nb Int where 0 <= self && self <= 65536,
+    edge_argc Int where -1 <= self && self <= 1024,
+    target_param_cnt Int where 0 <= self && self <= 1024,
+) Int
+    ensures result == 0 || result == 1
+    ensures !(target_bb >= 0 && target_bb < nb && edge_argc == target_param_cnt) || result == 1
+    ensures !(target_bb < 0 || target_bb >= nb || edge_argc != target_param_cnt) || result == 0
+{
+    if target_bb >= 0 && target_bb < nb && edge_argc == target_param_cnt { 1 } else { 0 }
+}
+
+// =========================================================================
+// 3. PEP 657 Packed Source-Position Clamping & Exact Unpackers
+// =========================================================================
+
+/// Safe saturating PEP 657 position packer for arbitrary source coordinates.
+pub pure fn abi_pack_pos_clamped(line Int, col1 Int, end_col1 Int) Int {
+    let l = if line < 0 { 0 } else if line >= 16777216 { 16777215 } else { line }
+    let c = if col1 < 0 { 0 } else if col1 >= 524288 { 0 } else { col1 }
+    let e = if end_col1 < 0 { 0 } else if end_col1 >= 524288 { 0 } else { end_col1 }
+    abi_pack_pos(l, c, e)
+}
+
+/// Extract line number from packed PEP 657 position word.
+@verify.checkfree
+@verify.unique_result
+pub pure fn abi_pos_line(w Int) Int
+    ensures !(w < 0) || result == 0
+    ensures !(w >= 0) || result == w % 16777216
+{
+    if w < 0 { 0 } else { w % 16777216 }
+}
+
+/// Extract 1-based start column (`0` means `None`) from packed PEP 657 position word.
+@verify.checkfree
+@verify.unique_result
+pub pure fn abi_pos_col1(w Int) Int
+    ensures !(w < 0) || result == 0
+    ensures !(w >= 0) || result == (w / 16777216) % 524288
+{
+    if w < 0 { 0 } else { (w / 16777216) % 524288 }
+}
+
+/// Extract 1-based end column (`0` means `None`) from packed PEP 657 position word.
+@verify.checkfree
+@verify.unique_result
+pub pure fn abi_pos_end_col1(w Int) Int
+    ensures !(w < 0) || result == 0
+    ensures !(w >= 0) || result == w / 8796093022208
+{
+    if w < 0 { 0 } else { w / 8796093022208 }
+}

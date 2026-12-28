@@ -1,0 +1,987 @@
+// vm/vm_exec_ops.taut — Cohesive Domain Handlers for `vm/vm.taut` Bytecode Execution
+//
+// Keeps every opcode domain (`<= 150 LOC` per function, zero raw magic byte offsets) cleanly
+// separated by responsibility while `vm/vm.taut` owns the `@deny(wildcard_match)` dispatch loop.
+
+import std.ffi
+import pivot.abi
+import pivot.compiler
+import pivot.jit
+import pivot.runtime
+
+@ffi.repr(C)
+record VmOsrSlotLayout {
+    hdr_plus1 Int64
+    backedges Int64
+    tier      Int64
+    deopt_cnt Int64
+}
+
+const VM_OSR_SLOTS        Int = 32
+const VM_OSR_MAX_DEOPTS   Int = 4
+
+record VmOsrState {
+    last_hdr  Int
+    backedges Int
+    tier      Int
+    deopt_cnt Int
+    hdr_tbl   runtime.RawBufPtr
+}
+
+record VmFrameCtx {
+    co          runtime.CodePtr
+    gdict       runtime.DictVal
+    active_cls  runtime.ClassScopeVal
+    bdict       runtime.DictVal
+    ctrl        runtime.RtCtrlPtr
+    gen_ptr     runtime.GenPtr
+    ins_ptr     runtime.InsBufPtr
+    ins_len     Int
+    consts_ptr  runtime.RawBufPtr
+    names_ptr   runtime.RawBufPtr
+    ic_ptr      runtime.IcTablePtr
+    ic_len      Int
+    ncells      Int
+    n_own_cells Int
+    own_lbuf    Bool
+    nlocals     Int
+    lbuf        runtime.LocalsBufPtr
+    cells_buf   runtime.CellsBufPtr
+    cells_len   Int
+    frame_node  Int
+    prev_gdict  Int
+    cur_tid     Int
+    jit_on      Bool
+}
+
+record VmExecState {
+    stk        runtime.StackBufPtr
+    stk_cap    Int
+    sp         Int
+    pc         Int
+    try_buf    runtime.TryBufPtr
+    try_sp     Int
+    try_cap    Int
+    with_buf   runtime.WithBufPtr
+    with_sp    Int
+    with_cap   Int
+    result_val Int
+    has_err    Bool
+    yielded    Bool
+    done       Bool
+    osr        VmOsrState
+}
+
+fn vm_osr_tbl_save(
+    tbl_in runtime.RawBufPtr,
+    hdr Int,
+    backedges Int,
+    tier Int,
+    deopt_cnt Int,
+) runtime.RawBufPtr {
+    if hdr < 0 { return tbl_in }
+    var tbl = tbl_in
+    if tbl.is_null() {
+        let raw = runtime.vm_pool_alloc_stk256()
+        runtime.mem_zero(raw, VM_OSR_SLOTS * VmOsrSlotLayout.type.size)
+        tbl = runtime.RawBufPtr.from_raw(raw)
+    }
+    let save_tier = if tier == 2 && deopt_cnt > 0 { 1 } else { tier }
+    let key1 = hdr + 1
+    var s = hdr & (VM_OSR_SLOTS - 1)
+    var probes = 0
+    while probes < VM_OSR_SLOTS {
+        let off = s * VmOsrSlotLayout.type.size
+        let cur_k = runtime.read_i64(tbl.addr(), off + VmOsrSlotLayout.type.offset_of(hdr_plus1))
+        if cur_k == 0 || cur_k == key1 {
+            runtime.write_i64(tbl.addr(), off + VmOsrSlotLayout.type.offset_of(hdr_plus1), key1)
+            runtime.write_i64(tbl.addr(), off + VmOsrSlotLayout.type.offset_of(backedges), backedges)
+            runtime.write_i64(tbl.addr(), off + VmOsrSlotLayout.type.offset_of(tier), save_tier)
+            runtime.write_i64(tbl.addr(), off + VmOsrSlotLayout.type.offset_of(deopt_cnt), deopt_cnt)
+            return tbl
+        }
+        s = (s + 1) & (VM_OSR_SLOTS - 1)
+        probes += 1
+    }
+    tbl
+}
+
+fn vm_osr_tbl_load(tbl runtime.RawBufPtr, hdr Int) (Int, Int, Int) {
+    if tbl.is_null() || hdr < 0 { return (0, 0, 0) }
+    let key1 = hdr + 1
+    var s = hdr & (VM_OSR_SLOTS - 1)
+    var probes = 0
+    while probes < VM_OSR_SLOTS {
+        let off = s * VmOsrSlotLayout.type.size
+        let cur_k = runtime.read_i64(tbl.addr(), off + VmOsrSlotLayout.type.offset_of(hdr_plus1))
+        if cur_k == key1 {
+            return (
+                runtime.read_i64(tbl.addr(), off + VmOsrSlotLayout.type.offset_of(backedges)),
+                runtime.read_i64(tbl.addr(), off + VmOsrSlotLayout.type.offset_of(tier)),
+                runtime.read_i64(tbl.addr(), off + VmOsrSlotLayout.type.offset_of(deopt_cnt)),
+            )
+        }
+        if cur_k == 0 { return (0, 0, 0) }
+        s = (s + 1) & (VM_OSR_SLOTS - 1)
+        probes += 1
+    }
+    (0, 0, 0)
+}
+
+fn vm_loop_has_nested_for(ins_ptr runtime.InsBufPtr, hdr Int, exit_pc Int) Bool {
+    let lim = if exit_pc - hdr > 48 { hdr + 48 } else { exit_pc }
+    var p = hdr + 1
+    while p < lim {
+        let op = compiler.decode_op(ins_ptr.read_instr(p))
+        if op.match(compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_LIST | compiler.OP_FOR_ITER_RANGE) {
+            return true
+        }
+        p += 1
+    }
+    false
+}
+
+fn vm_osr_try_promote(
+    osr VmOsrState,
+    ctx VmFrameCtx,
+    hdr Int,
+    exit_pc Int,
+    loop_kind Int,
+    iter_val Int,
+) (Bool, Int, VmOsrState) {
+    if !ctx.jit_on { return (false, 0, osr) }
+    var last_hdr = osr.last_hdr
+    var backedges = osr.backedges
+    var tier = osr.tier
+    var deopt_cnt = osr.deopt_cnt
+    var hdr_tbl = osr.hdr_tbl
+    if hdr != last_hdr {
+        hdr_tbl = vm_osr_tbl_save(hdr_tbl, last_hdr, backedges, tier, deopt_cnt)
+        let loaded = vm_osr_tbl_load(hdr_tbl, hdr)
+        last_hdr = hdr
+        backedges = loaded.0
+        tier = loaded.1
+        deopt_cnt = loaded.2
+    }
+    if tier >= 2 {
+        return (false, 0, VmOsrState { last_hdr, backedges, tier, deopt_cnt, hdr_tbl })
+    }
+    let nested_outer_ready = ((loop_kind == jit.OSR_LOOP_LIST && backedges == 0)
+        || (loop_kind == jit.OSR_LOOP_ENUM_LIST && backedges == 1))
+        && exit_pc > hdr + 2 && exit_pc <= ctx.ins_len
+        && vm_loop_has_nested_for(ctx.ins_ptr, hdr, exit_pc)
+    let bc_safe = backedges >= 0 && backedges < 1048576
+        && abi.abi_osr_loop_backedge_safe(backedges + 1, 64, if tier >= 0 && tier <= 2 { tier } else { 2 }, 0, 0) == 1
+    let osr_ready = tier == 1
+        || nested_outer_ready
+        || bc_safe
+        || vm_osr_should_promote(0, backedges + 1)
+        || (backedges == 0 && jit.osr_is_compiled(ctx.co.addr(), hdr, ctx.ctrl.addr()))
+    if osr_ready {
+        backedges += 1
+        let (ok, new_pc) = jit.try_osr_loop(
+            ctx.co.addr(),
+            hdr,
+            exit_pc,
+            loop_kind,
+            ctx.gdict.val(),
+            ctx.lbuf.addr(),
+            ctx.nlocals,
+            iter_val,
+            ctx.ctrl.addr()
+        )
+        let is_comp = if ok || jit.osr_is_compiled(ctx.co.addr(), hdr, ctx.ctrl.addr()) { 1 } else { 0 }
+        let ntier = if loop_kind == jit.OSR_LOOP_WHILE && !ok && is_comp == 0 {
+            2
+        } else {
+            let ct = if tier >= 0 && tier <= 3 { tier } else { 0 }
+            let dc = if deopt_cnt >= 0 && deopt_cnt <= 1024 { deopt_cnt } else { 1024 }
+            abi.abi_osr_header_next_tier(ct, if ok { 1 } else { 0 }, is_comp, dc, VM_OSR_MAX_DEOPTS)
+        }
+        let ndc = if !ok && is_comp == 1 && deopt_cnt < 1024 { deopt_cnt + 1 } else { deopt_cnt }
+        return (ok, new_pc, VmOsrState { last_hdr, backedges, tier = ntier, deopt_cnt = ndc, hdr_tbl })
+    }
+    backedges += 1
+    (false, 0, VmOsrState { last_hdr, backedges, tier, deopt_cnt, hdr_tbl })
+}
+
+fn vm_exec_for_iter_range(arg Int, ctx VmFrameCtx, st_in VmExecState) VmExecState {
+    var st = st_in
+    let it = st.stk.read_slot(st.sp - 1)
+    let ip = runtime.val_as_ptr(it)
+    let tgt = runtime.read_i64(ip, runtime.PyIterLayout.type.offset_of(target))
+    if runtime.val_is_ptr(tgt)
+        && runtime.obj_kind(runtime.val_as_ptr(tgt)) == runtime.KIND_RANGE
+        && runtime.read_i64(runtime.val_as_ptr(tgt), runtime.PyRangeLayout.type.offset_of(mp_start)) == 0 {
+        let tp = runtime.val_as_ptr(tgt)
+        let cur = runtime.read_i64(ip, runtime.PyIterLayout.type.offset_of(cur))
+        let stop = runtime.read_i64(tp, runtime.PyRangeLayout.type.offset_of(stop))
+        let step = runtime.read_i64(ip, runtime.PyIterLayout.type.offset_of(step_or_flag))
+        if (step > 0 && cur < stop) || (step < 0 && cur > stop) {
+            let (ok, new_pc, nosr) = vm_osr_try_promote(st.osr, ctx, st.pc - 1, arg, jit.OSR_LOOP_RANGE, it)
+            st.osr = nosr
+            if ok {
+                st.sp -= 1
+                runtime.py_decref_tid(it, ctx.cur_tid)
+                if runtime.exc_occurred() { st.has_err = true } else { st.pc = new_pc }
+                return st
+            }
+            runtime.write_i64(ip, runtime.PyIterLayout.type.offset_of(cur), cur + step)
+            st.stk.write_slot(st.sp, runtime.py_int_val(cur))
+            st.sp += 1
+            return st
+        }
+        st.sp -= 1
+        runtime.py_decref(it)
+        st.pc = arg
+        return st
+    }
+    quicken_opcode(ctx.ins_ptr, st.pc - 1, compiler.OP_FOR_ITER)
+    st.pc -= 1
+    st
+}
+
+fn vm_exec_for_iter_list(arg Int, ctx VmFrameCtx, st_in VmExecState) VmExecState {
+    var st = st_in
+    let it = st.stk.read_slot(st.sp - 1)
+    let ip = runtime.val_as_ptr(it)
+    let tgt = runtime.read_i64(ip, runtime.PyIterLayout.type.offset_of(target))
+    let tp = runtime.val_as_ptr(tgt)
+    if runtime.val_is_ptr(it) && runtime.obj_kind(ip) == runtime.KIND_ITER && runtime.val_is_ptr(tgt)
+        && runtime.obj_kind(tp) == runtime.KIND_LIST
+        && runtime.read_i64(ip, runtime.PyIterLayout.type.offset_of(step_or_flag)) == 0
+        && runtime.read_i64(ip, runtime.PyIterLayout.type.offset_of(orig_dict)) == 0 {
+        if ctx.ctrl.atomic_load64(runtime.CTRL_ACTIVE_THREADS) > 1 {
+            match runtime.py_list_iter_step_locked(tgt, ip) {
+                Some(ev) => {
+                    st.stk.write_slot(st.sp, ev)
+                    st.sp += 1
+                }
+                None => {
+                    st.sp -= 1
+                    runtime.py_decref_tid(it, ctx.cur_tid)
+                    st.pc = arg
+                }
+            }
+            return st
+        }
+        let idx = runtime.read_i64(ip, runtime.PyIterLayout.type.offset_of(cur))
+        if idx < runtime.read_i64(tp, runtime.OFF_OB_SIZE) {
+            let (ok, new_pc, nosr) = vm_osr_try_promote(st.osr, ctx, st.pc - 1, arg, jit.OSR_LOOP_LIST, it)
+            st.osr = nosr
+            if ok {
+                st.sp -= 1
+                runtime.py_decref_tid(it, ctx.cur_tid)
+                if runtime.exc_occurred() { st.has_err = true } else { st.pc = new_pc }
+                return st
+            }
+            runtime.write_i64(ip, runtime.PyIterLayout.type.offset_of(cur), idx + 1)
+            let ev = runtime.read_i64(runtime.read_i64(tp, runtime.LIST_OFF_ITEMS), idx * 8)
+            runtime.py_incref_tid(ev, ctx.cur_tid)
+            st.stk.write_slot(st.sp, ev)
+            st.sp += 1
+            return st
+        }
+        runtime.write_i64(ip, runtime.PyIterLayout.type.offset_of(step_or_flag), 8)
+        st.sp -= 1
+        runtime.py_decref_tid(it, ctx.cur_tid)
+        st.pc = arg
+        return st
+    }
+    quicken_opcode(ctx.ins_ptr, st.pc - 1, compiler.OP_FOR_ITER)
+    st.pc -= 1
+    st
+}
+
+fn vm_exec_for_iter_generic(arg Int, ctx VmFrameCtx, st_in VmExecState) VmExecState {
+    var st = st_in
+    let it = st.stk.read_slot(st.sp - 1)
+    if runtime.val_is_ptr(it) && runtime.obj_kind(runtime.val_as_ptr(it)) == runtime.KIND_GENERATOR {
+        match vm_gen_next(it) {
+            Ok(Some(v)) => {
+                st.stk.write_slot(st.sp, v)
+                st.sp += 1
+            }
+            Ok(None) => {
+                st.sp -= 1
+                runtime.py_decref(it)
+                st.pc = arg
+            }
+            Err(e) => {
+                vm_set_err(e)
+                st.has_err = true
+            }
+        }
+        return st
+    }
+    if runtime.val_is_ptr(it) && runtime.obj_kind(runtime.val_as_ptr(it)) == runtime.KIND_ITER {
+        let ip = runtime.val_as_ptr(it)
+        let imode = runtime.read_i64(ip, runtime.PyIterLayout.type.offset_of(step_or_flag))
+        let iorig = runtime.read_i64(ip, runtime.PyIterLayout.type.offset_of(orig_dict))
+        if imode == 2 && iorig == 0 && st.pc < ctx.ins_len
+            && ctx.ctrl.atomic_load64(runtime.CTRL_ACTIVE_THREADS) <= 1 {
+            let (handled, nst) = vm_try_for_iter_enum_list(it, ip, arg, ctx, st)
+            if handled { return nst }
+            st = nst
+        }
+        if iorig == 0 {
+            let tgt = runtime.read_i64(ip, runtime.PyIterLayout.type.offset_of(target))
+            if runtime.val_is_ptr(tgt) {
+                let tk = runtime.obj_kind(runtime.val_as_ptr(tgt))
+                if tk == runtime.KIND_RANGE
+                    && runtime.read_i64(runtime.val_as_ptr(tgt), runtime.PyRangeLayout.type.offset_of(mp_start)) == 0 {
+                    quicken_opcode(ctx.ins_ptr, st.pc - 1, compiler.OP_FOR_ITER_RANGE)
+                } else if tk == runtime.KIND_LIST && imode == 0 {
+                    quicken_opcode(ctx.ins_ptr, st.pc - 1, compiler.OP_FOR_ITER_LIST)
+                }
+            }
+        }
+    }
+    match runtime.py_iter_next_fallible(it) {
+        Ok(Some(v)) => {
+            st.stk.write_slot(st.sp, v)
+            st.sp += 1
+        }
+        Ok(None) => {
+            st.sp -= 1
+            runtime.py_decref(it)
+            st.pc = arg
+        }
+        Err(e) => {
+            if !runtime.exc_occurred() { vm_set_err(e) }
+            st.has_err = true
+        }
+    }
+    st
+}
+
+fn vm_try_for_iter_enum_list(it Int, ip Int, arg Int, ctx VmFrameCtx, st_in VmExecState) (Bool, VmExecState) {
+    var st = st_in
+    let inner = runtime.read_i64(ip, runtime.PyIterLayout.type.offset_of(target))
+    if !runtime.val_is_ptr(inner) || runtime.obj_kind(runtime.val_as_ptr(inner)) != runtime.KIND_ITER {
+        return (false, st)
+    }
+    let iip = runtime.val_as_ptr(inner)
+    let lst = runtime.read_i64(iip, runtime.PyIterLayout.type.offset_of(target))
+    if runtime.read_i64(iip, runtime.PyIterLayout.type.offset_of(step_or_flag)) != 0
+        || runtime.read_i64(iip, runtime.PyIterLayout.type.offset_of(orig_dict)) != 0
+        || !runtime.val_is_ptr(lst) || runtime.obj_kind(runtime.val_as_ptr(lst)) != runtime.KIND_LIST {
+        return (false, st)
+    }
+    let next_raw = ctx.ins_ptr.read_instr(st.pc)
+    if compiler.decode_op(next_raw) != compiler.OP_UNPACK_SEQ || compiler.decode_arg(next_raw) != 2 {
+        return (false, st)
+    }
+    let tp = runtime.val_as_ptr(lst)
+    let lidx = runtime.read_i64(iip, runtime.PyIterLayout.type.offset_of(cur))
+    if lidx >= runtime.read_i64(tp, runtime.OFF_OB_SIZE) { return (false, st) }
+    let (ok, new_pc, nosr) = vm_osr_try_promote(st.osr, ctx, st.pc - 1, arg, jit.OSR_LOOP_ENUM_LIST, it)
+    st.osr = nosr
+    if ok {
+        st.sp -= 1
+        runtime.py_decref_tid(it, ctx.cur_tid)
+        if runtime.exc_occurred() { st.has_err = true } else { st.pc = new_pc }
+        return (true, st)
+    }
+    runtime.write_i64(iip, runtime.PyIterLayout.type.offset_of(cur), lidx + 1)
+    let eidx = runtime.read_i64(ip, runtime.PyIterLayout.type.offset_of(cur))
+    runtime.write_i64(ip, runtime.PyIterLayout.type.offset_of(cur), wrapping { eidx + 1 })
+    let ev = runtime.read_i64(runtime.read_i64(tp, runtime.LIST_OFF_ITEMS), lidx * 8)
+    runtime.py_incref_tid(ev, ctx.cur_tid)
+    st.stk.write_slot(st.sp, ev)
+    st.stk.write_slot(st.sp + 1, runtime.py_int_val(eidx))
+    st.sp += 2
+    st.pc += 1
+    (true, st)
+}
+
+fn vm_exec_jump_op(arg Int, ctx VmFrameCtx, st_in VmExecState) VmExecState {
+    var st = st_in
+    if !ctx.jit_on || arg >= st.pc - 1 {
+        st.pc = arg
+        return st
+    }
+    let top_op = compiler.decode_op(ctx.ins_ptr.read_instr(arg))
+    if top_op.match(compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST) {
+        st.pc = arg
+        return st
+    }
+    if st.osr.tier < 2 || arg != st.osr.last_hdr {
+        let (ok, new_pc, nosr) = vm_osr_try_promote(st.osr, ctx, arg, st.pc, jit.OSR_LOOP_WHILE, 0)
+        st.osr = nosr
+        if ok {
+            if runtime.exc_occurred() { st.has_err = true } else { st.pc = new_pc }
+            return st
+        }
+        st.pc = arg
+        return st
+    }
+    if st.osr.tier == 2 {
+        let nback = st.osr.backedges + 1
+        var ntier = st.osr.tier
+        let has_cls_dict_overlay = !ctx.active_cls.is_absent()
+            && runtime.val_is_ptr(ctx.active_cls.val())
+            && runtime.obj_kind(runtime.val_as_ptr(ctx.active_cls.val())) == runtime.KIND_DICT
+        if nback == 1024 && st.sp == 0 && st.try_sp == 0 && st.with_sp == 0 && ctx.ncells == 0
+            && !has_cls_dict_overlay {
+            ntier = 3
+            let (oop_ok, oop_rv) = jit.try_poly_oop_osr(
+                ctx.co.addr(), arg, ctx.gdict.val(), ctx.lbuf.addr(), ctx.nlocals, ctx.ctrl.addr()
+            )
+            st.osr = VmOsrState {
+                last_hdr = st.osr.last_hdr,
+                backedges = nback,
+                tier = ntier,
+                deopt_cnt = st.osr.deopt_cnt,
+                hdr_tbl = st.osr.hdr_tbl,
+            }
+            if oop_ok {
+                if oop_rv == runtime.VAL_UNBOUND { st.has_err = true }
+                else {
+                    st.result_val = oop_rv
+                    st.done = true
+                }
+                return st
+            }
+            st.pc = arg
+            return st
+        }
+        st.osr = VmOsrState {
+            last_hdr = st.osr.last_hdr,
+            backedges = nback,
+            tier = ntier,
+            deopt_cnt = st.osr.deopt_cnt,
+            hdr_tbl = st.osr.hdr_tbl,
+        }
+    }
+    st.pc = arg
+    st
+}
+
+fn vm_exec_load_attr_cached(aux Int, arg Int, ctx VmFrameCtx, st_in VmExecState) VmExecState {
+    var st = st_in
+    let obj = st.stk.read_slot(st.sp - 1)
+    if ctx.ctrl.atomic_load64(runtime.CTRL_ACTIVE_THREADS) <= 1 {
+        let (hit, rv, npc) = vm_pic_load_hit(
+            obj, ctx.ic_ptr, ctx.ic_len, aux, ctx.ins_ptr, ctx.ins_len, ctx.consts_ptr, ctx.lbuf, st.pc,
+            ctx.frame_node, ctx.cur_tid, ctx.ctrl.addr(), ctx.bdict.val()
+        )
+        if hit {
+            runtime.py_decref_tid(obj, ctx.cur_tid)
+            st.pc = npc
+            if rv == runtime.VAL_UNBOUND {
+                st.sp -= 1
+                if !runtime.exc_occurred() { vm_set_err("RuntimeError") }
+                st.has_err = true
+            } else { st.stk.write_slot(st.sp - 1, rv) }
+            return st
+        }
+    }
+    let name_val = ctx.names_ptr.read_i64(arg * 8)
+    match vm_pic_load_miss_fill(obj, name_val, ctx.ic_ptr, ctx.ic_len, aux, ctx.ctrl.addr(), ctx.ins_ptr, st.pc - 1) {
+        Some(v) => {
+            runtime.py_decref_tid(obj, ctx.cur_tid)
+            st.stk.write_slot(st.sp - 1, v)
+        }
+        None => {
+            vm_report_missing_attr(obj, name_val)
+            st.has_err = true
+        }
+    }
+    st
+}
+
+fn vm_report_missing_attr(obj Int, name_val Int) {
+    if !runtime.exc_occurred() {
+        let aname = runtime.py_str_to_text(name_val)
+        if runtime.val_is_ptr(obj) && runtime.obj_kind(runtime.val_as_ptr(obj)) == runtime.KIND_MODULE {
+            vm_set_err(runtime.py_module_missing_attr_err(runtime.val_as_ptr(obj), aname))
+        } else {
+            vm_set_err(f"AttributeError: '{runtime.py_type_name(obj)}' object has no attribute '{aname}'")
+        }
+    }
+}
+
+fn vm_exec_member_fmt_op(op Int, aux Int, arg Int, ctx VmFrameCtx, st_in VmExecState) VmExecState {
+    var st = st_in
+    if op == compiler.OP_LOAD_ATTR {
+        let obj = st.stk.read_slot(st.sp - 1)
+        let name_val = ctx.names_ptr.read_i64(arg * 8)
+        match vm_load_attr_with_ic(
+            obj,
+            name_val,
+            ctx.ic_ptr,
+            ctx.ic_len,
+            aux,
+            ctx.ctrl.addr(),
+            ctx.ins_ptr,
+            st.pc - 1
+        ) {
+            Some(v) => {
+                runtime.py_decref(obj)
+                st.stk.write_slot(st.sp - 1, v)
+            }
+            None => {
+                vm_report_missing_attr(obj, name_val)
+                st.has_err = true
+            }
+        }
+        return st
+    }
+    if op == compiler.OP_STORE_ATTR {
+        st.sp -= 2
+        let val = st.stk.read_slot(st.sp)
+        let obj = st.stk.read_slot(st.sp + 1)
+        let name_val = ctx.names_ptr.read_i64(arg * 8)
+        if vm_pic_store_attr(obj, name_val, val, ctx.ic_ptr, ctx.ic_len, aux, ctx.cur_tid, ctx.ctrl.addr()) {
+            st.has_err = true
+        }
+        return st
+    }
+    if op == compiler.OP_DELETE_ATTR {
+        st.sp -= 1
+        let obj = st.stk.read_slot(st.sp)
+        let aname = runtime.py_str_to_text(ctx.names_ptr.read_i64(arg * 8))
+        match runtime.py_delattr_val(obj, aname) {
+            Ok(_) => { runtime.py_decref(obj) }
+            Err(e) => {
+                runtime.py_decref(obj)
+                vm_set_err(e)
+                st.has_err = true
+            }
+        }
+        return st
+    }
+    if op == compiler.OP_LOAD_SUBSCR {
+        let (nsp, ef) = vm_exec_load_subscr(st.stk, st.sp, ctx.ctrl)
+        st.sp = nsp; st.has_err = ef
+        return st
+    }
+    if op == compiler.OP_STORE_SUBSCR {
+        let (nsp, ef) = vm_exec_store_subscr(st.stk, st.sp, ctx.ctrl)
+        st.sp = nsp; st.has_err = ef
+        return st
+    }
+    if op == compiler.CompilerOpcodeId.OpDeleteSubscr.tag() {
+        st.sp -= 2
+        let obj = st.stk.read_slot(st.sp)
+        let idx = st.stk.read_slot(st.sp + 1)
+        match vm_delete_subscr(obj, idx) {
+            Ok(v) => { runtime.py_decref(v) }
+            Err(e) => {
+                if !runtime.exc_occurred() { vm_set_err(e) }
+                st.has_err = true
+            }
+        }
+        runtime.py_decref(obj); runtime.py_decref(idx)
+        return st
+    }
+    if op == compiler.CompilerOpcodeId.OpBuildString.tag() {
+        st.sp = vm_exec_build_string(st.stk, st.sp, arg)
+        return st
+    }
+    // OP_FORMAT_VALUE
+    var spec = ""
+    if aux == 1 {
+        st.sp -= 1
+        let spv = st.stk.read_slot(st.sp)
+        spec = runtime.py_val_to_str(spv)
+        runtime.py_decref(spv)
+    } else {
+        spec = runtime.py_str_to_text(ctx.consts_ptr.read_i64(arg * 8))
+    }
+    let v = st.stk.read_slot(st.sp - 1)
+    match runtime.py_format_val_checked(v, spec) {
+        Ok(fs) => {
+            let sv = runtime.py_str_new(fs)
+            runtime.py_decref(v)
+            st.stk.write_slot(st.sp - 1, sv)
+        }
+        Err(e) => {
+            runtime.py_decref(v)
+            st.sp -= 1
+            if !runtime.exc_occurred() { vm_set_err(e) }
+            st.has_err = true
+        }
+    }
+    st
+}
+
+fn vm_exec_container_op(op Int, aux Int, arg Int, ctx VmFrameCtx, st_in VmExecState) VmExecState {
+    var st = st_in
+    if op == compiler.OP_BUILD_LIST {
+        st.sp = vm_exec_build_list(st.stk, st.sp, arg)
+        return st
+    }
+    if op == compiler.CompilerOpcodeId.OpBuildTuple.tag() {
+        st.sp = vm_exec_build_tuple(st.stk, st.sp, arg)
+        return st
+    }
+    if op == compiler.CompilerOpcodeId.OpBuildSet.tag() {
+        st.sp = vm_exec_build_set(st.stk, st.sp, arg)
+        return st
+    }
+    if op == compiler.CompilerOpcodeId.OpBuildMap.tag() {
+        st.sp = vm_exec_build_map(st.stk, st.sp, arg)
+        return st
+    }
+    if op == compiler.OP_BUILD_SLICE {
+        let sl = vm_build_slice_from_vals(
+            st.stk.read_slot(st.sp - 3), st.stk.read_slot(st.sp - 2), st.stk.read_slot(st.sp - 1)
+        )
+        st.sp -= 2; st.stk.write_slot(st.sp - 1, sl)
+        return st
+    }
+    if op == compiler.CompilerOpcodeId.OpListAppend.tag() {
+        st.sp -= 1; let v = st.stk.read_slot(st.sp)
+        runtime.py_list_append(st.stk.read_slot(st.sp - arg), v); runtime.py_decref(v)
+        return st
+    }
+    if op == compiler.CompilerOpcodeId.OpSetAdd.tag() {
+        st.sp -= 1; let v = st.stk.read_slot(st.sp)
+        runtime.py_dict_set(st.stk.read_slot(st.sp - arg), v, runtime.VAL_NONE); runtime.py_decref(v)
+        return st
+    }
+    if op == compiler.CompilerOpcodeId.OpMapAdd.tag() {
+        st.sp -= 2
+        let kv = st.stk.read_slot(st.sp); let vv = st.stk.read_slot(st.sp + 1)
+        let md = st.stk.read_slot(st.sp - arg)
+        if aux == 1 && runtime.py_dict_contains(md, kv) {
+            let pfx = if st.sp >= 4 { vm_callee_qual_prefix(st.stk.read_slot(st.sp - 4)) } else { "" }
+            vm_set_err(f"TypeError: {pfx}got multiple values for keyword argument '{runtime.py_val_to_str(kv)}'")
+            st.has_err = true
+        } else {
+            runtime.py_dict_set(md, kv, vv)
+            if runtime.exc_occurred() { st.has_err = true }
+        }
+        runtime.py_decref(kv); runtime.py_decref(vv)
+        return st
+    }
+    if op == compiler.OP_UNPACK_SEQ {
+        while st.sp + arg + 32 >= st.stk_cap {
+            let (ns, nc) = vm_grow_stk(st.stk, st.sp, st.stk_cap, ctx.gen_ptr)
+            st.stk = ns; st.stk_cap = nc
+        }
+        st.sp -= 1; let seq = st.stk.read_slot(st.sp)
+        let ur = vm_unpack_seq_items(seq, arg)
+        runtime.py_decref(seq)
+        match ur {
+            Ok(items) => {
+                var j = arg - 1
+                while j >= 0 {
+                    st.stk.write_slot(st.sp, items[j])
+                    st.sp += 1
+                    j -= 1
+                }
+            }
+            Err(e) => {
+                if !runtime.exc_occurred() { vm_set_err(e) }
+                st.has_err = true
+            }
+        }
+        return st
+    }
+    if op == compiler.CompilerOpcodeId.OpUnpackEx.tag() {
+        while st.sp + aux + arg + 33 >= st.stk_cap {
+            let (ns, nc) = vm_grow_stk(st.stk, st.sp, st.stk_cap, ctx.gen_ptr)
+            st.stk = ns; st.stk_cap = nc
+        }
+        let (nsp, ef) = vm_exec_unpack_ex(st.stk.addr(), st.sp, aux, arg)
+        st.sp = nsp; st.has_err = ef
+        return st
+    }
+    if op == compiler.CompilerOpcodeId.OpListExtend.tag() {
+        let (nsp, ef) = vm_exec_list_extend(st.stk.addr(), st.sp, aux)
+        st.sp = nsp; st.has_err = ef; return st
+    }
+    if op == compiler.CompilerOpcodeId.OpSetUpdate.tag() {
+        let (nsp, ef) = vm_exec_set_update(st.stk.addr(), st.sp)
+        st.sp = nsp; st.has_err = ef; return st
+    }
+    if op == compiler.CompilerOpcodeId.OpDictUpdate.tag() {
+        let (nsp, ef) = vm_exec_dict_update(st.stk.addr(), st.sp, aux)
+        st.sp = nsp; st.has_err = ef; return st
+    }
+    vm_exec_list_to_tuple(st.stk.addr(), st.sp)
+    st
+}
+
+fn vm_exec_call_class_op(op Int, aux Int, arg Int, ctx VmFrameCtx, st_in VmExecState) VmExecState {
+    var st = st_in
+    if op == compiler.OP_CALL_METHOD {
+        if ctx.frame_node != 0 { runtime.vm_frame_set_pc(ctx.frame_node, st.pc - 1) }
+        let (nsp, ef) = vm_exec_call_method_op(st.stk, st.sp, ctx.names_ptr, aux, arg, ctx.ctrl, ctx.bdict)
+        st.sp = nsp; st.has_err = ef; return st
+    }
+    if op == compiler.OP_CALL {
+        if ctx.frame_node != 0 { runtime.vm_frame_set_pc(ctx.frame_node, st.pc - 1) }
+        let (nsp, ef) = vm_exec_call_op(
+            st.stk, st.sp, arg, ctx.active_cls, ctx.lbuf, ctx.nlocals, ctx.cells_buf, ctx.cells_len, ctx.ctrl, ctx.bdict
+        )
+        st.sp = nsp; st.has_err = ef; return st
+    }
+    if op == compiler.OP_CALL_KW {
+        if ctx.frame_node != 0 { runtime.vm_frame_set_pc(ctx.frame_node, st.pc - 1) }
+        let base = st.sp - (arg + aux * 2) - 1
+        st.sp = base
+        match vm_exec_call_kw_stk(st.stk.addr(), base, arg, aux) {
+            Ok(rv) => {
+                st.stk.write_slot(st.sp, rv)
+                st.sp += 1
+            }
+            Err(e) => {
+                if !runtime.exc_occurred() { vm_set_err(e) }
+                st.has_err = true
+            }
+        }
+        return st
+    }
+    if op == compiler.OP_CALL_EX {
+        if ctx.frame_node != 0 { runtime.vm_frame_set_pc(ctx.frame_node, st.pc - 1) }
+        st.sp -= 5
+        match vm_exec_call_ex(
+            st.stk.read_slot(st.sp), st.stk.read_slot(st.sp + 1), st.stk.read_slot(st.sp + 2),
+            st.stk.read_slot(st.sp + 3), st.stk.read_slot(st.sp + 4)
+        ) {
+            Ok(rv) => {
+                st.stk.write_slot(st.sp, rv)
+                st.sp += 1
+            }
+            Err(e) => {
+                if !runtime.exc_occurred() { vm_set_err(e) }
+                st.has_err = true
+            }
+        }
+        return st
+    }
+    if op == compiler.CompilerOpcodeId.OpMakeFunction.tag() {
+        st.sp = vm_exec_make_function_stk(st.stk.addr(), st.sp, arg, ctx.active_cls.val(), ctx.gdict.val())
+        return st
+    }
+    // OP_BUILD_CLASS
+    let nkw_bc = aux & 127
+    let base = st.sp - nkw_bc * 2 - arg - 2
+    st.sp = base
+    let acls = ctx.active_cls.val()
+    let cls_gdict = if !ctx.active_cls.is_absent() && runtime.val_is_ptr(acls)
+        && runtime.obj_kind(runtime.val_as_ptr(acls)) == runtime.KIND_DICT { acls } else { ctx.gdict.val() }
+    match vm_exec_build_class_stk(st.stk.addr(), base, arg, aux, cls_gdict) {
+        Ok(cls) => {
+            st.stk.write_slot(st.sp, cls)
+            st.sp += 1
+        }
+        Err(e) => {
+            if !runtime.exc_occurred() { vm_set_err(e) }
+            st.has_err = true
+        }
+    }
+    st
+}
+
+fn vm_exec_meta_import_op(op Int, aux Int, arg Int, ctx VmFrameCtx, st_in VmExecState) VmExecState {
+    var st = st_in
+    if op == compiler.CompilerOpcodeId.OpBuildTypeAlias.tag() {
+        st.sp -= 3
+        let nm_v = st.stk.read_slot(st.sp)
+        let tp_v = st.stk.read_slot(st.sp + 1)
+        let val_v = st.stk.read_slot(st.sp + 2)
+        let ta = runtime.py_type_alias_new(runtime.py_str_to_text(nm_v), val_v, tp_v)
+        runtime.py_decref(nm_v); runtime.py_decref(tp_v); runtime.py_decref(val_v)
+        st.stk.write_slot(st.sp, ta); st.sp += 1
+        return st
+    }
+    if op == compiler.CompilerOpcodeId.OpSetTypeParams.tag() {
+        st.sp -= 1
+        let tp_v = st.stk.read_slot(st.sp)
+        let tgt = st.stk.read_slot(st.sp - 1)
+        if runtime.val_is_ptr(tgt) {
+            let tp = runtime.val_as_ptr(tgt)
+            let tk = runtime.obj_kind(tp)
+            if tk == runtime.KIND_FUNC {
+                runtime.write_i64(tp, runtime.PyFuncLayout.type.offset_of(type_params_tup), tp_v)
+            }
+            else if tk == runtime.KIND_CLASS {
+                runtime.write_i64(tp, runtime.PyClassLayout.type.offset_of(type_params_tup), tp_v)
+            }
+            else { runtime.py_decref(tp_v) }
+        } else { runtime.py_decref(tp_v) }
+        return st
+    }
+    if op == compiler.CompilerOpcodeId.OpBuildTemplate.tag() {
+        let base = st.sp - ((arg + 1) + arg * 4)
+        let tmpl = vm_exec_build_template(st.stk.addr(), base, arg)
+        st.stk.write_slot(base, tmpl); st.sp = base + 1
+        return st
+    }
+    if op == compiler.CompilerOpcodeId.OpSetAnnotate.tag() {
+        st.sp -= 1
+        vm_exec_set_annotate(st.stk.read_slot(st.sp - 1), st.stk.read_slot(st.sp))
+        return st
+    }
+    if op == compiler.CompilerOpcodeId.OpSplitExcGroup.tag() {
+        let exc_ty = st.stk.read_slot(st.sp - 1)
+        let cur = st.stk.read_slot(st.sp - 2)
+        let (matched, rest) = runtime.py_exc_group_split_by(cur, exc_ty, true)
+        runtime.py_decref(exc_ty); runtime.py_decref(cur)
+        st.stk.write_slot(st.sp - 2, rest); st.stk.write_slot(st.sp - 1, matched)
+        return st
+    }
+    if op == compiler.OP_IMPORT_NAME {
+        let mname = runtime.py_str_to_text(ctx.names_ptr.read_i64(arg * 8))
+        match vm_import_module_rel(mname, aux != 0, ctx.gdict.val()) {
+            Ok(m) => {
+                st.stk.write_slot(st.sp, m)
+                st.sp += 1
+            }
+            Err(e) => {
+                if !runtime.exc_occurred() { vm_set_err(e) }
+                st.has_err = true
+            }
+        }
+        return st
+    }
+    // OP_IMPORT_FROM
+    let sym = runtime.py_str_to_text(ctx.names_ptr.read_i64(arg * 8))
+    match vm_import_from_m10(st.stk.read_slot(st.sp - 1), sym, ctx.gdict.val()) {
+        Ok(v) => {
+            st.stk.write_slot(st.sp, v)
+            st.sp += 1
+        }
+        Err(e) => {
+            if !runtime.exc_occurred() { vm_set_err(e) }
+            st.has_err = true
+        }
+    }
+    st
+}
+
+fn vm_exec_frame_exit_op(op Int, arg Int, ctx VmFrameCtx, st_in VmExecState) VmExecState {
+    var st = st_in
+    if op == compiler.OP_RETURN_VALUE {
+        st.sp -= 1
+        let rv = st.stk.read_slot(st.sp)
+        if st.with_sp > 0 {
+            let w_err = vm_unwind_with_all(st.with_buf.addr(), st.with_sp)
+            st.with_sp = 0
+            if w_err {
+                runtime.py_decref(rv)
+                st.result_val = runtime.VAL_UNBOUND
+                st.has_err = true
+                return st
+            }
+        }
+        if ctx.frame_node != 0
+            && runtime.read_i64(ctx.frame_node, runtime.VmFrameLayout.type.offset_of(cached_fm)) != 0 {
+            let cname = runtime.py_str_to_text(ctx.co.read_i64(compiler.CODE_OFF_NAME))
+            if cname.match("<listcomp>" | "<dictcomp>" | "<setcomp>") {
+                runtime.vm_frame_clear_all_cached_locals(ctx.frame_node)
+            }
+        }
+        if !ctx.gen_ptr.is_null() { vm_gen_mark_done(ctx.gen_ptr, st.pc, st.sp, rv) }
+        st.result_val = rv
+        st.done = true
+        return st
+    }
+    if op == compiler.OP_YIELD_VALUE {
+        st.sp -= 1
+        st.result_val = st.stk.read_slot(st.sp)
+        if !ctx.gen_ptr.is_null() {
+            vm_gen_save_suspended(
+                ctx.gen_ptr, st.pc, st.sp, st.try_buf, st.try_sp, st.try_cap, st.with_buf, st.with_sp, st.with_cap
+            )
+            st.yielded = true
+        }
+        st.done = true
+        return st
+    }
+    if op == compiler.CompilerOpcodeId.OpAwait.tag() {
+        if ctx.ctrl.read_i64(runtime.PivotCtrlBlock.type.offset_of(event_loop)) != 0 {
+            st.sp -= 1
+            st.result_val = st.stk.read_slot(st.sp)
+            if !ctx.gen_ptr.is_null() {
+                vm_gen_save_suspended(
+                    ctx.gen_ptr, st.pc, st.sp, st.try_buf, st.try_sp, st.try_cap, st.with_buf, st.with_sp, st.with_cap
+                )
+                st.yielded = true
+            }
+            st.done = true
+            return st
+        }
+        let (nsp, npc, did_y, ef, yv) = vm_exec_await_sync(st.stk, st.sp, st.pc, ctx.gen_ptr)
+        st.sp = nsp; st.pc = npc
+        if ef { st.has_err = true }
+        else if did_y {
+            st.result_val = yv
+            if !ctx.gen_ptr.is_null() {
+                vm_gen_save_suspended(
+                    ctx.gen_ptr, st.pc, st.sp, st.try_buf, st.try_sp, st.try_cap, st.with_buf, st.with_sp, st.with_cap
+                )
+                st.yielded = true
+            }
+            st.done = true
+        }
+        return st
+    }
+    // OP_YIELD_FROM_STEP
+    let (nsp, npc, err_f) = vm_exec_yield_from_step(st.stk, st.sp, st.pc, arg, ctx.gen_ptr)
+    st.sp = nsp; st.pc = npc; st.has_err = err_f
+    st
+}
+
+fn vm_exec_exc_with_op(op Int, arg Int, ctx VmFrameCtx, st_in VmExecState) VmExecState {
+    var st = st_in
+    if op == compiler.OP_SETUP_TRY {
+        let (nb, ntsp, ntc) = vm_exec_setup_try(st.try_buf, st.try_sp, st.try_cap, arg, st.sp)
+        st.try_buf = nb; st.try_sp = ntsp; st.try_cap = ntc
+    } else if op == compiler.OP_POP_TRY {
+        if st.try_sp > 0 { st.try_sp -= 1 }
+    } else if op == compiler.OP_RAISE_VARARGS {
+        st.sp = vm_exec_raise_varargs(st.stk, st.sp, arg)
+        st.has_err = true
+    } else if op == compiler.CompilerOpcodeId.OpMatchExc.tag() {
+        let expected = st.stk.read_slot(st.sp - 1)
+        match vm_match_exc_checked(expected, runtime.exc_get()) {
+            Ok(matched) => {
+                runtime.py_decref(expected)
+                st.stk.write_slot(st.sp - 1, runtime.val_bool(matched))
+            }
+            Err(e) => {
+                runtime.py_decref(expected)
+                st.sp -= 1
+                runtime.exc_clear()
+                vm_set_err(e)
+                st.has_err = true
+            }
+        }
+    } else if op == compiler.CompilerOpcodeId.OpLoadExc.tag() {
+        let cur = runtime.exc_get()
+        let v = if cur != 0 { cur } else { runtime.VAL_NONE }
+        runtime.py_incref(v)
+        st.stk.write_slot(st.sp, v)
+        st.sp += 1
+    } else if op == compiler.CompilerOpcodeId.OpClearExc.tag() {
+        if arg == 1 { runtime.exc_enter_except() }
+        else if arg == 2 { runtime.exc_leave_except() }
+        else if arg == 3 { runtime.exc_restore_from_handled() }
+        else { runtime.exc_clear() }
+    } else if op == compiler.OP_SETUP_WITH {
+        let (nb, nwsp, nwc, wef) = vm_exec_setup_with(
+            st.stk, st.sp, st.with_buf, st.with_sp, st.with_cap, ctx.ctrl, ctx.bdict
+        )
+        st.with_buf = nb; st.with_sp = nwsp; st.with_cap = nwc; st.has_err = wef
+    } else {
+        var wrc = 0
+        if st.with_sp > 0 {
+            st.with_sp -= 1
+            let wctx = st.with_buf.read_ctx(st.with_sp)
+            wrc = vm_exit_with(wctx, arg != 0)
+            runtime.py_decref(wctx)
+        }
+        if wrc < 0 { st.has_err = true }
+        else if arg != 0 {
+            st.stk.write_slot(st.sp, runtime.val_bool(wrc == 1))
+            st.sp += 1
+        }
+    }
+    st
+}
