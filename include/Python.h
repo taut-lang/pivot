@@ -194,8 +194,8 @@ typedef struct bufferinfo {
 
 /* Cross-Platform Pivot C-API Dispatch Table (bound once on extension dlopen; all int slots are int64_t for Win64 LLP64) */
 typedef struct PivotCApi {
-    void        (*Py_IncRef)(PyObject *);                                    /* 0  */
-    void        (*Py_DecRef)(PyObject *);                                    /* 1  */
+    int64_t     (*Py_IncRef)(PyObject *);                                    /* 0  */
+    int64_t     (*Py_DecRef)(PyObject *);                                    /* 1  */
     PyObject   *(*PyLong_FromLong)(int64_t);                                 /* 2  */
     int64_t     (*PyLong_AsLong)(PyObject *);                                /* 3  */
     PyObject   *(*PyFloat_FromDouble)(double);                               /* 4  */
@@ -225,10 +225,10 @@ typedef struct PivotCApi {
     PyObject   *(*PyModule_Create2)(PyModuleDef *, int64_t);                 /* 28 */
     int64_t     (*PyArg_ParseTupleArray)(PyObject *, const char *, void **, int64_t); /* 29 */
     int64_t     (*PyObject_GetBuffer)(PyObject *, Py_buffer *, int64_t);     /* 30 */
-    void        (*PyBuffer_Release)(Py_buffer *);                            /* 31 */
-    void        (*PyErr_SetString)(PyObject *, const char *);                /* 32 */
+    int64_t     (*PyBuffer_Release)(Py_buffer *);                            /* 31 */
+    int64_t     (*PyErr_SetString)(PyObject *, const char *);                /* 32 */
     PyObject   *(*PyErr_Occurred)(void);                                     /* 33 */
-    void        (*PyErr_Clear)(void);                                        /* 34 */
+    int64_t     (*PyErr_Clear)(void);                                        /* 34 */
     int64_t     (*PyModule_AddObject)(PyObject *, const char *, PyObject *); /* 35 */
     int64_t     (*PyModule_AddIntConstant)(PyObject *, const char *, int64_t); /* 36 */
     PyObject   *(*PyObject_CallObject)(PyObject *, PyObject *);              /* 37 */
@@ -239,12 +239,12 @@ typedef struct PivotCApi {
     void       *(*PyMem_Malloc)(size_t);                                     /* 41 */
     void       *(*PyMem_Calloc)(size_t, size_t);                             /* 42 */
     void       *(*PyMem_Realloc)(void *, size_t);                            /* 43 */
-    void        (*PyMem_Free)(void *);                                       /* 44 */
+    int64_t     (*PyMem_Free)(void *);                                       /* 44 */
     Py_ssize_t  (*PySequence_Length)(PyObject *);                            /* 45 */
     PyObject   *(*PySequence_GetItem)(PyObject *, Py_ssize_t);               /* 46 */
     int64_t     (*PyType_Ready)(PyTypeObject *);                             /* 47 */
     PyObject   *(*PyType_GenericAlloc)(PyTypeObject *, Py_ssize_t);          /* 48 */
-    void        (*PyObject_Del)(void *);                                     /* 49 */
+    int64_t     (*PyObject_Del)(void *);                                     /* 49 */
     int64_t     (*PyModule_AddType)(PyObject *, PyTypeObject *);             /* 50 */
     /* M2 Extended PEP 3118 C-API (slots 51..54) */
     int64_t     (*PyObject_CheckBuffer)(PyObject *);                         /* 51 */
@@ -283,10 +283,10 @@ static int _pivot_check_api(void) {
 #define Py_True  (_pivot_check_api() ? _pivot_api->Py_GetTrue() : NULL)
 #define Py_False (_pivot_check_api() ? _pivot_api->Py_GetFalse() : NULL)
 
-static inline void Py_INCREF(PyObject *o) { if (o && _pivot_check_api()) _pivot_api->Py_IncRef(o); }
-static inline void Py_DECREF(PyObject *o) { if (o && _pivot_check_api()) _pivot_api->Py_DecRef(o); }
-static inline void Py_XINCREF(PyObject *o) { if (o && _pivot_check_api()) _pivot_api->Py_IncRef(o); }
-static inline void Py_XDECREF(PyObject *o) { if (o && _pivot_check_api()) _pivot_api->Py_DecRef(o); }
+static inline void Py_INCREF(PyObject *o) { if (o && _pivot_check_api()) (void)_pivot_api->Py_IncRef(o); }
+static inline void Py_DECREF(PyObject *o) { if (o && _pivot_check_api()) (void)_pivot_api->Py_DecRef(o); }
+static inline void Py_XINCREF(PyObject *o) { if (o && _pivot_check_api()) (void)_pivot_api->Py_IncRef(o); }
+static inline void Py_XDECREF(PyObject *o) { if (o && _pivot_check_api()) (void)_pivot_api->Py_DecRef(o); }
 
 #define Py_RETURN_NONE  do { PyObject *_r = Py_None; Py_INCREF(_r); return _r; } while (0)
 #define Py_RETURN_TRUE  do { PyObject *_r = Py_True; Py_INCREF(_r); return _r; } while (0)
@@ -350,7 +350,7 @@ static inline PyObject *PySequence_GetItem(PyObject *o, Py_ssize_t i) {
 static inline void *PyMem_Malloc(size_t n) { return _pivot_check_api() ? _pivot_api->PyMem_Malloc(n) : NULL; }
 static inline void *PyMem_Calloc(size_t nelem, size_t elsize) { return _pivot_check_api() ? _pivot_api->PyMem_Calloc(nelem, elsize) : NULL; }
 static inline void *PyMem_Realloc(void *p, size_t n) { return _pivot_check_api() ? _pivot_api->PyMem_Realloc(p, n) : NULL; }
-static inline void  PyMem_Free(void *p) { if (p && _pivot_check_api()) _pivot_api->PyMem_Free(p); }
+static inline void  PyMem_Free(void *p) { if (p && _pivot_check_api()) (void)_pivot_api->PyMem_Free(p); }
 #define PyMem_RawMalloc  PyMem_Malloc
 #define PyMem_RawCalloc  PyMem_Calloc
 #define PyMem_RawRealloc PyMem_Realloc
@@ -366,7 +366,7 @@ static inline PyObject *PyType_GenericAlloc(PyTypeObject *type, Py_ssize_t nitem
     return _pivot_check_api() ? _pivot_api->PyType_GenericAlloc(type, nitems) : NULL;
 }
 static inline void PyObject_Del(void *op) {
-    if (op && _pivot_check_api()) _pivot_api->PyObject_Del(op);
+    if (op && _pivot_check_api()) (void)_pivot_api->PyObject_Del(op);
 }
 #define PyObject_New(type, typeobj) ((type *)PyType_GenericAlloc((typeobj), 0))
 
@@ -406,7 +406,7 @@ static inline int PyCapsule_SetName(PyObject *cap, const char *name) {
 static inline int PyObject_GetBuffer(PyObject *exporter, Py_buffer *view, int flags) {
     return _pivot_check_api() ? (int)_pivot_api->PyObject_GetBuffer(exporter, view, (int64_t)flags) : -1;
 }
-static inline void PyBuffer_Release(Py_buffer *view) { if (_pivot_check_api()) _pivot_api->PyBuffer_Release(view); }
+static inline void PyBuffer_Release(Py_buffer *view) { if (_pivot_check_api()) (void)_pivot_api->PyBuffer_Release(view); }
 static inline int PyObject_CheckBuffer(PyObject *obj) {
     return _pivot_check_api() ? (int)_pivot_api->PyObject_CheckBuffer(obj) : 0;
 }
@@ -415,9 +415,9 @@ static inline PyObject *PyMemoryView_FromMemory(char *mem, Py_ssize_t size, int 
 }
 
 /* Exceptions & Calls */
-static inline void PyErr_SetString(PyObject *exc, const char *msg) { if (_pivot_check_api()) _pivot_api->PyErr_SetString(exc, msg); }
+static inline void PyErr_SetString(PyObject *exc, const char *msg) { if (_pivot_check_api()) (void)_pivot_api->PyErr_SetString(exc, msg); }
 static inline PyObject *PyErr_Occurred(void) { return _pivot_check_api() ? _pivot_api->PyErr_Occurred() : NULL; }
-static inline void PyErr_Clear(void) { if (_pivot_check_api()) _pivot_api->PyErr_Clear(); }
+static inline void PyErr_Clear(void) { if (_pivot_check_api()) (void)_pivot_api->PyErr_Clear(); }
 static inline PyObject *PyObject_CallObject(PyObject *fn, PyObject *args) {
     return _pivot_check_api() ? _pivot_api->PyObject_CallObject(fn, args) : NULL;
 }
