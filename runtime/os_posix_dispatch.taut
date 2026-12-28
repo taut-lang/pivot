@@ -126,6 +126,37 @@ pure fn os_py_flags_to_fs_flags(py_flags Int) Int {
     out
 }
 
+pub pure fn os_errno_to_py(eno Int, op Text, path Text) Text {
+    if eno == 2 {
+        return f"FileNotFoundError: [Errno {eno}] No such file or directory: '{path}'"
+    }
+    if eno == 13 || eno == 1 {
+        return f"PermissionError: [Errno {eno}] Operation not permitted: '{path}'"
+    }
+    if eno == 17 {
+        return f"FileExistsError: [Errno {eno}] File exists: '{path}'"
+    }
+    if eno == 21 {
+        return f"IsADirectoryError: [Errno {eno}] Is a directory: '{path}'"
+    }
+    if eno == 20 {
+        return f"NotADirectoryError: [Errno {eno}] Not a directory: '{path}'"
+    }
+    if eno == 63 || eno == 36 {
+        return f"OSError: [Errno {eno}] File name too long: '{path}'"
+    }
+    if eno == 66 || eno == 39 {
+        return f"OSError: [Errno {eno}] Directory not empty: '{path}'"
+    }
+    if eno == 62 || eno == 40 {
+        return f"OSError: [Errno {eno}] Too many levels of symbolic links: '{path}'"
+    }
+    if eno == 9 {
+        return "OSError: [Errno 9] Bad file descriptor"
+    }
+    f"OSError: [Errno {eno}] {op} failed: '{path}'"
+}
+
 pub fn os_posix_err_to_py(e fs.PosixError, op Text, path Text) Text {
     if e.kind == fs.ERR_ENOENT || e.errno == 2 {
         return f"FileNotFoundError: [Errno {e.errno}] No such file or directory: '{path}'"
@@ -265,11 +296,7 @@ fn call_m10_posix_stat_scandir_fn(sid Int, args List[Int], kw_names List[Text], 
     }
     if dir_fd != fs.AT_FDCWD {
         if path_contains_nul(path_s) { return Err("ValueError: embedded null byte") }
-        let fl = if follow { 0 } else { fs.AT_SYMLINK_NOFOLLOW }
-        return match fs.fstatat(dir_fd, path_s, fl) {
-            Ok(st) => Ok(py_stat_from_posix(st))
-            Err(e) => Err(os_posix_err_to_py(e, "stat", path_s))
-        }
+        return os_posix_fstatat_val(dir_fd, path_s, follow)
     }
     py_posix_stat_path(path_s, follow)
 }
@@ -397,6 +424,271 @@ fn os_chmod(path Text, mode Int, follow Bool) Result[Int, Text] {
 fn os_chmod(path Text, mode Int, follow Bool) Result[Int, Text] {
     discard path; discard mode; discard follow
     Ok(0)
+}
+
+/// Maps Taut's cross-platform `dir_fd` (`fs.AT_FDCWD` or non-negative FD) to
+/// the OS-native `fchmodat` descriptor; callers must reject negative non-sentinel
+/// FDs (such as `-2` on macOS, which would otherwise alias `POSIX_C_AT_FDCWD`).
+@target(unix)
+pure fn posix_resolve_c_dirfd(dir_fd Int) Int
+    requires dir_fd >= 0 || dir_fd == fs.AT_FDCWD
+    ensures dir_fd != fs.AT_FDCWD || result == POSIX_C_AT_FDCWD
+    ensures dir_fd < 0 || result == dir_fd
+{
+    if dir_fd == fs.AT_FDCWD { POSIX_C_AT_FDCWD } else { dir_fd }
+}
+
+@target(unix)
+fn posix_fchmod_raw(fd Int, mode Int) Int
+    ensures fd >= 0 || result == -1
+{
+    if fd < 0 { return -1 }
+    unsafe { fchmod(fd.wrapping_as(CInt), mode.wrapping_as(CUInt)).as(Int) }
+}
+
+@target(os = "windows")
+fn posix_fchmod_raw(fd Int, mode Int) Int
+    ensures fd >= 0 || result == -1
+{
+    discard fd; discard mode
+    -1
+}
+
+@target(unix)
+fn posix_fchmodat_raw(c_dfd Int, path Text, mode Int, follow Bool) Int {
+    let flags = if follow { 0 } else { POSIX_C_AT_SYMLINK_NOFOLLOW }
+    let cs = path.as_cstr_ptr().as(CStr)
+    unsafe {
+        fchmodat(
+            c_dfd.wrapping_as(CInt),
+            cs,
+            mode.wrapping_as(CUInt),
+            flags.wrapping_as(CInt)
+        ).as(Int)
+    }
+}
+
+@target(os = "windows")
+fn posix_fchmodat_raw(c_dfd Int, path Text, mode Int, follow Bool) Int {
+    discard c_dfd; discard path; discard mode; discard follow
+    0
+}
+
+@target(unix)
+pub fn os_fchmod(fd Int, mode Int) Result[Int, Text]
+    ensures match result {
+    Ok(v) => v == 0 && fd >= 0
+    Err(_) => true
+}
+{
+    if fd < 0 { return Err("OSError: [Errno 9] Bad file descriptor") }
+    let rc = posix_fchmod_raw(fd, mode)
+    if rc != 0 {
+        if fs.fstat(fd).is_err() {
+            return Err("OSError: [Errno 9] Bad file descriptor")
+        }
+        return Err(f"PermissionError: [Errno 13] chmod failed: '{fd}'")
+    }
+    Ok(0)
+}
+
+@target(os = "windows")
+pub fn os_fchmod(fd Int, mode Int) Result[Int, Text]
+    ensures match result {
+    Ok(v) => v == 0 && fd >= 0
+    Err(_) => true
+}
+{
+    if fd < 0 { return Err("OSError: [Errno 9] Bad file descriptor") }
+    discard mode
+    Ok(0)
+}
+
+@target(os = "macos")
+extern "C" {
+    fn fstatat64(dirfd CInt, path CStr, st MutPtr[CVoid], flags CInt) CInt
+    fn __error() MutPtr[CInt]
+}
+
+/// Performs real POSIX `fstatat` without opening the target path (crucial on
+/// macOS for `chmod 0000` directories/files where `openat(..., O_RDONLY)` fails
+/// with `EACCES` even when the parent directory is searchable).
+@target(os = "macos")
+pub fn os_posix_fstatat_val(dir_fd Int, path Text, follow Bool) Result[Int, Text]
+    ensures match result {
+    Ok(_) => dir_fd >= 0 || dir_fd == fs.AT_FDCWD
+    Err(_) => true
+}
+{
+    if path_contains_nul(path) { return Err("ValueError: embedded null byte") }
+    if dir_fd < 0 && dir_fd != fs.AT_FDCWD {
+        return Err("OSError: [Errno 9] Bad file descriptor")
+    }
+    let c_dfd = posix_resolve_c_dirfd(dir_fd)
+    let flags = if follow { 0 } else { POSIX_C_AT_SYMLINK_NOFOLLOW }
+    let buf = RawBufPtr.alloc_zeroed(144)
+    let cs = path.as_cstr_ptr().as(CStr)
+    let rc = unsafe {
+        fstatat64(c_dfd.wrapping_as(CInt), cs, buf.raw().as(MutPtr[CVoid]), flags.wrapping_as(CInt)).as(Int)
+    }
+    if rc != 0 {
+        let eno = unsafe { __error().read().as(Int) }
+        buf.free()
+        return Err(os_errno_to_py(eno, "stat", path))
+    }
+    let dev_u = buf.read_u32(0)
+    let dev = if dev_u >= 2147483648 { dev_u - 4294967296 } else { dev_u }
+    let mode = buf.read_u8(4) | (buf.read_u8(5) << 8)
+    let nlink = buf.read_u8(6) | (buf.read_u8(7) << 8)
+    let ino = buf.read_i64(8)
+    let mtime = buf.read_i64(48)
+    let size = buf.read_i64(96)
+    buf.free()
+    Ok(py_make_stat_result_full(mode, ino, dev, nlink, os_getuid_raw(), os_getgid_raw(), 0, size, mtime))
+}
+
+@target(os = "linux")
+pub fn os_posix_fstatat_val(dir_fd Int, path Text, follow Bool) Result[Int, Text]
+    ensures match result {
+    Ok(_) => dir_fd >= 0 || dir_fd == fs.AT_FDCWD
+    Err(_) => true
+}
+{
+    if path_contains_nul(path) { return Err("ValueError: embedded null byte") }
+    if dir_fd < 0 && dir_fd != fs.AT_FDCWD {
+        return Err("OSError: [Errno 9] Bad file descriptor")
+    }
+    let fl = if follow { 0 } else { fs.AT_SYMLINK_NOFOLLOW }
+    match fs.fstatat(dir_fd, path, fl) {
+        Ok(st) => Ok(py_stat_from_posix(st))
+        Err(e) => Err(os_posix_err_to_py(e, "stat", path))
+    }
+}
+
+@target(os = "windows")
+pub fn os_posix_fstatat_val(dir_fd Int, path Text, follow Bool) Result[Int, Text]
+    ensures match result {
+    Ok(_) => dir_fd >= 0 || dir_fd == fs.AT_FDCWD
+    Err(_) => true
+}
+{
+    if path_contains_nul(path) { return Err("ValueError: embedded null byte") }
+    if dir_fd < 0 && dir_fd != fs.AT_FDCWD {
+        return Err("OSError: [Errno 9] Bad file descriptor")
+    }
+    let fl = if follow { 0 } else { fs.AT_SYMLINK_NOFOLLOW }
+    match fs.fstatat(dir_fd, path, fl) {
+        Ok(st) => Ok(py_stat_from_posix(st))
+        Err(e) => Err(os_posix_err_to_py(e, "stat", path))
+    }
+}
+
+@target(os = "macos")
+fn os_fstatat_missing(dir_fd Int, path Text, follow Bool) Bool
+    ensures (dir_fd >= 0 || dir_fd == fs.AT_FDCWD) || result
+{
+    if dir_fd < 0 && dir_fd != fs.AT_FDCWD { return true }
+    let c_dfd = posix_resolve_c_dirfd(dir_fd)
+    let flags = if follow { 0 } else { POSIX_C_AT_SYMLINK_NOFOLLOW }
+    let buf = RawBufPtr.alloc_zeroed(144)
+    let cs = path.as_cstr_ptr().as(CStr)
+    let rc = unsafe {
+        fstatat64(c_dfd.wrapping_as(CInt), cs, buf.raw().as(MutPtr[CVoid]), flags.wrapping_as(CInt)).as(Int)
+    }
+    buf.free()
+    rc != 0
+}
+
+@target(os = "linux")
+fn os_fstatat_missing(dir_fd Int, path Text, follow Bool) Bool
+    ensures (dir_fd >= 0 || dir_fd == fs.AT_FDCWD) || result
+{
+    if dir_fd < 0 && dir_fd != fs.AT_FDCWD { return true }
+    let fl = if follow { 0 } else { fs.AT_SYMLINK_NOFOLLOW }
+    fs.fstatat(dir_fd, path, fl).is_err()
+}
+
+@target(os = "windows")
+fn os_fstatat_missing(dir_fd Int, path Text, follow Bool) Bool
+    ensures (dir_fd >= 0 || dir_fd == fs.AT_FDCWD) || result
+{
+    if dir_fd < 0 && dir_fd != fs.AT_FDCWD { return true }
+    let fl = if follow { 0 } else { fs.AT_SYMLINK_NOFOLLOW }
+    fs.fstatat(dir_fd, path, fl).is_err()
+}
+
+@target(unix)
+pub fn os_fchmodat(dir_fd Int, path Text, mode Int, follow Bool) Result[Int, Text]
+    ensures match result {
+    Ok(v) => v == 0 && (dir_fd >= 0 || dir_fd == fs.AT_FDCWD)
+    Err(_) => true
+}
+{
+    if path_contains_nul(path) { return Err("ValueError: embedded null byte") }
+    if dir_fd < 0 && dir_fd != fs.AT_FDCWD {
+        return Err("OSError: [Errno 9] Bad file descriptor")
+    }
+    let c_dfd = posix_resolve_c_dirfd(dir_fd)
+    let rc = posix_fchmodat_raw(c_dfd, path, mode, follow)
+    if rc != 0 {
+        if dir_fd != fs.AT_FDCWD && fs.fstat(dir_fd).is_err() {
+            return Err("OSError: [Errno 9] Bad file descriptor")
+        }
+        if os_fstatat_missing(dir_fd, path, follow) {
+            return Err(f"FileNotFoundError: [Errno 2] No such file or directory: '{path}'")
+        }
+        return Err(f"PermissionError: [Errno 13] chmod failed: '{path}'")
+    }
+    Ok(0)
+}
+
+@target(os = "windows")
+pub fn os_fchmodat(dir_fd Int, path Text, mode Int, follow Bool) Result[Int, Text]
+    ensures match result {
+    Ok(v) => v == 0 && (dir_fd >= 0 || dir_fd == fs.AT_FDCWD)
+    Err(_) => true
+}
+{
+    if path_contains_nul(path) { return Err("ValueError: embedded null byte") }
+    if dir_fd < 0 && dir_fd != fs.AT_FDCWD {
+        return Err("OSError: [Errno 9] Bad file descriptor")
+    }
+    discard mode; discard follow
+    Ok(0)
+}
+
+fn os_posix_chmod_impl(args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text]
+    ensures match result {
+    Ok(_) => args.len() >= 2
+    Err(_) => true
+}
+{
+    if args.len() < 2 { return Err("TypeError: chmod expects (path, mode)") }
+    var follow = true
+    var ki = 0
+    while ki < kw_names.len() && ki < kw_vals.len() {
+        if kw_names[ki] == "follow_symlinks" { follow = py_val_truthy(kw_vals[ki]) }
+        ki += 1
+    }
+    let dir_fd = os_kw_dir_fd(kw_names, kw_vals)?
+    let mode = py_as_int(args[1])
+    if py_is_int(args[0]) {
+        if dir_fd != fs.AT_FDCWD {
+            return Err("ValueError: chmod: can't specify both dir_fd and fd")
+        }
+        if !follow {
+            return Err("ValueError: chmod: cannot use fd and follow_symlinks together")
+        }
+        discard os_fchmod(py_as_int(args[0]), mode)?
+        return Ok(VAL_NONE)
+    }
+    let path_s = py_val_to_path_text(args[0])
+    if dir_fd != fs.AT_FDCWD {
+        discard os_fchmodat(dir_fd, path_s, mode, follow)?
+    } else {
+        discard os_chmod(path_s, mode, follow)?
+    }
+    Ok(VAL_NONE)
 }
 
 fn os_symlink(target Text, linkpath Text) Result[Int, Text] {
