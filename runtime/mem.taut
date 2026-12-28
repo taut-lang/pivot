@@ -679,6 +679,51 @@ pub fn qsbr_quiescent_state() {
     }
 }
 
+/// Universal A-09 lock-held non-reentrancy admissibility check backed by `abi.abi_lock_held_call_allowed`.
+@mem.no_heap
+pub pure fn py_lock_callee_allowed(
+    lock_depth Int,
+    callee_color Int,
+    reentrant Bool,
+    gc_sp Bool,
+    raises Bool,
+) Bool
+    ensures !result || (lock_depth >= 0 && lock_depth <= 64 && callee_color >= 0 && callee_color <= 4
+    && (lock_depth == 0 || (callee_color <= 1 && !reentrant && !gc_sp && !raises)))
+{
+    if lock_depth < 0 || lock_depth > 64 || callee_color < 0 || callee_color > 4 { return false }
+    abi.abi_lock_held_call_allowed(
+        lock_depth,
+        callee_color,
+        if reentrant { 1 } else { 0 },
+        if gc_sp { 1 } else { 0 },
+        if raises { 1 } else { 0 },
+    ) == 1
+}
+
+/// Balanced per-object lock depth transition backed by `abi.abi_lock_depth_step`.
+@mem.no_heap
+pub pure fn py_lock_depth_transition(op Int, depth Int, max_depth Int) Int
+    ensures result >= -1
+    ensures max_depth < 1 || result <= max_depth
+{
+    if op < 0 || op > 2 || max_depth < 1 || max_depth > 64 || depth < 0 || depth > max_depth { return -1 }
+    abi.abi_lock_depth_step(op, depth, max_depth)
+}
+
+/// PEP 703 biased refcount path selector (`0=Immortal, 1=LocalFast, 2=AtomicShared`) backed by `abi.abi_biased_rc_owner_step`.
+@mem.no_heap
+pub pure fn py_rc_dispatch_plan(is_immortal Bool, is_owner Bool, is_merged Bool) Int
+    ensures result >= 0 && result <= 2
+    ensures !is_immortal || result == 0
+{
+    abi.abi_biased_rc_owner_step(
+        if is_immortal { 1 } else { 0 },
+        if is_owner { 1 } else { 0 },
+        if is_merged { 1 } else { 0 },
+    )
+}
+
 // Per-object critical-section spin/yield lock (PEP 703 per-object mutex)
 @mem.no_heap
 pub fn py_lock(obj Int) {
@@ -928,7 +973,10 @@ pub fn py_refcount_ptr(obj Int) Int {
     if obj == 0 { return 0 }
     let lc = read_u32(obj, OFF_OB_REF_LOCAL)
     let sh = atomic_load64(obj, OFF_OB_REF_SHARED)
-    let tot = biased_refcount_total(if lc > 1073741823 { 1073741823 } else { lc }, sh)
+    if py_rc_dispatch_plan(lc > 1073741823, true, sh != 0) == 0 {
+        return 1073741823
+    }
+    let tot = biased_refcount_total(lc, sh)
     if tot < 0 { 0 } else { tot }
 }
 
@@ -957,6 +1005,7 @@ pub fn qsbr_lock_acquire(ctrl Int) QsbrLockGuard {
 impl QsbrLockGuard {
     pub fn enqueue_and_release(self, obj Int) QsbrDetachedList {
         let ctrl = self.ctrl
+        let lock_d = py_lock_depth_transition(0, 0, 1)
         let ep_prev = atomic_add64(ctrl, CTRL_QSBR_EPOCH, 1)
         let ep = wrapping { ep_prev + 1 }
         let node = mem_alloc(QsbrRetireNodeLayout.type.size)
@@ -972,6 +1021,7 @@ impl QsbrLockGuard {
             to_free = qsbr_drain_locked(ctrl)
         }
         atomic_store32(ctrl, PivotCtrlBlock.type.offset_of(qsbr_lock), 0)
+        discard py_lock_depth_transition(1, lock_d, 1)
         QsbrDetachedList { head = to_free }
     }
 
@@ -1030,6 +1080,7 @@ pub fn qsbr_reclaim_all() {
 }
 
 fn qsbr_drain_locked(ctrl Int) Int {
+    if !py_lock_callee_allowed(1, 0, false, false, false) { return 0 }
     let global_ep = atomic_load64(ctrl, CTRL_QSBR_EPOCH)
     var min_ep = global_ep
     var seg = read_i64(ctrl, CTRL_THREAD_SLOTS)
@@ -1064,8 +1115,10 @@ fn qsbr_drain_locked(ctrl Int) Int {
     while cur != 0 {
         let nxt = read_i64(cur, QSBR_NODE_OFF_NEXT)
         let rep = read_i64(cur, QSBR_NODE_OFF_EPOCH)
-        let reclaimable = if min_ep >= 0 && min_ep <= 1073741823 && rep >= 0 && rep <= 1073741823 {
+        let reclaimable = if min_ep >= 0 && min_ep <= 1073741823 && rep >= 0 && rep <= 1073741822 && global_ep >= 0
+            && global_ep <= 1073741822 {
             abi.abi_qsbr_can_reclaim(1, min_ep, rep) == 1
+                && abi.abi_qsbr_epoch_advance_safe(global_ep, rep, min_ep, 1, 0) == 1
         } else {
             rep < min_ep
         }
