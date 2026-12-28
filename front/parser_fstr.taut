@@ -1,0 +1,375 @@
+// front/parser_fstr.taut — PEP 701 F-String, PEP 750 T-String & Sub-AST Importer
+//
+// Extracted from `front/parser_expr.taut` to keep parser modules cleanly modular and well under `S062`.
+
+import std.text
+
+impl Parser {
+    // PEP 701 balanced `{expr[=][!conv][:spec]}` scanner supporting nested f-strings & triple quotes.
+    pure fn scan_ft_expr(raw Text, start Int, n Int) (Int, Int, Int, Bool) {
+        var i = if start >= 0 { start } else { 0 }
+        var depth = 1
+        var spec_pos = -1
+        var conv_pos = -1
+        var qstack List[Int] = []
+        while i < n && depth > 0
+            invariant 0 <= i && 0 <= depth
+        {
+            let c = raw.byte_at(i)
+            let qlen = qstack.len()
+            if qlen > 0 {
+                let st = qstack[qlen - 1]
+                if st == 0 {
+                    if c == 123 {
+                        qstack.push(0)
+                        i += 1
+                        continue
+                    }
+                    if c == 125 {
+                        discard qstack.pop()
+                        i += 1
+                        continue
+                    }
+                    let (plen, nft) = check_str_prefix_at(raw, i, n)
+                    if plen >= 0 && (plen == 0 || i == start || !is_alnum(raw.byte_at(i - 1))) {
+                        let qp = i + plen
+                        let qch = raw.byte_at(qp)
+                        let ntrip = qp + 2 < n && raw.byte_at(qp + 1) == qch && raw.byte_at(qp + 2) == qch
+                        qstack.push(qch + (if ntrip { 100 } else { 0 }) + (if nft { 200 } else { 0 }))
+                        i = if ntrip { qp + 3 } else { qp + 1 }
+                        continue
+                    }
+                    i += 1
+                    continue
+                }
+                let n_ft = st >= 200
+                let rem = if n_ft { st - 200 } else { st }
+                let n_trip = rem >= 100
+                let n_q = if n_trip { rem - 100 } else { rem }
+                if c == 92 && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if n_ft && c == 123 {
+                    if i + 1 < n && raw.byte_at(i + 1) == 123 {
+                        i += 2
+                        continue
+                    }
+                    qstack.push(0); i += 1; continue
+                }
+                if n_trip {
+                    if c == n_q && i + 2 < n && raw.byte_at(i + 1) == n_q && raw.byte_at(i + 2) == n_q {
+                        discard qstack.pop(); i += 3; continue
+                    }
+                } else if c == n_q {
+                    discard qstack.pop(); i += 1; continue
+                }
+                i += 1
+                continue
+            }
+            if spec_pos >= 0 && depth == 1 {
+                if c == 123 { depth += 1 }
+                else if c == 125 {
+                    depth -= 1
+                    if depth == 0 { break }
+                }
+                i += 1
+                continue
+            }
+            if c == 35 {
+                while i < n && raw.byte_at(i) != 10
+                    invariant 0 <= i && i <= n
+                { i += 1 }
+                continue
+            }
+            let (plen, nft) = check_str_prefix_at(raw, i, n)
+            if plen >= 0 && (plen == 0 || i == start || !is_alnum(raw.byte_at(i - 1))) {
+                let qp = i + plen
+                let qch = raw.byte_at(qp)
+                let ntrip = qp + 2 < n && raw.byte_at(qp + 1) == qch && raw.byte_at(qp + 2) == qch
+                qstack.push(qch + (if ntrip { 100 } else { 0 }) + (if nft { 200 } else { 0 }))
+                i = if ntrip { qp + 3 } else { qp + 1 }
+                continue
+            }
+            if c.match(123 | 40 | 91) {
+                depth += 1
+            } else if c.match(125 | 41 | 93) {
+                depth -= 1
+                if depth == 0 { break }
+            } else if depth == 1 && c == 58 && spec_pos < 0 {
+                // Skip walrus `:=` (not a format spec!)
+                if i + 1 < n && raw.byte_at(i + 1) == 61 {
+                    i += 2
+                    continue
+                }
+                spec_pos = i
+            } else if depth == 1 && c == 33 && spec_pos < 0 && conv_pos < 0 && i + 1 < n {
+                let nc = raw.byte_at(i + 1)
+                if nc.match(114 | 115 | 97) {
+                    conv_pos = i
+                }
+            }
+            i += 1
+        }
+        (i, conv_pos, spec_pos, depth == 0)
+    }
+
+    pure fn parse_fstring_expr(inout self, raw Text, line Int) Int
+        ensures result >= -1
+    {
+        var parts List[Int] = []
+        var specs List[Text] = []
+        var dyn_specs List[Int] = []
+        let n = raw.len()
+        var i = 0
+        var lit = text.TextBuilder.new()
+        while i < n
+            invariant 0 <= i
+        {
+            let b = raw.byte_at(i)
+            if b == 123 {
+                if i + 1 < n && raw.byte_at(i + 1) == 123 {
+                    lit.push_byte(123)
+                    i += 2
+                    continue
+                }
+                let expr_start = i + 1
+                let (end_i, conv_pos, spec_pos, ok) = Parser.scan_ft_expr(raw, expr_start, n)
+                if !ok {
+                    return self.fail(f"SyntaxError at line {line}: f-string expecting '}}'")
+                }
+                let expr_end = if conv_pos >= 0 { conv_pos } else if spec_pos >= 0 { spec_pos } else { end_i }
+                var expr_raw = raw[expr_start..expr_end]
+                var expr_src = expr_raw.trim()
+                var spec_str = ""
+                if conv_pos >= 0 {
+                    spec_str = raw[conv_pos..end_i]
+                } else if spec_pos >= 0 {
+                    spec_str = raw[spec_pos + 1..end_i]
+                }
+                // Python 3.8+ debug f-string `f"{x=}"` (supports comments & line continuations after `=`)
+                let dbg_eq = find_ft_debug_eq(expr_raw)
+                if dbg_eq >= 0 {
+                    lit.push(strip_ft_debug_comments(expr_raw))
+                    expr_src = expr_raw[0..dbg_eq].trim()
+                    if conv_pos < 0 && spec_pos < 0 { spec_str = "!r" }
+                }
+                let ls = lit.finish()
+                if !ls.is_empty() {
+                    var le = empty_expr(FrontExprId.ExStr.tag(), line)
+                    le.sval = ls
+                    parts.push(self.ast.add_expr(le))
+                    specs.push("")
+                    dyn_specs.push(-1)
+                }
+                lit = text.TextBuilder.new()
+                let sub_toks = match lex_python(f"({expr_src}\n)") {
+                    Ok(ts) => ts
+                    Err(e) => { return self.fail(e) }
+                }
+                var sub_p = Parser.new(sub_toks)
+                let sub_ex_id = sub_p.parse_tuple_or_expr()
+                if sub_ex_id < 0 { return self.fail(sub_p.err) }
+                let imported_id = self.import_sub_expr(sub_p.ast, sub_ex_id)
+                parts.push(imported_id)
+                if spec_str.contains("{") {
+                    let dyn_id = self.parse_fstring_expr(spec_str, line)
+                    if dyn_id < 0 { return -1 }
+                    specs.push("")
+                    dyn_specs.push(dyn_id)
+                } else {
+                    specs.push(spec_str)
+                    dyn_specs.push(-1)
+                }
+                i = if end_i >= 0 && end_i < n { end_i + 1 } else { n }
+                continue
+            }
+            if b == 125 {
+                if i + 1 < n && raw.byte_at(i + 1) == 125 {
+                    lit.push_byte(125)
+                    i += 2
+                    continue
+                }
+                return self.fail(f"SyntaxError at line {line}: f-string single '}}' is not allowed")
+            }
+            lit.push_byte(b)
+            i += 1
+        }
+        let tail = lit.finish()
+        if !tail.is_empty() || parts.len() == 0 {
+            var le = empty_expr(FrontExprId.ExStr.tag(), line)
+            le.sval = tail
+            parts.push(self.ast.add_expr(le))
+            specs.push("")
+            dyn_specs.push(-1)
+        }
+        var fe = empty_expr(FrontExprId.ExFstr.tag(), line)
+        fe.args = parts
+        fe.kw_names = specs
+        fe.kw_vals = dyn_specs
+        self.ast.add_expr(fe)
+    }
+
+    // PEP 750 Template String (`t"..."`) parser: produces `n+1` literal strings + `n` (expr, expr_src, conv, fmt_spec).
+    pure fn parse_tstring_expr(inout self, raw Text, line Int) Int
+        ensures result >= -1
+    {
+        var strs List[Text] = []
+        var exprs List[Int] = []
+        var expr_srcs List[Text] = []
+        var convs List[Int] = []
+        var fspecs List[Text] = []
+        var lit = text.TextBuilder.new()
+        let n = raw.len()
+        var i = 0
+        while i < n
+            invariant 0 <= i
+        {
+            let b = raw.byte_at(i)
+            if b == 123 {
+                if i + 1 < n && raw.byte_at(i + 1) == 123 {
+                    lit.push_byte(123)
+                    i += 2
+                    continue
+                }
+                let expr_start = i + 1
+                let (end_i, conv_pos, spec_pos, ok) = Parser.scan_ft_expr(raw, expr_start, n)
+                if !ok {
+                    return self.fail(f"SyntaxError at line {line}: t-string expecting '}}'")
+                }
+                let expr_end = if conv_pos >= 0 { conv_pos } else if spec_pos >= 0 { spec_pos } else { end_i }
+                let expr_raw = raw[expr_start..expr_end]
+                var expr_src = expr_raw.trim()
+                var conv_code = 0
+                if conv_pos >= 0 && conv_pos + 1 < end_i {
+                    let cc = raw.byte_at(conv_pos + 1)
+                    if cc == 114 { conv_code = 1 }
+                    else if cc == 115 { conv_code = 2 }
+                    else if cc == 97 { conv_code = 3 }
+                }
+                let fspec = if spec_pos >= 0 { raw[spec_pos + 1..end_i] } else { "" }
+                let dbg_eq = find_ft_debug_eq(expr_raw)
+                if dbg_eq >= 0 {
+                    lit.push(expr_raw)
+                    expr_src = expr_raw[0..dbg_eq].trim()
+                    if conv_pos < 0 && spec_pos < 0 { conv_code = 1 }
+                }
+                strs.push(lit.finish())
+                lit = text.TextBuilder.new()
+                let sub_toks = match lex_python(f"({expr_src}\n)") {
+                    Ok(ts) => ts
+                    Err(e) => { return self.fail(e) }
+                }
+                var sub_p = Parser.new(sub_toks)
+                let sub_ex_id = sub_p.parse_tuple_or_expr()
+                if sub_ex_id < 0 { return self.fail(sub_p.err) }
+                let imported_id = self.import_sub_expr(sub_p.ast, sub_ex_id)
+                exprs.push(imported_id)
+                expr_srcs.push(expr_src)
+                convs.push(conv_code)
+                fspecs.push(fspec)
+                i = if end_i >= 0 && end_i < n { end_i + 1 } else { n }
+                continue
+            }
+            if b == 125 {
+                if i + 1 < n && raw.byte_at(i + 1) == 125 {
+                    lit.push_byte(125)
+                    i += 2
+                    continue
+                }
+                return self.fail(f"SyntaxError at line {line}: t-string single '}}' is not allowed")
+            }
+            lit.push_byte(b)
+            i += 1
+        }
+        strs.push(lit.finish())
+        var packed = strs
+        var k = 0
+        while k < expr_srcs.len()
+            invariant 0 <= k && k <= expr_srcs.len()
+        {
+            packed.push(expr_srcs[k])
+            k += 1
+        }
+        k = 0
+        while k < fspecs.len()
+            invariant 0 <= k && k <= fspecs.len()
+        {
+            packed.push(fspecs[k])
+            k += 1
+        }
+        var te = empty_expr(FrontExprId.ExTstr.tag(), line)
+        te.args = exprs
+        te.kw_names = packed
+        te.ops = convs
+        self.ast.add_expr(te)
+    }
+
+    pure fn import_sub_expr(inout self, sub AstModule, id Int) Int
+        ensures result >= -1
+    {
+        if id < 0 || id >= sub.exprs.len() { return -1 }
+        var e = sub.exprs[id]
+        if e.a >= 0 { e.a = self.import_sub_expr(sub, e.a) }
+        if e.b >= 0 { e.b = self.import_sub_expr(sub, e.b) }
+        if e.c >= 0 { e.c = self.import_sub_expr(sub, e.c) }
+        var new_args List[Int] = []
+        var i = 0
+        while i < e.args.len()
+            invariant 0 <= i && i <= e.args.len()
+        {
+            new_args.push(self.import_sub_expr(sub, e.args[i]))
+            i += 1
+        }
+        e.args = new_args
+        var new_kwv List[Int] = []
+        i = 0
+        while i < e.kw_vals.len()
+            invariant 0 <= i && i <= e.kw_vals.len()
+        {
+            new_kwv.push(self.import_sub_expr(sub, e.kw_vals[i]))
+            i += 1
+        }
+        e.kw_vals = new_kwv
+        var new_comps List[CompClause] = []
+        i = 0
+        while i < e.comps.len()
+            invariant 0 <= i && i <= e.comps.len()
+        {
+            let cl = e.comps[i]
+            var nifs List[Int] = []
+            var fi = 0
+            while fi < cl.ifs.len()
+                invariant 0 <= fi && fi <= cl.ifs.len()
+            {
+                nifs.push(self.import_sub_expr(sub, cl.ifs[fi]))
+                fi += 1
+            }
+            new_comps.push(CompClause {
+                    target_ex = self.import_sub_expr(sub, cl.target_ex),
+                    iter_ex = self.import_sub_expr(sub, cl.iter_ex),
+                    ifs = nifs,
+            })
+            i += 1
+        }
+        e.comps = new_comps
+        var new_params List[Param] = []
+        i = 0
+        while i < e.params.len()
+            invariant 0 <= i && i <= e.params.len()
+        {
+            let p = e.params[i]
+            new_params.push(Param {
+                    name = p.name,
+                    default_ex = if p.default_ex >= 0 { self.import_sub_expr(sub, p.default_ex) } else { -1 },
+                    is_vararg = p.is_vararg,
+                    is_kwarg = p.is_kwarg,
+                    is_posonly = p.is_posonly,
+                    is_kwonly = p.is_kwonly,
+            })
+            i += 1
+        }
+        e.params = new_params
+        self.ast.add_expr(e)
+    }
+}
