@@ -13,16 +13,33 @@ import pivot.runtime
 //   +24  : n_fields (0..32)
 //   +32 + k * 24 : [name_str_val (+0), slot_idx (+8), field_jty (+16)]
 //   +800 : expected_class_ver (snapshot of CTRL_CLASS_VER for MRO/descriptor invalidation — P1-07!)
-//   +808 : dict_off (48 = `__dict__` at KIND_INSTANCE +48, 72 = `__slots__` dict at KIND_INSTANCE +72)
+//   +808 : dict_off (48 = `__dict__`, 72 = legacy `__slots__` dict, 80 = compact inline `__slots__`)
 const SHAPE_DESC_SIZE Int = runtime.CLASS_SHAPE_DESC_SIZE
 const SHAPE_MAX_FIELDS Int = runtime.CLASS_SHAPE_MAX_FIELDS
 
 pub fn class_shape_dict_off(desc Int) Int
     ensures result == runtime.INST_OFF_DICT || result == runtime.INST_OFF_SLOTS_DICT
+    || result == runtime.INST_OFF_COMPACT_SLOTS
 {
     if desc == 0 { return runtime.INST_OFF_DICT }
     let off = runtime.read_i64(desc, runtime.CLASS_SHAPE_OFF_DICT_OFF)
-    if off == runtime.INST_OFF_SLOTS_DICT { runtime.INST_OFF_SLOTS_DICT } else { runtime.INST_OFF_DICT }
+    if off == runtime.INST_OFF_COMPACT_SLOTS { runtime.INST_OFF_COMPACT_SLOTS }
+    else if off == runtime.INST_OFF_SLOTS_DICT { runtime.INST_OFF_SLOTS_DICT }
+    else { runtime.INST_OFF_DICT }
+}
+
+fn class_shape_field_offset(desc Int, slot_idx Int, used Int) Int
+    ensures result >= -1
+{
+    if slot_idx < 0 || slot_idx > 4095 || used <= 0 || used > 4096 || slot_idx >= used { return -1 }
+    if class_shape_dict_off(desc) == runtime.INST_OFF_COMPACT_SLOTS {
+        if used > 16 { return -1 }
+        let abs_off = abi.abi_compact_slot_byte_off(slot_idx, used)
+        let rel = if abs_off >= runtime.INST_OFF_COMPACT_SLOTS { abs_off - runtime.INST_OFF_COMPACT_SLOTS } else { -1 }
+        return if rel >= -1 { rel } else { -1 }
+    }
+    let off = abi.abi_slot_attr_offset(slot_idx, used)
+    if off >= -1 { off } else { -1 }
 }
 
 fn class_has_custom_attr_hooks(cls_val Int) Bool
@@ -65,6 +82,73 @@ pub fn class_shape_from_inst(inst_val Int) Int
         return 0
     }
     if class_has_custom_attr_hooks(cls_val) { return 0 }
+    if runtime.py_inst_is_compact_slots(ip) {
+        let st = runtime.read_i64(ip, runtime.INST_OFF_SLOTS_DICT)
+        if !runtime.val_is_ptr(st) || runtime.obj_kind(runtime.val_as_ptr(st)) != runtime.KIND_TUPLE { return 0 }
+        let used = runtime.py_tuple_len(st)
+        if used <= 0 || used > 16 { return 0 }
+        let desc = runtime.mem_alloc(SHAPE_DESC_SIZE)
+        discard runtime.py_class_fast_flags(cls_val)
+        runtime.py_incref(cls_val)
+        runtime.write_i64(desc, runtime.ClassShapeDescHdrLayout.type.offset_of(cls_val), cls_val)
+        runtime.write_i64(desc, runtime.ClassShapeDescHdrLayout.type.offset_of(shape_id), st)
+        runtime.write_i64(desc, runtime.ClassShapeDescHdrLayout.type.offset_of(used_entries), used)
+        runtime.write_i64(
+            desc,
+            runtime.CLASS_SHAPE_OFF_CLASS_VER,
+            runtime.atomic_load64(runtime.rt_ctrl(), runtime.PivotCtrlBlock.type.offset_of(class_ver))
+        )
+        runtime.write_i64(desc, runtime.CLASS_SHAPE_OFF_DICT_OFF, runtime.INST_OFF_COMPACT_SLOTS)
+        var nf = 0
+        var slot = 0
+        while slot < used && nf < 16
+            invariant 0 <= slot && slot <= used && used <= 16 && 0 <= nf && nf <= 16
+        {
+            let ek = runtime.py_tuple_get_borrowed(st, slot)
+            if runtime.val_is_ptr(ek) && runtime.obj_kind(runtime.val_as_ptr(ek)) == runtime.KIND_STR {
+                let kname = runtime.py_str_to_text(ek)
+                var shadowed = false
+                match runtime.py_class_lookup(cls_val, kname) {
+                    Some(cv) => {
+                        if runtime.val_is_ptr(cv) {
+                            let ck = runtime.obj_kind(runtime.val_as_ptr(cv))
+                            if ck == runtime.KIND_PROPERTY || ck == runtime.KIND_INSTANCE { shadowed = true }
+                        }
+                        runtime.py_decref(cv)
+                    }
+                    None => {}
+                }
+                let soff = abi.abi_compact_slot_byte_off(slot, used)
+                if !shadowed && soff >= 80 {
+                    let ev = runtime.read_i64(ip, soff)
+                    var fjty = JTY_UNKNOWN
+                    if runtime.val_is_float(ev) {
+                        fjty = JTY_FLOAT
+                    } else if runtime.val_is_small_int(ev) && !runtime.val_is_bool(ev) {
+                        fjty = JTY_INT
+                    }
+                    if fjty != JTY_UNKNOWN {
+                        let ek_imm = runtime.py_str_new(kname)
+                        discard runtime.py_str_hash(runtime.val_as_ptr(ek_imm))
+                        runtime.obj_set_immortal(runtime.val_as_ptr(ek_imm))
+                        let foff = runtime.CLASS_SHAPE_OFF_FIELDS + nf * runtime.CLASS_SHAPE_FIELD_STRIDE
+                        runtime.write_i64(desc, foff + runtime.ClassShapeFieldLayout.type.offset_of(name_str), ek_imm)
+                        runtime.write_i64(desc, foff + runtime.ClassShapeFieldLayout.type.offset_of(slot_idx), slot)
+                        runtime.write_i64(desc, foff + runtime.ClassShapeFieldLayout.type.offset_of(field_jty), fjty)
+                        nf += 1
+                    }
+                }
+            }
+            slot += 1
+        }
+        if nf == 0 {
+            runtime.py_decref(cls_val)
+            runtime.mem_free(desc.as(MutPtr[CVoid]))
+            return 0
+        }
+        runtime.write_i64(desc, runtime.ClassShapeDescHdrLayout.type.offset_of(n_fields), nf)
+        return desc
+    }
     let idict = runtime.read_i64(ip, runtime.INST_OFF_DICT)
     let sdict = runtime.read_i64(ip, runtime.INST_OFF_SLOTS_DICT)
     let id_ok = runtime.val_is_ptr(idict) && runtime.obj_kind(runtime.val_as_ptr(idict)) == runtime.KIND_DICT
@@ -173,6 +257,54 @@ pub fn class_shape_from_list(lst_val Int) Int
     if nf < 0 { return 0 }
     if nf > 32 { return 0 }
     let dict_off = class_shape_dict_off(desc)
+    if dict_off == runtime.INST_OFF_COMPACT_SLOTS {
+        let exp_used = runtime.read_i64(desc, runtime.ClassShapeDescHdrLayout.type.offset_of(used_entries))
+        if exp_used <= 0 || exp_used > 16 { return 0 }
+        if n > 1 {
+            let last_v = runtime.read_i64(items, (n - 1) * 8)
+            if !runtime.val_is_ptr(last_v) { return 0 }
+            let lip = runtime.val_as_ptr(last_v)
+            if runtime.obj_kind(lip) != runtime.KIND_INSTANCE
+                || runtime.read_i64(lip, runtime.PyInstanceLayout.type.offset_of(cls_val)) != exp_cls
+                || !runtime.py_inst_is_compact_slots(lip)
+                || runtime.read_i64(lip, runtime.INST_OFF_SLOTS_DICT) != exp_sh {
+                return 0
+            }
+        }
+        let scan_n = if n < 64 { n } else { 64 }
+        var i = 1
+        while i < scan_n
+            invariant 1 <= i && i <= scan_n && scan_n <= 64 && 0 <= nf && nf <= 32 && exp_used <= 16
+        {
+            let ev = runtime.read_i64(items, i * 8)
+            if !runtime.val_is_ptr(ev) { return 0 }
+            let ip = runtime.val_as_ptr(ev)
+            if runtime.obj_kind(ip) != runtime.KIND_INSTANCE
+                || runtime.read_i64(ip, runtime.PyInstanceLayout.type.offset_of(cls_val)) != exp_cls
+                || !runtime.py_inst_is_compact_slots(ip)
+                || runtime.read_i64(ip, runtime.INST_OFF_SLOTS_DICT) != exp_sh {
+                return 0
+            }
+            var fi = 0
+            while fi < nf
+                invariant 0 <= fi && fi <= nf && nf <= 32 && exp_used <= 16
+            {
+                let foff = runtime.CLASS_SHAPE_OFF_FIELDS + fi * runtime.CLASS_SHAPE_FIELD_STRIDE
+                let slot = runtime.read_i64(desc, foff + runtime.ClassShapeFieldLayout.type.offset_of(slot_idx))
+                if slot < 0 || slot >= exp_used { return 0 }
+                let cur_jt = runtime.read_i64(desc, foff + runtime.ClassShapeFieldLayout.type.offset_of(field_jty))
+                let soff = abi.abi_compact_slot_byte_off(slot, exp_used)
+                if soff < 80 { return 0 }
+                let fv = runtime.read_i64(ip, soff)
+                if cur_jt == JTY_INT && runtime.val_is_float(fv) {
+                    runtime.write_i64(desc, foff + runtime.ClassShapeFieldLayout.type.offset_of(field_jty), JTY_FLOAT)
+                }
+                fi += 1
+            }
+            i += 1
+        }
+        return desc
+    }
     let other_off = if dict_off == runtime.INST_OFF_SLOTS_DICT { runtime.INST_OFF_DICT } else { runtime.INST_OFF_SLOTS_DICT }
     // Quick tail check avoids classifying a half-initialized list (`[Point(0), ..., None]`) as `JTY_LIST_INST`!
     if n > 1 {
@@ -325,6 +457,36 @@ pub fn class_shape_validate_inst(inst_val Int, desc Int) Bool
         return false
     }
     let dict_off = class_shape_dict_off(desc)
+    if dict_off == runtime.INST_OFF_COMPACT_SLOTS {
+        if !runtime.py_inst_is_compact_slots(ip) || runtime.read_i64(ip, runtime.INST_OFF_DICT) != 0 { return false }
+        if runtime.read_i64(ip, runtime.INST_OFF_SLOTS_DICT) != runtime.read_i64(desc, runtime.ClassShapeDescHdrLayout.type.offset_of(shape_id)) {
+            return false
+        }
+        let exp_used = runtime.read_i64(desc, runtime.ClassShapeDescHdrLayout.type.offset_of(used_entries))
+        let nf = runtime.read_i64(desc, runtime.ClassShapeDescHdrLayout.type.offset_of(n_fields))
+        if exp_used <= 0 || exp_used > 16 || nf < 0 || nf > 16 { return false }
+        var fi = 0
+        while fi < nf
+            invariant 0 <= fi && fi <= nf && nf <= 16 && exp_used <= 16
+        {
+            let foff = runtime.CLASS_SHAPE_OFF_FIELDS + fi * runtime.CLASS_SHAPE_FIELD_STRIDE
+            let slot = runtime.read_i64(desc, foff + runtime.ClassShapeFieldLayout.type.offset_of(slot_idx))
+            if slot < 0 || slot >= exp_used { return false }
+            let soff = abi.abi_compact_slot_byte_off(slot, exp_used)
+            if soff < 80 { return false }
+            let fjty = runtime.read_i64(desc, foff + runtime.ClassShapeFieldLayout.type.offset_of(field_jty))
+            let fv = runtime.read_i64(ip, soff)
+            if fjty == JTY_FLOAT {
+                if !runtime.val_is_float(fv) { return false }
+            } else if fjty == JTY_INT {
+                if !runtime.val_is_small_int(fv) || runtime.val_is_bool(fv) { return false }
+            } else {
+                return false
+            }
+            fi += 1
+        }
+        return true
+    }
     let other_off = if dict_off == runtime.INST_OFF_SLOTS_DICT { runtime.INST_OFF_DICT } else { runtime.INST_OFF_SLOTS_DICT }
     let other_d = runtime.read_i64(ip, other_off)
     if other_d != 0 && runtime.val_is_ptr(other_d)
@@ -360,6 +522,85 @@ pub fn class_shape_validate_list(lst_val Int, desc Int) Bool
     let exp_used = runtime.read_i64(desc, runtime.ClassShapeDescHdrLayout.type.offset_of(used_entries))
     let nf = runtime.read_i64(desc, runtime.ClassShapeDescHdrLayout.type.offset_of(n_fields))
     let dict_off = class_shape_dict_off(desc)
+    if dict_off == runtime.INST_OFF_COMPACT_SLOTS {
+        if exp_used <= 0 || exp_used > 16 || nf < 0 || nf > 16 { return false }
+        if nf >= 1 && nf <= 4 {
+            let f0 = runtime.CLASS_SHAPE_OFF_FIELDS
+            let f1 = f0 + runtime.CLASS_SHAPE_FIELD_STRIDE
+            let f2 = f0 + 2 * runtime.CLASS_SHAPE_FIELD_STRIDE
+            let f3 = f0 + 3 * runtime.CLASS_SHAPE_FIELD_STRIDE
+            let s0 = runtime.read_i64(desc, f0 + runtime.ClassShapeFieldLayout.type.offset_of(slot_idx))
+            let t0 = runtime.read_i64(desc, f0 + runtime.ClassShapeFieldLayout.type.offset_of(field_jty))
+            let s1 = if nf > 1 { runtime.read_i64(desc, f1 + runtime.ClassShapeFieldLayout.type.offset_of(slot_idx)) } else { 0 }
+            let t1 = if nf > 1 { runtime.read_i64(desc, f1 + runtime.ClassShapeFieldLayout.type.offset_of(field_jty)) } else { 0 }
+            let s2 = if nf > 2 { runtime.read_i64(desc, f2 + runtime.ClassShapeFieldLayout.type.offset_of(slot_idx)) } else { 0 }
+            let t2 = if nf > 2 { runtime.read_i64(desc, f2 + runtime.ClassShapeFieldLayout.type.offset_of(field_jty)) } else { 0 }
+            let s3 = if nf > 3 { runtime.read_i64(desc, f3 + runtime.ClassShapeFieldLayout.type.offset_of(slot_idx)) } else { 0 }
+            let t3 = if nf > 3 { runtime.read_i64(desc, f3 + runtime.ClassShapeFieldLayout.type.offset_of(field_jty)) } else { 0 }
+            if s0 < 0 || s0 >= exp_used || s1 < 0 || s1 >= exp_used || s2 < 0 || s2 >= exp_used || s3 < 0
+                || s3 >= exp_used {
+                return false
+            }
+            let o0 = abi.abi_compact_slot_byte_off(s0, exp_used)
+            let o1 = abi.abi_compact_slot_byte_off(s1, exp_used)
+            let o2 = abi.abi_compact_slot_byte_off(s2, exp_used)
+            let o3 = abi.abi_compact_slot_byte_off(s3, exp_used)
+            if o0 < 80 || o1 < 80 || o2 < 80 || o3 < 80 { return false }
+            var i = 0
+            while i < n
+                invariant 0 <= i && i <= n && n <= 134217728
+            {
+                let ev = runtime.read_i64(items, i * 8)
+                if !runtime.val_is_ptr(ev) { return false }
+                let ip = runtime.val_as_ptr(ev)
+                let meta = runtime.read_i64(ip, runtime.OFF_OB_META)
+                if (meta & 65535) != runtime.KIND_INSTANCE
+                    || (meta & runtime.INST_META_COMPACT_SLOTS) == 0
+                    || runtime.read_i64(ip, runtime.PyInstanceLayout.type.offset_of(cls_val)) != exp_cls
+                    || runtime.read_i64(ip, runtime.INST_OFF_SLOTS_DICT) != exp_sh {
+                    return false
+                }
+                let v0 = runtime.read_i64(ip, o0)
+                if t0 == JTY_FLOAT { if !runtime.val_is_float(v0) { return false } }
+                else if t0 == JTY_INT { if !runtime.val_is_small_int(v0) || runtime.val_is_bool(v0) { return false } }
+                else { return false }
+                if nf > 1 {
+                    let v1 = runtime.read_i64(ip, o1)
+                    if t1 == JTY_FLOAT { if !runtime.val_is_float(v1) { return false } }
+                    else if t1 == JTY_INT {
+                        if !runtime.val_is_small_int(v1) || runtime.val_is_bool(v1) { return false }
+                    }
+                    else { return false }
+                }
+                if nf > 2 {
+                    let v2 = runtime.read_i64(ip, o2)
+                    if t2 == JTY_FLOAT { if !runtime.val_is_float(v2) { return false } }
+                    else if t2 == JTY_INT {
+                        if !runtime.val_is_small_int(v2) || runtime.val_is_bool(v2) { return false }
+                    }
+                    else { return false }
+                }
+                if nf > 3 {
+                    let v3 = runtime.read_i64(ip, o3)
+                    if t3 == JTY_FLOAT { if !runtime.val_is_float(v3) { return false } }
+                    else if t3 == JTY_INT {
+                        if !runtime.val_is_small_int(v3) || runtime.val_is_bool(v3) { return false }
+                    }
+                    else { return false }
+                }
+                i += 1
+            }
+            return true
+        }
+        var i = 0
+        while i < n
+            invariant 0 <= i && i <= n && n <= 134217728
+        {
+            if !class_shape_validate_inst(runtime.read_i64(items, i * 8), desc) { return false }
+            i += 1
+        }
+        return true
+    }
     let other_off = if dict_off == runtime.INST_OFF_SLOTS_DICT { runtime.INST_OFF_DICT } else { runtime.INST_OFF_SLOTS_DICT }
     // Fast hoisted-descriptor loop for common 1..4 field classes (cuts 100k validation cost ~4x!)
     if nf >= 1 && nf <= 4 {
@@ -473,14 +714,21 @@ impl JitKbc {
         _out
     }
 
-    /// Entry-proven zero-branch `dict.ents` extraction supporting both `__dict__` (+48) and `__slots__` (+72).
+    /// Entry-proven zero-branch `dict.ents` / compact-slots base extraction (`__dict__` +48, legacy `__slots__` +72, compact `+80`).
     pub fn emit_inst_load_ents_proven_desc(inout self, raw_val_vid Int, desc Int) Int
         ensures result >= -1 && self.op_count >= 1
     {
         let lo_mask = self.const_i64(281474976710655)
         let iaddr = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, raw_val_vid, lo_mask, MK_A0_A1_VID)
         let inst_p = self.emit_int_to_ptr(iaddr)
-        let dval_p = self.ptr_add_off(inst_p, class_shape_dict_off(desc))
+        let doff = class_shape_dict_off(desc)
+        if doff == runtime.INST_OFF_COMPACT_SLOTS {
+            let _rc = self.ptr_add_off(inst_p, runtime.INST_OFF_COMPACT_SLOTS)
+            let _oc = if self.op_count >= 0 && self.op_count < 1073741823 { self.op_count + 1 } else { 1 }
+            self.op_count = _oc
+            return if _rc >= -1 { _rc } else { -1 }
+        }
+        let dval_p = self.ptr_add_off(inst_p, doff)
         let dval = self.load_ty(dval_p, K_TY_I64, 8)
         let daddr = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, dval, lo_mask, MK_A0_A1_VID)
         let dp = self.emit_int_to_ptr(daddr)
@@ -492,7 +740,7 @@ impl JitKbc {
         _out
     }
 
-    // M9 Entry-Proven Zero-Branch Fixed-Slot Attribute Load (`abi.abi_slot_attr_offset`)!
+    // M9 Entry-Proven Zero-Branch Fixed-Slot Attribute Load (`abi.abi_slot_attr_offset` / `abi_compact_slot_byte_off`)!
     pub fn emit_inst_load_attr_proven(
         inout self,
         ents_p Int,
@@ -508,12 +756,8 @@ impl JitKbc {
         let slot_idx Int = fld.0
         let fjty Int = fld.1
         let used Int = fld.2
-        if slot_idx < 0 { return Err(f"unknown or non-scalar instance attr `{attr_name}`") }
-        if slot_idx > 4095 { return Err(f"unknown or non-scalar instance attr `{attr_name}`") }
-        if used <= 0 { return Err(f"unknown or non-scalar instance attr `{attr_name}`") }
-        if used > 4096 { return Err(f"unknown or non-scalar instance attr `{attr_name}`") }
-        if slot_idx >= used { return Err(f"unknown or non-scalar instance attr `{attr_name}`") }
-        let off = abi.abi_slot_attr_offset(slot_idx, used)
+        let off = class_shape_field_offset(desc, slot_idx, used)
+        if off < 0 { return Err(f"unknown or non-scalar instance attr `{attr_name}`") }
         let fp = self.ptr_add_off(ents_p, off)
         if fjty == JTY_FLOAT {
             let jv = mk_jv(self.load_ty(fp, K_TY_F64, 8), JTY_FLOAT)
@@ -545,12 +789,8 @@ impl JitKbc {
         let slot_idx Int = fld.0
         let fjty Int = fld.1
         let used Int = fld.2
-        if slot_idx < 0 { return Err(f"unknown or non-scalar instance attr store `{attr_name}`") }
-        if slot_idx > 4095 { return Err(f"unknown or non-scalar instance attr store `{attr_name}`") }
-        if used <= 0 { return Err(f"unknown or non-scalar instance attr store `{attr_name}`") }
-        if used > 4096 { return Err(f"unknown or non-scalar instance attr store `{attr_name}`") }
-        if slot_idx >= used { return Err(f"unknown or non-scalar instance attr store `{attr_name}`") }
-        let off = abi.abi_slot_attr_offset(slot_idx, used)
+        let off = class_shape_field_offset(desc, slot_idx, used)
+        if off < 0 { return Err(f"unknown or non-scalar instance attr store `{attr_name}`") }
         let fp = self.ptr_add_off(ents_p, off)
         if fjty == JTY_FLOAT || val.jty == JTY_FLOAT {
             let fv0 = self.to_f64_vid(val)
@@ -595,7 +835,25 @@ impl JitKbc {
         let cls_ok = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, cls, exp_cls, MK_A0_A1_VID)
         self.emit_deopt_bail(env_vid, cls_ok)
 
-        let dval_p = self.ptr_add_off(inst_p, class_shape_dict_off(desc))
+        let doff = class_shape_dict_off(desc)
+        if doff == runtime.INST_OFF_COMPACT_SLOTS {
+            let cm_bit = self.const_i64(runtime.INST_META_COMPACT_SLOTS)
+            let cm_v = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I64, 0, meta, cm_bit, MK_A0_A1_VID)
+            let z0 = self.const_i64(0)
+            let cm_ok = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_NE, cm_v, z0, MK_A0_A1_VID)
+            self.emit_deopt_bail(env_vid, cm_ok)
+            let st_p = self.ptr_add_off(inst_p, runtime.INST_OFF_SLOTS_DICT)
+            let st = self.load_ty(st_p, K_TY_I64, 8)
+            let exp_st = self.const_i64(runtime.read_i64(desc, runtime.ClassShapeDescHdrLayout.type.offset_of(shape_id)))
+            let st_ok = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, st, exp_st, MK_A0_A1_VID)
+            self.emit_deopt_bail(env_vid, st_ok)
+            let _rc = self.ptr_add_off(inst_p, runtime.INST_OFF_COMPACT_SLOTS)
+            let _oc = if self.op_count >= 0 && self.op_count < 1073741823 { self.op_count + 1 } else { 1 }
+            self.op_count = _oc
+            return if _rc >= -1 { _rc } else { -1 }
+        }
+
+        let dval_p = self.ptr_add_off(inst_p, doff)
         let dval = self.load_ty(dval_p, K_TY_I64, 8)
         let d_hi = self.emit(K_OP_LSHR, K_FLAG_NONE, K_TY_I64, 0, dval, sh48, MK_A0_A1_VID)
         let d_isp = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_EQ, d_hi, tag_ptr, MK_A0_A1_VID)
@@ -634,12 +892,8 @@ impl JitKbc {
         let slot_idx Int = fld.0
         let fjty Int = fld.1
         let used Int = fld.2
-        if slot_idx < 0 { return Err(f"unknown or non-scalar instance attr `{attr_name}`") }
-        if slot_idx > 4095 { return Err(f"unknown or non-scalar instance attr `{attr_name}`") }
-        if used <= 0 { return Err(f"unknown or non-scalar instance attr `{attr_name}`") }
-        if used > 4096 { return Err(f"unknown or non-scalar instance attr `{attr_name}`") }
-        if slot_idx >= used { return Err(f"unknown or non-scalar instance attr `{attr_name}`") }
-        let off = abi.abi_slot_attr_offset(slot_idx, used)
+        let off = class_shape_field_offset(desc, slot_idx, used)
+        if off < 0 { return Err(f"unknown or non-scalar instance attr `{attr_name}`") }
         let fp = self.ptr_add_off(ents_p, off)
         let raw = self.load_ty(fp, K_TY_I64, 8)
         let sh48 = self.const_i64(48)
@@ -689,12 +943,8 @@ impl JitKbc {
         let slot_idx Int = fld.0
         let fjty Int = fld.1
         let used Int = fld.2
-        if slot_idx < 0 { return Err(f"unknown or non-scalar instance attr store `{attr_name}`") }
-        if slot_idx > 4095 { return Err(f"unknown or non-scalar instance attr store `{attr_name}`") }
-        if used <= 0 { return Err(f"unknown or non-scalar instance attr store `{attr_name}`") }
-        if used > 4096 { return Err(f"unknown or non-scalar instance attr store `{attr_name}`") }
-        if slot_idx >= used { return Err(f"unknown or non-scalar instance attr store `{attr_name}`") }
-        let off = abi.abi_slot_attr_offset(slot_idx, used)
+        let off = class_shape_field_offset(desc, slot_idx, used)
+        if off < 0 { return Err(f"unknown or non-scalar instance attr store `{attr_name}`") }
         let fp = self.ptr_add_off(ents_p, off)
         // Guard existing slot is non-pointer so we never leak a PyObject*
         let old_bits = self.load_ty(fp, K_TY_I64, 8)

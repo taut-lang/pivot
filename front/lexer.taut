@@ -333,14 +333,18 @@ pure fn mk_tok(kind Int, txt Text, line Int, col Int) Token {
 }
 
 pub pure fn lex_python(src Text) Result[List[Token], Text] {
-    lex_python_flags_impl(src, 0)
+    lex_python_flags_impl(src, 0, true)
+}
+
+pub pure fn lex_python_scalar_ref(src Text) Result[List[Token], Text] {
+    lex_python_flags_impl(src, 0, false)
 }
 
 pub pure fn lex_python_flags(src Text, future_flags Int) Result[List[Token], Text] {
-    lex_python_flags_impl(src, future_flags)
+    lex_python_flags_impl(src, future_flags, true)
 }
 
-pure fn lex_python_flags_impl(src Text, future_flags Int) Result[List[Token], Text] {
+pure fn lex_python_flags_impl(src Text, future_flags Int, use_swar Bool) Result[List[Token], Text] {
     var toks List[Token] = []
     var indents List[Int] = [0]
     var barry_fl = (future_flags & 0x400000) != 0
@@ -352,21 +356,31 @@ pure fn lex_python_flags_impl(src Text, future_flags Int) Result[List[Token], Te
     }
     var line = 1
     var line_start = i
+    var col_pos = i
+    var col_val = 1
     var paren_depth = 0
     var at_bol = true
 
     while i < n
-        invariant 0 <= i && indents.len() >= 1
+        invariant 0 <= i && indents.len() >= 1 && n == src.len()
     {
         // 1. At beginning of logical line (outside brackets), measure indentation
         if at_bol && paren_depth == 0 {
             var col_indent = 0
             var j = i
             while j < n
-                invariant 0 <= j && j <= n
+                invariant 0 <= j && j <= n && n == src.len()
             {
                 let c = src.byte_at(j)
                 if c == 32 {
+                    if use_swar {
+                        let nj = swar64_scan_spaces(src, j)
+                        if nj > j && nj <= n {
+                            col_indent += nj - j
+                            j = nj
+                            continue
+                        }
+                    }
                     col_indent += 1
                     j += 1
                 } else if c == 9 {
@@ -389,23 +403,34 @@ pure fn lex_python_flags_impl(src Text, future_flags Int) Result[List[Token], Te
                 i = j + 1
                 line += 1
                 line_start = i
+                col_pos = i
+                col_val = 1
                 continue
             }
             if nc == 13 {
                 i = if j + 1 < n && src.byte_at(j + 1) == 10 { j + 2 } else { j + 1 }
                 line += 1
                 line_start = i
+                col_pos = i
+                col_val = 1
                 continue
             }
             if nc == 35 {
-                i = j
-                while i < n && src.byte_at(i) != 10
-                    invariant 0 <= i && i <= n
-                { i += 1 }
+                i = if use_swar {
+                    swar64_scan_to_newline(src, j)
+                } else {
+                    var ci = j
+                    while ci < n && src.byte_at(ci) != 10
+                        invariant 0 <= ci && ci <= n
+                    { ci += 1 }
+                    ci
+                }
                 if i < n {
                     i += 1
                     line += 1
                     line_start = i
+                    col_pos = i
+                    col_val = 1
                 }
                 continue
             }
@@ -430,20 +455,41 @@ pure fn lex_python_flags_impl(src Text, future_flags Int) Result[List[Token], Te
 
         if i >= n { break }
         let b = src.byte_at(i)
-        let col = utf8_col_at(src, line_start, i)
 
-        // Whitespace
-        if b.match(32 | 9 | 12) {
+        // Whitespace (skip before column computation for O(1) fast path)
+        if b == 32 {
+            i = if use_swar { swar64_scan_spaces(src, i) } else { i + 1 }
+            continue
+        }
+        if b == 9 || b == 12 {
             i += 1
             continue
         }
 
         // Comment
         if b == 35 {
-            while i < n && src.byte_at(i) != 10
-                invariant 0 <= i && i <= n
-            { i += 1 }
+            if use_swar {
+                i = swar64_scan_to_newline(src, i)
+            } else {
+                while i < n && src.byte_at(i) != 10
+                    invariant 0 <= i && i <= n
+                { i += 1 }
+            }
             continue
+        }
+
+        let col = if use_swar {
+            if col_pos < line_start || col_pos > i {
+                col_pos = line_start
+                col_val = 1
+            }
+            if col_pos >= 0 && col_pos <= i && i <= n {
+                col_val += swar64_count_utf8_cols(src, col_pos, i)
+                col_pos = i
+            }
+            col_val
+        } else {
+            utf8_col_at(src, line_start, i)
         }
 
         // Backslash explicit line continuation
@@ -452,11 +498,15 @@ pure fn lex_python_flags_impl(src Text, future_flags Int) Result[List[Token], Te
                 i += 2
                 line += 1
                 line_start = i
+                col_pos = i
+                col_val = 1
                 continue
             } else if i + 2 < n && src.byte_at(i + 1) == 13 && src.byte_at(i + 2) == 10 {
                 i += 3
                 line += 1
                 line_start = i
+                col_pos = i
+                col_val = 1
                 continue
             } else if i + 1 >= n {
                 return Err(f"SyntaxError at line {line}, col {col + 1}: unexpected EOF while parsing")
@@ -477,6 +527,8 @@ pure fn lex_python_flags_impl(src Text, future_flags Int) Result[List[Token], Te
             }
             line += 1
             line_start = i
+            col_pos = i
+            col_val = 1
             continue
         }
 
@@ -525,11 +577,27 @@ pure fn lex_python_flags_impl(src Text, future_flags Int) Result[List[Token], Te
                 sval,
                 next_i,
                 lc
-            ) = decode_string_literal(src, body_start, qch, is_triple, is_raw, is_fstr || is_tstr, is_bytes, line, col)?
+            ) = decode_string_literal(
+                src,
+                body_start,
+                qch,
+                is_triple,
+                is_raw,
+                is_fstr || is_tstr,
+                is_bytes,
+                line,
+                col,
+                use_swar
+            )?
             let tkind = if is_tstr { TK_TSTRING } else if is_fstr { TK_FSTRING } else if is_bytes { TK_BYTES } else { TK_STR }
             toks.push(mk_tok(tkind, sval, line, col))
             line += lc
             i = if next_i >= 0 { next_i } else { n }
+            if lc > 0 {
+                // Keep incremental column cursor synchronized with `line_start` when a string crosses newlines
+                col_pos = line_start
+                col_val = 1
+            }
             continue
         }
 
@@ -537,11 +605,23 @@ pure fn lex_python_flags_impl(src Text, future_flags Int) Result[List[Token], Te
         if is_alpha(b) {
             let start = i
             var has_non_ascii = false
-            while i < n && is_alnum(src.byte_at(i))
-                invariant 0 <= i && i <= n
-            {
-                if src.byte_at(i) >= 128 { has_non_ascii = true }
-                i += 1
+            if use_swar && b < 128 {
+                i = swar64_scan_ascii_ident(src, i)
+                if i < n && src.byte_at(i) >= 128 {
+                    has_non_ascii = true
+                    while i < n && is_alnum(src.byte_at(i))
+                        invariant 0 <= i && i <= n
+                    {
+                        i += 1
+                    }
+                }
+            } else {
+                while i < n && is_alnum(src.byte_at(i))
+                    invariant 0 <= i && i <= n
+                {
+                    if src.byte_at(i) >= 128 { has_non_ascii = true }
+                    i += 1
+                }
             }
             let raw_word = src[start..i]
             let word = if has_non_ascii { normalize_ident_nfkc(raw_word, line, col)? } else { raw_word }
@@ -594,23 +674,35 @@ pure fn lex_python_flags_impl(src Text, future_flags Int) Result[List[Token], Te
                 }
             }
             var is_flt = false
-            while i < n && (is_digit(src.byte_at(i)) || src.byte_at(i) == 95)
-                invariant 0 <= i && i <= n
-            { i += 1 }
-            if i < n && src.byte_at(i) == 46 {
-                is_flt = true
-                i += 1
+            if use_swar {
+                i = swar64_scan_digits_us(src, i)
+            } else {
                 while i < n && (is_digit(src.byte_at(i)) || src.byte_at(i) == 95)
                     invariant 0 <= i && i <= n
                 { i += 1 }
+            }
+            if i < n && src.byte_at(i) == 46 {
+                is_flt = true
+                i += 1
+                if use_swar {
+                    i = swar64_scan_digits_us(src, i)
+                } else {
+                    while i < n && (is_digit(src.byte_at(i)) || src.byte_at(i) == 95)
+                        invariant 0 <= i && i <= n
+                    { i += 1 }
+                }
             }
             if i < n && (src.byte_at(i) == 101 || src.byte_at(i) == 69) {
                 is_flt = true
                 i += 1
                 if i < n && (src.byte_at(i) == 43 || src.byte_at(i) == 45) { i += 1 }
-                while i < n && (is_digit(src.byte_at(i)) || src.byte_at(i) == 95)
-                    invariant 0 <= i && i <= n
-                { i += 1 }
+                if use_swar {
+                    i = swar64_scan_digits_us(src, i)
+                } else {
+                    while i < n && (is_digit(src.byte_at(i)) || src.byte_at(i) == 95)
+                        invariant 0 <= i && i <= n
+                    { i += 1 }
+                }
             }
             let raw = src[start..i]
             if i < n && (src.byte_at(i) == 106 || src.byte_at(i) == 74) {
