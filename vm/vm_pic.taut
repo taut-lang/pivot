@@ -16,7 +16,6 @@
 import std.ffi
 import pivot.abi
 import pivot.compiler
-import pivot.jit
 import pivot.runtime
 
 const PIC_SLOT_STRIDE Int = runtime.PIC_SLOT_STRIDE
@@ -31,9 +30,19 @@ enum PicKind {
     Store  = 3
 }
 
-fn vm_pic_clear_way(ic_ptr runtime.IcTablePtr, base_off Int) {
+pub record VmPicHit {
+    pub hit Bool
+    pub val Int
+    pub pc  Int
+}
+
+fn vm_pic_clear_way(ic_ptr runtime.IcTablePtr, base_off Int) Bool
+    ensures !result || base_off >= 0
+{
+    if base_off < 0 { return false }
+    if base_off > 167772672 { return false }
     let old_k = ic_ptr.read_i64(base_off + runtime.PicWayLayout.type.offset_of(key_val))
-    if old_k == 0 { return }
+    if old_k == 0 { return false }
     let old_v = ic_ptr.read_i64(base_off + runtime.PicWayLayout.type.offset_of(val_or_shape))
     let kind = ic_ptr.read_i64(base_off + runtime.PicWayLayout.type.offset_of(kind_slot)) & 255
     ic_ptr.write_i64(base_off + runtime.PicWayLayout.type.offset_of(key_val), 0)
@@ -45,40 +54,60 @@ fn vm_pic_clear_way(ic_ptr runtime.IcTablePtr, base_off Int) {
         runtime.py_decref(old_v)
     }
     runtime.py_decref(old_k)
+    true
 }
 
-pub fn vm_pic_clear_slot(ic_ptr runtime.IcTablePtr, aux Int) {
+pub fn vm_pic_clear_slot(ic_ptr runtime.IcTablePtr, aux Int) Int
+    ensures result >= 0
+{
+    if aux < 0 || aux > 1048576 { return 0 }
+    let slot_base = if aux < 65536 {
+        abi.abi_vm_pic_table_off(aux, 65536)
+    } else {
+        aux * PIC_SLOT_STRIDE
+    }
+    if slot_base < 0 { return 0 }
     var w = 0
-    while w < PIC_WAYS {
-        vm_pic_clear_way(ic_ptr, aux * PIC_SLOT_STRIDE + w * PIC_WAY_STRIDE)
+    while w < PIC_WAYS
+        invariant 0 <= w && w <= PIC_WAYS && slot_base >= 0 && slot_base <= 167772160
+    {
+        discard vm_pic_clear_way(ic_ptr, slot_base + w * PIC_WAY_STRIDE)
         w += 1
     }
+    w
 }
 
 fn vm_pic_pick_way(ic_ptr runtime.IcTablePtr, aux Int, cur_cver Int) Int
     ensures result >= 0
 {
     if aux < 0 { return 0 }
-    let slot_base = aux * PIC_SLOT_STRIDE
+    if aux > 1048576 { return 0 }
+    let slot_base = if aux < 65536 {
+        abi.abi_vm_pic_table_off(aux, 65536)
+    } else {
+        aux * PIC_SLOT_STRIDE
+    }
+    if slot_base < 0 { return 0 }
     var w = 0
     while w < PIC_WAYS
-        invariant 0 <= w && w <= PIC_WAYS
+        invariant 0 <= w && w <= PIC_WAYS && slot_base >= 0 && slot_base <= 167772160
     {
         let way_off = abi.abi_jit_pic_slot_offset(w, PIC_WAYS)
-        let off = slot_base + (if way_off >= 0 { way_off } else { 0 })
+        let safe_way = if way_off >= 0 && way_off <= 1024 { way_off } else { 0 }
+        let off = slot_base + safe_way
         let k = ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(key_val))
         if k == 0 { return off }
         let kind = ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(kind_slot)) & 255
         if kind != PicKind.Mod.tag().as(Int)
             && ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(expected_ver)) != cur_cver {
-            vm_pic_clear_way(ic_ptr, off)
+            discard vm_pic_clear_way(ic_ptr, off)
             return off
         }
         w += 1
     }
     let evict = slot_base + (PIC_WAYS - 1) * PIC_WAY_STRIDE
     discard abi.abi_jit_pic_state_next(2, 0, PIC_WAYS)
-    vm_pic_clear_way(ic_ptr, evict)
+    discard vm_pic_clear_way(ic_ptr, evict)
     evict
 }
 
@@ -99,7 +128,8 @@ pub fn vm_call_bound_func_raw(
     let co = runtime.read_i64(fp, runtime.PyFuncLayout.type.offset_of(code_ptr))
     let flags = runtime.read_i64(co, compiler.CodeObjLayout.type.offset_of(flags))
     let argcount = runtime.read_i64(co, compiler.CodeObjLayout.type.offset_of(argcount))
-    if (flags
+    if nargs >= 0 && nargs <= 2
+        && (flags
         & (compiler.CompilerCodeFlagId.CodeFlagGenerator.tag() | compiler.CompilerCodeFlagId.CodeFlagCoroutine.tag() |
             compiler.CompilerCodeFlagId.CodeFlagVararg.tag()
             | compiler.CompilerCodeFlagId.CodeFlagKwarg.tag())) == 0
@@ -111,11 +141,10 @@ pub fn vm_call_bound_func_raw(
             var margs List[Int] = [self_v]
             if nargs >= 1 { margs.push(a0) }
             if nargs >= 2 { margs.push(a1) }
-            match jit.try_call_jit(co, gdict, margs, false) {
-                Ok((true, jres)) => { return jres }
-                Ok((false, _)) => {}
+            match vm_jit_try_call(co, gdict, margs, false) {
+                Ok(jr) => { if jr.hit { return jr.val } }
                 Err(emsg) => {
-                    if !runtime.exc_occurred_c(ctrl) { vm_set_err(emsg) }
+                    if !runtime.exc_occurred_c(ctrl) { discard vm_set_err(emsg) }
                     return runtime.VAL_UNBOUND
                 }
             }
@@ -145,7 +174,7 @@ pub fn vm_call_bound_func_raw(
             runtime.RtCtrlPtr.from_raw(ctrl),
             runtime.DictVal.from(bdict),
         )
-        free_locals_buf(lbuf.addr(), nlocals)
+        discard free_locals_buf(lbuf.addr(), nlocals)
         return res
     }
     let bm = runtime.py_bound_method_new(fn_v, self_v)
@@ -155,7 +184,7 @@ pub fn vm_call_bound_func_raw(
     let r = match vm_call_value(bm, pos, [], []) {
         Ok(v) => v
         Err(msg) => {
-            if !runtime.exc_occurred() { vm_set_err(msg) }
+            if !runtime.exc_occurred() { discard vm_set_err(msg) }
             runtime.VAL_UNBOUND
         }
     }
@@ -174,41 +203,48 @@ fn vm_pic_try_fused_method_call(
     frame_node Int,
     ctrl Int,
     bdict Int,
-) (Bool, Int, Int) {
-    if pc >= ins_len { return (false, 0, pc) }
+) VmPicHit
+    ensures result.pc >= 0
+{
+    if pc < 0 {
+        return VmPicHit { hit = false, val = 0, pc = 0 }
+    }
+    if pc >= ins_len || pc > 67108864 {
+        return VmPicHit { hit = false, val = 0, pc = pc }
+    }
     let ins0 = ins_ptr.read_instr(pc)
     let op0 = compiler.decode_op(ins0)
     let arg0 = compiler.decode_arg(ins0)
     if op0 == compiler.OP_CALL && arg0 == 0 {
         if frame_node != 0 { runtime.vm_frame_set_pc(frame_node, pc) }
         let rv = vm_call_bound_func_raw(fn_v, obj, 0, 0, 0, ctrl, bdict)
-        return (true, rv, pc + 1)
+        return VmPicHit { hit = true, val = rv, pc = pc + 1 }
     }
     if pc + 1 < ins_len && (op0 == compiler.OP_LOAD_FAST || op0 == compiler.OP_LOAD_CONST) {
         let ins1 = ins_ptr.read_instr(pc + 1)
         let op1 = compiler.decode_op(ins1)
         let arg1 = compiler.decode_arg(ins1)
         if op1 == compiler.OP_CALL && arg1 == 1 {
-            let v0 = if op0 == compiler.OP_LOAD_FAST { lbuf.read_slot(arg0) } else { consts_ptr.read_i64(arg0 * 8) }
+            let v0 = if op0 == compiler.OP_LOAD_FAST { lbuf.read_slot(arg0) } else { consts_ptr.read_i64(wrapping { arg0 * 8 }) }
             if v0 != runtime.VAL_UNBOUND {
                 if frame_node != 0 { runtime.vm_frame_set_pc(frame_node, pc + 1) }
                 let rv = vm_call_bound_func_raw(fn_v, obj, v0, 0, 1, ctrl, bdict)
-                return (true, rv, pc + 2)
+                return VmPicHit { hit = true, val = rv, pc = pc + 2 }
             }
         } else if pc + 2 < ins_len && (op1 == compiler.OP_LOAD_FAST || op1 == compiler.OP_LOAD_CONST) {
             let ins2 = ins_ptr.read_instr(pc + 2)
             if compiler.decode_op(ins2) == compiler.OP_CALL && compiler.decode_arg(ins2) == 2 {
-                let v0 = if op0 == compiler.OP_LOAD_FAST { lbuf.read_slot(arg0) } else { consts_ptr.read_i64(arg0 * 8) }
-                let v1 = if op1 == compiler.OP_LOAD_FAST { lbuf.read_slot(arg1) } else { consts_ptr.read_i64(arg1 * 8) }
+                let v0 = if op0 == compiler.OP_LOAD_FAST { lbuf.read_slot(arg0) } else { consts_ptr.read_i64(wrapping { arg0 * 8 }) }
+                let v1 = if op1 == compiler.OP_LOAD_FAST { lbuf.read_slot(arg1) } else { consts_ptr.read_i64(wrapping { arg1 * 8 }) }
                 if v0 != runtime.VAL_UNBOUND && v1 != runtime.VAL_UNBOUND {
                     if frame_node != 0 { runtime.vm_frame_set_pc(frame_node, pc + 2) }
                     let rv = vm_call_bound_func_raw(fn_v, obj, v0, v1, 2, ctrl, bdict)
-                    return (true, rv, pc + 3)
+                    return VmPicHit { hit = true, val = rv, pc = pc + 3 }
                 }
             }
         }
     }
-    (false, 0, pc)
+    VmPicHit { hit = false, val = 0, pc = pc }
 }
 
 fn is_pseudo_module_ptr(p Int) Bool
@@ -216,12 +252,13 @@ fn is_pseudo_module_ptr(p Int) Bool
 {
     if p <= 0 { return false }
     let mtag = wrapping { (((runtime.read_i64(p, runtime.OFF_OB_META).wrapping_as(UInt64)) >> 32u64).wrapping_as(Int)) }
-    runtime.RuntimeMemId.from_tag(mtag).match(Some(runtime.RuntimeMemId.FrameMetaMagic) |
+    let ok = runtime.RuntimeMemId.from_tag(mtag).match(Some(runtime.RuntimeMemId.FrameMetaMagic) |
         Some(runtime.RuntimeMemId.TbMetaMagic) | Some(runtime.RuntimeMemId.CodeMetaMagic))
+    if ok { return true }
+    false
 }
 
 /// Fast 4-way PIC probe for `OP_LOAD_ATTR_CACHED`.
-/// Returns `(hit, result_pyval_or_UNBOUND, new_pc)`.
 pub fn vm_pic_load_hit(
     obj Int,
     ic_ptr runtime.IcTablePtr,
@@ -236,9 +273,14 @@ pub fn vm_pic_load_hit(
     cur_tid Int,
     ctrl Int,
     bdict Int,
-) (Bool, Int, Int) {
-    if ic_ptr.is_null() || aux < 0 || aux >= ic_len || !runtime.val_is_ptr(obj) {
-        return (false, 0, pc)
+) VmPicHit
+    ensures result.pc >= 0
+{
+    if pc < 0 {
+        return VmPicHit { hit = false, val = 0, pc = 0 }
+    }
+    if ic_ptr.is_null() || aux < 0 || aux >= ic_len || aux > 1048576 || !runtime.val_is_ptr(obj) {
+        return VmPicHit { hit = false, val = 0, pc = pc }
     }
     let p = runtime.val_as_ptr(obj)
     let ok = runtime.obj_kind(p)
@@ -246,17 +288,19 @@ pub fn vm_pic_load_hit(
     if ok == runtime.KIND_INSTANCE {
         let cls = runtime.read_i64(p, runtime.PyInstanceLayout.type.offset_of(cls_val))
         let sdict = runtime.read_i64(p, runtime.INST_OFF_SLOTS_DICT)
-        if sdict != 0 { return (false, 0, pc) }
+        if sdict != 0 { return VmPicHit { hit = false, val = 0, pc = pc } }
         let idict = runtime.read_i64(p, runtime.INST_OFF_DICT)
-        if !runtime.val_is_ptr(idict) { return (false, 0, pc) }
+        if !runtime.val_is_ptr(idict) { return VmPicHit { hit = false, val = 0, pc = pc } }
         let dp = runtime.val_as_ptr(idict)
         let sh = runtime.read_i64(dp, runtime.DICT_OFF_SHAPE)
         let cver = runtime.atomic_load64(ctrl, runtime.PivotCtrlBlock.type.offset_of(class_ver))
         var w = 0
-        while w < PIC_WAYS {
+        while w < PIC_WAYS
+            invariant 0 <= w && w <= PIC_WAYS && pc >= 0 && slot_base >= 0 && slot_base <= 167772160
+        {
             let off = slot_base + w * PIC_WAY_STRIDE
             let wk = ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(key_val))
-            if wk == 0 { return (false, 0, pc) }
+            if wk == 0 { return VmPicHit { hit = false, val = 0, pc = pc } }
             if wk == cls && ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(expected_ver)) == cver {
                 let ks = ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(kind_slot))
                 let kind = ks & 255
@@ -264,49 +308,52 @@ pub fn vm_pic_load_hit(
                     && ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(val_or_shape)) == sh {
                     let sidx = (ks >> 8) & 16777215
                     let ents = runtime.read_i64(dp, runtime.DICT_OFF_ENTRIES)
-                    let fv = runtime.read_i64(ents, sidx * runtime.DICT_ENTRY_STRIDE + runtime.DICT_ENT_OFF_VAL)
+                    let fv = runtime.read_i64(ents, wrapping { sidx * runtime.DICT_ENTRY_STRIDE + runtime.DICT_ENT_OFF_VAL })
                     runtime.py_incref_tid(fv, cur_tid)
-                    return (true, fv, pc)
+                    return VmPicHit { hit = true, val = fv, pc = pc }
                 }
                 if kind == PicKind.Method.tag().as(Int)
                     && ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(aux2)) == sh {
                     let fn_v = ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(val_or_shape))
                     runtime.py_incref_tid(fn_v, cur_tid)
-                    let (fused, rv, npc) = vm_pic_try_fused_method_call(
+                    let fh = vm_pic_try_fused_method_call(
                         fn_v, obj, ins_ptr, ins_len, consts_ptr, lbuf, pc, frame_node, ctrl, bdict,
                     )
-                    if fused {
+                    if fh.hit {
                         runtime.py_decref_tid(fn_v, cur_tid)
-                        return (true, rv, npc)
+                        let fpc = if fh.pc >= 0 { fh.pc } else { 0 }
+                        return VmPicHit { hit = true, val = fh.val, pc = fpc }
                     }
                     let bm = runtime.py_bound_method_new(fn_v, obj)
                     runtime.py_decref_tid(fn_v, cur_tid)
-                    return (true, bm, pc)
+                    return VmPicHit { hit = true, val = bm, pc = pc }
                 }
             }
             w += 1
         }
-        return (false, 0, pc)
+        return VmPicHit { hit = false, val = 0, pc = pc }
     }
     if ok == runtime.KIND_MODULE && !is_pseudo_module_ptr(p) {
         let mdict = runtime.read_i64(p, runtime.PyModuleLayout.type.offset_of(dict_val))
         let mver = runtime.py_dict_ver(mdict)
         var w = 0
-        while w < PIC_WAYS {
+        while w < PIC_WAYS
+            invariant 0 <= w && w <= PIC_WAYS && pc >= 0 && slot_base >= 0 && slot_base <= 167772160
+        {
             let off = slot_base + w * PIC_WAY_STRIDE
             let wk = ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(key_val))
-            if wk == 0 { return (false, 0, pc) }
+            if wk == 0 { return VmPicHit { hit = false, val = 0, pc = pc } }
             if wk == obj
                 && (ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(kind_slot)) & 255) == PicKind.Mod.tag().as(Int)
                 && ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(expected_ver)) == mver {
                 let cv = ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(val_or_shape))
                 runtime.py_incref_tid(cv, cur_tid)
-                return (true, cv, pc)
+                return VmPicHit { hit = true, val = cv, pc = pc }
             }
             w += 1
         }
     }
-    (false, 0, pc)
+    VmPicHit { hit = false, val = 0, pc = pc }
 }
 
 /// Slow path / PIC miss fill for `OP_LOAD_ATTR` and `OP_LOAD_ATTR_CACHED`.
@@ -358,7 +405,7 @@ pub fn vm_pic_load_miss_fill(
                             ic_ptr.write_i64(woff + runtime.PicWayLayout.type.offset_of(expected_ver), cver)
                             ic_ptr.write_i64(woff + runtime.PicWayLayout.type.offset_of(kind_slot), (sidx << 8) | PicKind.Field.tag().as(Int))
                             ic_ptr.write_i64(woff + runtime.PicWayLayout.type.offset_of(aux2), 0)
-                            quicken_opcode(ins_ptr, instr_pc, compiler.OP_LOAD_ATTR_CACHED)
+                            discard quicken_opcode(ins_ptr, instr_pc, compiler.OP_LOAD_ATTR_CACHED)
                         }
                         return Some(fv)
                     }
@@ -374,7 +421,7 @@ pub fn vm_pic_load_miss_fill(
                                     ic_ptr.write_i64(woff + runtime.PicWayLayout.type.offset_of(expected_ver), cver)
                                     ic_ptr.write_i64(woff + runtime.PicWayLayout.type.offset_of(kind_slot), PicKind.Method.tag().as(Int))
                                     ic_ptr.write_i64(woff + runtime.PicWayLayout.type.offset_of(aux2), sh)
-                                    quicken_opcode(ins_ptr, instr_pc, compiler.OP_LOAD_ATTR_CACHED)
+                                    discard quicken_opcode(ins_ptr, instr_pc, compiler.OP_LOAD_ATTR_CACHED)
                                 } else {
                                     runtime.py_decref(cv)
                                 }
@@ -402,7 +449,7 @@ pub fn vm_pic_load_miss_fill(
                         ic_ptr.write_i64(woff + runtime.PicWayLayout.type.offset_of(expected_ver), ver)
                         ic_ptr.write_i64(woff + runtime.PicWayLayout.type.offset_of(kind_slot), PicKind.Mod.tag().as(Int))
                         ic_ptr.write_i64(woff + runtime.PicWayLayout.type.offset_of(aux2), 0)
-                        quicken_opcode(ins_ptr, instr_pc, compiler.OP_LOAD_ATTR_CACHED)
+                        discard quicken_opcode(ins_ptr, instr_pc, compiler.OP_LOAD_ATTR_CACHED)
                     }
                     return Some(mv)
                 }
@@ -429,11 +476,11 @@ pub fn vm_pic_store_attr(
     if obj == 0 {
         let aname0 = runtime.py_str_to_text(name_val)
         runtime.py_decref_tid(val, cur_tid)
-        vm_set_err("AttributeError: 'float' object has no attribute '" ++ aname0 ++ "'")
+        discard vm_set_err("AttributeError: 'float' object has no attribute '" ++ aname0 ++ "'")
         return true
     }
     let st_ok = runtime.atomic_load64(ctrl, runtime.CTRL_ACTIVE_THREADS) <= 1
-    if st_ok && !ic_ptr.is_null() && aux >= 0 && aux < ic_len && runtime.val_is_ptr(obj) {
+    if st_ok && !ic_ptr.is_null() && aux >= 0 && aux < ic_len && aux <= 1048576 && runtime.val_is_ptr(obj) {
         let p = runtime.val_as_ptr(obj)
         if runtime.obj_kind(p) == runtime.KIND_INSTANCE && runtime.read_i64(p, runtime.INST_OFF_SLOTS_DICT) == 0 {
             let cls = runtime.read_i64(p, runtime.PyInstanceLayout.type.offset_of(cls_val))
@@ -445,7 +492,7 @@ pub fn vm_pic_store_attr(
                 let slot_base = aux * PIC_SLOT_STRIDE
                 var w = 0
                 while w < PIC_WAYS
-                    invariant 0 <= w && w <= PIC_WAYS
+                    invariant 0 <= w && w <= PIC_WAYS && obj != 0 && slot_base >= 0 && slot_base <= 167772160
                 {
                     let off = slot_base + w * PIC_WAY_STRIDE
                     let wk = ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(key_val))
@@ -455,7 +502,7 @@ pub fn vm_pic_store_attr(
                         && ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(val_or_shape)) == sh {
                         let sidx = (ic_ptr.read_i64(off + runtime.PicWayLayout.type.offset_of(kind_slot)) >> 8) & 16777215
                         let ents = runtime.read_i64(dp, runtime.DICT_OFF_ENTRIES)
-                        let voff = sidx * runtime.DICT_ENTRY_STRIDE + runtime.DICT_ENT_OFF_VAL
+                        let voff = wrapping { sidx * runtime.DICT_ENTRY_STRIDE + runtime.DICT_ENT_OFF_VAL }
                         let old_v = runtime.read_i64(ents, voff)
                         runtime.write_i64(ents, voff, val)
                         discard runtime.atomic_add64(dp, runtime.OFF_OB_META, 4294967296)
@@ -476,9 +523,10 @@ pub fn vm_pic_store_attr(
     }
     let aname = runtime.py_str_to_text(name_val)
     let res = runtime.py_setattr_val(obj, aname, val)
+    var out_err = false
     match res {
         Ok(_) => {
-            if st_ok && !ic_ptr.is_null() && aux >= 0 && aux < ic_len
+            if st_ok && !ic_ptr.is_null() && aux >= 0 && aux < ic_len && aux <= 1048576
                 && runtime.val_is_ptr(obj) && aname != "__dict__" && aname != "__class__" {
                 let p = runtime.val_as_ptr(obj)
                 if runtime.obj_kind(p) == runtime.KIND_INSTANCE
@@ -495,7 +543,7 @@ pub fn vm_pic_store_attr(
                             var dup = false
                             var dw = 0
                             while dw < PIC_WAYS
-                                invariant 0 <= dw && dw <= PIC_WAYS
+                                invariant 0 <= dw && dw <= PIC_WAYS && obj != 0 && slot_base >= 0 && slot_base <= 167772160
                             {
                                 let doff = slot_base + dw * PIC_WAY_STRIDE
                                 if ic_ptr.read_i64(doff + runtime.PicWayLayout.type.offset_of(key_val)) == cls
@@ -522,13 +570,13 @@ pub fn vm_pic_store_attr(
             }
             runtime.py_decref_tid(val, cur_tid)
             runtime.py_decref_tid(obj, cur_tid)
-            false
         }
         Err(e) => {
             runtime.py_decref_tid(val, cur_tid)
             runtime.py_decref_tid(obj, cur_tid)
-            vm_set_err(e)
-            true
+            discard vm_set_err(e)
+            out_err = true
         }
     }
+    out_err
 }

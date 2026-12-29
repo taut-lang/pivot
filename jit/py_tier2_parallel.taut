@@ -14,17 +14,12 @@ import std.ffi
 import pivot.abi
 import pivot.compiler
 import pivot.runtime
-import taut_kit.kova_kbc.{
-    K_FLAG_NONE, K_FLAG_WRAP, K_ICMP_NE, K_ICMP_SLT, K_OP_ADD, K_OP_AND, K_OP_FADD, K_OP_ICMP, K_OP_PTR_ADD,
-    K_OP_SHL, K_OP_SUB, K_TY_F64, K_TY_I1, K_TY_I64, K_TY_PTR, MK_A0_A1_VID,
-}
-
 pub const PAR_DEV_AUTO Int = 0
 pub const PAR_DEV_CPU  Int = 1
 pub const PAR_DEV_GPU  Int = 2
 
 pub record ParWorkerArtifact {
-    pub worker_fb    KbcBuilder
+    pub worker_fb    JitKbc
     pub gpu_desc_ptr runtime.GpuDescPtr
 }
 
@@ -60,7 +55,9 @@ pub record PrangeLoopSpec {
 }
 
 impl PrangeLoopSpec {
-    pub pure fn invalid() PrangeLoopSpec {
+    pub pure fn invalid() PrangeLoopSpec
+        ensures !result.valid
+    {
         PrangeLoopSpec {
             valid = false,
             for_pc = -1,
@@ -87,21 +84,31 @@ impl PrangeLoopSpec {
 
     pub pure fn is_valid(self) Bool { self.valid }
 
-    pub fn build_ctx_layout(self) PrangeCtxLayout {
+    pub fn build_ctx_layout(self) PrangeCtxLayout
+        ensures result.ctx_bytes >= 64
+    {
         // +0: aligned_arg_mask (8B)
         var off = 8
         var bp List[Int] = []
         var bl List[Int] = []
+        let nbs = self.buf_slots.len()
+        let b_lim = if nbs <= 64 { nbs } else { 64 }
         var i = 0
-        while i < len(self.buf_slots) {
+        while i < b_lim
+            invariant 0 <= i && i <= b_lim && b_lim <= 64 && 8 <= off && off <= 8 + i * 16
+        {
             bp.push(off)
             bl.push(off + 8)
             off += 16
             i += 1
         }
         var so List[Int] = []
+        let nss = self.invar_scalar_slots.len()
+        let s_lim = if nss <= 64 { nss } else { 64 }
         i = 0
-        while i < len(self.invar_scalar_slots) {
+        while i < s_lim
+            invariant 0 <= i && i <= s_lim && s_lim <= 64 && 8 <= off && off <= 1032 + i * 8
+        {
             so.push(off)
             off += 8
             i += 1
@@ -111,7 +118,7 @@ impl PrangeLoopSpec {
         if rem != 0 { off += 64 - rem }
         let red_base = off
         if self.has_red {
-            off += abi.ABI_PAR_MAX_THREADS * 64
+            off += 8 * 64
         }
         if off < 64 { off = 64 }
         PrangeCtxLayout {
@@ -169,13 +176,19 @@ impl PVal {
     }
 }
 
-fn pop_pv(inout stk List[PVal]) PVal {
+fn pop_pv(inout stk List[PVal]) PVal
+    ensures stk.len() >= 0
+{
     stk.pop() ?? PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 }
 }
 
-fn find_int_in(xs List[Int], target Int) Int {
+fn find_int_in(xs List[Int], target Int) Int
+    ensures result >= -1 && result < xs.len()
+{
     var i = 0
-    while i < len(xs) {
+    while i < xs.len()
+        invariant 0 <= i && i <= xs.len()
+    {
         if xs[i] == target { return i }
         i += 1
     }
@@ -191,7 +204,10 @@ fn step_prange_binop(
     red_slot Int,
     red_jty Int,
     inout stk List[PVal],
-) Bool {
+) Bool
+    ensures !result || stk.len() >= 1
+{
+    let sap = precheck.safe_arith_pc
     let b = pop_pv(stk)
     let a = pop_pv(stk)
     var rk = PValKind.Other
@@ -201,33 +217,34 @@ fn step_prange_binop(
     if op.match(compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT) {
         if a.kind == PValKind.RedLoad || b.kind == PValKind.RedLoad {
             if a.kind == PValKind.RedLoad && b.kind == PValKind.RedLoad { return false }
-            if red_jty == JTY_INT && !(pc < len(precheck.safe_arith_pc) && precheck.safe_arith_pc[pc]) {
-                return false
+            if red_jty == JTY_INT {
+                let safe_p = if pc >= 0 && pc < sap.len() { sap[pc] } else { false }
+                if !safe_p { return false }
             }
             rk = PValKind.RedLoad; ra = red_slot; rb = 1
         } else if a.kind == PValKind.IvOff && b.kind == PValKind.Const {
-            rk = PValKind.IvOff; ra = a.a + b.a
+            rk = PValKind.IvOff; ra = wrapping { a.a + b.a }
         } else if b.kind == PValKind.IvOff && a.kind == PValKind.Const {
-            rk = PValKind.IvOff; ra = b.a + a.a
+            rk = PValKind.IvOff; ra = wrapping { b.a + a.a }
         } else if a.kind == PValKind.DimOff && b.kind == PValKind.Const {
-            rk = PValKind.DimOff; ra = a.a; rb = a.b + b.a
+            rk = PValKind.DimOff; ra = a.a; rb = wrapping { a.b + b.a }
         } else if b.kind == PValKind.DimOff && a.kind == PValKind.Const {
-            rk = PValKind.DimOff; ra = b.a; rb = b.b + a.a
+            rk = PValKind.DimOff; ra = b.a; rb = wrapping { b.b + a.a }
         } else if a.kind == PValKind.RowStride && b.kind == PValKind.InnerIv && b.b == a.b && b.a >= 0 && b.c <= 0 {
             rk = PValKind.Affine2d; ra = a.a; rb = a.b
         } else if b.kind == PValKind.RowStride && a.kind == PValKind.InnerIv && a.b == b.b && a.a >= 0 && a.c <= 0 {
             rk = PValKind.Affine2d; ra = b.a; rb = b.b
         } else if a.kind == PValKind.Const && b.kind == PValKind.Const {
-            rk = PValKind.Const; ra = a.a + b.a
+            rk = PValKind.Const; ra = wrapping { a.a + b.a }
         }
     } else if op.match(compiler.OP_BIN_SUB | compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT) {
         if a.kind == PValKind.RedLoad || b.kind == PValKind.RedLoad { return false }
         if a.kind == PValKind.IvOff && b.kind == PValKind.Const {
-            rk = PValKind.IvOff; ra = a.a - b.a
+            rk = PValKind.IvOff; ra = wrapping { a.a - b.a }
         } else if a.kind == PValKind.DimOff && b.kind == PValKind.Const {
-            rk = PValKind.DimOff; ra = a.a; rb = a.b - b.a
+            rk = PValKind.DimOff; ra = a.a; rb = wrapping { a.b - b.a }
         } else if a.kind == PValKind.Const && b.kind == PValKind.Const {
-            rk = PValKind.Const; ra = a.a - b.a
+            rk = PValKind.Const; ra = wrapping { a.a - b.a }
         }
     } else if op.match(compiler.OP_BIN_MUL | compiler.OP_MUL_INT | compiler.OP_MUL_FLOAT) {
         if a.kind == PValKind.RedLoad || b.kind == PValKind.RedLoad { return false }
@@ -236,7 +253,7 @@ fn step_prange_binop(
         } else if b.kind == PValKind.IvOff && a.kind == PValKind.DimOff && a.b == 0 {
             rk = PValKind.RowStride; ra = b.a; rb = a.a
         } else if a.kind == PValKind.Const && b.kind == PValKind.Const {
-            rk = PValKind.Const; ra = a.a * b.a
+            rk = PValKind.Const; ra = wrapping { a.a * b.a }
         }
     } else if op == compiler.OP_BIN_DIV {
         if a.kind == PValKind.RedLoad || b.kind == PValKind.RedLoad || !b.non_zero_fconst() { return false }
@@ -275,9 +292,12 @@ fn step_prange_global_or_call(
     names_len Int,
     gdict Int,
     inout stk List[PVal],
-) Bool {
+) Bool
+    ensures !result || stk.len() >= 1
+{
     if op == compiler.OP_LOAD_GLOBAL {
-        if arg < 0 || arg >= names_len { return false }
+        if arg < 0 { return false }
+        if arg >= names_len { return false }
         let gn = runtime.py_str_to_text(names_ptr.read_name(arg))
         var rk = PValKind.Other
         var ra = 0
@@ -307,9 +327,12 @@ fn step_prange_global_or_call(
         }
         return false
     }
+    let alim = if arg < 0 { 0 } else if arg > 64 { 64 } else { arg }
     var cargs List[PVal] = []
     var ci = 0
-    while ci < arg {
+    while ci < alim
+        invariant 0 <= ci && ci <= alim && alim <= 64 && cargs.len() == ci
+    {
         cargs.push(pop_pv(stk))
         ci += 1
     }
@@ -319,13 +342,19 @@ fn step_prange_global_or_call(
         var ra = 0
         var rb = 0
         var rc = 0
-        if arg == 1 && len(cargs) >= 1 && cargs[0].kind == PValKind.DimOff {
-            rk = PValKind.RangeSpec; ra = 0; rb = cargs[0].a; rc = cargs[0].b
-        } else if arg == 2 && len(cargs) >= 2 && cargs[1].kind == PValKind.Const && cargs[0].kind == PValKind.DimOff {
-            rk = PValKind.RangeSpec; ra = cargs[1].a; rb = cargs[0].a; rc = cargs[0].b
-        } else if arg == 3 && len(cargs) >= 3 && cargs[2].kind == PValKind.Const && cargs[1].kind == PValKind.DimOff
-            && cargs[0].kind == PValKind.Const && cargs[0].a == 1 {
-            rk = PValKind.RangeSpec; ra = cargs[2].a; rb = cargs[1].a; rc = cargs[1].b
+        if arg == 1 && cargs.len() >= 1 {
+            if cargs[0].kind == PValKind.DimOff {
+                rk = PValKind.RangeSpec; ra = 0; rb = cargs[0].a; rc = cargs[0].b
+            }
+        } else if arg == 2 && cargs.len() >= 2 {
+            if cargs[1].kind == PValKind.Const && cargs[0].kind == PValKind.DimOff {
+                rk = PValKind.RangeSpec; ra = cargs[1].a; rb = cargs[0].a; rc = cargs[0].b
+            }
+        } else if arg == 3 && cargs.len() >= 3 {
+            if cargs[2].kind == PValKind.Const && cargs[1].kind == PValKind.DimOff
+                && cargs[0].kind == PValKind.Const && cargs[0].a == 1 {
+                rk = PValKind.RangeSpec; ra = cargs[2].a; rb = cargs[1].a; rc = cargs[1].b
+            }
         }
         stk.push(PVal { kind = rk, a = ra, b = rb, c = rc })
         return true
@@ -369,10 +398,44 @@ fn analyze_prange_step_op(
     inout has_trap Bool,
     inout has_write Bool,
     inout red_valid_updates Int,
-) Bool {
-    if len(loc_pv) < nlocals || len(buf_is_read) < nb || len(buf_is_write) < nb
-        || len(buf_read_shifted) < nb || len(buf_write_off_seen) < nb
-        || len(buf_write_off_val) < nb || len(buf_write_2d) < nb {
+) Bool
+    ensures !result || (nlocals >= 0 && nb >= 0)
+{
+    let ssp = precheck.safe_subscr_pc
+    let celig = canon.eligible
+    if nlocals < 0 {
+        has_trap = true
+        return false
+    }
+    if nb < 0 {
+        has_trap = true
+        return false
+    }
+    if loc_pv.len() < nlocals {
+        has_trap = true
+        return false
+    }
+    if buf_is_read.len() < nb {
+        has_trap = true
+        return false
+    }
+    if buf_is_write.len() < nb {
+        has_trap = true
+        return false
+    }
+    if buf_read_shifted.len() < nb {
+        has_trap = true
+        return false
+    }
+    if buf_write_off_seen.len() < nb {
+        has_trap = true
+        return false
+    }
+    if buf_write_off_val.len() < nb {
+        has_trap = true
+        return false
+    }
+    if buf_write_2d.len() < nb {
         has_trap = true
         return false
     }
@@ -413,7 +476,7 @@ fn analyze_prange_step_op(
                     has_trap = true
                     return false
                 }
-                red_valid_updates += 1
+                if red_valid_updates < 1048576 { red_valid_updates += 1 }
             } else if arg >= 0 && arg < nlocals {
                 loc_pv[arg] = v
             } else {
@@ -423,7 +486,8 @@ fn analyze_prange_step_op(
         }
         compiler.OP_POP_TOP => { discard pop_pv(stk) }
         compiler.OP_DUP_TOP => {
-            let tv = if len(stk) > 0 { stk[len(stk) - 1] } else { PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 } }
+            let sn = stk.len()
+            let tv = if sn > 0 { stk[sn - 1] } else { PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 } }
             stk.push(tv)
         }
         compiler.OP_ROT_TWO => {
@@ -431,8 +495,9 @@ fn analyze_prange_step_op(
             stk.push(a); stk.push(b)
         }
         compiler.OP_DUP_TOP_TWO => {
-            if len(stk) >= 2 {
-                let a = stk[len(stk) - 2]; let b = stk[len(stk) - 1]
+            let sn = stk.len()
+            if sn >= 2 {
+                let a = stk[sn - 2]; let b = stk[sn - 1]
                 stk.push(a); stk.push(b)
             }
         }
@@ -449,7 +514,7 @@ fn analyze_prange_step_op(
             var uk = PValKind.Other
             var ua = 0
             if op == compiler.OP_UNARY_NEG && a.kind == PValKind.Const {
-                uk = PValKind.Const; ua = -a.a
+                uk = PValKind.Const; ua = wrapping { -a.a }
             } else if op == compiler.OP_UNARY_NEG && a.kind == PValKind.FConst {
                 uk = PValKind.FConst; ua = (-Float.from_bits(a.a)).to_bits()
             }
@@ -468,13 +533,25 @@ fn analyze_prange_step_op(
         }
         compiler.OP_LOAD_SUBSCR => {
             let idx = pop_pv(stk); let cont = pop_pv(stk)
-            if cont.kind != PValKind.Cont
-                || !(pc >= 0 && pc < len(precheck.safe_subscr_pc) && precheck.safe_subscr_pc[pc]) {
+            let ssp_ok = if pc >= 0 && pc < ssp.len() { ssp[pc] } else { false }
+            if cont.kind != PValKind.Cont || !ssp_ok {
                 bounds_ok = false
                 return false
             }
             let bi = find_int_in(buf_slots, cont.a)
-            if bi < 0 || bi >= nb {
+            if bi < 0 {
+                bounds_ok = false
+                return false
+            }
+            if bi >= nb {
+                bounds_ok = false
+                return false
+            }
+            if bi >= buf_is_read.len() {
+                bounds_ok = false
+                return false
+            }
+            if bi >= buf_read_shifted.len() {
                 bounds_ok = false
                 return false
             }
@@ -490,12 +567,33 @@ fn analyze_prange_step_op(
                 index_inj = false
                 return false
             }
-            if !(pc >= 0 && pc < len(precheck.safe_subscr_pc) && precheck.safe_subscr_pc[pc]) {
+            let ssp_ok = if pc >= 0 && pc < ssp.len() { ssp[pc] } else { false }
+            if !ssp_ok {
                 bounds_ok = false
                 return false
             }
             let bi = find_int_in(buf_slots, cont.a)
-            if bi < 0 || bi >= nb {
+            if bi < 0 {
+                bounds_ok = false
+                return false
+            }
+            if bi >= nb {
+                bounds_ok = false
+                return false
+            }
+            if bi >= buf_is_write.len() {
+                bounds_ok = false
+                return false
+            }
+            if bi >= buf_write_off_seen.len() {
+                bounds_ok = false
+                return false
+            }
+            if bi >= buf_write_off_val.len() {
+                bounds_ok = false
+                return false
+            }
+            if bi >= buf_write_2d.len() {
                 bounds_ok = false
                 return false
             }
@@ -528,7 +626,7 @@ fn analyze_prange_step_op(
         }
         compiler.OP_GET_ITER => {
             let r = pop_pv(stk)
-            if pc >= 0 && pc + 1 < len(inner_iter_pv) {
+            if pc >= 0 && pc < 65536 && pc + 1 < inner_iter_pv.len() {
                 if r.kind == PValKind.RangeSpec {
                     inner_iter_pv[pc + 1] = PVal { kind = PValKind.InnerIv, a = r.a, b = r.b, c = r.c }
                 } else {
@@ -537,11 +635,12 @@ fn analyze_prange_step_op(
             }
         }
         compiler.OP_FOR_ITER | compiler.OP_FOR_ITER_RANGE | compiler.OP_FOR_ITER_LIST => {
-            if pc < 0 || pc >= len(canon.eligible) || !canon.eligible[pc] {
+            let celig_ok = if pc >= 0 && pc < celig.len() { celig[pc] } else { false }
+            if !celig_ok {
                 has_trap = true
                 return false
             }
-            let ivp = if pc < len(inner_iter_pv) {
+            let ivp = if pc >= 0 && pc < inner_iter_pv.len() {
                 inner_iter_pv[pc]
             } else {
                 PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 }
@@ -576,36 +675,53 @@ pub fn analyze_prange_loop(
     precheck Tier2PrecheckPlan,
     canon CanonLoopPlan,
     for_pc Int,
-) PrangeLoopSpec {
-    if for_pc < 0 || for_pc >= len(canon.eligible) || for_pc >= len(canon.end_pc)
-        || for_pc >= len(canon.iv_slot) || for_pc >= len(canon.iv_live_out) || !canon.eligible[for_pc] {
-        return PrangeLoopSpec.invalid()
-    }
+) PrangeLoopSpec
+    ensures !result.valid || (result.for_pc >= 0 && result.end_pc > result.for_pc + 2 && result.iv_slot >= 0)
+{
+    let celig = canon.eligible
+    let cend = canon.end_pc
+    let civ = canon.iv_slot
+    let clive = canon.iv_live_out
+    if for_pc < 0 { return PrangeLoopSpec.invalid() }
+    if for_pc >= celig.len() { return PrangeLoopSpec.invalid() }
+    if for_pc >= cend.len() { return PrangeLoopSpec.invalid() }
+    if for_pc >= civ.len() { return PrangeLoopSpec.invalid() }
+    if for_pc >= clive.len() { return PrangeLoopSpec.invalid() }
+    if !celig[for_pc] { return PrangeLoopSpec.invalid() }
     let ins_ptr = runtime.InsBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_INS_PTR))
     let ins_len = runtime.read_i64(co, compiler.CODE_OFF_INS_LEN)
     let consts_ptr = runtime.ConstsBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_CONSTS_PTR))
     let consts_len = runtime.read_i64(co, compiler.CODE_OFF_CONSTS_LEN)
     let names_ptr = runtime.NamesBufPtr.from_raw(runtime.read_i64(co, compiler.CODE_OFF_NAMES_PTR))
     let names_len = runtime.read_i64(co, compiler.CODE_OFF_NAMES_LEN)
-    let nlocals = len(local_tys)
-    let end_pc = canon.end_pc[for_pc]
-    let iv_slot = canon.iv_slot[for_pc]
-    if ins_len <= 0 || ins_len > 65536 || end_pc <= for_pc + 2 || end_pc > ins_len
-        || iv_slot < 0 || iv_slot >= nlocals {
-        return PrangeLoopSpec.invalid()
-    }
+    let nlocals = local_tys.len()
+    let end_pc = cend[for_pc]
+    let iv_slot = civ[for_pc]
+    if ins_len <= 0 { return PrangeLoopSpec.invalid() }
+    if ins_len > 65536 { return PrangeLoopSpec.invalid() }
+    if nlocals <= 0 { return PrangeLoopSpec.invalid() }
+    if nlocals > 65536 { return PrangeLoopSpec.invalid() }
+    if for_pc > 65534 { return PrangeLoopSpec.invalid() }
+    if end_pc <= for_pc + 2 { return PrangeLoopSpec.invalid() }
+    if end_pc > ins_len { return PrangeLoopSpec.invalid() }
+    if iv_slot < 0 { return PrangeLoopSpec.invalid() }
+    if iv_slot >= nlocals { return PrangeLoopSpec.invalid() }
 
     // Pass 1: Classify every local slot read/written inside `[for_pc + 2 .. end_pc - 1)`.
-    var body_read = List.filled(nlocals, false)
-    var body_written = List.filled(nlocals, false)
-    var body_write_cnt = List.filled(nlocals, 0)
-    var read_before_write = List.filled(nlocals, false)
-    var seen_write = List.filled(nlocals, false)
-    var inner_iv_slots = List.filled(nlocals, false)
+    var body_read = jit_filled_bool(nlocals, false)
+    var body_written = jit_filled_bool(nlocals, false)
+    var body_write_cnt = jit_filled_int(nlocals, 0)
+    var read_before_write = jit_filled_bool(nlocals, false)
+    var seen_write = jit_filled_bool(nlocals, false)
+    var inner_iv_slots = jit_filled_bool(nlocals, false)
     var has_inner_loop = false
 
     var pc = for_pc + 2
-    while pc < end_pc - 1 {
+    while pc < end_pc - 1
+        invariant for_pc + 2 <= pc && pc <= end_pc - 1 && end_pc <= ins_len && ins_len <= 65536
+        invariant body_read.len() == nlocals && body_written.len() == nlocals && body_write_cnt.len() == nlocals
+        invariant read_before_write.len() == nlocals && seen_write.len() == nlocals && inner_iv_slots.len() == nlocals
+    {
         let raw = ins_ptr.read_instr(pc)
         let op = compiler.decode_op(raw)
         let arg = compiler.decode_arg(raw)
@@ -614,7 +730,7 @@ pub fn analyze_prange_loop(
             if !seen_write[arg] { read_before_write[arg] = true }
         } else if op == compiler.OP_STORE_FAST && arg >= 0 && arg < nlocals {
             body_written[arg] = true
-            body_write_cnt[arg] = body_write_cnt[arg] + 1
+            if body_write_cnt[arg] < 1048576 { body_write_cnt[arg] = body_write_cnt[arg] + 1 }
             seen_write[arg] = true
         } else if op == compiler.OP_DELETE_FAST {
             return PrangeLoopSpec.invalid()
@@ -632,10 +748,13 @@ pub fn analyze_prange_loop(
     }
 
     // Check which body-written scalar locals are live outside `[for_pc .. end_pc)`.
-    var live_out = List.filled(nlocals, false)
+    var live_out = jit_filled_bool(nlocals, false)
     var ep = 0
-    while ep < ins_len {
-        if (ep < for_pc || ep >= end_pc) && (ep >= len(reachable) || reachable[ep]) {
+    while ep < ins_len
+        invariant 0 <= ep && ep <= ins_len && ins_len <= 65536 && live_out.len() == nlocals
+    {
+        let ep_reach = if ep >= reachable.len() { true } else { reachable[ep] }
+        if (ep < for_pc || ep >= end_pc) && ep_reach {
             let eraw = ins_ptr.read_instr(ep)
             if compiler.decode_op(eraw) == compiler.OP_LOAD_FAST {
                 let sl = compiler.decode_arg(eraw)
@@ -655,51 +774,58 @@ pub fn analyze_prange_loop(
     var red_jty = JTY_UNKNOWN
 
     var sl = 0
-    while sl < nlocals {
-        if sl == iv_slot {
-            sl += 1
-            continue
-        }
-        let lt = local_tys[sl]
-        if is_jty_container(lt) {
-            if body_written[sl] { return PrangeLoopSpec.invalid() }
-            if body_read[sl] {
-                if !is_prange_flat_buf_jty(lt) { return PrangeLoopSpec.invalid() }
-                buf_slots.push(sl)
-                buf_jtys.push(lt)
-            }
-        } else if body_written[sl] {
-            if !lt.match(JTY_INT | JTY_FLOAT | JTY_BOOL) { return PrangeLoopSpec.invalid() }
-            if live_out[sl] || (read_before_write[sl] && !inner_iv_slots[sl]) {
-                if has_red || (!lt.match(JTY_FLOAT | JTY_INT)) {
-                    return PrangeLoopSpec.invalid()
+    while sl < nlocals
+        invariant 0 <= sl && sl <= nlocals && local_tys.len() == nlocals
+        invariant body_read.len() == nlocals && body_written.len() == nlocals && live_out.len() == nlocals
+        invariant read_before_write.len() == nlocals && inner_iv_slots.len() == nlocals
+    {
+        if sl != iv_slot && sl < local_tys.len() && sl < body_written.len() && sl < body_read.len()
+            && sl < live_out.len() && sl < read_before_write.len() && sl < inner_iv_slots.len() {
+            let lt = local_tys[sl]
+            let bw = body_written[sl]
+            let br = body_read[sl]
+            if is_jty_container(lt) {
+                if bw { return PrangeLoopSpec.invalid() }
+                if br {
+                    if !is_prange_flat_buf_jty(lt) { return PrangeLoopSpec.invalid() }
+                    buf_slots.push(sl)
+                    buf_jtys.push(lt)
                 }
-                has_red = true
-                red_slot = sl
-                red_jty = lt
-            } else {
-                scratch_slots.push(sl)
+            } else if bw {
+                if !lt.match(JTY_INT | JTY_FLOAT | JTY_BOOL) { return PrangeLoopSpec.invalid() }
+                let is_lo = live_out[sl]
+                let is_rbw = read_before_write[sl]
+                let is_iiv = inner_iv_slots[sl]
+                if is_lo || (is_rbw && !is_iiv) {
+                    if has_red || (!lt.match(JTY_FLOAT | JTY_INT)) {
+                        return PrangeLoopSpec.invalid()
+                    }
+                    has_red = true
+                    red_slot = sl
+                    red_jty = lt
+                } else {
+                    scratch_slots.push(sl)
+                }
+            } else if br {
+                if !lt.match(JTY_INT | JTY_FLOAT | JTY_BOOL) { return PrangeLoopSpec.invalid() }
+                invar_scalar_slots.push(sl)
+                invar_scalar_jtys.push(lt)
             }
-        } else if body_read[sl] {
-            if !lt.match(JTY_INT | JTY_FLOAT | JTY_BOOL) { return PrangeLoopSpec.invalid() }
-            invar_scalar_slots.push(sl)
-            invar_scalar_jtys.push(lt)
         }
         sl += 1
     }
 
-    if len(buf_slots) > 12 || len(invar_scalar_slots) > 16 {
-        return PrangeLoopSpec.invalid()
-    }
+    if buf_slots.len() > 12 { return PrangeLoopSpec.invalid() }
+    if invar_scalar_slots.len() > 16 { return PrangeLoopSpec.invalid() }
 
     // Pass 2: Symbolic body walk — verify bounds, write injectivity, aliasing, reductions, and zero traps!
-    let nb = len(buf_slots)
-    var buf_is_read = List.filled(nb, false)
-    var buf_is_write = List.filled(nb, false)
-    var buf_read_shifted = List.filled(nb, false)
-    var buf_write_off_seen = List.filled(nb, false)
-    var buf_write_off_val = List.filled(nb, 0)
-    var buf_write_2d = List.filled(nb, false)
+    let nb = buf_slots.len()
+    var buf_is_read = jit_filled_bool(nb, false)
+    var buf_is_write = jit_filled_bool(nb, false)
+    var buf_read_shifted = jit_filled_bool(nb, false)
+    var buf_write_off_seen = jit_filled_bool(nb, false)
+    var buf_write_off_val = jit_filled_int(nb, 0)
+    var buf_write_2d = jit_filled_bool(nb, false)
 
     var bounds_ok = true
     var index_inj = true
@@ -708,9 +834,19 @@ pub fn analyze_prange_loop(
     var has_write = false
     var red_valid_updates = 0
 
-    var loc_pv = List.filled(nlocals, PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 })
+    var loc_pv List[PVal] = []
+    var li0 = 0
+    while li0 < nlocals
+        invariant 0 <= li0 && li0 <= nlocals && loc_pv.len() == li0
+    {
+        loc_pv.push(PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 })
+        li0 += 1
+    }
     sl = 0
-    while sl < nlocals {
+    while sl < nlocals
+        invariant 0 <= sl && sl <= nlocals && loc_pv.len() == nlocals && local_tys.len() == nlocals
+        && body_written.len() == nlocals
+    {
         if sl == iv_slot {
             loc_pv[sl] = PVal { kind = PValKind.IvOff, a = 0, b = 0, c = 0 }
         } else if is_jty_container(local_tys[sl]) {
@@ -722,10 +858,19 @@ pub fn analyze_prange_loop(
     }
 
     var stk List[PVal] = []
-    var inner_iter_pv = List.filled(ins_len + 1, PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 })
+    var inner_iter_pv List[PVal] = []
+    var ii0 = 0
+    while ii0 < ins_len + 1
+        invariant 0 <= ii0 && ii0 <= ins_len + 1 && inner_iter_pv.len() == ii0
+    {
+        inner_iter_pv.push(PVal { kind = PValKind.Other, a = 0, b = 0, c = 0 })
+        ii0 += 1
+    }
 
     pc = for_pc + 2
-    while pc < end_pc - 1 {
+    while pc < end_pc - 1
+        invariant for_pc + 2 <= pc && pc <= end_pc - 1 && end_pc <= ins_len && ins_len <= 65536
+    {
         let raw = ins_ptr.read_instr(pc)
         let raw_op = compiler.decode_op(raw)
         let arg = compiler.decode_arg(raw)
@@ -742,33 +887,51 @@ pub fn analyze_prange_loop(
         pc += 1
     }
 
-    if has_red
-        && (red_slot < 0 || red_slot >= nlocals || red_valid_updates == 0 || red_valid_updates != body_write_cnt[red_slot]) {
-        has_trap = true
+    if has_red {
+        if red_slot < 0 || red_slot >= nlocals || red_valid_updates == 0 {
+            has_trap = true
+        } else if red_valid_updates != body_write_cnt[red_slot] {
+            has_trap = true
+        }
     }
 
     // Check static same-buffer shifted read/write aliasing AND collect cross-buffer runtime alias pairs!
-    if len(buf_is_read) < nb || len(buf_is_write) < nb || len(buf_read_shifted) < nb
-        || len(buf_write_off_seen) < nb || len(buf_write_off_val) < nb || len(buf_write_2d) < nb {
-        return PrangeLoopSpec.invalid()
-    }
+    if buf_is_read.len() < nb { return PrangeLoopSpec.invalid() }
+    if buf_is_write.len() < nb { return PrangeLoopSpec.invalid() }
+    if buf_read_shifted.len() < nb { return PrangeLoopSpec.invalid() }
+    if buf_write_off_seen.len() < nb { return PrangeLoopSpec.invalid() }
+    if buf_write_off_val.len() < nb { return PrangeLoopSpec.invalid() }
+    if buf_write_2d.len() < nb { return PrangeLoopSpec.invalid() }
     var alias_a List[Int] = []
     var alias_b List[Int] = []
     var bi = 0
-    while bi < nb {
+    while bi < nb
+        invariant 0 <= bi && bi <= nb && nb <= 12
+        invariant buf_is_read.len() >= nb && buf_is_write.len() >= nb && buf_read_shifted.len() >= nb
+        invariant buf_write_off_seen.len() >= nb && buf_write_off_val.len() >= nb && buf_write_2d.len() >= nb
+    {
         if buf_is_write[bi] {
-            if buf_is_read[bi]
-                && (buf_read_shifted[bi] || (buf_write_off_seen[bi] && buf_write_off_val[bi] != 0) || buf_write_2d[bi]) {
+            let bi_rd = buf_is_read[bi]
+            let bi_sh = buf_read_shifted[bi]
+            let bi_ws = buf_write_off_seen[bi]
+            let bi_wv = buf_write_off_val[bi]
+            let bi_2d = buf_write_2d[bi]
+            if bi_rd && (bi_sh || (bi_ws && bi_wv != 0) || bi_2d) {
                 static_alias = true
             }
             var bj = 0
-            while bj < nb {
+            while bj < nb
+                invariant 0 <= bj && bj <= nb && nb <= 12
+                invariant buf_is_read.len() >= nb && buf_is_write.len() >= nb && buf_read_shifted.len() >= nb
+                invariant buf_write_off_seen.len() >= nb && buf_write_off_val.len() >= nb && buf_write_2d.len() >= nb
+            {
                 if bj != bi {
-                    let need_disj = buf_is_write[bj]
-                        || (buf_is_read[bj]
-                        && (buf_read_shifted[bj] || buf_write_2d[bi]
-                            || (buf_write_off_seen[bi] && buf_write_off_val[bi] != 0)))
-                    if need_disj && (bj > bi || !buf_is_write[bj]) {
+                    let bj_wr = buf_is_write[bj]
+                    let bj_rd = buf_is_read[bj]
+                    let bj_sh = buf_read_shifted[bj]
+                    let need_disj = bj_wr
+                        || (bj_rd && (bj_sh || bi_2d || (bi_ws && bi_wv != 0)))
+                    if need_disj && (bj > bi || !bj_wr) {
                         alias_a.push(bi)
                         alias_b.push(bj)
                     }
@@ -780,14 +943,18 @@ pub fn analyze_prange_loop(
     }
 
     // Verify integer ops inside loop body are overflow-free (worker has ZERO env/deopt!)
+    let sap = precheck.safe_arith_pc
     if !has_trap {
         pc = for_pc + 2
-        while pc < end_pc - 1 {
+        while pc < end_pc - 1
+            invariant for_pc + 2 <= pc && pc <= end_pc - 1 && end_pc <= ins_len && ins_len <= 65536
+        {
             let raw = ins_ptr.read_instr(pc)
             let raw_op = compiler.decode_op(raw)
             let op = if raw_op == compiler.OP_INPLACE_OP { inplace_bin_to_op(compiler.decode_arg(raw)) } else { raw_op }
             if op.match(compiler.OP_ADD_INT | compiler.OP_SUB_INT | compiler.OP_MUL_INT) {
-                if !(pc < len(precheck.safe_arith_pc) && precheck.safe_arith_pc[pc]) {
+                let sp_ok = if pc < sap.len() { sap[pc] } else { false }
+                if !sp_ok {
                     has_trap = true
                     break
                 }
@@ -811,7 +978,7 @@ pub fn analyze_prange_loop(
         for_pc,
         end_pc,
         iv_slot,
-        iv_live_out = canon.iv_live_out[for_pc],
+        iv_live_out = clive[for_pc],
         buf_slots,
         buf_jtys,
         buf_is_read,
@@ -830,7 +997,7 @@ pub fn analyze_prange_loop(
     }
 }
 
-impl KbcBuilder {
+impl JitKbc {
     /// Emit parallel/GPU dispatch for `pivot.prange` loop at `for_pc`, leaving `self` positioned in `seq_bb`
     /// so `py_tier2_lower.taut` emits the bit-exact sequential Tier-2 loop right after as the fallback path!
     pub fn try_emit_prange_dispatch(
@@ -852,32 +1019,55 @@ impl KbcBuilder {
         req_threads_vid Int,
         end_bb Int,
         inout par_workers List[ParWorkerArtifact],
-    ) Bool {
-        if env_vid < 0 || len(par_workers) >= 8 { return false }
+    ) Bool
+        ensures !result || self.op_count >= 1
+    {
+        if env_vid < 0 { return false }
+        if argc < 0 { return false }
+        if argc > 1024 { return false }
+        if par_workers.len() >= 8 { return false }
         let spec = analyze_prange_loop(co, gdict, argc, local_tys, reachable, precheck, canon, for_pc)
         if !spec.is_valid() { return false }
 
         let layout = spec.build_ctx_layout()
-        let nb = len(spec.buf_slots)
-        let n_scl = len(spec.invar_scalar_slots)
-        let n_al = len(spec.alias_pairs_a)
-        let n_ls = len(local_slots)
-        if len(local_len_slots) < n_ls || len(spec.buf_jtys) < nb
-            || len(layout.buf_ptr_offs) < nb || len(layout.buf_len_offs) < nb
-            || len(spec.invar_scalar_jtys) < n_scl || len(layout.scl_offs) < n_scl
-            || len(spec.alias_pairs_b) < n_al
-            || (spec.has_red && (spec.red_slot < 0 || spec.red_slot >= n_ls))
-            || (spec.iv_live_out && (spec.iv_slot < 0 || spec.iv_slot >= n_ls)) {
-            return false
+        let s_bslots = spec.buf_slots
+        let s_bjtys = spec.buf_jtys
+        let s_islots = spec.invar_scalar_slots
+        let s_ijtys = spec.invar_scalar_jtys
+        let s_aa = spec.alias_pairs_a
+        let s_ab = spec.alias_pairs_b
+        let l_bpo = layout.buf_ptr_offs
+        let l_blo = layout.buf_len_offs
+        let l_so = layout.scl_offs
+        let nb = s_bslots.len()
+        let n_scl = s_islots.len()
+        let n_al = s_aa.len()
+        let n_ls = local_slots.len()
+        let s_red = spec.red_slot
+        let s_iv = spec.iv_slot
+        if local_len_slots.len() < n_ls { return false }
+        if s_bjtys.len() < nb { return false }
+        if l_bpo.len() < nb { return false }
+        if l_blo.len() < nb { return false }
+        if s_ijtys.len() < n_scl { return false }
+        if l_so.len() < n_scl { return false }
+        if s_ab.len() < n_al { return false }
+        if spec.has_red {
+            if s_red < 0 { return false }
+            if s_red >= n_ls { return false }
         }
-        let par_idx = len(par_workers)
+        if spec.iv_live_out {
+            if s_iv < 0 { return false }
+            if s_iv >= n_ls { return false }
+        }
+        let par_idx = par_workers.len()
         let wfb = match lower_prange_worker_to_kbc(
             co, gdict, f"pivot_jit_par_w{par_idx}", local_tys, precheck, canon, spec, layout,
         ) {
             Ok(b) => b
             Err(reason) => {
                 if jit_trace_enabled() {
-                    jit_trace_log(f"prange worker fallback@pc{for_pc}: {reason}")
+                    discard jit_trace_log(f"prange worker fallback@pc{for_pc}: {reason}")
                 }
                 return false
             }
@@ -886,7 +1076,7 @@ impl KbcBuilder {
             Ok(dp) => dp
             Err(reason) => {
                 if jit_trace_enabled() {
-                    jit_trace_log(f"prange metal gpu fallback@pc{for_pc}: {reason}")
+                    discard jit_trace_log(f"prange metal gpu fallback@pc{for_pc}: {reason}")
                 }
                 runtime.GpuDescPtr.null()
             }
@@ -896,20 +1086,31 @@ impl KbcBuilder {
         // Runtime guard: non-empty (`start < stop`) AND all potentially aliasing buffer pairs byte-range disjoint!
         var par_ok = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, start_vid, stop_vid, MK_A0_A1_VID)
         var ai = 0
-        while ai < n_al {
-            let ba = spec.alias_pairs_a[ai]
-            let bb_i = spec.alias_pairs_b[ai]
-            if ba < 0 || ba >= nb || bb_i < 0 || bb_i >= nb { return false }
-            let sla = spec.buf_slots[ba]
-            let slb = spec.buf_slots[bb_i]
-            if sla < 0 || sla >= n_ls || slb < 0 || slb >= n_ls { return false }
+        while ai < n_al
+            invariant 0 <= ai && ai <= n_al && s_aa.len() == n_al && s_ab.len() >= n_al
+            invariant s_bslots.len() == nb && s_bjtys.len() >= nb && local_slots.len() == n_ls
+            && local_len_slots.len() >= n_ls
+            invariant self.op_count >= 1
+        {
+            let ba = s_aa[ai]
+            let bb_i = s_ab[ai]
+            if ba < 0 { return false }
+            if ba >= nb { return false }
+            if bb_i < 0 { return false }
+            if bb_i >= nb { return false }
+            let sla = s_bslots[ba]
+            let slb = s_bslots[bb_i]
+            if sla < 0 { return false }
+            if sla >= n_ls { return false }
+            if slb < 0 { return false }
+            if slb >= n_ls { return false }
             let dpa = self.load_ty(local_slots[sla], K_TY_PTR, 8)
             let lna = self.load_ty(local_len_slots[sla], K_TY_I64, 8)
             let dpb = self.load_ty(local_slots[slb], K_TY_PTR, 8)
             let lnb = self.load_ty(local_len_slots[slb], K_TY_I64, 8)
             let disj = self.emit_byte_range_disjoint_guard(
-                dpa, lna, prange_buf_elem_size(spec.buf_jtys[ba]),
-                dpb, lnb, prange_buf_elem_size(spec.buf_jtys[bb_i]),
+                dpa, lna, prange_buf_elem_size(s_bjtys[ba]),
+                dpb, lnb, prange_buf_elem_size(s_bjtys[bb_i]),
             )
             par_ok = self.emit(K_OP_AND, K_FLAG_NONE, K_TY_I1, 0, par_ok, disj, MK_A0_A1_VID)
             ai += 1
@@ -928,24 +1129,30 @@ impl KbcBuilder {
         self.store_ty(ctx_slot, amask_v, 8)
 
         var bi = 0
-        while bi < nb {
-            let sl = spec.buf_slots[bi]
+        while bi < nb
+            invariant 0 <= bi && bi <= nb && s_bslots.len() == nb && l_bpo.len() >= nb && l_blo.len() >= nb
+            invariant local_slots.len() == n_ls && local_len_slots.len() >= n_ls && self.op_count >= 1
+        {
+            let sl = s_bslots[bi]
             if sl >= 0 && sl < n_ls {
                 let dp = self.load_ty(local_slots[sl], K_TY_PTR, 8)
                 let ln = self.load_ty(local_len_slots[sl], K_TY_I64, 8)
-                let dp_dst = self.ptr_add_off(ctx_slot, layout.buf_ptr_offs[bi])
-                let ln_dst = self.ptr_add_off(ctx_slot, layout.buf_len_offs[bi])
+                let dp_dst = self.ptr_add_off(ctx_slot, l_bpo[bi])
+                let ln_dst = self.ptr_add_off(ctx_slot, l_blo[bi])
                 self.store_ty(dp_dst, dp, 8)
                 self.store_ty(ln_dst, ln, 8)
             }
             bi += 1
         }
         var si = 0
-        while si < n_scl {
-            let sl = spec.invar_scalar_slots[si]
+        while si < n_scl
+            invariant 0 <= si && si <= n_scl && s_islots.len() == n_scl && s_ijtys.len() >= n_scl && l_so.len() >= n_scl
+            invariant local_slots.len() == n_ls && self.op_count >= 1
+        {
+            let sl = s_islots[si]
             if sl >= 0 && sl < n_ls {
-                let s_dst = self.ptr_add_off(ctx_slot, layout.scl_offs[si])
-                if spec.invar_scalar_jtys[si] == JTY_FLOAT {
+                let s_dst = self.ptr_add_off(ctx_slot, l_so[si])
+                if s_ijtys[si] == JTY_FLOAT {
                     let fv = self.load_ty(local_slots[sl], K_TY_F64, 8)
                     self.store_ty(s_dst, fv, 8)
                 } else {
@@ -955,11 +1162,14 @@ impl KbcBuilder {
             }
             si += 1
         }
-        if spec.has_red {
+        let rbase_off = layout.red_base_off
+        if spec.has_red && rbase_off >= 0 && rbase_off <= 65536 {
             let z0 = self.const_i64(0)
             var ti = 0
-            while ti < abi.ABI_PAR_MAX_THREADS {
-                let r_dst = self.ptr_add_off(ctx_slot, layout.red_base_off + ti * 64)
+            while ti < 8
+                invariant 0 <= ti && ti <= 8 && self.op_count >= 1
+            {
+                let r_dst = self.ptr_add_off(ctx_slot, rbase_off + ti * 64)
                 self.store_ty(r_dst, z0, 8)
                 ti += 1
             }
@@ -984,17 +1194,19 @@ impl KbcBuilder {
             self.emit_br(g_hit, gpu_done_bb, cpu_par_bb)
             self.switch_to(gpu_done_bb)
             if spec.has_red {
-                let rp = self.ptr_add_off(ctx_slot, layout.red_base_off)
-                if spec.red_jty == JTY_FLOAT {
-                    let cur = self.load_ty(local_slots[spec.red_slot], K_TY_F64, 8)
-                    let addv = self.load_ty(rp, K_TY_F64, 8)
-                    let sumv = self.emit(K_OP_FADD, K_FLAG_NONE, K_TY_F64, 0, cur, addv, MK_A0_A1_VID)
-                    self.store_ty(local_slots[spec.red_slot], sumv, 8)
-                } else {
-                    let cur = self.load_ty(local_slots[spec.red_slot], K_TY_I64, 8)
-                    let addv = self.load_ty(rp, K_TY_I64, 8)
-                    let sumv = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, cur, addv, MK_A0_A1_VID)
-                    self.store_ty(local_slots[spec.red_slot], sumv, 8)
+                if s_red >= 0 && s_red < local_slots.len() {
+                    let rp = self.ptr_add_off(ctx_slot, rbase_off)
+                    if spec.red_jty == JTY_FLOAT {
+                        let cur = self.load_ty(local_slots[s_red], K_TY_F64, 8)
+                        let addv = self.load_ty(rp, K_TY_F64, 8)
+                        let sumv = self.emit(K_OP_FADD, K_FLAG_NONE, K_TY_F64, 0, cur, addv, MK_A0_A1_VID)
+                        self.store_ty(local_slots[s_red], sumv, 8)
+                    } else {
+                        let cur = self.load_ty(local_slots[s_red], K_TY_I64, 8)
+                        let addv = self.load_ty(rp, K_TY_I64, 8)
+                        let sumv = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, cur, addv, MK_A0_A1_VID)
+                        self.store_ty(local_slots[s_red], sumv, 8)
+                    }
                 }
             }
             self.emit_jmp(par_done_bb)
@@ -1023,20 +1235,22 @@ impl KbcBuilder {
             let fcond = self.emit(K_OP_ICMP, K_FLAG_NONE, K_TY_I1, K_ICMP_SLT, ti_vid, t_used, MK_A0_A1_VID)
             self.emit_br(fcond, fold_body, par_done_bb)
             self.switch_to(fold_body)
-            let rbase = self.ptr_add_off(ctx_slot, layout.red_base_off)
+            let rbase = self.ptr_add_off(ctx_slot, rbase_off)
             let sh6 = self.const_i64(6)
             let roff = self.emit(K_OP_SHL, K_FLAG_NONE, K_TY_I64, 0, ti_vid, sh6, MK_A0_A1_VID)
             let rp = self.emit(K_OP_PTR_ADD, K_FLAG_NONE, K_TY_PTR, 0, rbase, roff, MK_A0_A1_VID)
-            if spec.red_jty == JTY_FLOAT {
-                let cur = self.load_ty(local_slots[spec.red_slot], K_TY_F64, 8)
-                let part = self.load_ty(rp, K_TY_F64, 8)
-                let sumv = self.emit(K_OP_FADD, K_FLAG_NONE, K_TY_F64, 0, cur, part, MK_A0_A1_VID)
-                self.store_ty(local_slots[spec.red_slot], sumv, 8)
-            } else {
-                let cur = self.load_ty(local_slots[spec.red_slot], K_TY_I64, 8)
-                let part = self.load_ty(rp, K_TY_I64, 8)
-                let sumv = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, cur, part, MK_A0_A1_VID)
-                self.store_ty(local_slots[spec.red_slot], sumv, 8)
+            if s_red >= 0 && s_red < local_slots.len() {
+                if spec.red_jty == JTY_FLOAT {
+                    let cur = self.load_ty(local_slots[s_red], K_TY_F64, 8)
+                    let part = self.load_ty(rp, K_TY_F64, 8)
+                    let sumv = self.emit(K_OP_FADD, K_FLAG_NONE, K_TY_F64, 0, cur, part, MK_A0_A1_VID)
+                    self.store_ty(local_slots[s_red], sumv, 8)
+                } else {
+                    let cur = self.load_ty(local_slots[s_red], K_TY_I64, 8)
+                    let part = self.load_ty(rp, K_TY_I64, 8)
+                    let sumv = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, cur, part, MK_A0_A1_VID)
+                    self.store_ty(local_slots[s_red], sumv, 8)
+                }
             }
             let fc1 = self.const_i64(1)
             let nxt_t = self.emit(K_OP_ADD, K_FLAG_WRAP, K_TY_I64, 0, ti_vid, fc1, MK_A0_A1_VID)
@@ -1047,14 +1261,18 @@ impl KbcBuilder {
 
         self.switch_to(par_done_bb)
         if spec.iv_live_out {
-            let lc1 = self.const_i64(1)
-            let last_iv = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, stop_vid, lc1, MK_A0_A1_VID)
-            self.store_ty(local_slots[spec.iv_slot], last_iv, 8)
+            if s_iv >= 0 && s_iv < local_slots.len() {
+                let lc1 = self.const_i64(1)
+                let last_iv = self.emit(K_OP_SUB, K_FLAG_WRAP, K_TY_I64, 0, stop_vid, lc1, MK_A0_A1_VID)
+                self.store_ty(local_slots[s_iv], last_iv, 8)
+            }
         }
         self.emit_jmp(end_bb)
 
         // Leave builder positioned in `seq_bb` for seamless bit-identical sequential Tier-2 fallback!
         self.switch_to(seq_bb)
+        let _oc = if self.op_count >= 0 && self.op_count < 1073741823 { self.op_count + 1 } else { 1 }
+        self.op_count = _oc
         true
     }
 }

@@ -6,7 +6,6 @@
 
 import std.ffi
 import std.os.env
-import taut_kit.kova_sdk as ksdk
 import pivot.abi
 import pivot.runtime
 
@@ -36,23 +35,7 @@ pure fn host_supports_wx_jit() Bool { true }
 @target(os = "windows")
 pure fn host_supports_wx_jit() Bool { false }
 
-pub pure fn kova_host_target_id() Int
-    ensures result >= 0 && result <= 255
-{
-    let t = ksdk.KovaTargetId.host().tag().as(Int)
-    if t >= 0 && t <= 255 { t } else { 0 }
-}
-
-pure fn kova_opt_from_int(opt_level Int) ksdk.KovaOptLevel {
-    match opt_level {
-        0 => ksdk.KovaOptLevel.O0
-        1 => ksdk.KovaOptLevel.O1
-        2 => ksdk.KovaOptLevel.O2
-        3 => ksdk.KovaOptLevel.Oz
-        5 => ksdk.KovaOptLevel.O2FastJit
-        _ => ksdk.KovaOptLevel.O3
-    }
-}
+// (`kova_host_target_id` and `kova_opt_from_int` live in `jit/abi_deps.taut`.)
 
 // W^X publish helper: maps page-aligned memory, copies machine code, flips to RX, invalidates icache
 pure fn page_align_16k(sz Int) Int
@@ -117,22 +100,34 @@ fn wx_publish_code(src_ptr Ptr[UInt8], code_len Int) abi.NativeCodePtr {
 @target(os = "windows")
 fn wx_publish_code(_src_ptr Ptr[UInt8], _code_len Int) abi.NativeCodePtr { abi.NativeCodePtr.null() }
 
-fn load_libkova(disabled Bool) Result[ksdk.LibKova, Text]
-    ensures match result {
-    Ok(_) => !disabled
-    Err(_) => true
-}
+/// Returns `1` iff opt-in `.kbc` v2 `FACT` emission (`--emit-kbc-v2-facts` or `PIVOT_EMIT_KBC_V2_FACTS=1`) is enabled.
+pub fn kbc_v2_facts_enabled() Int
+    ensures result == 0 || result == 1
 {
-    if disabled {
-        return Err("libkova disabled by PIVOT_NO_JIT=1")
-    }
-    let opts = ksdk.LibKovaLoadOptions.for_project("PIVOT", "CARVE")
-    .with_require_kbc_jit(true)
-    .with_allow_linux_arm64(true)
-    match ksdk.LibKova.try_load_with(opts) {
-        Ok(lib) => Ok(lib)
-        Err(e) => Err(e.message)
-    }
+    let enabled = runtime.atomic_load64(runtime.rt_ctrl(), runtime.PivotCtrlBlock.type.offset_of(emit_kbc_v2_facts)) != 0
+        || (env.Env.get("PIVOT_EMIT_KBC_V2_FACTS") ?? "") == "1"
+    abi.abi_jit_kbc_v2_flag_norm(if enabled { 1 } else { 0 })
+}
+
+/// Enables or disables opt-in `.kbc` v2 `FACT` emission in the process runtime control block.
+pub fn set_kbc_v2_facts_enabled(on Bool) Int
+    ensures result == (if on { 1 } else { 0 })
+{
+    let v = if on { 1 } else { 0 }
+    runtime.atomic_store64(
+        runtime.rt_ctrl(),
+        runtime.PivotCtrlBlock.type.offset_of(emit_kbc_v2_facts),
+        v,
+    )
+    v
+}
+
+/// Returns total SHA-256-sealed `.kbc` v2 `FACT` records emitted and verified in this process.
+pub fn kbc_v2_facts_emitted_total() Int
+    ensures result >= 0
+{
+    let v = runtime.atomic_load64(runtime.rt_ctrl(), runtime.PivotCtrlBlock.type.offset_of(kbc_v2_facts_emitted))
+    if v >= 0 { v } else { 0 }
 }
 
 pub fn kova_jit_init() Bool
@@ -188,14 +183,17 @@ pub fn kova_compile_and_publish_multi(kbc Bytes, opt_level Int, fn_count Int) Re
     if !kova_jit_init() {
         return Err("libkova Tier-2 JIT unavailable")
     }
-    if kbc.len() <= 0 || fn_count <= 0 {
-        return Err("empty KBC buffer or invalid function count")
+    if kbc.len() <= 0 {
+        return Err("empty KBC buffer")
+    }
+    if fn_count <= 0 {
+        return Err("invalid function count")
     }
     let disabled = (env.Env.get("PIVOT_NO_JIT") ?? "") == "1"
     let lib = load_libkova(disabled)?
     var compile_bytes = kbc
     var tried_v2 = false
-    if kbc_v2_facts_enabled() {
+    if kbc_v2_facts_enabled() != 0 {
         let (v2_bytes, rep) = match upgrade_kbc_v1_to_v2_with_facts(kbc, []) {
             Ok(pair) => pair
             Err(e) => {
@@ -211,11 +209,7 @@ pub fn kova_compile_and_publish_multi(kbc Bytes, opt_level Int, fn_count Int) Re
         compile_bytes = v2_bytes
         tried_v2 = true
     }
-    let compiled = match lib.jit_compile_kbc_module(
-        compile_bytes,
-        ksdk.KovaTargetId.host(),
-        kova_opt_from_int(opt_level)
-    ) {
+    let compiled = match kova_jit_compile_host(lib, compile_bytes, opt_level) {
         Ok(m) => {
             lib.close()
             m
@@ -224,26 +218,26 @@ pub fn kova_compile_and_publish_multi(kbc Bytes, opt_level Int, fn_count Int) Re
             if tried_v2 {
                 // `kova v1.4.0` rejects `.kbc` v2 headers while `kova v1.5.0+` consumes them natively:
                 // we already generated and fail-closed verified the exact SHA-256-sealed `.kbc` v2 module above.
-                match lib.jit_compile_kbc_module(kbc, ksdk.KovaTargetId.host(), kova_opt_from_int(opt_level)) {
+                match kova_jit_compile_host(lib, kbc, opt_level) {
                     Ok(m1) => {
                         lib.close()
                         m1
                     }
                     Err(e1) => {
                         lib.close()
-                        return Err(e1.message)
+                        return Err(e1)
                     }
                 }
             } else {
                 lib.close()
-                return Err(e.message)
+                return Err(e)
             }
         }
     }
     var offs List[Int] = []
     var fi = 0
     while fi < fn_count
-        invariant 0 <= fi && fi <= fn_count && offs.len() == fi
+        invariant 0 <= fi && fi <= fn_count && offs.len() == fi && fn_count > 0 && kbc.len() > 0
     {
         let off = match compiled.func_offset(fi) {
             Some(o) => o
@@ -252,7 +246,7 @@ pub fn kova_compile_and_publish_multi(kbc Bytes, opt_level Int, fn_count Int) Re
         offs.push(off)
         fi += 1
     }
-    let code_len = len(compiled.code)
+    let code_len = compiled.code.len()
     let base = ffi.with_bytes_slice(compiled.code, |cp, cl| {
             wx_publish_code(cp, cl)
     })
@@ -269,13 +263,17 @@ pub fn kova_compile_and_publish_multi(kbc Bytes, opt_level Int, fn_count Int) Re
     var addrs List[Int] = []
     fi = 0
     while fi < fn_count
-        invariant 0 <= fi && fi <= fn_count && addrs.len() == fi
+        invariant 0 <= fi && fi <= fn_count && addrs.len() == fi && fn_count > 0 && kbc.len() > 0
     {
         let off = if fi < offs.len() { offs[fi] } else { 0 }
         addrs.push(wrapping { base.addr() + off })
         fi += 1
     }
-    Ok((base.addr(), addrs, if code_len >= 0 { code_len } else { 0 }))
+    let out_len = if code_len >= 0 { code_len } else { 0 }
+    if fn_count > 0 && kbc.len() > 0 {
+        return Ok((base.addr(), addrs, out_len))
+    }
+    Err("invalid KBC buffer or function count")
 }
 
 // Compile `.kbc` v1 bytes in-memory via `taut_kit.kova_sdk.LibKova` -> publish into W^X RX memory!
