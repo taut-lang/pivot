@@ -1,0 +1,333 @@
+// runtime/compact_slots.taut — Compact Inline `__slots__` Instance Layout (`80 + 8 * n_slots` B)
+//
+// Pure-`__slots__` classes (`1 <= n_slots <= 16`, no `__dict__`/`__weakref__`, no custom metaclass,
+// no builtin base other than `object`) store their immutable slot-name tuple (`KIND_TUPLE` of
+// `KIND_STR`s) in `PyClassLayout.slots_layout` and pack all `n_slots` `PyVal` fields inline at
+// `obj + INST_OFF_COMPACT_SLOTS + slot_idx * 8` (formally bounded via `abi.abi_compact_slot_byte_off`
+// and `abi.abi_compact_inst_alloc_bytes`).
+//
+// For a 3-slot class like `Point(x, y, z)`: 104 bytes total vs 360 bytes combined inline dict
+// (3.46x memory reduction, 0 dict pointer chases in Tier-2 JIT, and 0 GC-table overhead for scalar fields).
+
+import std.ffi
+import pivot.abi
+
+/// Returns `true` iff `p` is a `KIND_INSTANCE` using compact inline `__slots__` storage.
+pub fn py_inst_is_compact_slots(p Int) Bool
+    ensures !result || p != 0
+{
+    if p == 0 { return false }
+    (atomic_load64(p, OFF_OB_META) & INST_META_COMPACT_SLOTS) != 0
+}
+
+fn compact_slots_append_name(el Int, inout names List[Text]) Bool
+    ensures !result || el != 0
+{
+    if el == 0 || !val_is_ptr(el) || obj_kind(val_as_ptr(el)) != KIND_STR { return false }
+    let s = py_str_to_text(el)
+    if s == "__dict__" || s == "__weakref__" { return false }
+    var i = 0
+    while i < names.len()
+        invariant 0 <= i && i <= names.len()
+    {
+        if names[i] == s { return names.len() <= 16 }
+        i += 1
+    }
+    if names.len() >= 16 { return false }
+    names.push(s)
+    true
+}
+
+fn compact_slots_collect_one(sv Int, inout names List[Text]) Bool
+    ensures !result || sv != 0
+{
+    if sv == 0 || !val_is_ptr(sv) { return false }
+    let sp = val_as_ptr(sv)
+    let sk = obj_kind(sp)
+    if sk == KIND_STR {
+        return compact_slots_append_name(sv, names)
+    }
+    if sk == KIND_TUPLE || sk == KIND_LIST {
+        let sn = clamp_nonneg_len(read_len(sp, OFF_OB_SIZE))
+        if sn > 64 { return false }
+        let items = read_i64(sp, if sk == KIND_TUPLE { TUPLE_OFF_ITEMS } else { LIST_OFF_ITEMS })
+        if sn > 0 && items == 0 { return false }
+        var j = 0
+        while j < sn
+            invariant 0 <= j && j <= sn && sn <= 64
+        {
+            if !compact_slots_append_name(read_i64(items, j * 8), names) { return false }
+            j += 1
+        }
+        return names.len() <= 16
+    }
+    false
+}
+
+/// Returns the cached immutable `KIND_TUPLE` of unique slot-name `KIND_STR`s for an eligible
+/// pure-`__slots__` class (`result < 0 && result != -1`), or `-1` if ineligible.
+pub fn py_class_compact_slots_tuple(cls_val Int) Int
+    ensures result == -1 || result < 0
+{
+    if !val_is_ptr(cls_val) { return -1 }
+    let cp = val_as_ptr(cls_val)
+    if obj_kind(cp) != KIND_CLASS { return -1 }
+    let cached = atomic_load64(cp, PyClassLayout.type.offset_of(slots_layout))
+    if cached != 0 {
+        return if cached < 0 { cached } else { -1 }
+    }
+    if read_i64(cp, PyClassLayout.type.offset_of(metaclass)) != 0 {
+        discard atomic_cas64(cp, PyClassLayout.type.offset_of(slots_layout), 0, -1)
+        return -1
+    }
+    let mro = read_i64(cp, PyClassLayout.type.offset_of(mro_tup))
+    if mro == 0 || !val_is_ptr(mro) {
+        return -1
+    }
+    let mn = clamp_nonneg_len(py_tuple_len(mro))
+    if mn == 0 || mn > 64 {
+        discard atomic_cas64(cp, PyClassLayout.type.offset_of(slots_layout), 0, -1)
+        return -1
+    }
+    var names List[Text] = []
+    var ok = true
+    var mi = 0
+    while mi < mn
+        invariant 0 <= mi && mi <= mn && mn <= 64
+    {
+        let base = py_tuple_get_borrowed(mro, mi)
+        if !val_is_ptr(base) {
+            ok = false
+            break
+        }
+        let bp = val_as_ptr(base)
+        let bk = obj_kind(bp)
+        if bk == KIND_BUILTIN {
+            if read_i64(bp, BUILTIN_OFF_ID) != B_OBJECT {
+                ok = false
+                break
+            }
+        } else if bk == KIND_CLASS {
+            let cd = read_i64(bp, PyClassLayout.type.offset_of(dict_val))
+            match py_dict_get_str(cd, "__slots__") {
+                Some(sv) => {
+                    let cur_ok = compact_slots_collect_one(sv, names)
+                    py_decref(sv)
+                    if !cur_ok {
+                        ok = false
+                        break
+                    }
+                }
+                None => {
+                    ok = false
+                    break
+                }
+            }
+        } else {
+            ok = false
+            break
+        }
+        mi += 1
+    }
+    let n = names.len()
+    if !ok || n < 1 || n > 16 || abi.abi_compact_inst_alloc_bytes(n) < 88 {
+        discard atomic_cas64(cp, PyClassLayout.type.offset_of(slots_layout), 0, -1)
+        return -1
+    }
+    let tup = py_tuple_new(n)
+    var i = 0
+    while i < n && i < names.len()
+        invariant 0 <= i && i <= n && n <= 16
+    {
+        let s_copy = py_str_new(names[i])
+        discard py_str_hash(val_as_ptr(s_copy))
+        py_tuple_set_init(tup, i, s_copy)
+        py_decref(s_copy)
+        i += 1
+    }
+    if atomic_cas64(cp, PyClassLayout.type.offset_of(slots_layout), 0, tup) {
+        return tup
+    }
+    py_decref(tup)
+    let winner = atomic_load64(cp, PyClassLayout.type.offset_of(slots_layout))
+    if winner < 0 { winner } else { -1 }
+}
+
+/// Allocates a compact inline `__slots__` `KIND_INSTANCE` (`80 + 8 * n_slots` bytes, untracked until
+/// a pointer child is stored) with all `n_slots` initialized to `VAL_UNBOUND`.
+pub fn py_inst_compact_alloc_tid(cls_val Int, slots_tup Int, tid Int) Int
+    ensures result < 0
+{
+    let n = clamp_nonneg_len(py_tuple_len(slots_tup))
+    let alloc_sz = if n >= 1 && n <= 16 { abi.abi_compact_inst_alloc_bytes(n) } else { -1 }
+    if alloc_sz < 88 {
+        let obj = obj_alloc(KIND_INSTANCE, INST_OBJ_SIZE)
+        py_incref(cls_val)
+        let idict = py_dict_new()
+        write_i64(obj, PyInstanceLayout.type.offset_of(cls_val), cls_val)
+        write_i64(obj, INST_OFF_DICT, idict)
+        write_i64(obj, PyInstanceLayout.type.offset_of(shape_ver), 1)
+        write_i64(obj, PyInstanceLayout.type.offset_of(backing), 0)
+        write_i64(obj, INST_OFF_SLOTS_DICT, 0)
+        return val_ptr(obj.as(MutPtr[CVoid]))
+    }
+    let obj = obj_alloc_untracked_tid(KIND_INSTANCE, alloc_sz, tid)
+    write_i64(obj, OFF_OB_META, KIND_INSTANCE | INST_META_COMPACT_SLOTS)
+    py_incref_tid(cls_val, tid)
+    py_incref_tid(slots_tup, tid)
+    write_i64(obj, PyInstanceLayout.type.offset_of(cls_val), cls_val)
+    write_i64(obj, INST_OFF_DICT, 0)
+    write_i64(obj, PyInstanceLayout.type.offset_of(shape_ver), 1)
+    write_i64(obj, PyInstanceLayout.type.offset_of(backing), 0)
+    write_i64(obj, INST_OFF_SLOTS_DICT, slots_tup)
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n && n <= 16
+    {
+        let off = abi.abi_compact_slot_byte_off(i, n)
+        if off >= 80 { write_i64(obj, off, VAL_UNBOUND) }
+        i += 1
+    }
+    val_ptr(obj.as(MutPtr[CVoid]))
+}
+
+/// Resolves slot index `0..n-1` in `slots_tup` for `name`, or `-1` if absent.
+pub fn py_compact_slot_find(slots_tup Int, name Text) Int
+    ensures result >= -1 && result < 16
+{
+    if slots_tup == 0 || !val_is_ptr(slots_tup) { return -1 }
+    let sp = val_as_ptr(slots_tup)
+    if obj_kind(sp) != KIND_TUPLE { return -1 }
+    let n = clamp_nonneg_len(read_len(sp, OFF_OB_SIZE))
+    if n < 1 || n > 16 { return -1 }
+    let items = read_i64(sp, TUPLE_OFF_ITEMS)
+    if items == 0 { return -1 }
+    let nlen = name.len()
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n && n <= 16
+    {
+        let el = read_i64(items, i * 8)
+        if val_is_ptr(el) {
+            let ep = val_as_ptr(el)
+            if obj_kind(ep) == KIND_STR && read_i64(ep, OFF_OB_SIZE) == nlen && py_str_to_text(el) == name {
+                return i
+            }
+        }
+        i += 1
+    }
+    -1
+}
+
+pub fn py_compact_slot_get(p Int, name Text) Option[Int]
+    ensures match result {
+    Some(_) => p != 0
+    None => true
+}
+{
+    if p == 0 { return None }
+    let st = read_i64(p, INST_OFF_SLOTS_DICT)
+    if st == 0 || !val_is_ptr(st) { return None }
+    let n = clamp_nonneg_len(py_tuple_len(st))
+    if n < 1 || n > 16 { return None }
+    let idx = py_compact_slot_find(st, name)
+    if idx < 0 || idx >= n { return None }
+    let off = abi.abi_compact_slot_byte_off(idx, n)
+    if off < 80 { return None }
+    var v = VAL_UNBOUND
+    if atomic_load64(rt_ctrl(), CTRL_ACTIVE_THREADS) > 1 {
+        py_lock(p)
+        v = read_i64(p, off)
+        if v != VAL_UNBOUND && val_is_ptr(v) { py_incref(v) }
+        py_unlock(p)
+    } else {
+        v = read_i64(p, off)
+        if v != VAL_UNBOUND && val_is_ptr(v) { py_incref(v) }
+    }
+    if v == VAL_UNBOUND { return None }
+    Some(v)
+}
+
+pub fn py_compact_slot_set(p Int, name Text, val Int) Bool
+    ensures !result || p != 0
+{
+    if p == 0 { return false }
+    let st = read_i64(p, INST_OFF_SLOTS_DICT)
+    if st == 0 || !val_is_ptr(st) { return false }
+    let n = clamp_nonneg_len(py_tuple_len(st))
+    if n < 1 || n > 16 { return false }
+    let idx = py_compact_slot_find(st, name)
+    if idx < 0 || idx >= n { return false }
+    let off = abi.abi_compact_slot_byte_off(idx, n)
+    if off < 80 { return false }
+    if val_is_ptr(val) { py_incref(val) }
+    var old = VAL_UNBOUND
+    if atomic_load64(rt_ctrl(), CTRL_ACTIVE_THREADS) > 1 {
+        py_lock(p)
+        old = read_i64(p, off)
+        write_i64(p, off, val)
+        py_unlock(p)
+    } else {
+        old = read_i64(p, off)
+        write_i64(p, off, val)
+    }
+    if old != VAL_UNBOUND && val_is_ptr(old) { py_decref(old) }
+    if val_is_ptr(val) { py_inst_note_ptr_store(p, val) }
+    true
+}
+
+pub fn py_compact_slot_del(p Int, name Text) Bool
+    ensures !result || p != 0
+{
+    if p == 0 { return false }
+    let st = read_i64(p, INST_OFF_SLOTS_DICT)
+    if st == 0 || !val_is_ptr(st) { return false }
+    let n = clamp_nonneg_len(py_tuple_len(st))
+    if n < 1 || n > 16 { return false }
+    let idx = py_compact_slot_find(st, name)
+    if idx < 0 || idx >= n { return false }
+    let off = abi.abi_compact_slot_byte_off(idx, n)
+    if off < 80 { return false }
+    var old = VAL_UNBOUND
+    if atomic_load64(rt_ctrl(), CTRL_ACTIVE_THREADS) > 1 {
+        py_lock(p)
+        old = read_i64(p, off)
+        write_i64(p, off, VAL_UNBOUND)
+        py_unlock(p)
+    } else {
+        old = read_i64(p, off)
+        write_i64(p, off, VAL_UNBOUND)
+    }
+    if old != VAL_UNBOUND {
+        if val_is_ptr(old) { py_decref(old) }
+        return true
+    }
+    false
+}
+
+/// Materializes all bound compact inline slots as a fresh Python `dict` (for `object.__getstate__`).
+pub fn py_compact_slots_to_dict(p Int) Int
+    ensures result < 0
+{
+    let d = py_dict_new()
+    if p == 0 { return d }
+    let st = read_i64(p, INST_OFF_SLOTS_DICT)
+    if st == 0 || !val_is_ptr(st) { return d }
+    let n = clamp_nonneg_len(py_tuple_len(st))
+    if n < 1 || n > 16 { return d }
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n && n <= 16
+    {
+        let off = abi.abi_compact_slot_byte_off(i, n)
+        if off >= 80 {
+            let v = read_i64(p, off)
+            if v != VAL_UNBOUND {
+                let k = py_tuple_get_borrowed(st, i)
+                py_dict_set(d, k, v)
+            }
+        }
+        i += 1
+    }
+    d
+}

@@ -590,29 +590,14 @@ fn vm_dispatch_op(
     aux Int,
     arg Int,
     ctx VmFrameCtx,
-    st_in VmExecState
-) VmExecState
-    ensures result.has_err || (op >= 0 && st_in.sp >= 0)
+    inout st VmExecState,
+)
+    ensures st.has_err || op >= 0
 {
-    if op < 0 {
-        return VmExecState {
-            stk = st_in.stk, stk_cap = st_in.stk_cap, sp = st_in.sp, pc = st_in.pc,
-            try_buf = st_in.try_buf, try_sp = st_in.try_sp, try_cap = st_in.try_cap,
-            with_buf = st_in.with_buf, with_sp = st_in.with_sp, with_cap = st_in.with_cap,
-            result_val = st_in.result_val, has_err = true, yielded = st_in.yielded,
-            done = st_in.done, osr = st_in.osr,
-        }
+    if op < 0 || st.sp < 0 {
+        st.has_err = true
+        return
     }
-    if st_in.sp < 0 {
-        return VmExecState {
-            stk = st_in.stk, stk_cap = st_in.stk_cap, sp = st_in.sp, pc = st_in.pc,
-            try_buf = st_in.try_buf, try_sp = st_in.try_sp, try_cap = st_in.try_cap,
-            with_buf = st_in.with_buf, with_sp = st_in.with_sp, with_cap = st_in.with_cap,
-            result_val = st_in.result_val, has_err = true, yielded = st_in.yielded,
-            done = st_in.done, osr = st_in.osr,
-        }
-    }
-    var st = st_in
     match op_kind {
         compiler.BytecodeOp.Nop => {}
         compiler.BytecodeOp.AddInt | compiler.BytecodeOp.AddFloat | compiler.BytecodeOp.SubInt
@@ -691,7 +676,6 @@ fn vm_dispatch_op(
             st.sp = vm_step_pattern_op(op, aux, arg, st.stk, st.sp, ctx.names_ptr)
         }
     }
-    st
 }
 
 pub fn vm_exec_code_raw(
@@ -713,39 +697,310 @@ pub fn vm_exec_code_raw(
     let init = vm_init_frame(co, gdict, lbuf_in, nlocals_in, closure_tup, gen_ptr, active_cls, ctrl, bdict)
     let ctx = init.ctx
     var st = init.st
+    let ins_ptr = ctx.ins_ptr
+    let ins_len = ctx.ins_len
+    let consts_ptr = ctx.consts_ptr
+    let consts_len = ctx.consts_len
+    let lbuf = ctx.lbuf
+    let cur_tid = ctx.cur_tid
+    let jit_on = ctx.jit_on
+    let is_gen_null = gen_ptr.is_null()
+    let gd_val = gdict.val()
+    let gd_is_plain = active_cls.is_absent() && runtime.val_is_ptr(gd_val)
+        && runtime.obj_kind(runtime.val_as_ptr(gd_val)) == runtime.KIND_DICT
+    let gd_ptr = if gd_is_plain { runtime.val_as_ptr(gd_val) } else { 0 }
+    var g_cache_arg = -1
+    var g_cache_ver = -1
+    var g_cache_val = runtime.VAL_UNBOUND
+    var stk = st.stk
+    var stk_cap = st.stk_cap
+    var sp = st.sp
+    var pc = st.pc
+    if sp >= 0 && sp <= 67108864 && stk_cap >= 0 && stk_cap <= 67108864
+        && abi.abi_vm_fast_stack_ok(sp, 0, 1, stk_cap) == 0 && sp <= 67108832 {
+        let grown0 = vm_grow_stk(stk, sp, stk_cap, gen_ptr)
+        stk = grown0.stk
+        stk_cap = grown0.cap
+        st.stk = stk
+        st.stk_cap = stk_cap
+    }
     var qsbr_ticks = 0
-    while !st.done && st.pc < ctx.ins_len
+    while !st.done && pc < ins_len
         invariant 0 <= qsbr_ticks && nlocals_in >= 0
     {
-        if st.sp <= 67108832 && st.sp + 32 >= st.stk_cap {
-            let grown = vm_grow_stk(st.stk, st.sp, st.stk_cap, ctx.gen_ptr)
-            st.stk = grown.stk
-            st.stk_cap = grown.cap
+        if sp <= 67108832 && sp + 32 >= stk_cap {
+            let grown = vm_grow_stk(stk, sp, stk_cap, gen_ptr)
+            stk = grown.stk
+            stk_cap = grown.cap
+            st.stk = stk
+            st.stk_cap = stk_cap
         }
         qsbr_ticks = wrapping { qsbr_ticks + 1 }
         if qsbr_ticks < 0 { qsbr_ticks = 0 }
         if (qsbr_ticks & 1023) == 0 { runtime.qsbr_quiescent_state() }
-        let raw = ctx.ins_ptr.read_instr(st.pc)
+        let raw = ins_ptr.read_instr(pc)
         let op = compiler.decode_op(raw)
         let aux = compiler.decode_aux(raw)
         let arg = compiler.decode_arg(raw)
-        st.pc = wrapping { st.pc + 1 }
+        pc = wrapping { pc + 1 }
+
+        // Register-hot zero-copy inline fast paths (0 struct copy, inline `!val_is_ptr` RC skip,
+        // stack margin `sp + 32 < stk_cap` maintained by loop guard & Lean-4 `abi_vm_fast_stack_ok`):
+        if op == compiler.OP_LOAD_FAST {
+            let v = lbuf.read_slot(arg)
+            if v != runtime.VAL_UNBOUND {
+                if runtime.val_is_ptr(v) { runtime.py_incref_tid(v, cur_tid) }
+                stk.write_slot(sp, v)
+                sp += 1
+                continue
+            }
+        } else if op == compiler.OP_STORE_FAST && sp >= 1 {
+            sp -= 1
+            let v = stk.read_slot(sp)
+            let old = lbuf.read_slot(arg)
+            lbuf.write_slot(arg, v)
+            if old != runtime.VAL_UNBOUND && old != 0 && runtime.val_is_ptr(old) {
+                runtime.py_decref_tid(old, cur_tid)
+            }
+            continue
+        } else if op == compiler.OP_LOAD_CONST && arg >= 0 && arg < consts_len {
+            let v = consts_ptr.read_i64(arg * 8)
+            if runtime.val_is_ptr(v) { runtime.py_incref_tid(v, cur_tid) }
+            stk.write_slot(sp, v)
+            sp += 1
+            continue
+        } else if (op == compiler.OP_ADD_INT
+            || (op == compiler.OP_INPLACE_OP && arg == front.BinOpKind.Add.tag().as(Int))) && sp >= 2 {
+            let a = stk.read_slot(sp - 2)
+            let b = stk.read_slot(sp - 1)
+            if runtime.val_is_small_int(a) && runtime.val_is_small_int(b) {
+                let s = runtime.val_as_small_int(a) + runtime.val_as_small_int(b)
+                let boxed = if s >= abi.SMALL_INT_MIN && s <= abi.SMALL_INT_MAX {
+                    runtime.val_small_int(s)
+                } else { runtime.py_int_val(s) }
+                stk.write_slot(sp - 2, boxed)
+                sp -= 1
+                continue
+            }
+        } else if (op == compiler.OP_SUB_INT
+            || (op == compiler.OP_INPLACE_OP && arg == front.BinOpKind.Sub.tag().as(Int))) && sp >= 2 {
+            let a = stk.read_slot(sp - 2)
+            let b = stk.read_slot(sp - 1)
+            if runtime.val_is_small_int(a) && runtime.val_is_small_int(b) {
+                let d = runtime.val_as_small_int(a) - runtime.val_as_small_int(b)
+                let boxed = if d >= abi.SMALL_INT_MIN && d <= abi.SMALL_INT_MAX {
+                    runtime.val_small_int(d)
+                } else { runtime.py_int_val(d) }
+                stk.write_slot(sp - 2, boxed)
+                sp -= 1
+                continue
+            }
+        } else if (op == compiler.OP_MUL_INT
+            || (op == compiler.OP_INPLACE_OP && arg == front.BinOpKind.Mul.tag().as(Int))) && sp >= 2 {
+            let a = stk.read_slot(sp - 2)
+            let b = stk.read_slot(sp - 1)
+            if runtime.val_is_small_int(a) && runtime.val_is_small_int(b) {
+                let ai = runtime.val_as_small_int(a)
+                let bi = runtime.val_as_small_int(b)
+                let boxed = if ai >= -10000000 && ai <= 10000000 && bi >= -10000000 && bi <= 10000000 {
+                    runtime.val_small_int(ai * bi)
+                } else { runtime.py_int_mul_safe(a, b) }
+                stk.write_slot(sp - 2, boxed)
+                sp -= 1
+                continue
+            }
+        } else if op == compiler.OP_LT_INT && sp >= 2 {
+            let a = stk.read_slot(sp - 2)
+            let b = stk.read_slot(sp - 1)
+            if runtime.val_is_small_int(a) && runtime.val_is_small_int(b) {
+                stk.write_slot(sp - 2, runtime.val_bool(runtime.val_as_small_int(a) < runtime.val_as_small_int(b)))
+                sp -= 1
+                continue
+            }
+        } else if op == compiler.OP_ADD_FLOAT && sp >= 2 {
+            let a = stk.read_slot(sp - 2)
+            let b = stk.read_slot(sp - 1)
+            if runtime.val_is_float(a) && runtime.val_is_float(b) {
+                stk.write_slot(sp - 2, runtime.val_float(runtime.val_as_float(a) + runtime.val_as_float(b)))
+                sp -= 1
+                continue
+            }
+        } else if op == compiler.OP_SUB_FLOAT && sp >= 2 {
+            let a = stk.read_slot(sp - 2)
+            let b = stk.read_slot(sp - 1)
+            if runtime.val_is_float(a) && runtime.val_is_float(b) {
+                stk.write_slot(sp - 2, runtime.val_float(runtime.val_as_float(a) - runtime.val_as_float(b)))
+                sp -= 1
+                continue
+            }
+        } else if op == compiler.OP_MUL_FLOAT && sp >= 2 {
+            let a = stk.read_slot(sp - 2)
+            let b = stk.read_slot(sp - 1)
+            if runtime.val_is_float(a) && runtime.val_is_float(b) {
+                stk.write_slot(sp - 2, runtime.val_float(runtime.val_as_float(a) * runtime.val_as_float(b)))
+                sp -= 1
+                continue
+            }
+        } else if op == compiler.OP_LT_FLOAT && sp >= 2 {
+            let a = stk.read_slot(sp - 2)
+            let b = stk.read_slot(sp - 1)
+            if runtime.val_is_float(a) && runtime.val_is_float(b) {
+                stk.write_slot(sp - 2, runtime.val_bool(runtime.val_as_float(a) < runtime.val_as_float(b)))
+                sp -= 1
+                continue
+            }
+        } else if op == compiler.OP_CMP && sp >= 2
+            && arg >= front.CmpOpKind.Eq.tag().as(Int) && arg <= front.CmpOpKind.Ge.tag().as(Int) {
+            let a = stk.read_slot(sp - 2)
+            let b = stk.read_slot(sp - 1)
+            if runtime.val_is_small_int(a) && runtime.val_is_small_int(b) {
+                let ai = runtime.val_as_small_int(a)
+                let bi = runtime.val_as_small_int(b)
+                let cmp_r = if arg == front.CmpOpKind.Eq.tag().as(Int) { ai == bi }
+                else if arg == front.CmpOpKind.Ne.tag().as(Int) { ai != bi }
+                else if arg == front.CmpOpKind.Lt.tag().as(Int) { ai < bi }
+                else if arg == front.CmpOpKind.Le.tag().as(Int) { ai <= bi }
+                else if arg == front.CmpOpKind.Gt.tag().as(Int) { ai > bi }
+                else { ai >= bi }
+                if arg == front.CmpOpKind.Lt.tag().as(Int) {
+                    discard quicken_opcode(ins_ptr, pc - 1, compiler.OP_LT_INT)
+                }
+                stk.write_slot(sp - 2, runtime.val_bool(cmp_r))
+                sp -= 1
+                continue
+            }
+        } else if op == compiler.OP_POP_JUMP_IF_FALSE && sp >= 1 {
+            let v = stk.read_slot(sp - 1)
+            if v == runtime.VAL_FALSE || v == runtime.VAL_NONE {
+                sp -= 1; pc = arg; continue
+            }
+            if v == runtime.VAL_TRUE {
+                sp -= 1; continue
+            }
+            if runtime.val_is_small_int(v) {
+                sp -= 1
+                if runtime.val_as_small_int(v) == 0 { pc = arg }
+                continue
+            }
+        } else if op == compiler.OP_POP_JUMP_IF_TRUE && sp >= 1 {
+            let v = stk.read_slot(sp - 1)
+            if v == runtime.VAL_TRUE {
+                sp -= 1; pc = arg; continue
+            }
+            if v == runtime.VAL_FALSE || v == runtime.VAL_NONE {
+                sp -= 1; continue
+            }
+            if runtime.val_is_small_int(v) {
+                sp -= 1
+                if runtime.val_as_small_int(v) != 0 { pc = arg }
+                continue
+            }
+        } else if op == compiler.OP_JUMP && arg >= 0 && (!jit_on || arg >= pc - 1) {
+            pc = arg
+            continue
+        } else if op == compiler.OP_FOR_ITER_RANGE && !jit_on && sp >= 1 {
+            let it = stk.read_slot(sp - 1)
+            let ip = runtime.val_as_ptr(it)
+            let tgt = runtime.read_i64(ip, runtime.PyIterLayout.type.offset_of(target))
+            if runtime.val_is_ptr(tgt)
+                && runtime.obj_kind(runtime.val_as_ptr(tgt)) == runtime.KIND_RANGE
+                && runtime.read_i64(runtime.val_as_ptr(tgt), runtime.PyRangeLayout.type.offset_of(mp_start)) == 0 {
+                let tp = runtime.val_as_ptr(tgt)
+                let cur = runtime.read_i64(ip, runtime.PyIterLayout.type.offset_of(cur))
+                let stop = runtime.read_i64(tp, runtime.PyRangeLayout.type.offset_of(stop))
+                let step = runtime.read_i64(ip, runtime.PyIterLayout.type.offset_of(step_or_flag))
+                if (step > 0 && cur < stop) || (step < 0 && cur > stop) {
+                    runtime.write_i64(ip, runtime.PyIterLayout.type.offset_of(cur), wrapping { cur + step })
+                    let cv = if cur >= abi.SMALL_INT_MIN && cur <= abi.SMALL_INT_MAX {
+                        runtime.val_small_int(cur)
+                    } else { runtime.py_int_val(cur) }
+                    stk.write_slot(sp, cv)
+                    sp += 1
+                    continue
+                }
+                sp -= 1
+                runtime.py_decref_tid(it, cur_tid)
+                pc = arg
+                continue
+            }
+        } else if op == compiler.OP_RETURN_VALUE && is_gen_null && st.with_sp == 0 && sp >= 1
+            && (ctx.frame_node == 0
+            || runtime.read_i64(ctx.frame_node, runtime.VmFrameLayout.type.offset_of(cached_fm)) == 0) {
+            sp -= 1
+            st.result_val = stk.read_slot(sp)
+            st.done = true
+            break
+        } else if op == compiler.OP_POP_TOP && sp >= 1 {
+            sp -= 1
+            let v = stk.read_slot(sp)
+            if runtime.val_is_ptr(v) { runtime.py_decref_tid(v, cur_tid) }
+            continue
+        } else if op == compiler.OP_LOAD_GLOBAL && aux == 0 && gd_is_plain
+            && ctrl.read_i64(runtime.CTRL_ACTIVE_THREADS) <= 1 {
+            let gver = runtime.read_i64(gd_ptr, runtime.OFF_OB_META) >> 32
+            if arg == g_cache_arg && gver == g_cache_ver && g_cache_val != runtime.VAL_UNBOUND {
+                if runtime.val_is_ptr(g_cache_val) { runtime.py_incref_tid(g_cache_val, cur_tid) }
+                stk.write_slot(sp, g_cache_val)
+                sp += 1
+                continue
+            }
+            let nval = ctx.names_ptr.read_i64(arg * 8)
+            let gv = runtime.py_dict_get_st(gd_val, nval)
+            if gv != runtime.VAL_UNBOUND {
+                g_cache_arg = arg
+                g_cache_ver = gver
+                g_cache_val = gv
+                stk.write_slot(sp, gv)
+                sp += 1
+                continue
+            }
+        } else if op == compiler.OP_CALL && arg >= 0 && sp >= arg + 1 {
+            if ctx.frame_node != 0 { runtime.vm_frame_set_pc(ctx.frame_node, pc - 1) }
+            let ss = vm_exec_call_op(
+                stk, sp, arg, active_cls, lbuf, ctx.nlocals, ctx.cells_buf, ctx.cells_len, ctrl, bdict, cur_tid
+            )
+            sp = ss.sp
+            if !ss.has_err { continue }
+            st.has_err = true
+            st.sp = sp
+            st.pc = pc
+            if !runtime.exc_occurred() { discard runtime.py_exc_raise(runtime.EXC_RUNTIME_ERROR, "RuntimeError") }
+            discard vm_record_exc_tb(ctx.frame_node, co.addr(), if pc > 0 { pc - 1 } else { 0 })
+            if st.try_sp > 0 {
+                let ut = vm_unwind_try_handler(stk, sp, st.try_buf, st.try_sp)
+                sp = ut.sp; pc = ut.pc; st.sp = sp; st.pc = pc; st.try_sp = ut.try_sp; st.has_err = false
+            } else { st.done = true }
+            continue
+        }
+
+        st.stk = stk
+        st.stk_cap = stk_cap
+        st.sp = sp
+        st.pc = pc
         match compiler.BytecodeOp.from_tag(op.wrapping_as(UInt8)) {
             None => {
                 discard vm_set_err(f"RuntimeError: unknown bytecode opcode {op}")
                 st.has_err = true
             }
-            Some(op_kind) => { st = vm_dispatch_op(op_kind, op, aux, arg, ctx, st) }
+            Some(op_kind) => { vm_dispatch_op(op_kind, op, aux, arg, ctx, st) }
         }
+        stk = st.stk
+        stk_cap = st.stk_cap
+        sp = st.sp
+        pc = st.pc
         if st.has_err {
             if !runtime.exc_occurred() { discard runtime.py_exc_raise(runtime.EXC_RUNTIME_ERROR, "RuntimeError") }
-            discard vm_record_exc_tb(ctx.frame_node, ctx.co.addr(), if st.pc > 0 { st.pc - 1 } else { 0 })
+            discard vm_record_exc_tb(ctx.frame_node, ctx.co.addr(), if pc > 0 { pc - 1 } else { 0 })
             if st.try_sp > 0 {
-                let ut = vm_unwind_try_handler(st.stk, st.sp, st.try_buf, st.try_sp)
-                st.sp = ut.sp; st.pc = ut.pc; st.try_sp = ut.try_sp; st.has_err = false
+                let ut = vm_unwind_try_handler(stk, sp, st.try_buf, st.try_sp)
+                sp = ut.sp; pc = ut.pc; st.sp = sp; st.pc = pc; st.try_sp = ut.try_sp; st.has_err = false
             } else { st.done = true }
         }
     }
+    st.stk = stk
+    st.stk_cap = stk_cap
+    st.sp = sp
+    st.pc = pc
     if !st.osr.hdr_tbl.is_null() { runtime.vm_pool_free_stk256(st.osr.hdr_tbl.addr()) }
     discard vm_frame_teardown(
         st.yielded, st.stk, st.stk_cap, st.sp, ctx.gen_ptr, ctx.own_lbuf, ctx.lbuf, ctx.nlocals,
