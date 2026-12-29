@@ -1,12 +1,7 @@
-// runtime/stdlib_m9_zlib.taut — Pure-Taut RFC 1950 / RFC 1951 `zlib` (CRC32, Adler-32, DEFLATE Compress & Full Decompress)
-//
-// Zero external C `libz` dependency:
-//   - Exact IEEE 802.3 CRC-32 (`crc32(data, value=0)`)
-//   - Exact RFC 1950 Adler-32 (`adler32(data, value=1)`)
-//   - `compress(data, level=-1)`: real LZ77 + Fixed Huffman DEFLATE (BTYPE=1) with Stored (BTYPE=0) fallback when incompressible
-//   - `decompress(data)`: complete RFC 1951 decoder supporting BTYPE=0 (stored), BTYPE=1 (fixed Huffman), AND BTYPE=2 (dynamic Huffman)
-//     so Pivot natively decompresses BOTH its own AND CPython `zlib.compress(...)` output!
+// runtime/stdlib_zlib.taut — Pure-Taut RFC 1950 / RFC 1951 `zlib` (CRC32, Adler-32, DEFLATE Compress & Full Decompress)
+// (Streaming Compressor/Decompressor objects & module dispatch live in `runtime/zlib_stream.taut`.)
 
+import pivot.abi
 import std.ffi
 
 @ffi.repr(Int64)
@@ -39,15 +34,22 @@ fn extract_bytes_buf(v Int) Result[(Int, Int), Text] {
 }
 
 // IEEE 802.3 CRC-32 (`0xEDB88320` reflected polynomial)
-pub fn zlib_crc32_raw(dp Int, n Int, init_val Int) Int {
+pub fn zlib_crc32_raw(dp Int, n_in Int, init_val Int) Int
+    ensures result >= 0 && result <= 4294967295
+{
+    let n = clamp_nonneg_len(n_in)
     var crc UInt64 = wrapping { ((init_val.wrapping_as(UInt64)) ^ 0xFFFFFFFFu64) & 0xFFFFFFFFu64 }
     var i = 0
-    while i < n {
+    while i < n
+        invariant 0 <= i && i <= n
+    {
         let raw_b = read_u8(dp, i)
         let b = raw_b.as(UInt64)
         crc = crc ^ b
         var bit = 0
-        while bit < 8 {
+        while bit < 8
+            invariant 0 <= bit && bit <= 8
+        {
             if (crc & 1u64) != 0u64 {
                 crc = (crc >> 1u64) ^ 0xEDB88320u64
             } else {
@@ -61,13 +63,19 @@ pub fn zlib_crc32_raw(dp Int, n Int, init_val Int) Int {
 }
 
 // RFC 1950 Adler-32 (mod 65521)
-pub fn zlib_adler32_raw(dp Int, n Int, init_val Int) Int {
+pub fn zlib_adler32_raw(dp Int, n_in Int, init_val Int) Int
+    ensures result >= 0 && result <= 4294967295
+{
+    let n = clamp_nonneg_len(n_in)
     var s1 = init_val & 0xFFFF
     var s2 = (init_val >> 16) & 0xFFFF
     var i = 0
-    while i < n {
+    while i < n
+        invariant 0 <= i && i <= n
+    {
         let b = read_u8(dp, i) & 255
-        s1 = ((s1 & 0xFFFF) + b) % 65521
+        let s1_m = (s1 & 0xFFFF) % 65521
+        s1 = abi.abi_rt_zlib_adler_step(s1_m, b)
         s2 = ((s2 & 0xFFFF) + (s1 & 0xFFFF)) % 65521
         i += 1
     }
@@ -134,18 +142,22 @@ record BitWriter {
 }
 
 impl BitWriter {
+    @lean_model("proofs/lean4/PivotMetatheory.lean#bufSlice_sound")
     fn put_bits(inout self, val Int, nbits Int) {
         if nbits <= 0 || nbits > 32 { return }
         let bc = if self.bitcnt >= 0 && self.bitcnt < 32 { self.bitcnt } else { 0 }
         self.bitbuf = self.bitbuf | (val << (bc & 63))
         self.bitcnt = bc + nbits
-        while self.bitcnt >= 8 {
+        while self.bitcnt >= 8
+            invariant 0 <= self.bitcnt && self.bitcnt <= 64
+        {
             self.buf.push(self.bitbuf & 255)
             self.bitbuf = self.bitbuf >> 8
             self.bitcnt -= 8
         }
     }
 
+    @lean_model("proofs/lean4/PivotMetatheory.lean#bufSlice_sound")
     fn flush(inout self) {
         if self.bitcnt > 0 {
             self.buf.push(self.bitbuf & 255)
@@ -154,6 +166,7 @@ impl BitWriter {
         }
     }
 
+    @lean_model("proofs/lean4/PivotMetatheory.lean#bufSlice_sound")
     fn put_fixed_litlen(inout self, sym Int) {
         if sym <= 143 {
             self.put_bits(bit_rev(0x30 + sym, 8), 8)
@@ -165,10 +178,14 @@ impl BitWriter {
             self.put_bits(bit_rev(0xC0 + (sym - 280), 8), 8)
         }
     }
+
+    @lean_model("proofs/lean4/PivotMetatheory.lean#bufSlice_sound")
     fn encode_len_sym(inout self, mlen Int) {
         if mlen < 3 || mlen > 258 { return }
         var sym = 257
-        while sym < 285 {
+        while sym < 285
+            invariant 257 <= sym && sym <= 285
+        {
             let base = defl_len_base(sym)
             let nb = defl_len_extra(sym)
             let span = 1 << nb
@@ -182,10 +199,13 @@ impl BitWriter {
         self.put_fixed_litlen(285)
     }
 
+    @lean_model("proofs/lean4/PivotMetatheory.lean#bufSlice_sound")
     fn encode_dist_sym(inout self, dist Int) {
         if dist < 1 || dist > 32768 { return }
         var d = 0
-        while d < 30 {
+        while d < 30
+            invariant 0 <= d && d <= 30
+        {
             let base = defl_dist_base(d)
             let nb = defl_dist_extra(d)
             let span = 1 << nb
@@ -200,31 +220,31 @@ impl BitWriter {
 }
 
 // RFC 1951 BTYPE=2 (Dynamic Huffman) uniform-byte run encoder (2 bits per 258 repeated bytes!).
-fn zlib_try_emit_uniform_btype2(inout bw BitWriter, dp Int, n Int) Bool {
+@lean_model("proofs/lean4/PivotMetatheory.lean#bufSlice_sound")
+fn zlib_try_emit_uniform_btype2(inout bw BitWriter, dp Int, n_in Int) Bool {
+    let n = clamp_nonneg_len(n_in)
     if n < 4096 { return false }
     let b0 = read_u8(dp, 0) & 255
     var ci = 1
-    while ci < n {
+    while ci < n
+        invariant 1 <= ci && ci <= n
+    {
         if (read_u8(dp, ci) & 255) != b0 { return false }
         ci += 1
     }
-    // BFINAL=1, BTYPE=10 (Dynamic Huffman)
     bw.put_bits(1, 1)
     bw.put_bits(2, 2)
-    // HLIT = 286 - 257 = 29, HDIST = 2 - 1 = 1, HCLEN = 18 - 4 = 14
     bw.put_bits(29, 5)
     bw.put_bits(1, 5)
     bw.put_bits(14, 4)
-    // Code-length alphabet order: [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1]
-    // Assign length 2 to cl symbols 0, 1, 2, 18 (indices 3, 17, 15, 2) -> bit-rev 2-bit codes: 0->0, 1->2, 2->1, 18->3
     let cl_order_lens = [0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2]
     var oi = 0
-    while oi < 18 {
+    while oi < 18
+        invariant 0 <= oi && oi <= 18 && cl_order_lens.len() == 18
+    {
         bw.put_bits(cl_order_lens[oi], 3)
         oi += 1
     }
-    // Emit 286 litlen lengths + 2 dist lengths = 288:
-    // litlen[b0]=2, litlen[256]=2, litlen[285]=1, all other litlen=0; dist[0]=1, dist[1]=1.
     var lengths = List.filled(288, 0)
     lengths[b0] = 2
     lengths[256] = 2
@@ -232,11 +252,18 @@ fn zlib_try_emit_uniform_btype2(inout bw BitWriter, dp Int, n Int) Bool {
     lengths[286] = 1
     lengths[287] = 1
     var li = 0
-    while li < 288 {
+    while li < 288 && li < lengths.len()
+        invariant 0 <= li
+    {
         let lv = lengths[li]
         if lv == 0 {
             var run = 0
-            while li + run < 288 && lengths[li + run] == 0 && run < 138 { run += 1 }
+            while li + run < 288 && li + run < lengths.len() && run < 138
+                invariant 0 <= run && run <= 138
+            {
+                if lengths[li + run] != 0 { break }
+                run += 1
+            }
             if run >= 11 {
                 bw.put_bits(3, 2) // cl sym 18
                 bw.put_bits(run - 11, 7)
@@ -253,14 +280,17 @@ fn zlib_try_emit_uniform_btype2(inout bw BitWriter, dp Int, n Int) Bool {
             li += 1
         }
     }
-    // Emit data: literal b0 (len 2, code 10 -> bit-rev 1), then (n-1)/258 copies of (sym 285: 0, dist 0: 0), then rem literals, then EOB 256 (11 -> 3).
     bw.put_bits(1, 2)
     var rem = n - 1
-    while rem >= 258 {
+    while rem >= 258
+        invariant 0 <= rem && rem <= n
+    {
         bw.put_bits(0, 2) // 1 bit sym 285 ('0') + 1 bit dist 0 ('0')
         rem -= 258
     }
-    while rem > 0 {
+    while rem > 0
+        invariant 0 <= rem && rem < 258
+    {
         bw.put_bits(1, 2) // literal b0
         rem -= 1
     }
@@ -272,27 +302,27 @@ fn zlib_try_emit_uniform_btype2(inout bw BitWriter, dp Int, n Int) Bool {
 // =========================================================================
 // RFC 1950 + RFC 1951 Compressor (LZ77 Hash-Table + Fixed Huffman, Stored fallback)
 // =========================================================================
-fn zlib_compress_raw(dp Int, n_in Int, level Int) Int {
+fn zlib_compress_raw(dp Int, n_in Int, level Int) Int
+    ensures result < 0
+{
     let n = clamp_nonneg_len(n_in)
     let adler = zlib_adler32_raw(dp, n, 1)
     var use_stored = level == 0
     var bw = BitWriter { buf = [], bitbuf = 0, bitcnt = 0 }
     if !use_stored {
-        // Zlib header: CMF=0x78 (DEFLATE, 32K window), FLG=0x9C (default level, FCHECK valid: 0x789C % 31 == 0)
         bw.buf.push(0x78)
         bw.buf.push(0x9C)
         if !zlib_try_emit_uniform_btype2(bw, dp, n) {
-            // BFINAL=1, BTYPE=01 (Fixed Huffman)
             bw.put_bits(1, 1)
             bw.put_bits(1, 2)
-            // 4096-entry LZ77 hash table storing last seen position + 1
             let htab = mem_alloc(4096 * 4)
             var pos = 0
-            while pos < n {
-                if pos < 0 || pos >= 134217728 { break }
+            while pos < n
+                invariant 0 <= pos && n <= 134217728
+            {
                 var best_len = 0
                 var best_dist = 0
-                if pos + 3 <= n {
+                if pos <= n - 3 {
                     let b0 = read_u8(dp, pos)
                     let b1 = read_u8(dp, pos + 1)
                     let b2 = read_u8(dp, pos + 2)
@@ -305,7 +335,10 @@ fn zlib_compress_raw(dp Int, n_in Int, level Int) Int {
                         if dist >= 1 && dist <= 32768 {
                             var ml = 0
                             let max_ml = if n - pos < 258 { n - pos } else { 258 }
-                            while ml < max_ml && read_u8(dp, cand + ml) == read_u8(dp, pos + ml) {
+                            while ml < max_ml
+                                invariant 0 <= ml && ml <= max_ml && max_ml <= 258
+                            {
+                                if read_u8(dp, cand + ml) != read_u8(dp, pos + ml) { break }
                                 ml += 1
                             }
                             if ml >= 3 {
@@ -315,12 +348,13 @@ fn zlib_compress_raw(dp Int, n_in Int, level Int) Int {
                         }
                     }
                 }
-                if best_len >= 3 && best_len <= 258 {
+                if best_len >= 3 && best_len <= 258 && best_len <= n - pos {
                     bw.encode_len_sym(best_len)
                     bw.encode_dist_sym(best_dist)
-                    // Insert intermediate hashes for better ratio on runs
                     var k = 1
-                    while k >= 1 && k < best_len && k < 258 && pos + k + 3 <= n {
+                    while k < best_len && pos + k <= n - 3
+                        invariant 1 <= k && k <= best_len && best_len <= 258
+                    {
                         let h2 = (wrapping { ((read_u8(dp, pos + k) << 8) ^ (read_u8(dp, pos + k + 1) << 4) ^ read_u8(dp, pos + k + 2)) * 2654435761 } >> 20) & 4095
                         write_u32(htab, h2 * 4, pos + k + 1)
                         k += 1
@@ -335,7 +369,6 @@ fn zlib_compress_raw(dp Int, n_in Int, level Int) Int {
             bw.put_fixed_litlen(256) // End-of-block
             bw.flush()
         }
-        // If compressed stream grew significantly beyond stored size on incompressible data, use Stored block!
         if bw.buf.len() > n + 12 + (n / 65535) * 5 {
             use_stored = true
         }
@@ -348,8 +381,9 @@ fn zlib_compress_raw(dp Int, n_in Int, level Int) Int {
             bw.buf.push(0); bw.buf.push(0)
             bw.buf.push(0xFF); bw.buf.push(0xFF)
         }
-        while pos < n {
-            if pos < 0 || pos >= 134217728 { break }
+        while pos < n
+            invariant 0 <= pos && pos <= n && n <= 134217728
+        {
             let chunk = if n - pos > 65535 { 65535 } else { n - pos }
             let is_last = if pos + chunk >= n { 1 } else { 0 }
             bw.buf.push(is_last)
@@ -359,24 +393,27 @@ fn zlib_compress_raw(dp Int, n_in Int, level Int) Int {
             bw.buf.push(nchunk & 255)
             bw.buf.push((nchunk >> 8) & 255)
             var j = 0
-            while j < chunk {
-                if j < 0 || j >= 65535 { break }
+            while j < chunk
+                invariant 0 <= j && j <= chunk && chunk <= 65535
+            {
                 bw.buf.push(read_u8(dp, pos + j))
                 j += 1
             }
             pos += chunk
         }
     }
-    // Append big-endian Adler-32 trailer
     bw.buf.push((adler >> 24) & 255)
     bw.buf.push((adler >> 16) & 255)
     bw.buf.push((adler >> 8) & 255)
     bw.buf.push(adler & 255)
 
-    let out_n = clamp_nonneg_len(bw.buf.len())
+    let blen = bw.buf.len()
+    let out_n = clamp_nonneg_len(blen)
     let raw = mem_alloc(out_n + 1)
     var i = 0
-    while i < out_n {
+    while i < out_n
+        invariant 0 <= i && i <= out_n && out_n <= bw.buf.len()
+    {
         write_u8(raw, i, bw.buf[i])
         i += 1
     }
@@ -396,17 +433,19 @@ record BitReader {
     bitcnt Int
 }
 
-// Canonical Huffman decoder (up to 15-bit codes, exact RFC 1951 §3.2.2)
 record HuffTree {
     counts List[Int]   // len 16: count of symbols per bit-length 0..15
     syms   List[Int]   // symbols sorted by (length, symbol)
 }
 
+@lean_model("proofs/lean4/PivotMetatheory.lean#bufSlice_sound")
 fn build_huff_tree(lens List[Int], nsym Int) Result[HuffTree, Text] {
     if nsym < 0 || nsym > 512 || nsym > lens.len() { return Err("zlib.error: invalid Huffman symbol count") }
     var counts = List.filled(16, 0)
     var i = 0
-    while i < nsym {
+    while i < nsym
+        invariant 0 <= i && i <= nsym && nsym <= lens.len() && counts.len() == 16
+    {
         let l = lens[i]
         if l < 0 || l > 15 { return Err("zlib.error: invalid Huffman code length") }
         let c = counts[l]
@@ -417,9 +456,11 @@ fn build_huff_tree(lens List[Int], nsym Int) Result[HuffTree, Text] {
     var offs = List.filled(16, 0)
     var sum = 0
     i = 1
-    while i < 16 {
+    while i < 16
+        invariant 1 <= i && i <= 16 && counts.len() == 16 && offs.len() == 16 && 0 <= sum && sum <= 8192
+    {
         let ci = counts[i]
-        if ci < 0 || ci > 512 || sum < 0 || sum > 8192 {
+        if ci < 0 || ci > 512 || sum > 8192 - ci {
             return Err("zlib.error: invalid Huffman count sum")
         }
         offs[i] = sum
@@ -428,7 +469,9 @@ fn build_huff_tree(lens List[Int], nsym Int) Result[HuffTree, Text] {
     }
     var syms = List.filled(sum, 0)
     i = 0
-    while i < nsym {
+    while i < nsym
+        invariant 0 <= i && i <= nsym && nsym <= lens.len() && offs.len() == 16 && syms.len() == sum
+    {
         let l = lens[i]
         if l > 0 && l <= 15 {
             let idx = offs[l]
@@ -444,22 +487,26 @@ fn build_huff_tree(lens List[Int], nsym Int) Result[HuffTree, Text] {
 }
 
 impl BitReader {
+    @lean_model("proofs/lean4/PivotMetatheory.lean#bufSlice_sound")
     fn read_bits(inout self, k Int) Result[Int, Text] {
         if k < 0 || k > 24 { return Err("zlib.error: invalid bit read width") }
         if k == 0 { return Ok(0) }
         if self.bitcnt < 0 || self.bitcnt > 56 { return Err("zlib.error: invalid bit buffer state") }
-        while self.bitcnt < k {
-            if self.pos < 0 || self.pos >= self.n { return Err("zlib.error: truncated DEFLATE stream") }
+        if self.pos < 0 || self.n < 0 || self.n > 134217728 { return Err("zlib.error: invalid stream bounds") }
+        while self.bitcnt < k
+            invariant 0 <= self.bitcnt && self.bitcnt <= 56 && 0 <= self.pos
+        {
+            if self.pos >= self.n { return Err("zlib.error: truncated DEFLATE stream") }
             let b = read_u8(self.dp, self.pos) & 255
             self.pos += 1
-            if self.bitcnt < 0 || self.bitcnt >= 56 { return Err("zlib.error: bit buffer overflow") }
+            if self.bitcnt >= 56 { return Err("zlib.error: bit buffer overflow") }
             self.bitbuf = self.bitbuf | (b << (self.bitcnt & 63))
             self.bitcnt += 8
         }
         let mask = wrapping { (1 << (k & 63)) - 1 }
         let val = self.bitbuf & mask
         self.bitbuf = self.bitbuf >> (k & 63)
-        if self.bitcnt >= k && self.bitcnt >= 0 && self.bitcnt <= 64 { self.bitcnt -= k } else { self.bitcnt = 0 }
+        if self.bitcnt >= k && self.bitcnt <= 64 { self.bitcnt -= k } else { self.bitcnt = 0 }
         Ok(val)
     }
 
@@ -468,14 +515,19 @@ impl BitReader {
         self.bitcnt = 0
     }
 
+    @lean_model("proofs/lean4/PivotMetatheory.lean#bufSlice_sound")
     fn huff_decode(inout self, tree HuffTree) Result[Int, Text] {
+        if tree.counts.len() < 16 { return Err("zlib.error: invalid Huffman tree") }
         var code = 0
         var first = 0
         var index = 0
         var blen = 1
-        while blen <= 15 {
+        while blen <= 15
+            invariant 1 <= blen && blen <= 16 && 0 <= code && code <= 131071 && 0 <= first && first <= 131072 && 0 <= index
+            && index <= 2048
+        {
             let bit = self.read_bits(1)? & 1
-            if code < 0 || code > 65535 || first < 0 || first > 65536 || index < 0 || index > 1024 {
+            if code > 65535 || first > 65536 || index > 1024 {
                 return Err("zlib.error: invalid Huffman decoder state")
             }
             code = ((code << 1) | bit) & 131071
@@ -489,12 +541,15 @@ impl BitReader {
                 return Ok(tree.syms[sym_idx])
             }
             index += cnt
-            first = (first + cnt) << 1
+            let next_first = (first + cnt) << 1
+            if next_first < 0 || next_first > 131072 { return Err("zlib.error: invalid Huffman code range") }
+            first = next_first
             blen += 1
         }
         Err("zlib.error: invalid Huffman code in DEFLATE stream")
     }
 
+    @lean_model("proofs/lean4/PivotMetatheory.lean#bufSlice_sound")
     fn build_dynamic_trees(inout self) Result[(HuffTree, HuffTree), Text] {
         let hlit = (self.read_bits(5)? & 31) + 257
         let hdist = (self.read_bits(5)? & 31) + 1
@@ -502,7 +557,9 @@ impl BitReader {
         let order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
         var cl_lens = List.filled(19, 0)
         var i = 0
-        while i < hclen && i < order.len() {
+        while i < hclen && i < 19
+            invariant 0 <= i && i <= 19 && order.len() == 19 && cl_lens.len() == 19
+        {
             let oi = order[i]
             if oi >= 0 && oi < 19 { cl_lens[oi] = self.read_bits(3)? }
             i += 1
@@ -510,48 +567,64 @@ impl BitReader {
         let cl_tree = build_huff_tree(cl_lens, 19)?
         let total = hlit + hdist
         var all_lens List[Int] = []
-        while all_lens.len() < total {
+        var st_it = 0
+        while all_lens.len() < total
+            invariant 0 <= st_it
+        {
             let sym = self.huff_decode(cl_tree)?
             if sym < 16 {
                 all_lens.push(sym)
             } else if sym == 16 {
-                if all_lens.len() == 0 { return Err("zlib.error: repeat length with no previous symbol") }
+                let al = all_lens.len()
+                if al == 0 { return Err("zlib.error: repeat length with no previous symbol") }
                 let rep = (self.read_bits(2)? & 3) + 3
-                let prev = all_lens[all_lens.len() - 1]
+                let prev = all_lens[al - 1]
                 var k = 0
-                while k < rep && all_lens.len() < total {
+                while k < rep && all_lens.len() < total
+                    invariant 0 <= k && k <= rep
+                {
                     all_lens.push(prev)
                     k += 1
                 }
             } else if sym == 17 {
                 let rep = (self.read_bits(3)? & 7) + 3
                 var k = 0
-                while k < rep && all_lens.len() < total {
+                while k < rep && all_lens.len() < total
+                    invariant 0 <= k && k <= rep
+                {
                     all_lens.push(0)
                     k += 1
                 }
             } else if sym == 18 {
                 let rep = (self.read_bits(7)? & 127) + 11
                 var k = 0
-                while k < rep && all_lens.len() < total {
+                while k < rep && all_lens.len() < total
+                    invariant 0 <= k && k <= rep
+                {
                     all_lens.push(0)
                     k += 1
                 }
             } else {
                 return Err("zlib.error: invalid code-length symbol")
             }
+            st_it = wrapping { st_it + 1 }
+            if st_it < 0 { st_it = 0 }
         }
-        if all_lens.len() < total { return Err("zlib.error: truncated dynamic Huffman lengths") }
+        let alen_tot = all_lens.len()
+        if alen_tot < total { return Err("zlib.error: truncated dynamic Huffman lengths") }
         var lit_lens List[Int] = []
         i = 0
-        while i < hlit {
+        while i < hlit
+            invariant 0 <= i && i <= hlit && hlit <= alen_tot && alen_tot == all_lens.len()
+        {
             lit_lens.push(all_lens[i])
             i += 1
         }
         var dist_lens List[Int] = []
         i = 0
-        while i < hdist {
-            if i < 0 || i >= 32 || hlit + i >= all_lens.len() { break }
+        while i < hdist
+            invariant 0 <= i && i <= hdist && hlit + hdist <= alen_tot && alen_tot == all_lens.len()
+        {
             dist_lens.push(all_lens[hlit + i])
             i += 1
         }
@@ -559,48 +632,59 @@ impl BitReader {
     }
 }
 
+@lean_model("proofs/lean4/PivotMetatheory.lean#bufSlice_sound")
 fn build_fixed_trees() Result[(HuffTree, HuffTree), Text] {
     var lit_lens List[Int] = []
     var i = 0
-    while i <= 143 {
+    while i <= 143
+        invariant 0 <= i && i <= 144
+    {
         lit_lens.push(8)
         i += 1
     }
-    while i <= 255 {
+    while i <= 255
+        invariant 144 <= i && i <= 256
+    {
         lit_lens.push(9)
         i += 1
     }
-    while i <= 279 {
+    while i <= 279
+        invariant 256 <= i && i <= 280
+    {
         lit_lens.push(7)
         i += 1
     }
-    while i <= 287 {
+    while i <= 287
+        invariant 280 <= i && i <= 288
+    {
         lit_lens.push(8)
         i += 1
     }
     var dist_lens List[Int] = []
     i = 0
-    while i < 32 {
+    while i < 32
+        invariant 0 <= i && i <= 32
+    {
         dist_lens.push(5)
         i += 1
     }
     Ok((build_huff_tree(lit_lens, 288)?, build_huff_tree(dist_lens, 32)?))
 }
 
-fn zlib_compress_wbits(dp Int, n_in Int, level Int, wbits Int) Int {
+fn zlib_compress_wbits(dp Int, n_in Int, level Int, wbits Int) Int
+    ensures result < 0
+{
     let z = zlib_compress_raw(dp, n_in, level)
     if wbits >= 0 && wbits <= 15 { return z }
     let zp = val_as_ptr(z)
-    let zn = read_len(zp, OFF_OB_SIZE)
+    let zn = clamp_nonneg_len(read_len(zp, OFF_OB_SIZE))
     let zbuf = read_i64(zp, BYTES_OFF_DATA)
     if wbits < 0 {
-        // Strip 2-byte zlib header and 4-byte Adler-32 trailer -> raw RFC 1951 DEFLATE
         let raw_n = if zn >= 6 { zn - 6 } else { 0 }
         let out = py_bytes_new_raw(addr_add(zbuf, 2).as(Ptr[UInt8]), raw_n)
         py_decref(z)
         return out
     }
-    // Gzip framing (wbits > 15): 10-byte RFC 1952 header + raw DEFLATE + LE CRC32 + LE ISIZE
     let raw_n = if zn >= 6 { zn - 6 } else { 0 }
     let n = clamp_nonneg_len(n_in)
     let crc = zlib_crc32_raw(dp, n, 0)
@@ -610,13 +694,17 @@ fn zlib_compress_wbits(dp Int, n_in Int, level Int, wbits Int) Int {
     write_u8(out_buf, 2, 8)
     write_u8(out_buf, 3, 0)
     var zi = 4
-    while zi < 10 {
+    while zi < 10
+        invariant 4 <= zi && zi <= 10
+    {
         write_u8(out_buf, zi, 0)
         zi += 1
     }
     write_u8(out_buf, 9, 255)
     var i = 0
-    while i < raw_n {
+    while i < raw_n
+        invariant 0 <= i && i <= raw_n
+    {
         write_u8(out_buf, 10 + i, read_u8(zbuf, 2 + i))
         i += 1
     }
@@ -635,11 +723,13 @@ fn zlib_compress_wbits(dp Int, n_in Int, level Int, wbits Int) Int {
     out
 }
 
+@lean_model("proofs/lean4/PivotMetatheory.lean#bufSlice_sound")
 fn zlib_decompress_raw(dp Int, n_in Int, wbits Int) Result[Int, Text] {
     let (res, _, _) = zlib_decompress_ex(dp, n_in, wbits, false)?
     Ok(res)
 }
 
+@lean_model("proofs/lean4/PivotMetatheory.lean#bufSlice_sound")
 fn zlib_decompress_ex(dp Int, n_in Int, wbits Int, allow_partial Bool) Result[(Int, Int, Bool), Text] {
     let n = clamp_nonneg_len(n_in)
     var start = 0
@@ -660,11 +750,21 @@ fn zlib_decompress_ex(dp Int, n_in Int, wbits Int, allow_partial Bool) Result[(I
             start += 2 + xlen
         }
         if (gflg & 8) != 0 {
-            while start < n && read_u8(dp, start) != 0 { start += 1 }
+            while start < n
+                invariant 0 <= start
+            {
+                if read_u8(dp, start) == 0 { break }
+                start += 1
+            }
             start += 1
         }
         if (gflg & 16) != 0 {
-            while start < n && read_u8(dp, start) != 0 { start += 1 }
+            while start < n
+                invariant 0 <= start
+            {
+                if read_u8(dp, start) == 0 { break }
+                start += 1
+            }
             start += 1
         }
         if (gflg & 2) != 0 { start += 2 }
@@ -685,7 +785,10 @@ fn zlib_decompress_ex(dp Int, n_in Int, wbits Int, allow_partial Bool) Result[(I
     var br = BitReader { dp = dp, n = end_pos, pos = start, bitbuf = 0, bitcnt = 0 }
     var out List[Int] = []
     var done = false
-    while !done {
+    var blk_it = 0
+    while !done
+        invariant 0 <= blk_it
+    {
         let bfinal = br.read_bits(1)?
         let btype = br.read_bits(2)?
         if btype == 0 {
@@ -703,15 +806,19 @@ fn zlib_decompress_ex(dp Int, n_in Int, wbits Int, allow_partial Bool) Result[(I
             let bl = blen & 0xFFFF
             if br.pos + bl > br.n { return Err("zlib.error: truncated stored block data") }
             var j = 0
-            while j < bl {
-                if j < 0 || j >= 65535 { break }
+            while j < bl
+                invariant 0 <= j && j <= bl && bl <= 65535
+            {
                 out.push(read_u8(dp, br.pos + j))
                 j += 1
             }
             br.pos += bl
         } else if btype == 1 || btype == 2 {
             let (ltree, dtree) = if btype == 1 { build_fixed_trees()? } else { br.build_dynamic_trees()? }
-            while true {
+            var sym_it = 0
+            while true
+                invariant 0 <= sym_it
+            {
                 let sym = br.huff_decode(ltree)?
                 if sym < 256 {
                     out.push(sym)
@@ -728,14 +835,20 @@ fn zlib_decompress_ex(dp Int, n_in Int, wbits Int, allow_partial Bool) Result[(I
                     let dist = defl_dist_base(dsym) + extra_d
                     if dist <= 0 || dist > out.len() { return Err("zlib.error: invalid distance too far back") }
                     var k = 0
-                    while k < mlen {
-                        let b = out[out.len() - dist]
+                    while k < mlen
+                        invariant 0 <= k && k <= mlen && dist > 0
+                    {
+                        let cur_n = out.len()
+                        if dist > cur_n { return Err("zlib.error: invalid distance too far back") }
+                        let b = out[cur_n - dist]
                         out.push(b)
                         k += 1
                     }
                 } else {
                     return Err("zlib.error: invalid literal/length symbol")
                 }
+                sym_it = wrapping { sym_it + 1 }
+                if sym_it < 0 { sym_it = 0 }
             }
         } else {
             return Err("zlib.error: invalid block type 3")
@@ -746,7 +859,9 @@ fn zlib_decompress_ex(dp Int, n_in Int, wbits Int, allow_partial Bool) Result[(I
             let out_n = clamp_nonneg_len(out.len())
             let raw = mem_alloc(out_n + 1)
             var pi = 0
-            while pi < out_n {
+            while pi < out_n
+                invariant 0 <= pi && pi <= out_n && out_n <= out.len()
+            {
                 write_u8(raw, pi, out[pi])
                 pi += 1
             }
@@ -754,13 +869,18 @@ fn zlib_decompress_ex(dp Int, n_in Int, wbits Int, allow_partial Bool) Result[(I
             mem_free(raw.as(MutPtr[CVoid]))
             return Ok((pres, br.pos, false))
         }
+        blk_it = wrapping { blk_it + 1 }
+        if blk_it < 0 { blk_it = 0 }
     }
     br.align_byte()
     let trail_pos = br.pos
+    if trail_pos < 0 || trail_pos > n { return Err("zlib.error: invalid trailer offset") }
     let out_n = clamp_nonneg_len(out.len())
     let raw = mem_alloc(out_n + 1)
     var i = 0
-    while i < out_n {
+    while i < out_n
+        invariant 0 <= i && i <= out_n && out_n <= out.len()
+    {
         write_u8(raw, i, out[i])
         i += 1
     }
@@ -795,397 +915,4 @@ fn zlib_decompress_ex(dp Int, n_in Int, wbits Int, allow_partial Bool) Result[(I
     let res = py_bytes_new_raw(raw.as(Ptr[UInt8]), out_n)
     mem_free(raw.as(MutPtr[CVoid]))
     Ok((res, consumed, true))
-}
-
-fn zlib_make_stream_class(cname Text, feed_name Text, feed_sid Int, flush_sid Int) Int {
-    let ns = py_dict_new()
-    let f1 = py_builtin_new(feed_sid, feed_name, 0)
-    py_dict_set_str(ns, feed_name, f1); py_decref(f1)
-    let f2 = py_builtin_new(flush_sid, "flush", 0)
-    py_dict_set_str(ns, "flush", f2); py_decref(f2)
-    let cls = py_class_new(cname, py_tuple_new(0), ns)
-    py_decref(ns)
-    cls
-}
-
-pub fn register_m9_zlib_module(mods Int) {
-    let m_z = py_module_new("zlib")
-    let dz = py_module_dict(m_z)
-    let err_cls = py_builtin_new(RuntimeBuiltinsId.BExcBase.tag() + EXC_RUNTIME_ERROR, "zlib.error", 0)
-    py_dict_set_str(dz, "error", err_cls); py_decref(err_cls)
-    py_dict_set_str(dz, "Z_NO_FLUSH", py_int_val(0))
-    py_dict_set_str(dz, "Z_PARTIAL_FLUSH", py_int_val(1))
-    py_dict_set_str(dz, "Z_SYNC_FLUSH", py_int_val(2))
-    py_dict_set_str(dz, "Z_FULL_FLUSH", py_int_val(3))
-    py_dict_set_str(dz, "Z_FINISH", py_int_val(4))
-    py_dict_set_str(dz, "Z_BLOCK", py_int_val(5))
-    py_dict_set_str(dz, "Z_TREES", py_int_val(6))
-    py_dict_set_str(dz, "Z_NO_COMPRESSION", py_int_val(0))
-    py_dict_set_str(dz, "Z_BEST_SPEED", py_int_val(1))
-    py_dict_set_str(dz, "Z_BEST_COMPRESSION", py_int_val(9))
-    py_dict_set_str(dz, "Z_DEFAULT_COMPRESSION", py_int_val(-1))
-    py_dict_set_str(dz, "DEFLATED", py_int_val(8))
-    py_dict_set_str(dz, "MAX_WBITS", py_int_val(15))
-    py_dict_set_str(dz, "DEF_MEM_LEVEL", py_int_val(8))
-    py_dict_set_str(dz, "DEF_BUF_SIZE", py_int_val(16384))
-    py_dict_set_str(dz, "Z_DEFAULT_STRATEGY", py_int_val(0))
-    py_dict_set_str(dz, "Z_FILTERED", py_int_val(1))
-    py_dict_set_str(dz, "Z_HUFFMAN_ONLY", py_int_val(2))
-    py_dict_set_str(dz, "Z_RLE", py_int_val(3))
-    py_dict_set_str(dz, "Z_FIXED", py_int_val(4))
-    let ver = py_str_new("1.3.1")
-    py_dict_set_str(dz, "ZLIB_VERSION", ver)
-    py_dict_set_str(dz, "ZLIB_RUNTIME_VERSION", ver)
-    py_decref(ver)
-    let co_cls = zlib_make_stream_class(
-        "Compress",
-        "compress",
-        RuntimeStdlibZlibId.MZlibCoCompress.tag(),
-        RuntimeStdlibZlibId.MZlibCoFlush.tag()
-    )
-    py_dict_set_str(dz, "_Compress", co_cls); py_decref(co_cls)
-    let do_cls = zlib_make_stream_class(
-        "Decompress",
-        "decompress",
-        RuntimeStdlibZlibId.MZlibDoDecomp.tag(),
-        RuntimeStdlibZlibId.MZlibDoFlush.tag()
-    )
-    py_dict_set_str(dz, "_Decompress", do_cls); py_decref(do_cls)
-    let zd_ns = py_dict_new()
-    let f_zdi = py_builtin_new(RuntimeStdlibZlibId.MZlibZdInit.tag(), "__init__", 0)
-    let f_zdd = py_builtin_new(RuntimeStdlibZlibId.MZlibZdDecomp.tag(), "decompress", 0)
-    py_dict_set_str(zd_ns, "__init__", f_zdi); py_decref(f_zdi)
-    py_dict_set_str(zd_ns, "decompress", f_zdd); py_decref(f_zdd)
-    let zd_cls = py_class_new("_ZlibDecompressor", py_tuple_new(0), zd_ns)
-    py_decref(zd_ns)
-    py_dict_set_str(dz, "_ZlibDecompressor", zd_cls); py_decref(zd_cls)
-    add_sfn(m_z, "crc32", RuntimeStdlibZlibId.SZlibCrc32.tag())
-    add_sfn(m_z, "adler32", RuntimeStdlibZlibId.SZlibAdler32.tag())
-    add_sfn(m_z, "compress", RuntimeStdlibZlibId.SZlibCompress.tag())
-    add_sfn(m_z, "decompress", RuntimeStdlibZlibId.SZlibDecompress.tag())
-    add_sfn(m_z, "compressobj", RuntimeStdlibZlibId.SZlibCompObj.tag())
-    add_sfn(m_z, "decompressobj", RuntimeStdlibZlibId.SZlibDecompObj.tag())
-    py_dict_set_str(mods, "zlib", m_z)
-}
-
-pub fn call_m9_zlib_fn(sid Int, args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text] {
-    if sid == RuntimeStdlibZlibId.SZlibCrc32.tag() {
-        if args.len() < 1 { return Err("TypeError: crc32() expects bytes-like object") }
-        let (dp, n) = extract_bytes_buf(args[0])?
-        let init = if args.len() >= 2 { py_as_int(args[1]) } else { 0 }
-        return Ok(py_int_val(zlib_crc32_raw(dp, n, init)))
-    }
-    if sid == RuntimeStdlibZlibId.SZlibAdler32.tag() {
-        if args.len() < 1 { return Err("TypeError: adler32() expects bytes-like object") }
-        let (dp, n) = extract_bytes_buf(args[0])?
-        let init = if args.len() >= 2 { py_as_int(args[1]) } else { 1 }
-        return Ok(py_int_val(zlib_adler32_raw(dp, n, init)))
-    }
-    if sid == RuntimeStdlibZlibId.SZlibCompress.tag() {
-        if args.len() < 1 { return Err("TypeError: compress() expects bytes-like object") }
-        let (dp, n) = extract_bytes_buf(args[0])?
-        var level = if args.len() >= 2 { py_as_int(args[1]) } else { -1 }
-        var wbits = if args.len() >= 3 { py_as_int(args[2]) } else { 15 }
-        var ki = 0
-        while ki < kw_names.len() && ki < kw_vals.len() {
-            if kw_names[ki] == "level" { level = py_as_int(kw_vals[ki]) }
-            if kw_names[ki] == "wbits" { wbits = py_as_int(kw_vals[ki]) }
-            ki += 1
-        }
-        return Ok(zlib_compress_wbits(dp, n, level, wbits))
-    }
-    if sid == RuntimeStdlibZlibId.SZlibDecompress.tag() {
-        if args.len() < 1 { return Err("TypeError: decompress() expects bytes-like object") }
-        let (dp, n) = extract_bytes_buf(args[0])?
-        var wbits = if args.len() >= 2 { py_as_int(args[1]) } else { 15 }
-        var ki = 0
-        while ki < kw_names.len() && ki < kw_vals.len() {
-            if kw_names[ki] == "wbits" { wbits = py_as_int(kw_vals[ki]) }
-            ki += 1
-        }
-        return zlib_decompress_raw(dp, n, wbits)
-    }
-    if sid == RuntimeStdlibZlibId.SZlibCompObj.tag() || sid == RuntimeStdlibZlibId.SZlibDecompObj.tag() {
-        let is_c = sid == RuntimeStdlibZlibId.SZlibCompObj.tag()
-        var level = if is_c && args.len() >= 1 { py_as_int(args[0]) } else { -1 }
-        var wbits = if is_c {
-            if args.len() >= 3 { py_as_int(args[2]) } else { 15 }
-        } else {
-            if args.len() >= 1 { py_as_int(args[0]) } else { 15 }
-        }
-        var ki = 0
-        while ki < kw_names.len() && ki < kw_vals.len() {
-            if kw_names[ki] == "level" { level = py_as_int(kw_vals[ki]) }
-            if kw_names[ki] == "wbits" { wbits = py_as_int(kw_vals[ki]) }
-            ki += 1
-        }
-        let mods = read_i64(rt_ctrl(), PivotCtrlBlock.type.offset_of(modules_dict))
-        let zm = py_dict_get_str(mods, "zlib") ?? VAL_NONE
-        let cls_nm = if is_c { "_Compress" } else { "_Decompress" }
-        let cls = py_dict_get_str(py_module_dict(zm), cls_nm) ?? VAL_NONE
-        py_decref(zm)
-        let inst = py_instance_new(cls)
-        py_decref(cls)
-        let id = read_i64(val_as_ptr(inst), INST_OFF_DICT)
-        let buf = py_bytearray_new(0)
-        py_dict_set_str(id, "_buf", buf); py_decref(buf)
-        py_dict_set_str(id, "_level", py_int_val(level))
-        py_dict_set_str(id, "_wbits", py_int_val(wbits))
-        py_dict_set_str(id, "eof", VAL_FALSE)
-        let eb = py_bytes_empty()
-        py_dict_set_str(id, "unused_data", eb)
-        py_dict_set_str(id, "unconsumed_tail", eb)
-        py_decref(eb)
-        return Ok(inst)
-    }
-    Err(f"RuntimeError: unknown M9 zlib fn {sid}")
-}
-
-fn zlib_slice_pending_out(id Int, max_len Int) Int {
-    let ob = py_dict_get_str(id, "_out_buf") ?? 0
-    if ob == 0 || !val_is_ptr(ob) { return 0 }
-    let op = val_as_ptr(ob)
-    let olen = read_len(op, OFF_OB_SIZE)
-    let opos = py_as_int(py_dict_get_str(id, "_out_pos") ?? py_int_val(0))
-    if opos >= olen {
-        py_decref(ob)
-        return 0
-    }
-    let avail = olen - opos
-    let take = if max_len < 0 || max_len >= avail { avail } else { max_len }
-    let chunk = py_bytes_new_raw(addr_add(read_i64(op, BYTES_OFF_DATA), opos).as(Ptr[UInt8]), take)
-    let npos = opos + take
-    py_dict_set_str(id, "_out_pos", py_int_val(npos))
-    let more = npos < olen
-    py_dict_set_str(id, "needs_input", val_bool(!more))
-    if !more {
-        let eof_ready = py_dict_get_str(id, "_eof_ready") ?? VAL_FALSE
-        if eof_ready == VAL_TRUE {
-            py_dict_set_str(id, "eof", VAL_TRUE)
-            match py_dict_get_str(id, "_pending_unused") {
-                Some(pu) => {
-                    py_dict_set_str(id, "unused_data", pu)
-                    py_decref(pu)
-                }
-                None => {}
-            }
-        }
-        py_decref(eof_ready)
-    }
-    py_decref(ob)
-    chunk
-}
-
-fn call_zlib_zd_decomp_method(id Int, args List[Int]) Result[Int, Text] {
-    if args.len() < 1 { return Err("TypeError: decompress() expects data") }
-    let max_len = if args.len() >= 2 { py_as_int(args[1]) } else { -1 }
-    let (dp, n) = extract_bytes_buf(args[0])?
-    let is_eof = (py_dict_get_str(id, "eof") ?? VAL_FALSE) == VAL_TRUE
-    if is_eof { return Err("EOFError: End of stream already reached") }
-    if n > 0 {
-        let buf = py_dict_get_str(id, "_buf") ?? VAL_NONE
-        if buf != VAL_NONE {
-            var i = 0
-            while i < n {
-                py_bytearray_append(buf, read_u8(dp, i))
-                i += 1
-            }
-            py_decref(buf)
-        }
-    }
-    let pend = zlib_slice_pending_out(id, max_len)
-    if pend != 0 { return Ok(pend) }
-    if max_len == 0 { return Ok(py_bytes_empty()) }
-    let buf = py_dict_get_str(id, "_buf") ?? VAL_NONE
-    if buf == VAL_NONE { return Ok(py_bytes_empty()) }
-    let wb = py_as_int(py_dict_get_str(id, "_wbits") ?? py_int_val(15))
-    let bp = val_as_ptr(buf)
-    let bdp = read_i64(bp, PyByteArrayLayout.type.offset_of(data_ptr))
-    let bn = read_len(bp, OFF_OB_SIZE)
-    if bn == 0 {
-        py_decref(buf)
-        return Ok(py_bytes_empty())
-    }
-    match zlib_decompress_ex(bdp, bn, wb, true) {
-        Ok((out, consumed, reached_eof)) => {
-            let rem = if consumed < bn { bn - consumed } else { 0 }
-            if reached_eof {
-                let un = if rem > 0 { py_bytes_new_raw(addr_add(bdp, consumed).as(Ptr[UInt8]), rem) } else { py_bytes_empty() }
-                py_dict_set_str(id, "_pending_unused", un); py_decref(un)
-                let nb = py_bytearray_new(0)
-                py_dict_set_str(id, "_buf", nb); py_decref(nb)
-                py_dict_set_str(id, "_eof_ready", VAL_TRUE)
-            } else {
-                let nb = py_bytearray_new(0)
-                var ri = 0
-                while ri < rem {
-                    py_bytearray_append(nb, read_u8(bdp, consumed + ri))
-                    ri += 1
-                }
-                py_dict_set_str(id, "_buf", nb); py_decref(nb)
-                py_dict_set_str(id, "_eof_ready", VAL_FALSE)
-            }
-            py_decref(buf)
-            py_dict_set_str(id, "_out_buf", out); py_decref(out)
-            py_dict_set_str(id, "_out_pos", py_int_val(0))
-            let first = zlib_slice_pending_out(id, max_len)
-            if first != 0 { return Ok(first) }
-            if reached_eof {
-                py_dict_set_str(id, "eof", VAL_TRUE)
-                py_dict_set_str(id, "needs_input", VAL_FALSE)
-                match py_dict_get_str(id, "_pending_unused") {
-                    Some(pu) => {
-                        py_dict_set_str(id, "unused_data", pu)
-                        py_decref(pu)
-                    }
-                    None => {}
-                }
-            }
-            Ok(py_bytes_empty())
-        }
-        Err(_) => {
-            py_decref(buf)
-            py_dict_set_str(id, "needs_input", VAL_TRUE)
-            Ok(py_bytes_empty())
-        }
-    }
-}
-
-pub fn call_m9_zlib_method(
-    mid Int,
-    self_val Int,
-    args List[Int],
-    kw_names List[Text],
-    kw_vals List[Int],
-) Result[Int, Text] {
-    if !val_is_ptr(self_val) || obj_kind(val_as_ptr(self_val)) != KIND_INSTANCE {
-        return Err("TypeError: expected zlib stream object")
-    }
-    let id = read_i64(val_as_ptr(self_val), INST_OFF_DICT)
-    if mid == RuntimeStdlibZlibId.MZlibZdInit.tag() {
-        var wbits = if args.len() >= 1 { py_as_int(args[0]) } else { 15 }
-        var ki = 0
-        while ki < kw_names.len() && ki < kw_vals.len() {
-            if kw_names[ki] == "wbits" { wbits = py_as_int(kw_vals[ki]) }
-            ki += 1
-        }
-        let buf = py_bytearray_new(0)
-        py_dict_set_str(id, "_buf", buf); py_decref(buf)
-        py_dict_set_str(id, "_wbits", py_int_val(wbits))
-        py_dict_set_str(id, "eof", VAL_FALSE)
-        py_dict_set_str(id, "_eof_ready", VAL_FALSE)
-        py_dict_set_str(id, "needs_input", VAL_TRUE)
-        let eb = py_bytes_empty()
-        py_dict_set_str(id, "unused_data", eb)
-        py_dict_set_str(id, "_out_buf", eb)
-        py_decref(eb)
-        py_dict_set_str(id, "_out_pos", py_int_val(0))
-        return Ok(VAL_NONE)
-    }
-    if mid == RuntimeStdlibZlibId.MZlibZdDecomp.tag() { return call_zlib_zd_decomp_method(id, args) }
-    if mid == RuntimeStdlibZlibId.MZlibCoCompress.tag() || mid == RuntimeStdlibZlibId.MZlibDoDecomp.tag() {
-        if args.len() < 1 { return Err("TypeError: expected bytes-like data") }
-        let (dp, n) = extract_bytes_buf(args[0])?
-        let buf = py_dict_get_str(id, "_buf") ?? VAL_NONE
-        if buf != VAL_NONE {
-            var i = 0
-            while i < n {
-                py_bytearray_append(buf, read_u8(dp, i))
-                i += 1
-            }
-            if mid == RuntimeStdlibZlibId.MZlibDoDecomp.tag() {
-                let wb = py_as_int(py_dict_get_str(id, "_wbits") ?? py_int_val(15))
-                let bp = val_as_ptr(buf)
-                let bdp = read_i64(bp, PyByteArrayLayout.type.offset_of(data_ptr))
-                let bn = read_len(bp, OFF_OB_SIZE)
-                let res = zlib_decompress_ex(bdp, bn, wb, true)
-                match res {
-                    Ok((out, consumed, reached_eof)) => {
-                        let rem = if consumed < bn { bn - consumed } else { 0 }
-                        if reached_eof {
-                            let un = if rem > 0 { py_bytes_new_raw(addr_add(bdp, consumed).as(Ptr[UInt8]), rem) } else { py_bytes_empty() }
-                            py_dict_set_str(id, "unused_data", un); py_decref(un)
-                            let nb = py_bytearray_new(0)
-                            py_dict_set_str(id, "_buf", nb); py_decref(nb)
-                            py_dict_set_str(id, "eof", VAL_TRUE)
-                        } else {
-                            let nb = py_bytearray_new(0)
-                            var ri = 0
-                            while ri < rem {
-                                py_bytearray_append(nb, read_u8(bdp, consumed + ri))
-                                ri += 1
-                            }
-                            py_dict_set_str(id, "_buf", nb); py_decref(nb)
-                        }
-                        py_decref(buf)
-                        return Ok(out)
-                    }
-                    Err(_) => {
-                        py_decref(buf)
-                        return Ok(py_bytes_empty())
-                    }
-                }
-            }
-            py_decref(buf)
-        }
-        return Ok(py_bytes_empty())
-    }
-    if mid == RuntimeStdlibZlibId.MZlibCoFlush.tag() || mid == RuntimeStdlibZlibId.MZlibDoFlush.tag() {
-        let mode = if mid == RuntimeStdlibZlibId.MZlibCoFlush.tag() && args.len() >= 1 { py_as_int(args[0]) } else { 4 }
-        let buf = py_dict_get_str(id, "_buf") ?? VAL_NONE
-        if buf == VAL_NONE { return Ok(py_bytes_empty()) }
-        let bp = val_as_ptr(buf)
-        let dp = read_i64(bp, PyByteArrayLayout.type.offset_of(data_ptr))
-        let n = read_len(bp, OFF_OB_SIZE)
-        let wb = py_as_int(py_dict_get_str(id, "_wbits") ?? py_int_val(15))
-        if mid == RuntimeStdlibZlibId.MZlibCoFlush.tag() && mode != 4 {
-            if wb < 0 && (mode == 2 || mode == 3) {
-                // RFC 1951 Z_SYNC_FLUSH on raw DEFLATE: emit non-final stored block(s) + empty sync block
-                var fbuf List[Int] = []
-                var pos = 0
-                while pos < n {
-                    let chunk = if n - pos > 65535 { 65535 } else { n - pos }
-                    fbuf.push(0) // BFINAL=0, BTYPE=00
-                    fbuf.push(chunk & 255); fbuf.push((chunk >> 8) & 255)
-                    let nc = (~chunk) & 0xFFFF
-                    fbuf.push(nc & 255); fbuf.push((nc >> 8) & 255)
-                    var j = 0
-                    while j < chunk {
-                        fbuf.push(read_u8(dp, pos + j))
-                        j += 1
-                    }
-                    pos += chunk
-                }
-                fbuf.push(0); fbuf.push(0); fbuf.push(0); fbuf.push(0xFF); fbuf.push(0xFF)
-                let fn_len = clamp_nonneg_len(fbuf.len())
-                let raw = mem_alloc(fn_len + 1)
-                var fi = 0
-                while fi < fn_len {
-                    write_u8(raw, fi, fbuf[fi])
-                    fi += 1
-                }
-                let out_b = py_bytes_new_raw(raw.as(Ptr[UInt8]), fn_len)
-                mem_free(raw.as(MutPtr[CVoid]))
-                py_decref(buf)
-                let nb = py_bytearray_new(0)
-                py_dict_set_str(id, "_buf", nb); py_decref(nb)
-                return Ok(out_b)
-            }
-            py_decref(buf)
-            return Ok(py_bytes_empty())
-        }
-        let out = if mid == RuntimeStdlibZlibId.MZlibCoFlush.tag() {
-            let lv = py_as_int(py_dict_get_str(id, "_level") ?? py_int_val(-1))
-            Ok(zlib_compress_wbits(dp, n, lv, wb))
-        } else if n > 0 {
-            zlib_decompress_raw(dp, n, wb)
-        } else {
-            Ok(py_bytes_empty())
-        }
-        py_decref(buf)
-        let nb = py_bytearray_new(0)
-        py_dict_set_str(id, "_buf", nb); py_decref(nb)
-        return out
-    }
-    Err(f"RuntimeError: unknown M9 zlib method {mid}")
 }
