@@ -10315,4 +10315,1216 @@ theorem rtDequeRingIdx_cap_one :
 #print axioms rtDequeRingIdx_step_wrap
 #print axioms rtDequeRingIdx_cap_one
 
+-- =========================================================================
+-- Wave 3 Tier-1 Proof Coverage (`abi/wave3_jit_vm_rt_spec.taut`):
+-- 30 VM, JIT, and Runtime Boundary/Overflow Safety Kernels (180 theorems)
+-- =========================================================================
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_vm_const_byte_off`. -/
+def vmConstByteOff (arg nconsts : Int) : Int :=
+  if arg < nconsts then arg * 8 else -1
+
+theorem vmConstByteOff_exact (arg nconsts : Int) :
+    (arg < nconsts → vmConstByteOff arg nconsts = arg * 8) ∧
+    (nconsts ≤ arg → vmConstByteOff arg nconsts = -1) := by
+  unfold vmConstByteOff; by_cases h : arg < nconsts <;> simp [h] <;> omega
+
+theorem vmConstByteOff_oob_neg1 (arg nconsts : Int) (h : nconsts ≤ arg) :
+    vmConstByteOff arg nconsts = -1 :=
+  (vmConstByteOff_exact arg nconsts).2 h
+
+theorem vmConstByteOff_zero_nconsts (arg : Int) (h : 0 ≤ arg) :
+    vmConstByteOff arg 0 = -1 :=
+  vmConstByteOff_oob_neg1 arg 0 h
+
+theorem vmConstByteOff_aligned8 (arg nconsts : Int) (h : arg < nconsts) :
+    vmConstByteOff arg nconsts % 8 = 0 := by
+  rw [(vmConstByteOff_exact arg nconsts).1 h]; omega
+
+theorem vmConstByteOff_injective (a1 a2 nconsts : Int)
+    (h1 : a1 < nconsts) (h2 : a2 < nconsts)
+    (heq : vmConstByteOff a1 nconsts = vmConstByteOff a2 nconsts) : a1 = a2 := by
+  rw [(vmConstByteOff_exact a1 nconsts).1 h1, (vmConstByteOff_exact a2 nconsts).1 h2] at heq; omega
+
+theorem vmConstByteOff_bounds (arg nconsts : Int) (h0 : 0 ≤ arg) (hm : nconsts ≤ 1048576) :
+    -1 ≤ vmConstByteOff arg nconsts ∧ vmConstByteOff arg nconsts ≤ 8388608 := by
+  unfold vmConstByteOff; by_cases h : arg < nconsts <;> simp [h] <;> omega
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_vm_exc_copy_bytes`. -/
+def vmExcCopyBytes (copyN maxN : Int) : Int :=
+  if 0 ≤ copyN ∧ copyN ≤ maxN then copyN * 8 else -1
+
+theorem vmExcCopyBytes_exact (copyN maxN : Int) :
+    (0 ≤ copyN ∧ copyN ≤ maxN → vmExcCopyBytes copyN maxN = copyN * 8) ∧
+    (copyN < 0 ∨ maxN < copyN → vmExcCopyBytes copyN maxN = -1) := by
+  unfold vmExcCopyBytes; by_cases h : 0 ≤ copyN ∧ copyN ≤ maxN <;> simp [h] <;> omega
+
+theorem vmExcCopyBytes_rejects_neg (copyN maxN : Int) (h : copyN < 0) :
+    vmExcCopyBytes copyN maxN = -1 :=
+  (vmExcCopyBytes_exact copyN maxN).2 (Or.inl h)
+
+theorem vmExcCopyBytes_rejects_over_max (copyN maxN : Int) (h : maxN < copyN) :
+    vmExcCopyBytes copyN maxN = -1 :=
+  (vmExcCopyBytes_exact copyN maxN).2 (Or.inr h)
+
+theorem vmExcCopyBytes_zero (maxN : Int) (h : 0 ≤ maxN) :
+    vmExcCopyBytes 0 maxN = 0 := by
+  rw [(vmExcCopyBytes_exact 0 maxN).1 ⟨by omega, h⟩]; rfl
+
+theorem vmExcCopyBytes_aligned8 (copyN maxN : Int) (h0 : 0 ≤ copyN) (h1 : copyN ≤ maxN) :
+    vmExcCopyBytes copyN maxN % 8 = 0 := by
+  rw [(vmExcCopyBytes_exact copyN maxN).1 ⟨h0, h1⟩]; omega
+
+theorem vmExcCopyBytes_monotone (c1 c2 maxN : Int)
+    (h0 : 0 ≤ c1) (h12 : c1 ≤ c2) (h2 : c2 ≤ maxN) :
+    vmExcCopyBytes c1 maxN ≤ vmExcCopyBytes c2 maxN := by
+  rw [(vmExcCopyBytes_exact c1 maxN).1 ⟨h0, by omega⟩,
+      (vmExcCopyBytes_exact c2 maxN).1 ⟨by omega, h2⟩]; omega
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_vm_exc_pc_off`. -/
+def vmExcPcOff (errPc codeLen : Int) : Int :=
+  if 0 ≤ errPc ∧ errPc < codeLen then errPc * 8 else -1
+
+theorem vmExcPcOff_exact (errPc codeLen : Int) :
+    (0 ≤ errPc ∧ errPc < codeLen → vmExcPcOff errPc codeLen = errPc * 8) ∧
+    (errPc < 0 ∨ codeLen ≤ errPc → vmExcPcOff errPc codeLen = -1) := by
+  unfold vmExcPcOff; by_cases h : 0 ≤ errPc ∧ errPc < codeLen <;> simp [h] <;> omega
+
+theorem vmExcPcOff_rejects_neg (errPc codeLen : Int) (h : errPc < 0) :
+    vmExcPcOff errPc codeLen = -1 :=
+  (vmExcPcOff_exact errPc codeLen).2 (Or.inl h)
+
+theorem vmExcPcOff_rejects_oob (errPc codeLen : Int) (h : codeLen ≤ errPc) :
+    vmExcPcOff errPc codeLen = -1 :=
+  (vmExcPcOff_exact errPc codeLen).2 (Or.inr h)
+
+theorem vmExcPcOff_empty_code (errPc : Int) :
+    vmExcPcOff errPc 0 = -1 := by
+  unfold vmExcPcOff; split <;> omega
+
+theorem vmExcPcOff_aligned8 (errPc codeLen : Int) (h0 : 0 ≤ errPc) (h1 : errPc < codeLen) :
+    vmExcPcOff errPc codeLen % 8 = 0 := by
+  rw [(vmExcPcOff_exact errPc codeLen).1 ⟨h0, h1⟩]; omega
+
+theorem vmExcPcOff_injective (p1 p2 codeLen : Int)
+    (h1 : 0 ≤ p1 ∧ p1 < codeLen) (h2 : 0 ≤ p2 ∧ p2 < codeLen)
+    (heq : vmExcPcOff p1 codeLen = vmExcPcOff p2 codeLen) : p1 = p2 := by
+  rw [(vmExcPcOff_exact p1 codeLen).1 h1, (vmExcPcOff_exact p2 codeLen).1 h2] at heq; omega
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_vm_range_contains_ok`. -/
+def vmRangeContainsOk (x start stop step rem_zero : Int) : Nat :=
+  if step = 0 then 0
+  else if step > 0 then
+    if start ≤ x ∧ x < stop ∧ rem_zero = 1 then 1 else 0
+  else
+    if stop < x ∧ x ≤ start ∧ rem_zero = 1 then 1 else 0
+
+theorem vmRangeContainsOk_exact (x start stop step rem_zero : Int) :
+    (step = 0 → vmRangeContainsOk x start stop step rem_zero = 0) ∧
+    (step > 0 → (vmRangeContainsOk x start stop step rem_zero = 1 ↔ start ≤ x ∧ x < stop ∧ rem_zero = 1)) ∧
+    (step < 0 → (vmRangeContainsOk x start stop step rem_zero = 1 ↔ stop < x ∧ x ≤ start ∧ rem_zero = 1)) := by
+  unfold vmRangeContainsOk
+  refine ⟨?_, ?_, ?_⟩
+  · intro h; simp [h]
+  · intro h
+    have h0 : step ≠ 0 := by omega
+    simp [h0, h]
+  · intro h
+    have h0 : step ≠ 0 := by omega
+    have h1 : ¬ step > 0 := by omega
+    simp [h0, h1]
+
+theorem vmRangeContainsOk_step_zero (x start stop rem_zero : Int) :
+    vmRangeContainsOk x start stop 0 rem_zero = 0 :=
+  (vmRangeContainsOk_exact x start stop 0 rem_zero).1 rfl
+
+theorem vmRangeContainsOk_pos_start (start stop step : Int) (hs : step > 0) (hlt : start < stop) :
+    vmRangeContainsOk start start stop step 1 = 1 := by
+  rw [(vmRangeContainsOk_exact start start stop step 1).2.1 hs]
+  exact ⟨by omega, hlt, rfl⟩
+
+theorem vmRangeContainsOk_pos_stop_excluded (start stop step rem_zero : Int) (hs : step > 0) :
+    vmRangeContainsOk stop start stop step rem_zero = 0 := by
+  unfold vmRangeContainsOk
+  have h0 : step ≠ 0 := by omega
+  simp [h0, hs]
+
+theorem vmRangeContainsOk_neg_start (start stop step : Int) (hs : step < 0) (hlt : stop < start) :
+    vmRangeContainsOk start start stop step 1 = 1 := by
+  rw [(vmRangeContainsOk_exact start start stop step 1).2.2 hs]
+  exact ⟨hlt, by omega, rfl⟩
+
+theorem vmRangeContainsOk_neg_stop_excluded (start stop step rem_zero : Int) (hs : step < 0) :
+    vmRangeContainsOk stop start stop step rem_zero = 0 := by
+  unfold vmRangeContainsOk
+  have h0 : step ≠ 0 := by omega
+  have h1 : ¬ step > 0 := by omega
+  simp [h0, h1]
+
+theorem vmRangeContainsOk_binary (x start stop step rem_zero : Int) :
+    vmRangeContainsOk x start stop step rem_zero = 0 ∨
+      vmRangeContainsOk x start stop step rem_zero = 1 := by
+  unfold vmRangeContainsOk
+  split
+  · left; rfl
+  · split
+    · split <;> simp
+    · split <;> simp
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_vm_ext_slice_step_ok`. -/
+def vmExtSliceStepOk (idx seqLen step : Int) : Nat :=
+  if step ≠ 0 ∧ 0 ≤ idx ∧ idx < seqLen then 1 else 0
+
+theorem vmExtSliceStepOk_exact (idx seqLen step : Int) :
+    vmExtSliceStepOk idx seqLen step = 1 ↔ step ≠ 0 ∧ 0 ≤ idx ∧ idx < seqLen := by
+  unfold vmExtSliceStepOk; by_cases h : step ≠ 0 ∧ 0 ≤ idx ∧ idx < seqLen <;> simp [h]
+
+theorem vmExtSliceStepOk_rejects_step0 (idx seqLen : Int) :
+    vmExtSliceStepOk idx seqLen 0 = 0 := by
+  simp [vmExtSliceStepOk]
+
+theorem vmExtSliceStepOk_rejects_neg_idx (idx seqLen step : Int) (h : idx < 0) :
+    vmExtSliceStepOk idx seqLen step = 0 := by
+  unfold vmExtSliceStepOk; split <;> omega
+
+theorem vmExtSliceStepOk_rejects_oob (idx seqLen step : Int) (h : seqLen ≤ idx) :
+    vmExtSliceStepOk idx seqLen step = 0 := by
+  unfold vmExtSliceStepOk; split <;> omega
+
+theorem vmExtSliceStepOk_empty_seq (idx step : Int) :
+    vmExtSliceStepOk idx 0 step = 0 := by
+  unfold vmExtSliceStepOk; split <;> omega
+
+theorem vmExtSliceStepOk_binary (idx seqLen step : Int) :
+    vmExtSliceStepOk idx seqLen step = 0 ∨ vmExtSliceStepOk idx seqLen step = 1 := by
+  unfold vmExtSliceStepOk; split <;> simp
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_vm_call_slot_byte_off`. -/
+def vmCallSlotByteOff (slot limit : Int) : Int :=
+  if 0 ≤ slot ∧ slot < limit then slot * 8 else -1
+
+theorem vmCallSlotByteOff_exact (slot limit : Int) :
+    (0 ≤ slot ∧ slot < limit → vmCallSlotByteOff slot limit = slot * 8) ∧
+    (slot < 0 ∨ limit ≤ slot → vmCallSlotByteOff slot limit = -1) := by
+  unfold vmCallSlotByteOff; by_cases h : 0 ≤ slot ∧ slot < limit <;> simp [h] <;> omega
+
+theorem vmCallSlotByteOff_rejects_neg (slot limit : Int) (h : slot < 0) :
+    vmCallSlotByteOff slot limit = -1 :=
+  (vmCallSlotByteOff_exact slot limit).2 (Or.inl h)
+
+theorem vmCallSlotByteOff_rejects_oob (slot limit : Int) (h : limit ≤ slot) :
+    vmCallSlotByteOff slot limit = -1 :=
+  (vmCallSlotByteOff_exact slot limit).2 (Or.inr h)
+
+theorem vmCallSlotByteOff_aligned8 (slot limit : Int) (h0 : 0 ≤ slot) (h1 : slot < limit) :
+    vmCallSlotByteOff slot limit % 8 = 0 := by
+  rw [(vmCallSlotByteOff_exact slot limit).1 ⟨h0, h1⟩]; omega
+
+theorem vmCallSlotByteOff_slot0 (limit : Int) (h : 0 < limit) :
+    vmCallSlotByteOff 0 limit = 0 := by
+  rw [(vmCallSlotByteOff_exact 0 limit).1 ⟨by omega, h⟩]; rfl
+
+theorem vmCallSlotByteOff_injective (s1 s2 limit : Int)
+    (h1 : 0 ≤ s1 ∧ s1 < limit) (h2 : 0 ≤ s2 ∧ s2 < limit)
+    (heq : vmCallSlotByteOff s1 limit = vmCallSlotByteOff s2 limit) : s1 = s2 := by
+  rw [(vmCallSlotByteOff_exact s1 limit).1 h1, (vmCallSlotByteOff_exact s2 limit).1 h2] at heq; omega
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_vm_pic_table_off`. -/
+def vmPicTableOff (aux picCap : Int) : Int :=
+  if 0 ≤ aux ∧ aux < picCap then aux * 160 else -1
+
+theorem vmPicTableOff_exact (aux picCap : Int) :
+    (0 ≤ aux ∧ aux < picCap → vmPicTableOff aux picCap = aux * 160) ∧
+    (aux < 0 ∨ picCap ≤ aux → vmPicTableOff aux picCap = -1) := by
+  unfold vmPicTableOff; by_cases h : 0 ≤ aux ∧ aux < picCap <;> simp [h] <;> omega
+
+theorem vmPicTableOff_rejects_neg (aux picCap : Int) (h : aux < 0) :
+    vmPicTableOff aux picCap = -1 :=
+  (vmPicTableOff_exact aux picCap).2 (Or.inl h)
+
+theorem vmPicTableOff_rejects_oob (aux picCap : Int) (h : picCap ≤ aux) :
+    vmPicTableOff aux picCap = -1 :=
+  (vmPicTableOff_exact aux picCap).2 (Or.inr h)
+
+theorem vmPicTableOff_aligned160 (aux picCap : Int) (h0 : 0 ≤ aux) (h1 : aux < picCap) :
+    vmPicTableOff aux picCap % 160 = 0 := by
+  rw [(vmPicTableOff_exact aux picCap).1 ⟨h0, h1⟩]; omega
+
+theorem vmPicTableOff_disjoint (a1 a2 picCap : Int)
+    (h1 : 0 ≤ a1 ∧ a1 < picCap) (h2 : 0 ≤ a2 ∧ a2 < picCap) (hlt : a1 < a2) :
+    vmPicTableOff a1 picCap + 160 ≤ vmPicTableOff a2 picCap := by
+  rw [(vmPicTableOff_exact a1 picCap).1 h1, (vmPicTableOff_exact a2 picCap).1 h2]; omega
+
+theorem vmPicTableOff_aux0 (picCap : Int) (h : 0 < picCap) :
+    vmPicTableOff 0 picCap = 0 := by
+  rw [(vmPicTableOff_exact 0 picCap).1 ⟨by omega, h⟩]; rfl
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_vm_cls_field_total_ok`. -/
+def vmClsFieldTotalOk (ownN nf maxFields : Int) : Int :=
+  if ownN + nf ≤ maxFields then ownN + nf else -1
+
+theorem vmClsFieldTotalOk_exact (ownN nf maxFields : Int) :
+    (ownN + nf ≤ maxFields → vmClsFieldTotalOk ownN nf maxFields = ownN + nf) ∧
+    (maxFields < ownN + nf → vmClsFieldTotalOk ownN nf maxFields = -1) := by
+  unfold vmClsFieldTotalOk; by_cases h : ownN + nf ≤ maxFields <;> simp [h] <;> omega
+
+theorem vmClsFieldTotalOk_rejects_overflow (ownN nf maxFields : Int) (h : maxFields < ownN + nf) :
+    vmClsFieldTotalOk ownN nf maxFields = -1 :=
+  (vmClsFieldTotalOk_exact ownN nf maxFields).2 h
+
+theorem vmClsFieldTotalOk_zero_fields (maxFields : Int) (h : 0 ≤ maxFields) :
+    vmClsFieldTotalOk 0 0 maxFields = 0 := by
+  rw [(vmClsFieldTotalOk_exact 0 0 maxFields).1 (by omega)]; rfl
+
+theorem vmClsFieldTotalOk_comm (ownN nf maxFields : Int) :
+    vmClsFieldTotalOk ownN nf maxFields = vmClsFieldTotalOk nf ownN maxFields := by
+  unfold vmClsFieldTotalOk
+  have h : ownN + nf = nf + ownN := by omega
+  rw [h]
+
+theorem vmClsFieldTotalOk_bounds (ownN nf maxFields : Int) (h0 : 0 ≤ ownN) (h1 : 0 ≤ nf) (hm : 0 ≤ maxFields) :
+    -1 ≤ vmClsFieldTotalOk ownN nf maxFields ∧ vmClsFieldTotalOk ownN nf maxFields ≤ maxFields := by
+  unfold vmClsFieldTotalOk; by_cases h : ownN + nf ≤ maxFields <;> simp [h] <;> omega
+
+theorem vmClsFieldTotalOk_monotone_cap (ownN nf m1 m2 : Int)
+    (h12 : m1 ≤ m2) (hok : 0 ≤ vmClsFieldTotalOk ownN nf m1) :
+    vmClsFieldTotalOk ownN nf m2 = vmClsFieldTotalOk ownN nf m1 := by
+  unfold vmClsFieldTotalOk at *
+  by_cases h1 : ownN + nf ≤ m1
+  · have h2 : ownN + nf ≤ m2 := by omega
+    simp [h1, h2]
+  · simp [h1] at hok
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_jit_op_count_bump`. -/
+def jitOpCountBump (cur : Int) : Int :=
+  if 0 ≤ cur ∧ cur < 1073741823 then cur + 1 else 1
+
+theorem jitOpCountBump_exact (cur : Int) :
+    (0 ≤ cur ∧ cur < 1073741823 → jitOpCountBump cur = cur + 1) ∧
+    (cur < 0 ∨ 1073741823 ≤ cur → jitOpCountBump cur = 1) := by
+  unfold jitOpCountBump; by_cases h : 0 ≤ cur ∧ cur < 1073741823 <;> simp [h] <;> omega
+
+theorem jitOpCountBump_positive (cur : Int) :
+    1 ≤ jitOpCountBump cur := by
+  unfold jitOpCountBump; by_cases h : 0 ≤ cur ∧ cur < 1073741823 <;> simp [h] <;> omega
+
+theorem jitOpCountBump_upper_bound (cur : Int) :
+    jitOpCountBump cur ≤ 1073741823 := by
+  unfold jitOpCountBump; by_cases h : 0 ≤ cur ∧ cur < 1073741823 <;> simp [h] <;> omega
+
+theorem jitOpCountBump_neg_resets (cur : Int) (h : cur < 0) :
+    jitOpCountBump cur = 1 :=
+  (jitOpCountBump_exact cur).2 (Or.inl h)
+
+theorem jitOpCountBump_saturates_reset :
+    jitOpCountBump 1073741823 = 1 := by
+  decide
+
+theorem jitOpCountBump_strict_inc_in_range (cur : Int) (h0 : 0 ≤ cur) (h1 : cur < 1073741823) :
+    cur < jitOpCountBump cur := by
+  rw [(jitOpCountBump_exact cur).1 ⟨h0, h1⟩]; omega
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_jit_kbc_v2_flag_norm`. -/
+def jitKbcV2FlagNorm (flag : Int) : Nat :=
+  if flag ≠ 0 then 1 else 0
+
+theorem jitKbcV2FlagNorm_exact (flag : Int) :
+    jitKbcV2FlagNorm flag = 1 ↔ flag ≠ 0 := by
+  unfold jitKbcV2FlagNorm; by_cases h : flag ≠ 0 <;> simp [h]
+
+theorem jitKbcV2FlagNorm_zero :
+    jitKbcV2FlagNorm 0 = 0 := by
+  decide
+
+theorem jitKbcV2FlagNorm_nonzero (flag : Int) (h : flag ≠ 0) :
+    jitKbcV2FlagNorm flag = 1 :=
+  (jitKbcV2FlagNorm_exact flag).2 h
+
+theorem jitKbcV2FlagNorm_idempotent (flag : Int) :
+    jitKbcV2FlagNorm (jitKbcV2FlagNorm flag) = jitKbcV2FlagNorm flag := by
+  unfold jitKbcV2FlagNorm; by_cases h : flag ≠ 0 <;> simp [h]
+
+theorem jitKbcV2FlagNorm_binary (flag : Int) :
+    jitKbcV2FlagNorm flag = 0 ∨ jitKbcV2FlagNorm flag = 1 := by
+  unfold jitKbcV2FlagNorm; split <;> simp
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_jit_block_last_inst_idx`. -/
+def jitBlockLastInstIdx (start count total : Int) : Int :=
+  if 1 ≤ count ∧ start + count ≤ total then start + (count - 1) else -1
+
+theorem jitBlockLastInstIdx_exact (start count total : Int) :
+    (1 ≤ count ∧ start + count ≤ total → jitBlockLastInstIdx start count total = start + (count - 1)) ∧
+    (count < 1 ∨ total < start + count → jitBlockLastInstIdx start count total = -1) := by
+  unfold jitBlockLastInstIdx; by_cases h : 1 ≤ count ∧ start + count ≤ total <;> simp [h] <;> omega
+
+theorem jitBlockLastInstIdx_empty_block (start total : Int) :
+    jitBlockLastInstIdx start 0 total = -1 :=
+  (jitBlockLastInstIdx_exact start 0 total).2 (Or.inl (by omega))
+
+theorem jitBlockLastInstIdx_rejects_oob (start count total : Int) (h : total < start + count) :
+    jitBlockLastInstIdx start count total = -1 :=
+  (jitBlockLastInstIdx_exact start count total).2 (Or.inr h)
+
+theorem jitBlockLastInstIdx_in_bounds (start count total : Int)
+    (hs : 0 ≤ start) (hc : 1 ≤ count) (hle : start + count ≤ total) :
+    0 ≤ jitBlockLastInstIdx start count total ∧
+      start ≤ jitBlockLastInstIdx start count total ∧
+      jitBlockLastInstIdx start count total < total := by
+  rw [(jitBlockLastInstIdx_exact start count total).1 ⟨hc, hle⟩]; omega
+
+theorem jitBlockLastInstIdx_singleton (start total : Int) (h : start + 1 ≤ total) :
+    jitBlockLastInstIdx start 1 total = start := by
+  rw [(jitBlockLastInstIdx_exact start 1 total).1 ⟨by omega, h⟩]; omega
+
+theorem jitBlockLastInstIdx_no_overflow (start count total : Int)
+    (hs0 : 0 ≤ start) (hs1 : start ≤ 1048576) (hc0 : 0 ≤ count) (hc1 : count ≤ 1048576) :
+    -1 ≤ jitBlockLastInstIdx start count total ∧ jitBlockLastInstIdx start count total ≤ 2097151 := by
+  unfold jitBlockLastInstIdx; by_cases h : 1 ≤ count ∧ start + count ≤ total <;> simp [h] <;> omega
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_jit_ir_cfg_iter_budget`. -/
+def jitIrCfgIterBudget (nb : Int) : Int :=
+  if 0 < nb ∧ nb ≤ 65536 then nb * 4 + 8 else 8
+
+theorem jitIrCfgIterBudget_exact (nb : Int) :
+    (0 < nb ∧ nb ≤ 65536 → jitIrCfgIterBudget nb = nb * 4 + 8) ∧
+    (nb ≤ 0 ∨ 65536 < nb → jitIrCfgIterBudget nb = 8) := by
+  unfold jitIrCfgIterBudget; by_cases h : 0 < nb ∧ nb ≤ 65536 <;> simp [h] <;> omega
+
+theorem jitIrCfgIterBudget_ge_8 (nb : Int) :
+    8 ≤ jitIrCfgIterBudget nb := by
+  unfold jitIrCfgIterBudget; by_cases h : 0 < nb ∧ nb ≤ 65536 <;> simp [h] <;> omega
+
+theorem jitIrCfgIterBudget_upper_bound (nb : Int) :
+    jitIrCfgIterBudget nb ≤ 262152 := by
+  unfold jitIrCfgIterBudget; by_cases h : 0 < nb ∧ nb ≤ 65536 <;> simp [h] <;> omega
+
+theorem jitIrCfgIterBudget_zero_fallback :
+    jitIrCfgIterBudget 0 = 8 := by
+  decide
+
+theorem jitIrCfgIterBudget_over_cap_fallback (nb : Int) (h : 65536 < nb) :
+    jitIrCfgIterBudget nb = 8 :=
+  (jitIrCfgIterBudget_exact nb).2 (Or.inr h)
+
+theorem jitIrCfgIterBudget_monotone_in_range (n1 n2 : Int)
+    (h0 : 0 < n1) (h12 : n1 ≤ n2) (h2 : n2 ≤ 65536) :
+    jitIrCfgIterBudget n1 ≤ jitIrCfgIterBudget n2 := by
+  rw [(jitIrCfgIterBudget_exact n1).1 ⟨h0, by omega⟩,
+      (jitIrCfgIterBudget_exact n2).1 ⟨by omega, h2⟩]; omega
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_jit_osr_trip_count`. -/
+def jitOsrTripCount (start stop step : Int) : Int :=
+  if step = 0 then 0
+  else if step > 0 then
+    if stop > start then stop - start else 0
+  else
+    if start > stop then start - stop else 0
+
+theorem jitOsrTripCount_exact (start stop step : Int) :
+    (step = 0 → jitOsrTripCount start stop step = 0) ∧
+    (step > 0 ∧ stop > start → jitOsrTripCount start stop step = stop - start) ∧
+    (step > 0 ∧ stop ≤ start → jitOsrTripCount start stop step = 0) ∧
+    (step < 0 ∧ start > stop → jitOsrTripCount start stop step = start - stop) ∧
+    (step < 0 ∧ start ≤ stop → jitOsrTripCount start stop step = 0) := by
+  unfold jitOsrTripCount
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro h; simp [h]
+  · intro ⟨h1, h2⟩; have h0 : step ≠ 0 := by omega
+    simp [h0, h1, h2]
+  · intro ⟨h1, h2⟩; have h0 : step ≠ 0 := by omega
+    have hlt : ¬ stop > start := by omega
+    simp [h0, h1, hlt]
+  · intro ⟨h1, h2⟩; have h0 : step ≠ 0 := by omega
+    have hng : ¬ step > 0 := by omega
+    simp [h0, hng, h2]
+  · intro ⟨h1, h2⟩; have h0 : step ≠ 0 := by omega
+    have hng : ¬ step > 0 := by omega
+    have hlt : ¬ start > stop := by omega
+    simp [h0, hng, hlt]
+
+theorem jitOsrTripCount_step_zero (start stop : Int) :
+    jitOsrTripCount start stop 0 = 0 :=
+  (jitOsrTripCount_exact start stop 0).1 rfl
+
+theorem jitOsrTripCount_nonneg (start stop step : Int) :
+    0 ≤ jitOsrTripCount start stop step := by
+  unfold jitOsrTripCount
+  split
+  · omega
+  · split
+    · split <;> omega
+    · split <;> omega
+
+theorem jitOsrTripCount_empty_pos (start stop step : Int) (hs : step > 0) (hle : stop ≤ start) :
+    jitOsrTripCount start stop step = 0 :=
+  (jitOsrTripCount_exact start stop step).2.2.1 ⟨hs, hle⟩
+
+theorem jitOsrTripCount_empty_neg (start stop step : Int) (hs : step < 0) (hle : start ≤ stop) :
+    jitOsrTripCount start stop step = 0 :=
+  (jitOsrTripCount_exact start stop step).2.2.2.2 ⟨hs, hle⟩
+
+theorem jitOsrTripCount_unit_step_pos (start stop : Int) (hlt : start < stop) :
+    jitOsrTripCount start stop 1 = stop - start :=
+  (jitOsrTripCount_exact start stop 1).2.1 ⟨by omega, hlt⟩
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_jit_class_field_byte_off`. -/
+def jitClassFieldByteOff (slot nf : Int) : Int :=
+  if 0 ≤ slot ∧ slot < nf then slot * 8 else -1
+
+theorem jitClassFieldByteOff_exact (slot nf : Int) :
+    (0 ≤ slot ∧ slot < nf → jitClassFieldByteOff slot nf = slot * 8) ∧
+    (slot < 0 ∨ nf ≤ slot → jitClassFieldByteOff slot nf = -1) := by
+  unfold jitClassFieldByteOff; by_cases h : 0 ≤ slot ∧ slot < nf <;> simp [h] <;> omega
+
+theorem jitClassFieldByteOff_rejects_neg (slot nf : Int) (h : slot < 0) :
+    jitClassFieldByteOff slot nf = -1 :=
+  (jitClassFieldByteOff_exact slot nf).2 (Or.inl h)
+
+theorem jitClassFieldByteOff_rejects_oob (slot nf : Int) (h : nf ≤ slot) :
+    jitClassFieldByteOff slot nf = -1 :=
+  (jitClassFieldByteOff_exact slot nf).2 (Or.inr h)
+
+theorem jitClassFieldByteOff_aligned8 (slot nf : Int) (h0 : 0 ≤ slot) (h1 : slot < nf) :
+    jitClassFieldByteOff slot nf % 8 = 0 := by
+  rw [(jitClassFieldByteOff_exact slot nf).1 ⟨h0, h1⟩]; omega
+
+theorem jitClassFieldByteOff_injective (s1 s2 nf : Int)
+    (h1 : 0 ≤ s1 ∧ s1 < nf) (h2 : 0 ≤ s2 ∧ s2 < nf)
+    (heq : jitClassFieldByteOff s1 nf = jitClassFieldByteOff s2 nf) : s1 = s2 := by
+  rw [(jitClassFieldByteOff_exact s1 nf).1 h1, (jitClassFieldByteOff_exact s2 nf).1 h2] at heq; omega
+
+theorem jitClassFieldByteOff_slot0 (nf : Int) (h : 0 < nf) :
+    jitClassFieldByteOff 0 nf = 0 := by
+  rw [(jitClassFieldByteOff_exact 0 nf).1 ⟨by omega, h⟩]; rfl
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_jit_method_arg_budget`. -/
+def jitMethodArgBudget (nargs maxArgs : Int) : Nat :=
+  if 0 ≤ nargs ∧ nargs ≤ maxArgs then 1 else 0
+
+theorem jitMethodArgBudget_exact (nargs maxArgs : Int) :
+    jitMethodArgBudget nargs maxArgs = 1 ↔ 0 ≤ nargs ∧ nargs ≤ maxArgs := by
+  unfold jitMethodArgBudget; by_cases h : 0 ≤ nargs ∧ nargs ≤ maxArgs <;> simp [h]
+
+theorem jitMethodArgBudget_rejects_neg (nargs maxArgs : Int) (h : nargs < 0) :
+    jitMethodArgBudget nargs maxArgs = 0 := by
+  unfold jitMethodArgBudget; split <;> omega
+
+theorem jitMethodArgBudget_rejects_over (nargs maxArgs : Int) (h : maxArgs < nargs) :
+    jitMethodArgBudget nargs maxArgs = 0 := by
+  unfold jitMethodArgBudget; split <;> omega
+
+theorem jitMethodArgBudget_zero_allowed (maxArgs : Int) (h : 0 ≤ maxArgs) :
+    jitMethodArgBudget 0 maxArgs = 1 :=
+  (jitMethodArgBudget_exact 0 maxArgs).2 ⟨by omega, h⟩
+
+theorem jitMethodArgBudget_monotone_max (nargs m1 m2 : Int)
+    (h12 : m1 ≤ m2) (hok : jitMethodArgBudget nargs m1 = 1) :
+    jitMethodArgBudget nargs m2 = 1 := by
+  have ⟨a, b⟩ := (jitMethodArgBudget_exact nargs m1).1 hok
+  exact (jitMethodArgBudget_exact nargs m2).2 ⟨a, by omega⟩
+
+theorem jitMethodArgBudget_binary (nargs maxArgs : Int) :
+    jitMethodArgBudget nargs maxArgs = 0 ∨ jitMethodArgBudget nargs maxArgs = 1 := by
+  unfold jitMethodArgBudget; split <;> simp
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_jit_vreg_in_bounds`. -/
+def jitVregInBounds (vid vsz : Int) : Nat :=
+  if 0 ≤ vid ∧ vid < vsz then 1 else 0
+
+theorem jitVregInBounds_exact (vid vsz : Int) :
+    jitVregInBounds vid vsz = 1 ↔ 0 ≤ vid ∧ vid < vsz := by
+  unfold jitVregInBounds; by_cases h : 0 ≤ vid ∧ vid < vsz <;> simp [h]
+
+theorem jitVregInBounds_rejects_neg (vid vsz : Int) (h : vid < 0) :
+    jitVregInBounds vid vsz = 0 := by
+  unfold jitVregInBounds; split <;> omega
+
+theorem jitVregInBounds_rejects_oob (vid vsz : Int) (h : vsz ≤ vid) :
+    jitVregInBounds vid vsz = 0 := by
+  unfold jitVregInBounds; split <;> omega
+
+theorem jitVregInBounds_empty (vid : Int) :
+    jitVregInBounds vid 0 = 0 := by
+  unfold jitVregInBounds; split <;> omega
+
+theorem jitVregInBounds_monotone_vsz (vid s1 s2 : Int)
+    (h12 : s1 ≤ s2) (hok : jitVregInBounds vid s1 = 1) :
+    jitVregInBounds vid s2 = 1 := by
+  have ⟨a, b⟩ := (jitVregInBounds_exact vid s1).1 hok
+  exact (jitVregInBounds_exact vid s2).2 ⟨a, by omega⟩
+
+theorem jitVregInBounds_binary (vid vsz : Int) :
+    jitVregInBounds vid vsz = 0 ∨ jitVregInBounds vid vsz = 1 := by
+  unfold jitVregInBounds; split <;> simp
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_jit_saxpy_alias_guard_ok`. -/
+def jitSaxpyAliasGuardOk (srcId dstId lenOk : Int) : Nat :=
+  if lenOk = 1 ∧ 0 ≤ srcId ∧ 0 ≤ dstId ∧ srcId ≠ dstId then 1 else 0
+
+theorem jitSaxpyAliasGuardOk_exact (srcId dstId lenOk : Int) :
+    jitSaxpyAliasGuardOk srcId dstId lenOk = 1 ↔
+      lenOk = 1 ∧ 0 ≤ srcId ∧ 0 ≤ dstId ∧ srcId ≠ dstId := by
+  unfold jitSaxpyAliasGuardOk
+  by_cases h : lenOk = 1 ∧ 0 ≤ srcId ∧ 0 ≤ dstId ∧ srcId ≠ dstId <;> simp [h]
+
+theorem jitSaxpyAliasGuardOk_rejects_alias (id lenOk : Int) :
+    jitSaxpyAliasGuardOk id id lenOk = 0 := by
+  simp [jitSaxpyAliasGuardOk]
+
+theorem jitSaxpyAliasGuardOk_rejects_bad_len (srcId dstId : Int) :
+    jitSaxpyAliasGuardOk srcId dstId 0 = 0 := by
+  simp [jitSaxpyAliasGuardOk]
+
+theorem jitSaxpyAliasGuardOk_rejects_neg_src (srcId dstId lenOk : Int) (h : srcId < 0) :
+    jitSaxpyAliasGuardOk srcId dstId lenOk = 0 := by
+  unfold jitSaxpyAliasGuardOk; split <;> omega
+
+theorem jitSaxpyAliasGuardOk_rejects_neg_dst (srcId dstId lenOk : Int) (h : dstId < 0) :
+    jitSaxpyAliasGuardOk srcId dstId lenOk = 0 := by
+  unfold jitSaxpyAliasGuardOk; split <;> omega
+
+theorem jitSaxpyAliasGuardOk_symmetric (srcId dstId lenOk : Int) :
+    jitSaxpyAliasGuardOk srcId dstId lenOk = jitSaxpyAliasGuardOk dstId srcId lenOk := by
+  unfold jitSaxpyAliasGuardOk
+  by_cases h1 : lenOk = 1 ∧ 0 ≤ srcId ∧ 0 ≤ dstId ∧ srcId ≠ dstId
+  · have h2 : lenOk = 1 ∧ 0 ≤ dstId ∧ 0 ≤ srcId ∧ dstId ≠ srcId := ⟨h1.1, h1.2.2.1, h1.2.1, h1.2.2.2.symm⟩
+    simp [h1, h2]
+  · have h2 : ¬ (lenOk = 1 ∧ 0 ≤ dstId ∧ 0 ≤ srcId ∧ dstId ≠ srcId) := by
+      intro ⟨a, b, c, d⟩; exact h1 ⟨a, c, b, d.symm⟩
+    simp [h1, h2]
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_jit_fact_kind_valid`. -/
+def jitFactKindValid (ktag : Int) : Nat :=
+  if 0 ≤ ktag ∧ ktag ≤ 7 then 1 else 0
+
+theorem jitFactKindValid_exact (ktag : Int) :
+    jitFactKindValid ktag = 1 ↔ 0 ≤ ktag ∧ ktag ≤ 7 := by
+  unfold jitFactKindValid; by_cases h : 0 ≤ ktag ∧ ktag ≤ 7 <;> simp [h]
+
+theorem jitFactKindValid_rejects_neg (ktag : Int) (h : ktag < 0) :
+    jitFactKindValid ktag = 0 := by
+  unfold jitFactKindValid; split <;> omega
+
+theorem jitFactKindValid_rejects_ge8 (ktag : Int) (h : 8 ≤ ktag) :
+    jitFactKindValid ktag = 0 := by
+  unfold jitFactKindValid; split <;> omega
+
+theorem jitFactKindValid_accepts_endpoints :
+    jitFactKindValid 0 = 1 ∧ jitFactKindValid 7 = 1 ∧ jitFactKindValid 8 = 0 := by
+  decide
+
+theorem jitFactKindValid_binary (ktag : Int) :
+    jitFactKindValid ktag = 0 ∨ jitFactKindValid ktag = 1 := by
+  unfold jitFactKindValid; split <;> simp
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_rt_int_max_digits_status`. -/
+def rtIntMaxDigitsStatus (lim : Int) : Int :=
+  if lim < 0 ∨ (lim ≠ 0 ∧ lim < 640) then -1
+  else if lim > 2147483647 then -2
+  else 0
+
+theorem rtIntMaxDigitsStatus_exact (lim : Int) :
+    (lim < 0 ∨ (lim ≠ 0 ∧ lim < 640) → rtIntMaxDigitsStatus lim = -1) ∧
+    (lim > 2147483647 → rtIntMaxDigitsStatus lim = -2) ∧
+    (lim = 0 ∨ (640 ≤ lim ∧ lim ≤ 2147483647) → rtIntMaxDigitsStatus lim = 0) := by
+  unfold rtIntMaxDigitsStatus
+  refine ⟨?_, ?_, ?_⟩
+  · intro h; simp [h]
+  · intro h
+    have h1 : ¬ (lim < 0 ∨ (lim ≠ 0 ∧ lim < 640)) := by omega
+    simp [h1, h]
+  · intro h
+    have h1 : ¬ (lim < 0 ∨ (lim ≠ 0 ∧ lim < 640)) := by omega
+    have h2 : ¬ lim > 2147483647 := by omega
+    simp [h1, h2]
+
+theorem rtIntMaxDigitsStatus_zero_unlimited :
+    rtIntMaxDigitsStatus 0 = 0 := by
+  decide
+
+theorem rtIntMaxDigitsStatus_rejects_below_640 (lim : Int) (h0 : 1 ≤ lim) (h1 : lim < 640) :
+    rtIntMaxDigitsStatus lim = -1 :=
+  (rtIntMaxDigitsStatus_exact lim).1 (Or.inr ⟨by omega, h1⟩)
+
+theorem rtIntMaxDigitsStatus_rejects_neg (lim : Int) (h : lim < 0) :
+    rtIntMaxDigitsStatus lim = -1 :=
+  (rtIntMaxDigitsStatus_exact lim).1 (Or.inl h)
+
+theorem rtIntMaxDigitsStatus_rejects_over_intmax (lim : Int) (h : 2147483647 < lim) :
+    rtIntMaxDigitsStatus lim = -2 :=
+  (rtIntMaxDigitsStatus_exact lim).2.1 h
+
+theorem rtIntMaxDigitsStatus_accepts_default_4300 :
+    rtIntMaxDigitsStatus 4300 = 0 := by
+  decide
+
+theorem rtIntMaxDigitsStatus_plus1_no_overflow (lim : Int) (hok : rtIntMaxDigitsStatus lim = 0) :
+    1 ≤ lim + 1 ∧ lim + 1 ≤ 2147483648 := by
+  unfold rtIntMaxDigitsStatus at hok
+  split at hok
+  · omega
+  · split at hok <;> omega
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_rt_bigint_bytes_len_status`. -/
+def rtBigintBytesLenStatus (length : Int) : Int :=
+  if length < 0 then -1
+  else if length > 134217728 then -2
+  else 0
+
+theorem rtBigintBytesLenStatus_exact (length : Int) :
+    (length < 0 → rtBigintBytesLenStatus length = -1) ∧
+    (length > 134217728 → rtBigintBytesLenStatus length = -2) ∧
+    (0 ≤ length ∧ length ≤ 134217728 → rtBigintBytesLenStatus length = 0) := by
+  unfold rtBigintBytesLenStatus
+  refine ⟨?_, ?_, ?_⟩
+  · intro h; simp [h]
+  · intro h
+    have h1 : ¬ length < 0 := by omega
+    simp [h1, h]
+  · intro ⟨h1, h2⟩
+    have ha : ¬ length < 0 := by omega
+    have hb : ¬ length > 134217728 := by omega
+    simp [ha, hb]
+
+theorem rtBigintBytesLenStatus_rejects_neg (length : Int) (h : length < 0) :
+    rtBigintBytesLenStatus length = -1 :=
+  (rtBigintBytesLenStatus_exact length).1 h
+
+theorem rtBigintBytesLenStatus_rejects_over_cap (length : Int) (h : 134217728 < length) :
+    rtBigintBytesLenStatus length = -2 :=
+  (rtBigintBytesLenStatus_exact length).2.1 h
+
+theorem rtBigintBytesLenStatus_zero_ok :
+    rtBigintBytesLenStatus 0 = 0 := by
+  decide
+
+theorem rtBigintBytesLenStatus_cap_ok :
+    rtBigintBytesLenStatus 134217728 = 0 := by
+  decide
+
+theorem rtBigintBytesLenStatus_range (length : Int) :
+    -2 ≤ rtBigintBytesLenStatus length ∧ rtBigintBytesLenStatus length ≤ 0 := by
+  unfold rtBigintBytesLenStatus; split <;> (try split) <;> omega
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_rt_list_move_idx_ok`. -/
+def rtListMoveIdxOk (idx n hasItems : Int) : Int :=
+  if hasItems = 1 ∧ 0 ≤ idx ∧ idx < n then idx * 8 else -1
+
+theorem rtListMoveIdxOk_exact (idx n hasItems : Int) :
+    (hasItems = 1 ∧ 0 ≤ idx ∧ idx < n → rtListMoveIdxOk idx n hasItems = idx * 8) ∧
+    (hasItems ≠ 1 ∨ idx < 0 ∨ n ≤ idx → rtListMoveIdxOk idx n hasItems = -1) := by
+  unfold rtListMoveIdxOk; by_cases h : hasItems = 1 ∧ 0 ≤ idx ∧ idx < n <;> simp [h] <;> omega
+
+theorem rtListMoveIdxOk_rejects_null_items (idx n : Int) :
+    rtListMoveIdxOk idx n 0 = -1 :=
+  (rtListMoveIdxOk_exact idx n 0).2 (Or.inl (by omega))
+
+theorem rtListMoveIdxOk_rejects_neg_idx (idx n hasItems : Int) (h : idx < 0) :
+    rtListMoveIdxOk idx n hasItems = -1 :=
+  (rtListMoveIdxOk_exact idx n hasItems).2 (Or.inr (Or.inl h))
+
+theorem rtListMoveIdxOk_rejects_oob (idx n hasItems : Int) (h : n ≤ idx) :
+    rtListMoveIdxOk idx n hasItems = -1 :=
+  (rtListMoveIdxOk_exact idx n hasItems).2 (Or.inr (Or.inr h))
+
+theorem rtListMoveIdxOk_aligned8 (idx n : Int) (h0 : 0 ≤ idx) (h1 : idx < n) :
+    rtListMoveIdxOk idx n 1 % 8 = 0 := by
+  rw [(rtListMoveIdxOk_exact idx n 1).1 ⟨rfl, h0, h1⟩]; omega
+
+theorem rtListMoveIdxOk_injective (i1 i2 n : Int)
+    (h1 : 0 ≤ i1 ∧ i1 < n) (h2 : 0 ≤ i2 ∧ i2 < n)
+    (heq : rtListMoveIdxOk i1 n 1 = rtListMoveIdxOk i2 n 1) : i1 = i2 := by
+  rw [(rtListMoveIdxOk_exact i1 n 1).1 ⟨rfl, h1.1, h1.2⟩,
+      (rtListMoveIdxOk_exact i2 n 1).1 ⟨rfl, h2.1, h2.2⟩] at heq; omega
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_rt_shaped_slot_valid`. -/
+def rtShapedSlotValid (slot nf : Int) : Nat :=
+  if 0 ≤ slot ∧ slot < 5 ∧ nf ≤ 5 then 1 else 0
+
+theorem rtShapedSlotValid_exact (slot nf : Int) :
+    rtShapedSlotValid slot nf = 1 ↔ 0 ≤ slot ∧ slot < 5 ∧ nf ≤ 5 := by
+  unfold rtShapedSlotValid; by_cases h : 0 ≤ slot ∧ slot < 5 ∧ nf ≤ 5 <;> simp [h]
+
+theorem rtShapedSlotValid_rejects_neg (slot nf : Int) (h : slot < 0) :
+    rtShapedSlotValid slot nf = 0 := by
+  unfold rtShapedSlotValid; split <;> omega
+
+theorem rtShapedSlotValid_rejects_ge5 (slot nf : Int) (h : 5 ≤ slot) :
+    rtShapedSlotValid slot nf = 0 := by
+  unfold rtShapedSlotValid; split <;> omega
+
+theorem rtShapedSlotValid_rejects_over_nf (slot nf : Int) (h : 5 < nf) :
+    rtShapedSlotValid slot nf = 0 := by
+  unfold rtShapedSlotValid; split <;> omega
+
+theorem rtShapedSlotValid_accepts_0_to_4 :
+    rtShapedSlotValid 0 5 = 1 ∧ rtShapedSlotValid 4 5 = 1 ∧ rtShapedSlotValid 5 5 = 0 := by
+  decide
+
+theorem rtShapedSlotValid_binary (slot nf : Int) :
+    rtShapedSlotValid slot nf = 0 ∨ rtShapedSlotValid slot nf = 1 := by
+  unfold rtShapedSlotValid; split <;> simp
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_rt_pivot_nf_clamp`. -/
+def rtPivotNfClamp (nf : Int) : Int :=
+  if nf < 1 then 1 else if nf > 4096 then 4096 else nf
+
+theorem rtPivotNfClamp_exact (nf : Int) :
+    (nf < 1 → rtPivotNfClamp nf = 1) ∧
+    (4096 < nf → rtPivotNfClamp nf = 4096) ∧
+    (1 ≤ nf ∧ nf ≤ 4096 → rtPivotNfClamp nf = nf) := by
+  unfold rtPivotNfClamp
+  refine ⟨?_, ?_, ?_⟩
+  · intro h; simp [h]
+  · intro h
+    have h1 : ¬ nf < 1 := by omega
+    simp [h1, h]
+  · intro ⟨h1, h2⟩
+    have ha : ¬ nf < 1 := by omega
+    have hb : ¬ nf > 4096 := by omega
+    simp [ha, hb]
+
+theorem rtPivotNfClamp_bounds (nf : Int) :
+    1 ≤ rtPivotNfClamp nf ∧ rtPivotNfClamp nf ≤ 4096 := by
+  unfold rtPivotNfClamp; split <;> (try split) <;> omega
+
+theorem rtPivotNfClamp_idempotent (nf : Int) :
+    rtPivotNfClamp (rtPivotNfClamp nf) = rtPivotNfClamp nf := by
+  have hb := rtPivotNfClamp_bounds nf
+  exact (rtPivotNfClamp_exact (rtPivotNfClamp nf)).2.2 hb
+
+theorem rtPivotNfClamp_monotone (a b : Int) (hab : a ≤ b) :
+    rtPivotNfClamp a ≤ rtPivotNfClamp b := by
+  unfold rtPivotNfClamp; split <;> (try split) <;> (try split) <;> (try split) <;> omega
+
+theorem rtPivotNfClamp_floor1 (nf : Int) (h : nf ≤ 0) :
+    rtPivotNfClamp nf = 1 :=
+  (rtPivotNfClamp_exact nf).1 (by omega)
+
+theorem rtPivotNfClamp_ceil4096 (nf : Int) (h : 4096 ≤ nf) :
+    rtPivotNfClamp nf = 4096 := by
+  unfold rtPivotNfClamp; split <;> (try split) <;> omega
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_rt_bz2_concat_safe`. -/
+def rtBz2ConcatSafe (remLen blen cap : Int) : Int :=
+  if 0 ≤ remLen ∧ 0 ≤ blen ∧ remLen + blen ≤ cap then remLen + blen else -1
+
+theorem rtBz2ConcatSafe_exact (remLen blen cap : Int) :
+    (0 ≤ remLen ∧ 0 ≤ blen ∧ remLen + blen ≤ cap → rtBz2ConcatSafe remLen blen cap = remLen + blen) ∧
+    (remLen < 0 ∨ blen < 0 ∨ cap < remLen + blen → rtBz2ConcatSafe remLen blen cap = -1) := by
+  unfold rtBz2ConcatSafe; by_cases h : 0 ≤ remLen ∧ 0 ≤ blen ∧ remLen + blen ≤ cap <;> simp [h] <;> omega
+
+theorem rtBz2ConcatSafe_rejects_neg_rem (remLen blen cap : Int) (h : remLen < 0) :
+    rtBz2ConcatSafe remLen blen cap = -1 :=
+  (rtBz2ConcatSafe_exact remLen blen cap).2 (Or.inl h)
+
+theorem rtBz2ConcatSafe_rejects_neg_blen (remLen blen cap : Int) (h : blen < 0) :
+    rtBz2ConcatSafe remLen blen cap = -1 :=
+  (rtBz2ConcatSafe_exact remLen blen cap).2 (Or.inr (Or.inl h))
+
+theorem rtBz2ConcatSafe_rejects_over_cap (remLen blen cap : Int) (h : cap < remLen + blen) :
+    rtBz2ConcatSafe remLen blen cap = -1 :=
+  (rtBz2ConcatSafe_exact remLen blen cap).2 (Or.inr (Or.inr h))
+
+theorem rtBz2ConcatSafe_comm (a b cap : Int) :
+    rtBz2ConcatSafe a b cap = rtBz2ConcatSafe b a cap := by
+  unfold rtBz2ConcatSafe
+  by_cases h1 : 0 ≤ a ∧ 0 ≤ b ∧ a + b ≤ cap
+  · have h2 : 0 ≤ b ∧ 0 ≤ a ∧ b + a ≤ cap := ⟨h1.2.1, h1.1, by omega⟩
+    simp [h1, h2]; omega
+  · have h2 : ¬ (0 ≤ b ∧ 0 ≤ a ∧ b + a ≤ cap) := by
+      intro ⟨x, y, z⟩; exact h1 ⟨y, x, by omega⟩
+    simp [h1, h2]
+
+theorem rtBz2ConcatSafe_bounds (remLen blen cap : Int) (hcap : 0 ≤ cap) :
+    -1 ≤ rtBz2ConcatSafe remLen blen cap ∧ rtBz2ConcatSafe remLen blen cap ≤ cap := by
+  unfold rtBz2ConcatSafe; split <;> omega
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_rt_json_depth_ok`. -/
+def rtJsonDepthOk (depth maxDepth : Int) : Nat :=
+  if 0 ≤ depth ∧ depth ≤ maxDepth then 1 else 0
+
+theorem rtJsonDepthOk_exact (depth maxDepth : Int) :
+    rtJsonDepthOk depth maxDepth = 1 ↔ 0 ≤ depth ∧ depth ≤ maxDepth := by
+  unfold rtJsonDepthOk; by_cases h : 0 ≤ depth ∧ depth ≤ maxDepth <;> simp [h]
+
+theorem rtJsonDepthOk_rejects_neg (depth maxDepth : Int) (h : depth < 0) :
+    rtJsonDepthOk depth maxDepth = 0 := by
+  unfold rtJsonDepthOk; split <;> omega
+
+theorem rtJsonDepthOk_rejects_over_max (depth maxDepth : Int) (h : maxDepth < depth) :
+    rtJsonDepthOk depth maxDepth = 0 := by
+  unfold rtJsonDepthOk; split <;> omega
+
+theorem rtJsonDepthOk_zero_ok (maxDepth : Int) (h : 0 ≤ maxDepth) :
+    rtJsonDepthOk 0 maxDepth = 1 :=
+  (rtJsonDepthOk_exact 0 maxDepth).2 ⟨by omega, h⟩
+
+theorem rtJsonDepthOk_monotone_max (depth m1 m2 : Int)
+    (h12 : m1 ≤ m2) (hok : rtJsonDepthOk depth m1 = 1) :
+    rtJsonDepthOk depth m2 = 1 := by
+  have ⟨a, b⟩ := (rtJsonDepthOk_exact depth m1).1 hok
+  exact (rtJsonDepthOk_exact depth m2).2 ⟨a, by omega⟩
+
+theorem rtJsonDepthOk_binary (depth maxDepth : Int) :
+    rtJsonDepthOk depth maxDepth = 0 ∨ rtJsonDepthOk depth maxDepth = 1 := by
+  unfold rtJsonDepthOk; split <;> simp
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_rt_mt_index_clamp`. -/
+def rtMtIndexClamp (idx : Int) : Int :=
+  if idx < 0 then 0 else if idx > 624 then 624 else idx
+
+theorem rtMtIndexClamp_exact (idx : Int) :
+    (idx < 0 → rtMtIndexClamp idx = 0) ∧
+    (624 < idx → rtMtIndexClamp idx = 624) ∧
+    (0 ≤ idx ∧ idx ≤ 624 → rtMtIndexClamp idx = idx) := by
+  unfold rtMtIndexClamp
+  refine ⟨?_, ?_, ?_⟩
+  · intro h; simp [h]
+  · intro h
+    have h1 : ¬ idx < 0 := by omega
+    simp [h1, h]
+  · intro ⟨h1, h2⟩
+    have ha : ¬ idx < 0 := by omega
+    have hb : ¬ idx > 624 := by omega
+    simp [ha, hb]
+
+theorem rtMtIndexClamp_bounds (idx : Int) :
+    0 ≤ rtMtIndexClamp idx ∧ rtMtIndexClamp idx ≤ 624 := by
+  unfold rtMtIndexClamp; split <;> (try split) <;> omega
+
+theorem rtMtIndexClamp_idempotent (idx : Int) :
+    rtMtIndexClamp (rtMtIndexClamp idx) = rtMtIndexClamp idx :=
+  (rtMtIndexClamp_exact (rtMtIndexClamp idx)).2.2 (rtMtIndexClamp_bounds idx)
+
+theorem rtMtIndexClamp_monotone (a b : Int) (hab : a ≤ b) :
+    rtMtIndexClamp a ≤ rtMtIndexClamp b := by
+  unfold rtMtIndexClamp; split <;> (try split) <;> (try split) <;> (try split) <;> omega
+
+theorem rtMtIndexClamp_neg_zero (idx : Int) (h : idx < 0) :
+    rtMtIndexClamp idx = 0 :=
+  (rtMtIndexClamp_exact idx).1 h
+
+theorem rtMtIndexClamp_over_624 (idx : Int) (h : 624 ≤ idx) :
+    rtMtIndexClamp idx = 624 := by
+  unfold rtMtIndexClamp; split <;> (try split) <;> omega
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_rt_io_read_avail`. -/
+def rtIoReadAvail (pos curLen : Int) : Int :=
+  if pos < curLen then curLen - pos else 0
+
+theorem rtIoReadAvail_exact (pos curLen : Int) :
+    (pos < curLen → rtIoReadAvail pos curLen = curLen - pos) ∧
+    (curLen ≤ pos → rtIoReadAvail pos curLen = 0) := by
+  unfold rtIoReadAvail; by_cases h : pos < curLen <;> simp [h] <;> omega
+
+theorem rtIoReadAvail_nonneg (pos curLen : Int) :
+    0 ≤ rtIoReadAvail pos curLen := by
+  unfold rtIoReadAvail; split <;> omega
+
+theorem rtIoReadAvail_past_eof_zero (pos curLen : Int) (h : curLen ≤ pos) :
+    rtIoReadAvail pos curLen = 0 :=
+  (rtIoReadAvail_exact pos curLen).2 h
+
+theorem rtIoReadAvail_at_zero (curLen : Int) (h : 0 ≤ curLen) :
+    rtIoReadAvail 0 curLen = curLen := by
+  unfold rtIoReadAvail; split <;> omega
+
+theorem rtIoReadAvail_conservation (pos curLen : Int) (h : pos ≤ curLen) :
+    pos + rtIoReadAvail pos curLen = curLen := by
+  unfold rtIoReadAvail; split <;> omega
+
+theorem rtIoReadAvail_antitone_pos (p1 p2 curLen : Int) (h12 : p1 ≤ p2) :
+    rtIoReadAvail p2 curLen ≤ rtIoReadAvail p1 curLen := by
+  unfold rtIoReadAvail; split <;> (try split) <;> omega
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_rt_fmt_pad_clamp`. -/
+def rtFmtPadClamp (pad : Int) : Int :=
+  if pad < 0 then 0 else if pad > 10000000 then 10000000 else pad
+
+theorem rtFmtPadClamp_exact (pad : Int) :
+    (pad < 0 → rtFmtPadClamp pad = 0) ∧
+    (10000000 < pad → rtFmtPadClamp pad = 10000000) ∧
+    (0 ≤ pad ∧ pad ≤ 10000000 → rtFmtPadClamp pad = pad) := by
+  unfold rtFmtPadClamp
+  refine ⟨?_, ?_, ?_⟩
+  · intro h; simp [h]
+  · intro h
+    have h1 : ¬ pad < 0 := by omega
+    simp [h1, h]
+  · intro ⟨h1, h2⟩
+    have ha : ¬ pad < 0 := by omega
+    have hb : ¬ pad > 10000000 := by omega
+    simp [ha, hb]
+
+theorem rtFmtPadClamp_bounds (pad : Int) :
+    0 ≤ rtFmtPadClamp pad ∧ rtFmtPadClamp pad ≤ 10000000 := by
+  unfold rtFmtPadClamp; split <;> (try split) <;> omega
+
+theorem rtFmtPadClamp_idempotent (pad : Int) :
+    rtFmtPadClamp (rtFmtPadClamp pad) = rtFmtPadClamp pad :=
+  (rtFmtPadClamp_exact (rtFmtPadClamp pad)).2.2 (rtFmtPadClamp_bounds pad)
+
+theorem rtFmtPadClamp_monotone (a b : Int) (hab : a ≤ b) :
+    rtFmtPadClamp a ≤ rtFmtPadClamp b := by
+  unfold rtFmtPadClamp; split <;> (try split) <;> (try split) <;> (try split) <;> omega
+
+theorem rtFmtPadClamp_neg_zero (pad : Int) (h : pad < 0) :
+    rtFmtPadClamp pad = 0 :=
+  (rtFmtPadClamp_exact pad).1 h
+
+theorem rtFmtPadClamp_ceil (pad : Int) (h : 10000000 ≤ pad) :
+    rtFmtPadClamp pad = 10000000 := by
+  unfold rtFmtPadClamp; split <;> (try split) <;> omega
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_rt_gc_trial_cap_ok`. -/
+def rtGcTrialCapOk (n maxN : Int) : Nat :=
+  if 0 ≤ n ∧ n ≤ maxN then 1 else 0
+
+theorem rtGcTrialCapOk_exact (n maxN : Int) :
+    rtGcTrialCapOk n maxN = 1 ↔ 0 ≤ n ∧ n ≤ maxN := by
+  unfold rtGcTrialCapOk; by_cases h : 0 ≤ n ∧ n ≤ maxN <;> simp [h]
+
+theorem rtGcTrialCapOk_rejects_neg (n maxN : Int) (h : n < 0) :
+    rtGcTrialCapOk n maxN = 0 := by
+  unfold rtGcTrialCapOk; split <;> omega
+
+theorem rtGcTrialCapOk_rejects_over_max (n maxN : Int) (h : maxN < n) :
+    rtGcTrialCapOk n maxN = 0 := by
+  unfold rtGcTrialCapOk; split <;> omega
+
+theorem rtGcTrialCapOk_zero_ok (maxN : Int) (h : 0 ≤ maxN) :
+    rtGcTrialCapOk 0 maxN = 1 :=
+  (rtGcTrialCapOk_exact 0 maxN).2 ⟨by omega, h⟩
+
+theorem rtGcTrialCapOk_monotone_max (n m1 m2 : Int)
+    (h12 : m1 ≤ m2) (hok : rtGcTrialCapOk n m1 = 1) :
+    rtGcTrialCapOk n m2 = 1 := by
+  have ⟨a, b⟩ := (rtGcTrialCapOk_exact n m1).1 hok
+  exact (rtGcTrialCapOk_exact n m2).2 ⟨a, by omega⟩
+
+theorem rtGcTrialCapOk_binary (n maxN : Int) :
+    rtGcTrialCapOk n maxN = 0 ∨ rtGcTrialCapOk n maxN = 1 := by
+  unfold rtGcTrialCapOk; split <;> simp
+
+/-- Production mirror of `abi/wave3_jit_vm_rt_spec.taut::abi_rt_os_pad_width_clamp`. -/
+def rtOsPadWidthClamp (w : Int) : Int :=
+  if w < 0 then 0 else if w > 65536 then 65536 else w
+
+theorem rtOsPadWidthClamp_exact (w : Int) :
+    (w < 0 → rtOsPadWidthClamp w = 0) ∧
+    (65536 < w → rtOsPadWidthClamp w = 65536) ∧
+    (0 ≤ w ∧ w ≤ 65536 → rtOsPadWidthClamp w = w) := by
+  unfold rtOsPadWidthClamp
+  refine ⟨?_, ?_, ?_⟩
+  · intro h; simp [h]
+  · intro h
+    have h1 : ¬ w < 0 := by omega
+    simp [h1, h]
+  · intro ⟨h1, h2⟩
+    have ha : ¬ w < 0 := by omega
+    have hb : ¬ w > 65536 := by omega
+    simp [ha, hb]
+
+theorem rtOsPadWidthClamp_bounds (w : Int) :
+    0 ≤ rtOsPadWidthClamp w ∧ rtOsPadWidthClamp w ≤ 65536 := by
+  unfold rtOsPadWidthClamp; split <;> (try split) <;> omega
+
+theorem rtOsPadWidthClamp_idempotent (w : Int) :
+    rtOsPadWidthClamp (rtOsPadWidthClamp w) = rtOsPadWidthClamp w :=
+  (rtOsPadWidthClamp_exact (rtOsPadWidthClamp w)).2.2 (rtOsPadWidthClamp_bounds w)
+
+theorem rtOsPadWidthClamp_monotone (a b : Int) (hab : a ≤ b) :
+    rtOsPadWidthClamp a ≤ rtOsPadWidthClamp b := by
+  unfold rtOsPadWidthClamp; split <;> (try split) <;> (try split) <;> (try split) <;> omega
+
+theorem rtOsPadWidthClamp_neg_zero (w : Int) (h : w < 0) :
+    rtOsPadWidthClamp w = 0 :=
+  (rtOsPadWidthClamp_exact w).1 h
+
+theorem rtOsPadWidthClamp_ceil (w : Int) (h : 65536 ≤ w) :
+    rtOsPadWidthClamp w = 65536 := by
+  unfold rtOsPadWidthClamp; split <;> (try split) <;> omega
+
+#print axioms vmConstByteOff_exact
+#print axioms vmConstByteOff_oob_neg1
+#print axioms vmConstByteOff_zero_nconsts
+#print axioms vmConstByteOff_aligned8
+#print axioms vmConstByteOff_injective
+#print axioms vmConstByteOff_bounds
+#print axioms vmExcCopyBytes_exact
+#print axioms vmExcCopyBytes_rejects_neg
+#print axioms vmExcCopyBytes_rejects_over_max
+#print axioms vmExcCopyBytes_zero
+#print axioms vmExcCopyBytes_aligned8
+#print axioms vmExcCopyBytes_monotone
+#print axioms vmExcPcOff_exact
+#print axioms vmExcPcOff_rejects_neg
+#print axioms vmExcPcOff_rejects_oob
+#print axioms vmExcPcOff_empty_code
+#print axioms vmExcPcOff_aligned8
+#print axioms vmExcPcOff_injective
+#print axioms vmRangeContainsOk_exact
+#print axioms vmRangeContainsOk_step_zero
+#print axioms vmRangeContainsOk_pos_start
+#print axioms vmRangeContainsOk_pos_stop_excluded
+#print axioms vmRangeContainsOk_neg_start
+#print axioms vmRangeContainsOk_neg_stop_excluded
+#print axioms vmRangeContainsOk_binary
+#print axioms vmExtSliceStepOk_exact
+#print axioms vmExtSliceStepOk_rejects_step0
+#print axioms vmExtSliceStepOk_rejects_neg_idx
+#print axioms vmExtSliceStepOk_rejects_oob
+#print axioms vmExtSliceStepOk_empty_seq
+#print axioms vmExtSliceStepOk_binary
+#print axioms vmCallSlotByteOff_exact
+#print axioms vmCallSlotByteOff_rejects_neg
+#print axioms vmCallSlotByteOff_rejects_oob
+#print axioms vmCallSlotByteOff_aligned8
+#print axioms vmCallSlotByteOff_slot0
+#print axioms vmCallSlotByteOff_injective
+#print axioms vmPicTableOff_exact
+#print axioms vmPicTableOff_rejects_neg
+#print axioms vmPicTableOff_rejects_oob
+#print axioms vmPicTableOff_aligned160
+#print axioms vmPicTableOff_disjoint
+#print axioms vmPicTableOff_aux0
+#print axioms vmClsFieldTotalOk_exact
+#print axioms vmClsFieldTotalOk_rejects_overflow
+#print axioms vmClsFieldTotalOk_zero_fields
+#print axioms vmClsFieldTotalOk_comm
+#print axioms vmClsFieldTotalOk_bounds
+#print axioms vmClsFieldTotalOk_monotone_cap
+#print axioms jitOpCountBump_exact
+#print axioms jitOpCountBump_positive
+#print axioms jitOpCountBump_upper_bound
+#print axioms jitOpCountBump_neg_resets
+#print axioms jitOpCountBump_saturates_reset
+#print axioms jitOpCountBump_strict_inc_in_range
+#print axioms jitKbcV2FlagNorm_exact
+#print axioms jitKbcV2FlagNorm_zero
+#print axioms jitKbcV2FlagNorm_nonzero
+#print axioms jitKbcV2FlagNorm_idempotent
+#print axioms jitKbcV2FlagNorm_binary
+#print axioms jitBlockLastInstIdx_exact
+#print axioms jitBlockLastInstIdx_empty_block
+#print axioms jitBlockLastInstIdx_rejects_oob
+#print axioms jitBlockLastInstIdx_in_bounds
+#print axioms jitBlockLastInstIdx_singleton
+#print axioms jitBlockLastInstIdx_no_overflow
+#print axioms jitIrCfgIterBudget_exact
+#print axioms jitIrCfgIterBudget_ge_8
+#print axioms jitIrCfgIterBudget_upper_bound
+#print axioms jitIrCfgIterBudget_zero_fallback
+#print axioms jitIrCfgIterBudget_over_cap_fallback
+#print axioms jitIrCfgIterBudget_monotone_in_range
+#print axioms jitOsrTripCount_exact
+#print axioms jitOsrTripCount_step_zero
+#print axioms jitOsrTripCount_nonneg
+#print axioms jitOsrTripCount_empty_pos
+#print axioms jitOsrTripCount_empty_neg
+#print axioms jitOsrTripCount_unit_step_pos
+#print axioms jitClassFieldByteOff_exact
+#print axioms jitClassFieldByteOff_rejects_neg
+#print axioms jitClassFieldByteOff_rejects_oob
+#print axioms jitClassFieldByteOff_aligned8
+#print axioms jitClassFieldByteOff_injective
+#print axioms jitClassFieldByteOff_slot0
+#print axioms jitMethodArgBudget_exact
+#print axioms jitMethodArgBudget_rejects_neg
+#print axioms jitMethodArgBudget_rejects_over
+#print axioms jitMethodArgBudget_zero_allowed
+#print axioms jitMethodArgBudget_monotone_max
+#print axioms jitMethodArgBudget_binary
+#print axioms jitVregInBounds_exact
+#print axioms jitVregInBounds_rejects_neg
+#print axioms jitVregInBounds_rejects_oob
+#print axioms jitVregInBounds_empty
+#print axioms jitVregInBounds_monotone_vsz
+#print axioms jitVregInBounds_binary
+#print axioms jitSaxpyAliasGuardOk_exact
+#print axioms jitSaxpyAliasGuardOk_rejects_alias
+#print axioms jitSaxpyAliasGuardOk_rejects_bad_len
+#print axioms jitSaxpyAliasGuardOk_rejects_neg_src
+#print axioms jitSaxpyAliasGuardOk_rejects_neg_dst
+#print axioms jitSaxpyAliasGuardOk_symmetric
+#print axioms jitFactKindValid_exact
+#print axioms jitFactKindValid_rejects_neg
+#print axioms jitFactKindValid_rejects_ge8
+#print axioms jitFactKindValid_accepts_endpoints
+#print axioms jitFactKindValid_binary
+#print axioms rtIntMaxDigitsStatus_exact
+#print axioms rtIntMaxDigitsStatus_zero_unlimited
+#print axioms rtIntMaxDigitsStatus_rejects_below_640
+#print axioms rtIntMaxDigitsStatus_rejects_neg
+#print axioms rtIntMaxDigitsStatus_rejects_over_intmax
+#print axioms rtIntMaxDigitsStatus_accepts_default_4300
+#print axioms rtIntMaxDigitsStatus_plus1_no_overflow
+#print axioms rtBigintBytesLenStatus_exact
+#print axioms rtBigintBytesLenStatus_rejects_neg
+#print axioms rtBigintBytesLenStatus_rejects_over_cap
+#print axioms rtBigintBytesLenStatus_zero_ok
+#print axioms rtBigintBytesLenStatus_cap_ok
+#print axioms rtBigintBytesLenStatus_range
+#print axioms rtListMoveIdxOk_exact
+#print axioms rtListMoveIdxOk_rejects_null_items
+#print axioms rtListMoveIdxOk_rejects_neg_idx
+#print axioms rtListMoveIdxOk_rejects_oob
+#print axioms rtListMoveIdxOk_aligned8
+#print axioms rtListMoveIdxOk_injective
+#print axioms rtShapedSlotValid_exact
+#print axioms rtShapedSlotValid_rejects_neg
+#print axioms rtShapedSlotValid_rejects_ge5
+#print axioms rtShapedSlotValid_rejects_over_nf
+#print axioms rtShapedSlotValid_accepts_0_to_4
+#print axioms rtShapedSlotValid_binary
+#print axioms rtPivotNfClamp_exact
+#print axioms rtPivotNfClamp_bounds
+#print axioms rtPivotNfClamp_idempotent
+#print axioms rtPivotNfClamp_monotone
+#print axioms rtPivotNfClamp_floor1
+#print axioms rtPivotNfClamp_ceil4096
+#print axioms rtBz2ConcatSafe_exact
+#print axioms rtBz2ConcatSafe_rejects_neg_rem
+#print axioms rtBz2ConcatSafe_rejects_neg_blen
+#print axioms rtBz2ConcatSafe_rejects_over_cap
+#print axioms rtBz2ConcatSafe_comm
+#print axioms rtBz2ConcatSafe_bounds
+#print axioms rtJsonDepthOk_exact
+#print axioms rtJsonDepthOk_rejects_neg
+#print axioms rtJsonDepthOk_rejects_over_max
+#print axioms rtJsonDepthOk_zero_ok
+#print axioms rtJsonDepthOk_monotone_max
+#print axioms rtJsonDepthOk_binary
+#print axioms rtMtIndexClamp_exact
+#print axioms rtMtIndexClamp_bounds
+#print axioms rtMtIndexClamp_idempotent
+#print axioms rtMtIndexClamp_monotone
+#print axioms rtMtIndexClamp_neg_zero
+#print axioms rtMtIndexClamp_over_624
+#print axioms rtIoReadAvail_exact
+#print axioms rtIoReadAvail_nonneg
+#print axioms rtIoReadAvail_past_eof_zero
+#print axioms rtIoReadAvail_at_zero
+#print axioms rtIoReadAvail_conservation
+#print axioms rtIoReadAvail_antitone_pos
+#print axioms rtFmtPadClamp_exact
+#print axioms rtFmtPadClamp_bounds
+#print axioms rtFmtPadClamp_idempotent
+#print axioms rtFmtPadClamp_monotone
+#print axioms rtFmtPadClamp_neg_zero
+#print axioms rtFmtPadClamp_ceil
+#print axioms rtGcTrialCapOk_exact
+#print axioms rtGcTrialCapOk_rejects_neg
+#print axioms rtGcTrialCapOk_rejects_over_max
+#print axioms rtGcTrialCapOk_zero_ok
+#print axioms rtGcTrialCapOk_monotone_max
+#print axioms rtGcTrialCapOk_binary
+#print axioms rtOsPadWidthClamp_exact
+#print axioms rtOsPadWidthClamp_bounds
+#print axioms rtOsPadWidthClamp_idempotent
+#print axioms rtOsPadWidthClamp_monotone
+#print axioms rtOsPadWidthClamp_neg_zero
+#print axioms rtOsPadWidthClamp_ceil
+
 end PivotMetatheory

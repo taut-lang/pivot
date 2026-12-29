@@ -2,35 +2,37 @@
 // Read-Only Slice Iteration Analysis & Shaped Class Instantiation Eligibility for Tier-2 / OSR JIT.
 
 import std.ffi
+import pivot.abi
 import pivot.compiler
 import pivot.runtime
-import taut_kit.kova_kbc.{
-    K_FCMP_OEQ, K_FLAG_NONE, K_OP_BITCAST, K_OP_FCMP, K_OP_SELECT, K_TY_F64, K_TY_I1, K_TY_I64, MK_A0_A1_VID,
-    MK_A0_VID, MK_POOL_A0_A1,
+
+const JIT_QNAN_BITS Int = 9221120237041090560 // IEEE-754 positive quiet NaN 0x7FF8_0000_0000_0000
+
+/// Bit-exact IEEE-754 unary libm bridge for Tier-2/OSR `math.{sin,cos,tan,exp,log}` (`sp = 40..44`).
+/// Returns canonical quiet NaN (`0x7FF8_0000_0000_0000`) fail-closed on any out-of-range opcode tag.
+fn jit_rt_libm_unary_bits(op_tag Int, x_bits Int) Int
+    ensures (op_tag >= 40 && op_tag <= 44) || result == JIT_QNAN_BITS
+{
+    if op_tag < 40 { return JIT_QNAN_BITS }
+    if op_tag > 44 { return JIT_QNAN_BITS }
+    let x = Float.from_bits(x_bits)
+    match op_tag {
+        40 => runtime.LibmUnaryOp.Sin.eval(x).to_bits()
+        41 => runtime.LibmUnaryOp.Cos.eval(x).to_bits()
+        42 => runtime.LibmUnaryOp.Tan.eval(x).to_bits()
+        43 => runtime.LibmUnaryOp.Exp.eval(x).to_bits()
+        44 => runtime.LibmUnaryOp.Log.eval(x).to_bits()
+        _ => JIT_QNAN_BITS
+    }
 }
 
-extern "C" fn sin(x Float64) Float64
-extern "C" fn cos(x Float64) Float64
-extern "C" fn tan(x Float64) Float64
-extern "C" fn exp(x Float64) Float64
-extern "C" fn log(x Float64) Float64
-
-fn jit_rt_sin(x Float64) Float64 { unsafe { sin(x) } }
-fn jit_rt_cos(x Float64) Float64 { unsafe { cos(x) } }
-fn jit_rt_tan(x Float64) Float64 { unsafe { tan(x) } }
-fn jit_rt_exp(x Float64) Float64 { unsafe { exp(x) } }
-fn jit_rt_log(x Float64) Float64 { unsafe { log(x) } }
-fn jit_rt_fma(x Float64, y Float64, z Float64) Float64 { runtime.rt_fma(x, y, z) }
-
 /// Canonical pure libm C function addresses safe to treat as non-mutating in `verify_ir.taut`.
-pub fn tier2_pure_call_addrs() List[Int] {
+pub fn tier2_pure_call_addrs() List[Int]
+    ensures result.len() == 2
+{
     [
-        c_fn_ptr(jit_rt_sin).as(Int),
-        c_fn_ptr(jit_rt_cos).as(Int),
-        c_fn_ptr(jit_rt_tan).as(Int),
-        c_fn_ptr(jit_rt_exp).as(Int),
-        c_fn_ptr(jit_rt_log).as(Int),
-        c_fn_ptr(jit_rt_fma).as(Int),
+        c_fn_ptr(jit_rt_libm_unary_bits).as(Int),
+        c_fn_ptr(runtime.rt_fma).as(Int),
     ]
 }
 
@@ -58,12 +60,15 @@ pub pure fn math_name_to_special(name Text) Int
 impl KbcBuilder {
     /// Canonicalize IEEE-754 NaN to positive quiet NaN (`0x7FF8_0000_0000_0000`) in 2 branchless ops
     /// so no negative/payload NaN written to a NaN-boxed float slot can alias `TAG_SPECIAL_HI`!
-    pub fn emit_canon_f64_nanbox(inout self, fv Int) Int {
+    pub fn emit_canon_f64_nanbox(inout self, fv Int) Int
+        ensures result >= -1
+    {
         let is_ord = self.emit(K_OP_FCMP, K_FLAG_NONE, K_TY_I1, K_FCMP_OEQ, fv, fv, MK_A0_A1_VID)
         let qnan_bits = self.const_i64(0x7FF8000000000000u64.wrapping_as(Int))
         let qnan = self.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_F64, 0, qnan_bits, 0, MK_A0_VID)
         let ps = self.push_pool([is_ord, fv, qnan])
-        self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_F64, 0, ps, 3, MK_POOL_A0_A1)
+        let r = self.emit(K_OP_SELECT, K_FLAG_NONE, K_TY_F64, 0, ps, 3, MK_POOL_A0_A1)
+        if r >= -1 { r } else { -1 }
     }
 
     /// Lower pure unary `math.{sin,cos,tan,exp,log}` (`special` 40..44) via direct IEEE-754 libm
@@ -74,23 +79,25 @@ impl KbcBuilder {
         sp Int,
         a JitVal,
         _env_vid Int,
-    ) Result[JitVal, Text] {
+    ) Result[JitVal, Text]
+        ensures match result {
+        Ok(jv) => jv.jty == JTY_FLOAT
+        Err(_) => true
+    }
+    {
         if !a.is_scalar() || !is_jty_numeric(a.jty) {
             return Err("non-numeric argument to math unary fn in Tier-2 JIT")
         }
+        if sp < 40 || sp > 44 { return Err("unknown math unary special tag") }
         let fa = self.to_f64_vid(a)
-        let fn_addr = match sp {
-            40 => c_fn_ptr(jit_rt_sin).as(Int)
-            41 => c_fn_ptr(jit_rt_cos).as(Int)
-            42 => c_fn_ptr(jit_rt_tan).as(Int)
-            43 => c_fn_ptr(jit_rt_exp).as(Int)
-            44 => c_fn_ptr(jit_rt_log).as(Int)
-            _ => { return Err("unknown math unary special tag") }
-        }
-        let fp_c = self.const_i64(fn_addr)
+        let fa_bits = self.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_I64, 0, fa, 0, MK_A0_VID)
+        let sp_v = self.const_i64(sp)
+        let fp_c = self.const_i64(c_fn_ptr(jit_rt_libm_unary_bits).as(Int))
         let fp = self.emit_int_to_ptr(fp_c)
-        let rv = self.emit_call_ind(fp, K_TY_F64, [fa])
-        Ok(mk_jv(rv, JTY_FLOAT))
+        let rv_bits = self.emit_call_ind(fp, K_TY_I64, [sp_v, fa_bits])
+        let rv = self.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_F64, 0, rv_bits, 0, MK_A0_VID)
+        let out = mk_jv(rv, JTY_FLOAT)
+        Ok(out)
     }
 }
 
@@ -98,7 +105,9 @@ impl KbcBuilder {
 /// Returns `(method_co, method_gdict)` if the method is plain & JIT-eligible, else `(0, 0)`.
 /// Soundness relies on `class_shape_validate_inst`/`class_shape_validate_list` checking
 /// `CTRL_CLASS_VER == read_i64(desc, 800)` on every entry (instant invalidation on monkey-patch!).
-pub fn lookup_inst_method_fn(desc Int, mname Text) (Int, Int) {
+pub fn lookup_inst_method_fn(desc Int, mname Text) (Int, Int)
+    ensures desc != 0 || result.0 == 0
+{
     if desc == 0 { return (0, 0) }
     let (slot_idx, _, _) = class_shape_find_field(desc, mname)
     if slot_idx >= 0 { return (0, 0) }
@@ -117,7 +126,8 @@ pub fn lookup_inst_method_fn(desc Int, mname Text) (Int, Int) {
                 // Note: omit `CODE_FLAG_NO_JIT` here because standalone Tier-2 may have rejected an
                 // earlier polymorphic/empty-self call (e.g. `__init__` on uninitialized `self`), while
                 // sibling inlining compiles with the caller's concrete shaped `ClassShapeDesc`!
-                if nc == 0 && kwonly == 0 && ac >= 1 && ac <= 8
+                if nc == 0 && kwonly == 0 && ac >= 1 && ac <= 1024
+                    && abi.abi_jit_method_arg_budget(ac, 8) == 1
                     && (fl
                     & (compiler.CompilerCodeFlagId.CodeFlagGenerator.tag() |
                         compiler.CompilerCodeFlagId.CodeFlagCoroutine.tag() |
@@ -137,7 +147,10 @@ pub fn lookup_inst_method_fn(desc Int, mname Text) (Int, Int) {
 /// Check that a `KIND_CLASS` has default `object.__new__` instantiation semantics (no custom metaclass,
 /// no custom `__new__`/`__del__`/attribute hooks, no abstract methods, and no builtin base class other
 /// than `object`) so OSR can allocate shaped instances directly via `py_inst_alloc_shaped_st`.
-pub fn class_is_osr_alloc_eligible(cls_val Int) Bool {
+pub fn class_is_osr_alloc_eligible(cls_val Int) Bool
+    ensures !result || cls_val != 0
+{
+    if cls_val == 0 { return false }
     if !runtime.val_is_ptr(cls_val) { return false }
     let cp = runtime.val_as_ptr(cls_val)
     if runtime.obj_kind(cp) != runtime.KIND_CLASS { return false }
@@ -168,7 +181,9 @@ pub fn class_is_osr_alloc_eligible(cls_val Int) Bool {
     if mro_tup == 0 || !runtime.val_is_ptr(mro_tup) { return false }
     let mn = runtime.py_tuple_len(mro_tup)
     var i = 0
-    while i < mn {
+    while i < mn
+        invariant 0 <= i && i <= mn && cls_val != 0
+    {
         let base = runtime.py_tuple_get_borrowed(mro_tup, i)
         if runtime.val_is_ptr(base) {
             let bk = runtime.obj_kind(runtime.val_as_ptr(base))
@@ -188,22 +203,30 @@ pub fn class_is_osr_alloc_eligible(cls_val Int) Bool {
 /// Straight-line / acyclic soundness verifier ensuring `init_co` DEFINITELY writes EVERY field `[0..nf)`
 /// in `desc` on `self` (local 0) before returning, NEVER reads an unwritten attribute of `self`, and
 /// NEVER lets `self` escape into arbitrary calls or containers before initialization completes.
-pub fn verify_init_writes_all_desc_fields(init_co Int, desc Int) Bool {
-    if init_co == 0 || desc == 0 { return false }
+pub fn verify_init_writes_all_desc_fields(init_co Int, desc Int) Bool
+    ensures !result || (init_co != 0 && desc != 0)
+{
+    if init_co == 0 { return false }
+    if desc == 0 { return false }
     let nf = runtime.read_i64(desc, runtime.ClassShapeDescHdrLayout.type.offset_of(n_fields))
     let used = runtime.read_i64(desc, runtime.ClassShapeDescHdrLayout.type.offset_of(used_entries))
-    if nf <= 0 || nf > 5 || nf != used { return false }
+    if nf <= 0 { return false }
+    if nf > 5 { return false }
+    if nf != used { return false }
     let ins_ptr = runtime.InsBufPtr.from_raw(runtime.read_i64(init_co, compiler.CODE_OFF_INS_PTR))
     let ins_len = runtime.read_i64(init_co, compiler.CODE_OFF_INS_LEN)
     let names_ptr = runtime.NamesBufPtr.from_raw(runtime.read_i64(init_co, compiler.CODE_OFF_NAMES_PTR))
     let names_len = runtime.read_i64(init_co, compiler.CODE_OFF_NAMES_LEN)
-    if ins_len <= 0 || ins_len > 256 { return false }
+    if ins_len <= 0 { return false }
+    if ins_len > 256 { return false }
     let all_mask = (1 << nf) - 1
     var written_mask = 0
     var stk_is_self List[Bool] = []
     var saw_return = false
     var pc = 0
-    while pc < ins_len {
+    while pc < ins_len
+        invariant 0 <= pc && pc <= ins_len
+    {
         let raw = ins_ptr.read_instr(pc)
         let op = compiler.decode_op(raw)
         let arg = compiler.decode_arg(raw)
@@ -239,7 +262,9 @@ pub fn verify_init_writes_all_desc_fields(init_co Int, desc Int) Bool {
             }
             compiler.OP_CALL => {
                 var ci = 0
-                while ci < arg {
+                while ci < arg
+                    invariant 0 <= ci
+                {
                     if stk_is_self.pop() ?? false { return false }
                     ci += 1
                 }
@@ -263,8 +288,12 @@ pub fn verify_init_writes_all_desc_fields(init_co Int, desc Int) Bool {
                 let val_is_s = stk_is_self.pop() ?? false
                 if !obj_is_s || val_is_s || arg < 0 || arg >= names_len { return false }
                 let an = runtime.py_str_to_text(names_ptr.read_name(arg))
-                let (slot_idx, _, _) = class_shape_find_field(desc, an)
-                if slot_idx < 0 || slot_idx >= nf { return false }
+                let sres = class_shape_find_field(desc, an)
+                let slot_idx Int = sres.0
+                if slot_idx < 0 { return false }
+                if slot_idx >= nf { return false }
+                if slot_idx > 1024 { return false }
+                if abi.abi_rt_shaped_slot_valid(slot_idx, nf) != 1 { return false }
                 written_mask = written_mask | (1 << slot_idx)
             }
             compiler.OP_RETURN_VALUE => {
@@ -284,7 +313,10 @@ pub fn verify_init_writes_all_desc_fields(init_co Int, desc Int) Bool {
 
 /// Discover `(desc, init_co, init_gdict)` for OSR shaped class instantiation `Cls(args...)` using an
 /// already-constructed sample instance in `sample_list_val` (from iterations `0..63` before OSR).
-pub fn osr_find_class_alloc_spec(cls_val Int, sample_list_val Int, nargs Int, caller_gdict Int) (Int, Int, Int) {
+pub fn osr_find_class_alloc_spec(cls_val Int, sample_list_val Int, nargs Int, caller_gdict Int) (Int, Int, Int)
+    ensures nargs >= 0 || result.0 == 0
+{
+    if nargs < 0 || nargs > 64 { return (0, 0, 0) }
     if !class_is_osr_alloc_eligible(cls_val) { return (0, 0, 0) }
     if !runtime.val_is_ptr(sample_list_val)
         || runtime.obj_kind(runtime.val_as_ptr(sample_list_val)) != runtime.KIND_LIST {
@@ -317,10 +349,17 @@ pub fn container_slot_readonly_in_range(
     start_pc Int,
     end_pc Int,
     cont_lslot Int,
-) Bool {
-    if start_pc < 0 || end_pc > ins_len || start_pc >= end_pc || cont_lslot < 0 { return false }
+) Bool
+    ensures !result || (start_pc >= 0 && start_pc < end_pc && cont_lslot >= 0)
+{
+    if start_pc < 0 { return false }
+    if end_pc > ins_len { return false }
+    if start_pc >= end_pc { return false }
+    if cont_lslot < 0 { return false }
     var pc = start_pc
-    while pc < end_pc {
+    while pc < end_pc
+        invariant start_pc <= pc && pc <= end_pc
+    {
         let raw = ins_ptr.read_instr(pc)
         let op = compiler.decode_op(raw)
         let arg = compiler.decode_arg(raw)
@@ -332,7 +371,9 @@ pub fn container_slot_readonly_in_range(
             // Check if `cont_lslot` could be the target container: reject conservatively if `cont_lslot`
             // is loaded anywhere in the loop body alongside a `STORE_SUBSCR`.
             var q = start_pc
-            while q < end_pc {
+            while q < end_pc
+                invariant start_pc <= q && q <= end_pc
+            {
                 let qr = ins_ptr.read_instr(q)
                 if compiler.decode_op(qr) == compiler.OP_LOAD_FAST && compiler.decode_arg(qr) == cont_lslot {
                     return false
@@ -365,7 +406,12 @@ impl KbcBuilder {
         local_has_pyval List[Bool],
         inout helpers List[JitHelperSpec],
         inout stk List[JitVal],
-    ) Result[Int, Text] {
+    ) Result[Int, Text]
+        ensures match result {
+        Ok(v) => v == 0
+        Err(_) => true
+    }
+    {
         let mco = callee.aux_c
         let recv_desc = callee.aux_b
         let recv_pyval = callee.aux_a
@@ -373,6 +419,7 @@ impl KbcBuilder {
             return Err("invalid monomorphic method call state in Tier-2 JIT")
         }
         let arg = pos_args.len()
+        if arg > 64 { return Err("monomorphic method too many args in Tier-2 JIT") }
         let m_argc = runtime.read_i64(mco, compiler.CodeObjLayout.type.offset_of(argcount))
         let m_kwonly = (runtime.read_i64(mco, compiler.CodeObjLayout.type.offset_of(flags)) >> 16) & 65535
         if m_kwonly != 0 || arg + 1 != m_argc {
@@ -382,7 +429,9 @@ impl KbcBuilder {
         var h_metas List[Int] = [recv_desc]
         var raw_vids List[Int] = [env_vid, recv_pyval]
         var ci = 0
-        while ci < arg {
+        while ci < arg
+            invariant 0 <= ci && ci <= arg && arg <= 64
+        {
             let pa = pos_args[ci]
             if pa.jty == JTY_INT {
                 h_jtys.push(JTY_INT); h_metas.push(0); raw_vids.push(pa.vid)
@@ -391,12 +440,13 @@ impl KbcBuilder {
                 raw_vids.push(self.emit(K_OP_BITCAST, K_FLAG_NONE, K_TY_I64, 0, pa.vid, 0, MK_A0_VID))
             } else if pa.jty == JTY_INST && pa.aux_b != 0 {
                 var pv_vid = -1
-                if pa.special == 10 && pa.aux_a >= 0 && pa.aux_a < local_pyval_slots.len()
-                    && pa.aux_a < local_has_pyval.len() && local_pyval_slots[pa.aux_a] >= 0
-                    && local_has_pyval[pa.aux_a] {
-                    pv_vid = self.load_ty(local_pyval_slots[pa.aux_a], K_TY_I64, 8)
-                } else if pa.special == 18 && pa.aux_a >= 0 {
-                    pv_vid = pa.aux_a
+                let pa_slot = pa.aux_a
+                if pa.special == 10 && pa_slot >= 0 && pa_slot < local_pyval_slots.len()
+                    && pa_slot < local_has_pyval.len() && local_pyval_slots[pa_slot] >= 0
+                    && local_has_pyval[pa_slot] {
+                    pv_vid = self.load_ty(local_pyval_slots[pa_slot], K_TY_I64, 8)
+                } else if pa.special == 18 && pa_slot >= 0 {
+                    pv_vid = pa_slot
                 }
                 if pv_vid < 0 { return Err("missing pyval for instance method argument in Tier-2 JIT") }
                 h_jtys.push(JTY_INST); h_metas.push(pa.aux_b); raw_vids.push(pv_vid)
@@ -431,8 +481,15 @@ impl KbcBuilder {
     /// Check `(can_deopt, can_exc)` on a lowered KBC helper function using `verify_ir.taut` & `verify_ir_exc.taut`.
     /// Used by OSR to ensure every helper called inside a mutating loop is 100% deopt-free (and `__init__`
     /// helpers are both deopt-free and exception-free before transferring newly allocated instances).
-    pub fn helper_effects(self, env_vid Int, pure_addrs List[Int]) Result[(Bool, Bool), Text] {
-        let reach = compute_reachable_blocks(self)?
+    pub fn helper_effects(self, env_vid Int, pure_addrs List[Int]) Result[(Bool, Bool), Text]
+        ensures match result {
+        Ok(_) => env_vid >= -1
+        Err(_) => true
+    }
+    {
+        if env_vid < -1 { return Err("invalid env_vid in helper_effects") }
+        let reach_b = compute_reachable_blocks(self)?
+        let reach = reach_b.flags
         let prov = build_fn_ssa_prov(self, reach, env_vid, pure_addrs)?
         let (cd, _, _) = summarize_fn_direct_effects(self, reach, prov, env_vid)
         let ce = summarize_fn_exc_direct(self, reach, prov, env_vid)
