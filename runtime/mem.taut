@@ -237,6 +237,13 @@ pub const KIND_ELLIPSIS     Int = 89
 pub const KIND_NOTIMPL      Int = 90
 pub const KIND_OP_CALLABLE  Int = 91
 
+@comptime.check
+comptime fn verify_wave2_kind_consts() {
+    if KIND_STR != 5 || KIND_DICT != 10 || KIND_SET != 11 || KIND_FROZENSET != 84 {
+        compile_error("ABI kind constant drift vs abi/libtest_wave2_spec.taut")
+    }
+}
+
 // GC / Refcount flags (bits 16..31 of ob_meta)
 pub const GC_IMMORTAL       Int = 1
 
@@ -615,6 +622,8 @@ fn tid_slot_idx_c(seg Int, tid Int) Int
             atomic_store64(seg, base_off + TSLOT_OFF_HANDLED_EXC, 0)
             atomic_store64(seg, base_off + TSLOT_OFF_EPOCH, 0)
             atomic_store64(seg, base_off + TSLOT_OFF_BRC_HEAD, 0)
+            atomic_store32(seg, base_off + ThreadSlotLayout.type.offset_of(aux_depths), 0)
+            atomic_store64(seg, base_off + ThreadSlotLayout.type.offset_of(depth_pair), 0)
             atomic_store64(seg, base_off + TSLOT_OFF_FRAME_HEAD, 0)
             atomic_store32(seg, base_off + TSLOT_OFF_STATE, st_active)
             return idx
@@ -678,6 +687,7 @@ pub fn thread_exit_qsbr() {
             exc_free_handled_stack(detached_exc)
             brc_merge_list(detached_brc)
         } else {
+            s_addr.atomic_store32(ThreadSlotLayout.type.offset_of(aux_depths), 0)
             s_addr.atomic_store64(ThreadSlotLayout.type.offset_of(depth_pair), 0)
             s_addr.atomic_store64(TSLOT_OFF_FRAME_HEAD, 0)
             s_addr.atomic_store64(TSLOT_OFF_EPOCH, 0)
@@ -853,6 +863,18 @@ pub fn exc_enter_except() {
 }
 
 @lean_model("proofs/lean4/PivotMetatheory.lean#excUnwindDepthStep_exact")
+pub fn exc_push_handled(ev Int) {
+    let s_addr = tid_slot_addr_c(RtCtrlPtr.current(), current_tid())
+    if s_addr.is_null() { return }
+    if ev != 0 { py_incref(ev) }
+    let prev_head = s_addr.atomic_load64(TSLOT_OFF_HANDLED_EXC)
+    let node = mem_alloc(HandledExcNodeLayout.type.size)
+    write_i64(node, HandledExcNodeLayout.type.offset_of(exc_val), ev)
+    write_i64(node, HandledExcNodeLayout.type.offset_of(prev_node), prev_head)
+    s_addr.atomic_store64(TSLOT_OFF_HANDLED_EXC, node)
+}
+
+@lean_model("proofs/lean4/PivotMetatheory.lean#excUnwindDepthStep_exact")
 pub fn exc_handled_head() Int {
     let s_addr = tid_slot_addr_c(RtCtrlPtr.current(), current_tid())
     if s_addr.is_null() { return 0 }
@@ -873,6 +895,70 @@ pub fn exc_unwind_handled_to(target_head Int) {
         mem_free(head.as(MutPtr[CVoid]))
         if ev != 0 { py_decref(ev) }
         head = prev_head
+    }
+}
+
+/// Detach handled-exception nodes above `target_head` for generator `gi_exc_state` isolation.
+@lean_model("proofs/lean4/PivotMetatheory.lean#excUnwindDepthStep_exact")
+pub fn exc_handled_detach_to(target_head Int) Int {
+    let s_addr = tid_slot_addr_c(RtCtrlPtr.current(), current_tid())
+    if s_addr.is_null() { return 0 }
+    let head = s_addr.atomic_load64(TSLOT_OFF_HANDLED_EXC)
+    if head == 0 || head == target_head { return 0 }
+    var cur = head
+    var steps = 0
+    while cur != 0 && steps < 4096
+        invariant 0 <= steps && steps <= 4096
+    {
+        let nxt = read_i64(cur, HandledExcNodeLayout.type.offset_of(prev_node))
+        if nxt == target_head || nxt == 0 {
+            write_i64(cur, HandledExcNodeLayout.type.offset_of(prev_node), 0)
+            s_addr.atomic_store64(TSLOT_OFF_HANDLED_EXC, nxt)
+            return head
+        }
+        cur = nxt
+        steps += 1
+    }
+    0
+}
+
+/// Re-attach a previously detached generator `gi_exc_state` chain onto the current thread's handled stack.
+@lean_model("proofs/lean4/PivotMetatheory.lean#excUnwindDepthStep_exact")
+pub fn exc_handled_attach_chain(chain_head Int) {
+    if chain_head == 0 { return }
+    let s_addr = tid_slot_addr_c(RtCtrlPtr.current(), current_tid())
+    if s_addr.is_null() { return }
+    let cur_top = s_addr.atomic_load64(TSLOT_OFF_HANDLED_EXC)
+    var tail = chain_head
+    var steps = 0
+    while tail != 0 && steps < 4096
+        invariant 0 <= steps && steps <= 4096
+    {
+        let nxt = read_i64(tail, HandledExcNodeLayout.type.offset_of(prev_node))
+        if nxt == 0 {
+            write_i64(tail, HandledExcNodeLayout.type.offset_of(prev_node), cur_top)
+            s_addr.atomic_store64(TSLOT_OFF_HANDLED_EXC, chain_head)
+            return
+        }
+        tail = nxt
+        steps += 1
+    }
+}
+
+/// Free a detached generator `gi_exc_state` chain without touching the thread stack.
+@lean_model("proofs/lean4/PivotMetatheory.lean#excUnwindDepthStep_exact")
+pub fn exc_handled_free_chain(chain_head Int) {
+    var cur = chain_head
+    var steps = 0
+    while cur != 0 && steps < 4096
+        invariant 0 <= steps && steps <= 4096
+    {
+        let ev = read_i64(cur, HandledExcNodeLayout.type.offset_of(exc_val))
+        let nxt = read_i64(cur, HandledExcNodeLayout.type.offset_of(prev_node))
+        mem_free(cur.as(MutPtr[CVoid]))
+        if ev != 0 { py_decref(ev) }
+        cur = nxt
+        steps += 1
     }
 }
 
@@ -930,21 +1016,6 @@ pub pure fn obj_slot_byte_offset(slot abi.SlotIdx) Int
 {
     let s = slot.raw()
     if s >= 0 && s <= 4095 { abi.abi_slot_attr_offset(s, 4096) } else { -1 }
-}
-
-pub fn obj_gc_bits(obj Int) Int
-    ensures result >= 0 && result <= 65535
-{
-    if obj == 0 { return 0 }
-    (read_i64(obj, OFF_OB_META) >> 16) & 65535
-}
-
-@lean_model("proofs/lean4/PivotMetatheory.lean#rcInit_valid")
-pub fn obj_set_immortal(obj Int) {
-    if obj == 0 { return }
-    let meta = read_i64(obj, OFF_OB_META)
-    write_i64(obj, OFF_OB_META, meta | (GC_IMMORTAL << 16))
-    write_i64(obj, OFF_OB_TID, 0)
 }
 
 @lean_model("proofs/lean4/PivotMetatheory.lean#rcInit_valid")
@@ -1220,72 +1291,3 @@ pub fn py_decref_ptr_tid(obj Int, tid Int) {
 pub fn py_decref_ptr(obj Int) { if obj != 0 { py_decref_ptr_tid(obj, current_tid()) } }
 @lean_model("proofs/lean4/PivotMetatheory.lean#rcOwnerDec_preserves")
 pub fn py_decref(v Int) { if val_is_ptr(v) { py_decref_ptr(val_as_ptr(v)) } }
-
-/// Safe control-block field accessor (`field_id`: 0=jit_enabled, 1=jit_compiled, 2=jit_fails,
-/// 3=jit_calls, 4=jit_deopts, 5=jit_code_bytes, 6=spec_ops, 7=kbc_v2_facts_emitted,
-/// 8=modules_dict, 9=sys_argv, 10=sys_path, 11=osr_compiled, 12=osr_table).
-pub fn rt_ctrl_get_field(ctrl Int, field_id Int) Int
-    requires field_id >= 0 && field_id <= 12
-    ensures ctrl != 0 || result == 0
-{
-    if ctrl == 0 { return 0 }
-    if field_id == 0 { return read_i64(ctrl, PivotCtrlBlock.type.offset_of(jit_enabled)) }
-    if field_id == 1 { return atomic_load64(ctrl, PivotCtrlBlock.type.offset_of(jit_compiled)) }
-    if field_id == 2 { return atomic_load64(ctrl, PivotCtrlBlock.type.offset_of(jit_fails)) }
-    if field_id == 3 { return atomic_load64(ctrl, CTRL_JIT_CALLS) }
-    if field_id == 4 { return atomic_load64(ctrl, CTRL_JIT_DEOPTS) }
-    if field_id == 5 { return atomic_load64(ctrl, PivotCtrlBlock.type.offset_of(jit_code_bytes)) }
-    if field_id == 6 { return atomic_load64(ctrl, PivotCtrlBlock.type.offset_of(spec_ops)) }
-    if field_id == 7 { return atomic_load64(ctrl, PivotCtrlBlock.type.offset_of(kbc_v2_facts_emitted)) }
-    if field_id == 8 { return read_i64(ctrl, PivotCtrlBlock.type.offset_of(modules_dict)) }
-    if field_id == 9 { return read_i64(ctrl, PivotCtrlBlock.type.offset_of(sys_argv)) }
-    if field_id == 10 { return read_i64(ctrl, PivotCtrlBlock.type.offset_of(sys_path)) }
-    if field_id == 11 { return atomic_load64(ctrl, PivotCtrlBlock.type.offset_of(osr_compiled)) }
-    atomic_load64(ctrl, PivotCtrlBlock.type.offset_of(osr_table))
-}
-
-pub fn rt_ctrl_disable_jit(ctrl Int) Int
-    ensures result >= 0 && result <= 1
-    ensures ctrl != 0 || result == 0
-{
-    if ctrl == 0 { return 0 }
-    write_i64(ctrl, PivotCtrlBlock.type.offset_of(jit_enabled), 0)
-    1
-}
-
-pub fn py_exc_prepare_with_args(ev Int, inout out_et Int, inout out_tb Int) Int
-    ensures result >= 0 && result <= 1
-{
-    if ev == 0 || ev == VAL_NONE { return 0 }
-    out_et = match call_core_builtin(B_TYPE, [ev], [], []) {
-        Ok(t) => t
-        Err(_) => VAL_NONE
-    }
-    if val_is_ptr(ev) && obj_kind(val_as_ptr(ev)) == KIND_EXCEPTION {
-        let existing_tb = ObjPtr.from_raw(val_as_ptr(ev)).exc_get_tb()
-        if existing_tb != 0 && existing_tb != VAL_NONE {
-            out_tb = existing_tb
-        } else {
-            out_tb = py_exc_make_default_tb()
-            py_exc_set_tb(ev, out_tb)
-        }
-    }
-    1
-}
-
-pub fn py_marshal_loads_code_obj(bv Int, inout out_co Int) Int
-    ensures result >= 0 && result <= 1
-{
-    let res = call_marshal_atexit_fn(RuntimeStdlibMarshalStrId.SMarshalLoads.tag(), [bv], [], [])
-    match res {
-        Ok(cv) => {
-            if val_is_ptr(cv) && obj_kind(val_as_ptr(cv)) == KIND_CODE_VIEW {
-                let co = read_i64(val_as_ptr(cv), PyCodeViewLayout.type.offset_of(code_ptr))
-                py_decref(cv); out_co = co; return 1
-            }
-            py_decref(cv); 0
-        }
-        // @allow(silent_err_swallow: corrupt/unreadable .pyc marshal falls back to source parsing)
-        Err(_) => 0
-    }
-}

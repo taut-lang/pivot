@@ -31,6 +31,291 @@ fn abc_is_class_obj(v Int) Bool
     false
 }
 
+/// Duck-typed `__bases__` getter (CPython `abstract_get_bases`):
+/// returns `Some(tuple)` if `cls.__bases__` is a tuple; clears `AttributeError` and returns `None`;
+/// propagates any non-`AttributeError` (e.g. `RuntimeError`/`RecursionError`) unchanged.
+pub fn py_abstract_get_bases(cls Int) Option[Int]
+    ensures match result {
+    Some(_) => cls != 0
+    None => true
+}
+{
+    if cls == 0 { return None }
+    match py_getattr_opt(cls, "__bases__") {
+        Some(bv) => {
+            if val_is_ptr(bv) && obj_kind(val_as_ptr(bv)) == KIND_TUPLE { return Some(bv) }
+            py_decref(bv)
+            None
+        }
+        None => {
+            if exc_occurred() {
+                let is_ae = if py_exc_matches_id(exc_get(), EXC_ATTR_ERROR) { 1 } else { 0 }
+                if abi.abi_abstract_getattr_exc_action(is_ae) == 0 { exc_clear() }
+            }
+            None
+        }
+    }
+}
+
+/// Duck-typed recursive `abstract_issubclass(derived, cls)` walking `derived.__bases__` with
+/// unified frame+typecheck recursion guard and owned item refs (fixes bpo-39382 / bpo-30570).
+pub fn py_abstract_issubclass(derived Int, cls Int) Bool
+    ensures !result || (derived != 0 && cls != 0)
+{
+    if derived == 0 || cls == 0 { return false }
+    if derived == cls { return true }
+    let cur = ts_typecheck_depth_get()
+    let fd_raw = vm_current_frame_depth()
+    let fd = if fd_raw < 0 { 0 } else if fd_raw > 65535 { 65535 } else { fd_raw }
+    let tot = cur + fd
+    let rlim = vm_recursion_limit()
+    let lim = if rlim < 1 { 1 } else if rlim < 120 { rlim } else { 120 }
+    if abi.abi_recursion_depth_allowed(tot, lim) == 0 {
+        discard py_exc_raise(EXC_RECURSION_ERROR, "maximum recursion depth exceeded in issubclass()")
+        return false
+    }
+    ts_typecheck_depth_set(cur + 1)
+    let ok = match py_abstract_get_bases(derived) {
+        Some(bases) => {
+            let n = py_tuple_len(bases)
+            var found = false
+            var i = 0
+            while i < n
+                invariant 0 <= i
+            {
+                let b = py_tuple_get_borrowed(bases, i)
+                py_incref(b)
+                if b == cls || py_abstract_issubclass(b, cls) {
+                    py_decref(b)
+                    found = true
+                    break
+                }
+                py_decref(b)
+                if exc_occurred() { break }
+                i += 1
+            }
+            py_decref(bases)
+            found
+        }
+        None => false
+    }
+    ts_typecheck_depth_set(cur)
+    ok
+}
+
+fn py_isinstance_check_inner(obj Int, ty Int) Bool
+    ensures !result || ty != 0
+{
+    if ty == 0 { return false }
+    if !val_is_ptr(ty) {
+        exc_set(py_exc_new(EXC_TYPE_ERROR, "isinstance() arg 2 must be a type, a tuple of types, or a union"))
+        return false
+    }
+    let tk = obj_kind(val_as_ptr(ty))
+    if tk == KIND_TUPLE {
+        let had_exc = exc_occurred()
+        let n = py_tuple_len(ty)
+        var i = 0
+        while i < n
+            invariant 0 <= i
+        {
+            if py_isinstance_check(obj, py_tuple_get_borrowed(ty, i)) { return true }
+            if !had_exc && exc_occurred() { return false }
+            i += 1
+        }
+        return false
+    }
+    if py_generic_alias_is_union(ty) {
+        let args_t = read_i64(val_as_ptr(ty), PyGenericAliasLayout.type.offset_of(args_tup))
+        return py_isinstance_check(obj, args_t)
+    }
+    if tk == KIND_GENERIC_ALIAS {
+        exc_set(py_exc_new(EXC_TYPE_ERROR, "isinstance() arg 2 cannot be a parameterized generic"))
+        return false
+    }
+    if abc_is_class_obj(ty) {
+        if py_io_is_base_cls(obj, ty) { return true }
+        match py_meta_instancecheck(obj, ty) {
+            Some(ok) => { return ok }
+            None => {}
+        }
+        if py_isinstance_check_raw(obj, ty) { return true }
+        if val_is_ptr(obj) && obj_kind(val_as_ptr(obj)) == KIND_INSTANCE {
+            let actual_cls = read_i64(val_as_ptr(obj), PyInstanceLayout.type.offset_of(cls_val))
+            match py_getattr_opt(obj, "__class__") {
+                Some(icls) => {
+                    let ok_ic = if icls != actual_cls {
+                        if abc_is_class_obj(icls) { py_issubclass(icls, ty) } else { py_abstract_issubclass(icls, ty) }
+                    } else { false }
+                    py_decref(icls)
+                    return ok_ic
+                }
+                None => {
+                    if exc_occurred() {
+                        let is_ae = if py_exc_matches_id(exc_get(), EXC_ATTR_ERROR) { 1 } else { 0 }
+                        if abi.abi_abstract_getattr_exc_action(is_ae) == 0 { exc_clear() }
+                    }
+                }
+            }
+        }
+        return false
+    }
+    if tk.match(KIND_STRUCT_TYPE | KIND_CTYPE) { return py_isinstance_check_raw(obj, ty) }
+    if tk == KIND_INSTANCE {
+        let ty_cls = read_i64(val_as_ptr(ty), PyInstanceLayout.type.offset_of(cls_val))
+        match py_class_lookup(ty_cls, "__instancecheck__") {
+            Some(m) => {
+                let r = py_call_reentrant_exc(m, [ty, obj], 0)
+                py_decref(m)
+                match r {
+                    Ok(rv) => {
+                        let ok = py_val_truthy(rv)
+                        py_decref(rv)
+                        return ok
+                    }
+                    Err(ev) => {
+                        exc_set(ev)
+                        return false
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    match py_abstract_get_bases(ty) {
+        Some(tb) => {
+            py_decref(tb)
+            match py_getattr_opt(obj, "__class__") {
+                Some(icls) => {
+                    let ok_ab = py_abstract_issubclass(icls, ty)
+                    py_decref(icls)
+                    return ok_ab
+                }
+                None => {
+                    if exc_occurred() {
+                        let is_ae = if py_exc_matches_id(exc_get(), EXC_ATTR_ERROR) { 1 } else { 0 }
+                        if abi.abi_abstract_getattr_exc_action(is_ae) == 0 { exc_clear() }
+                    }
+                    return false
+                }
+            }
+        }
+        None => {
+            if !exc_occurred() {
+                exc_set(py_exc_new(EXC_TYPE_ERROR, "isinstance() arg 2 must be a type, a tuple of types, or a union"))
+            }
+            return false
+        }
+    }
+}
+
+fn py_issubclass_inner(sub_cls Int, target_cls Int) Bool
+    ensures !result || target_cls != 0
+{
+    if target_cls == 0 { return false }
+    if val_is_ptr(target_cls) && obj_kind(val_as_ptr(target_cls)) == KIND_TUPLE {
+        let had_exc = exc_occurred()
+        let tn = py_tuple_len(target_cls)
+        var ti = 0
+        while ti < tn
+            invariant 0 <= ti
+        {
+            if py_issubclass(sub_cls, py_tuple_get_borrowed(target_cls, ti)) { return true }
+            if !had_exc && exc_occurred() { return false }
+            ti += 1
+        }
+        if tn == 0 && !abc_is_class_obj(sub_cls) {
+            match py_abstract_get_bases(sub_cls) {
+                Some(sb) => { py_decref(sb) }
+                None => {
+                    if !exc_occurred() { exc_set(py_exc_new(EXC_TYPE_ERROR, "issubclass() arg 1 must be a class")) }
+                }
+            }
+        }
+        return false
+    }
+    if py_generic_alias_is_union(target_cls) {
+        let args_t = read_i64(val_as_ptr(target_cls), PyGenericAliasLayout.type.offset_of(args_tup))
+        return py_issubclass(sub_cls, args_t)
+    }
+    if val_is_ptr(target_cls) && obj_kind(val_as_ptr(target_cls)) == KIND_GENERIC_ALIAS {
+        exc_set(py_exc_new(EXC_TYPE_ERROR, "issubclass() arg 2 cannot be a parameterized generic"))
+        return false
+    }
+    if val_is_ptr(target_cls) && obj_kind(val_as_ptr(target_cls)) == KIND_CLASS {
+        let meta = read_i64(val_as_ptr(target_cls), PyClassLayout.type.offset_of(metaclass))
+        if meta != 0 && val_is_ptr(meta) && obj_kind(val_as_ptr(meta)) == KIND_CLASS {
+            match py_class_lookup(meta, "__subclasscheck__") {
+                Some(m) => {
+                    if val_is_ptr(m) && obj_kind(val_as_ptr(m)) == KIND_FUNC {
+                        let r = py_call_reentrant_exc(m, [target_cls, sub_cls], 0)
+                        py_decref(m)
+                        match r {
+                            Ok(rv) => {
+                                let ok = py_val_truthy(rv)
+                                py_decref(rv)
+                                return ok
+                            }
+                            Err(ev) => {
+                                exc_set(ev)
+                                return false
+                            }
+                        }
+                    } else {
+                        py_decref(m)
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    if val_is_ptr(target_cls) && obj_kind(val_as_ptr(target_cls)) == KIND_INSTANCE {
+        let ty_cls = read_i64(val_as_ptr(target_cls), PyInstanceLayout.type.offset_of(cls_val))
+        match py_class_lookup(ty_cls, "__subclasscheck__") {
+            Some(m) => {
+                let r = py_call_reentrant_exc(m, [target_cls, sub_cls], 0)
+                py_decref(m)
+                match r {
+                    Ok(rv) => {
+                        let ok = py_val_truthy(rv)
+                        py_decref(rv)
+                        return ok
+                    }
+                    Err(ev) => {
+                        exc_set(ev)
+                        return false
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    let sub_real = abc_is_class_obj(sub_cls)
+    let tgt_real = abc_is_class_obj(target_cls)
+    if sub_real && tgt_real { return py_issubclass_raw(sub_cls, target_cls) }
+    if !sub_real {
+        match py_abstract_get_bases(sub_cls) {
+            Some(sb) => { py_decref(sb) }
+            None => {
+                if !exc_occurred() { exc_set(py_exc_new(EXC_TYPE_ERROR, "issubclass() arg 1 must be a class")) }
+                return false
+            }
+        }
+    }
+    if !tgt_real {
+        match py_abstract_get_bases(target_cls) {
+            Some(tb) => { py_decref(tb) }
+            None => {
+                if !exc_occurred() {
+                    exc_set(py_exc_new(EXC_TYPE_ERROR, "issubclass() arg 2 must be a class, a tuple of classes, or a union"))
+                }
+                return false
+            }
+        }
+    }
+    py_abstract_issubclass(sub_cls, target_cls)
+}
+
 fn abc_ensure_set(cls Int, key Text) Int
     ensures cls != 0 || result == 0
 {
@@ -210,17 +495,59 @@ pub fn py_abc_get_cache_token() Int
     if out < 0 { out } else { -1970324836974592 }
 }
 
+fn py_object_subclasses_list_ensure() Int
+    ensures result < 0
+{
+    let ctrl = rt_ctrl()
+    var cd = read_i64(ctrl, PivotCtrlBlock.type.offset_of(type_attr_cache))
+    if cd == 0 {
+        cd = py_dict_new()
+        write_i64(ctrl, PivotCtrlBlock.type.offset_of(type_attr_cache), cd)
+    }
+    match py_dict_get_str(cd, "__pivot_obj_subclasses__") {
+        Some(v) => if v < 0 { v } else { py_list_new(4) }
+        None => {
+            let nl = py_list_new(16)
+            py_dict_set_str(cd, "__pivot_obj_subclasses__", nl)
+            if nl < 0 { nl } else { VAL_NONE }
+        }
+    }
+}
+
 pub fn py_register_direct_subclass(cls Int, bases_tup Int) Bool
     ensures !result || bases_tup != 0
 {
     if bases_tup == 0 || !val_is_ptr(bases_tup) || obj_kind(val_as_ptr(bases_tup)) != KIND_TUPLE { return false }
     let nb = clamp_nonneg_len(py_tuple_len(bases_tup))
+    if nb == 0 {
+        let olst = py_object_subclasses_list_ensure()
+        match py_weakref_new_checked(cls, 0, false) {
+            Ok(wr) => {
+                py_list_append(olst, wr)
+                py_decref(wr)
+            }
+            Err(_) => { exc_clear() }
+        }
+        py_decref(olst)
+        return true
+    }
     var i = 0
     while i < nb
         invariant 0 <= i && i <= nb && nb <= 134217728 && bases_tup != 0
     {
         let b = py_tuple_get_borrowed(bases_tup, i)
-        if val_is_ptr(b) && obj_kind(val_as_ptr(b)) == KIND_CLASS {
+        if val_is_ptr(b) && obj_kind(val_as_ptr(b)) == KIND_BUILTIN
+            && read_i64(val_as_ptr(b), BUILTIN_OFF_ID) == B_OBJECT {
+            let olst = py_object_subclasses_list_ensure()
+            match py_weakref_new_checked(cls, 0, false) {
+                Ok(wr) => {
+                    py_list_append(olst, wr)
+                    py_decref(wr)
+                }
+                Err(_) => { exc_clear() }
+            }
+            py_decref(olst)
+        } else if val_is_ptr(b) && obj_kind(val_as_ptr(b)) == KIND_CLASS {
             let bd = read_i64(val_as_ptr(b), PyClassLayout.type.offset_of(dict_val))
             let lst = match py_dict_get_str(bd, "__pivot_subclasses__") {
                 Some(v) => {
@@ -257,31 +584,39 @@ pub fn py_get_direct_subclasses(cls Int) Int
     ensures result < 0
 {
     let out = py_list_new(4)
-    if cls != 0 && val_is_ptr(cls) && obj_kind(val_as_ptr(cls)) == KIND_CLASS {
-        let cd = read_i64(val_as_ptr(cls), PyClassLayout.type.offset_of(dict_val))
-        match py_dict_get_str(cd, "__pivot_subclasses__") {
-            Some(lst) => {
-                if val_is_ptr(lst) && obj_kind(val_as_ptr(lst)) == KIND_LIST {
-                    let n = clamp_nonneg_len(py_list_len(lst))
-                    var i = 0
-                    while i < n
-                        invariant 0 <= i && i <= n && n <= 134217728
-                    {
-                        let wr = py_list_get_fast(lst, i)
-                        if val_is_ptr(wr) && obj_kind(val_as_ptr(wr)) == KIND_WEAKREF {
-                            let tp = read_i64(val_as_ptr(wr), PyWeakRefLayout.type.offset_of(target))
-                            if tp != 0 {
-                                let tv = val_ptr(tp.as(MutPtr[CVoid]))
-                                py_list_append(out, tv)
-                            }
-                        }
-                        i += 1
-                    }
-                }
-                py_decref(lst)
-            }
-            None => {}
+    var lst_opt Option[Int] = None
+    if cls != 0 && val_is_ptr(cls) {
+        let cp = val_as_ptr(cls)
+        let ck = obj_kind(cp)
+        if ck == KIND_CLASS {
+            let cd = read_i64(cp, PyClassLayout.type.offset_of(dict_val))
+            lst_opt = py_dict_get_str(cd, "__pivot_subclasses__")
+        } else if ck == KIND_BUILTIN && read_i64(cp, BUILTIN_OFF_ID) == B_OBJECT {
+            lst_opt = Some(py_object_subclasses_list_ensure())
         }
+    }
+    match lst_opt {
+        Some(lst) => {
+            if val_is_ptr(lst) && obj_kind(val_as_ptr(lst)) == KIND_LIST {
+                let n = clamp_nonneg_len(py_list_len(lst))
+                var i = 0
+                while i < n
+                    invariant 0 <= i && i <= n && n <= 134217728
+                {
+                    let wr = py_list_get_fast(lst, i)
+                    if val_is_ptr(wr) && obj_kind(val_as_ptr(wr)) == KIND_WEAKREF {
+                        let tv = py_weakref_deref(wr)
+                        if tv != VAL_NONE {
+                            py_list_append(out, tv)
+                            py_decref(tv)
+                        }
+                    }
+                    i += 1
+                }
+            }
+            py_decref(lst)
+        }
+        None => {}
     }
     if out < 0 { out } else { -1688849860263936 }
 }

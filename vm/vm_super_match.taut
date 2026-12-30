@@ -19,6 +19,7 @@ enum MatchBytecodeOp {
 }
 
 fn vm_exec_zero_arg_super(
+    co runtime.CodePtr,
     active_cls runtime.ClassScopeVal,
     lbuf runtime.LocalsBufPtr,
     nlocals Int,
@@ -27,39 +28,79 @@ fn vm_exec_zero_arg_super(
 ) Int
     ensures (nlocals > 0 || cells_len > 0) || result < 0
 {
-    if nlocals <= 0 && cells_len <= 0 {
+    let flags = co.read_i64(compiler.CodeObjLayout.type.offset_of(flags))
+    let argcount = co.read_i64(compiler.CodeObjLayout.type.offset_of(argcount))
+    let has_vararg = (flags & compiler.CompilerCodeFlagId.CodeFlagVararg.tag()) != 0
+    if argcount <= 0 && !has_vararg {
         discard vm_set_err("RuntimeError: super(): no arguments")
         return -2251799813685245
     }
+    let cell_meta = co.read_i64(compiler.CODE_OFF_CELL_META)
+    let n_own_cells = (cell_meta >> 32) & 65535
+    let cmap = co.read_i64(compiler.CODE_OFF_CELL_MAP_PTR)
     var self_arg = runtime.VAL_UNBOUND
-    if !lbuf.is_null() && nlocals > 0 {
-        let cand = lbuf.read_slot(0)
-        if cand != runtime.VAL_UNBOUND {
-            self_arg = cand
-        }
-    }
-    if self_arg == runtime.VAL_UNBOUND && !cells_buf.is_null() && cells_len > 0 {
+    var own_self = false
+    if (cell_meta & 1) != 0 && !cells_buf.is_null() && cmap != 0 {
         var ci = 0
-        while ci < cells_len
-            invariant 0 <= ci && ci <= cells_len
+        while ci < n_own_cells && ci < cells_len
+            invariant 0 <= ci && ci <= n_own_cells
         {
-            let cv = runtime.py_cell_get(cells_buf.read_slot(ci))
-            if runtime.val_is_ptr(cv)
-                && (runtime.obj_kind(runtime.val_as_ptr(cv)) == runtime.KIND_INSTANCE
-                || runtime.obj_kind(runtime.val_as_ptr(cv)) == runtime.KIND_CLASS) {
-                self_arg = cv
-                runtime.py_decref(cv)
+            if runtime.read_i64(cmap, ci * 8) == 0 {
+                self_arg = runtime.py_cell_get(cells_buf.read_slot(ci))
+                own_self = self_arg != runtime.VAL_UNBOUND
                 break
             }
-            runtime.py_decref(cv)
+            ci += 1
+        }
+    } else if !lbuf.is_null() && nlocals > 0 {
+        self_arg = lbuf.read_slot(0)
+    }
+    if self_arg == runtime.VAL_UNBOUND {
+        discard vm_set_err("RuntimeError: super(): arg[0] deleted")
+        return -2251799813685245
+    }
+    var cls_v = runtime.VAL_UNBOUND
+    var own_cls = false
+    var found_cls_cell = false
+    if !cells_buf.is_null() && cells_len > 0 && cmap != 0 {
+        let total_cells = co.read_i64(compiler.CODE_OFF_NCELLS)
+        var ci = 0
+        while ci < cells_len && ci < total_cells
+            invariant 0 <= ci && ci <= cells_len
+        {
+            let nm_v = runtime.read_i64(cmap, (total_cells + ci) * 8)
+            if runtime.val_is_ptr(nm_v) && runtime.obj_kind(runtime.val_as_ptr(nm_v)) == runtime.KIND_STR
+                && runtime.py_str_to_text(nm_v) == "__class__" {
+                found_cls_cell = true
+                cls_v = runtime.py_cell_get(cells_buf.read_slot(ci))
+                own_cls = cls_v != runtime.VAL_UNBOUND
+                break
+            }
             ci += 1
         }
     }
-    if self_arg != runtime.VAL_UNBOUND {
-        runtime.py_super_new(active_cls.val(), self_arg)
-    } else {
-        discard vm_set_err("RuntimeError: super(): no arguments")
-        runtime.VAL_UNBOUND
+    if found_cls_cell && cls_v == runtime.VAL_UNBOUND {
+        if own_self { runtime.py_decref(self_arg) }
+        discard vm_set_err("RuntimeError: super(): empty __class__ cell")
+        return -2251799813685245
+    }
+    if !found_cls_cell {
+        if active_cls.is_absent() {
+            if own_self { runtime.py_decref(self_arg) }
+            discard vm_set_err("RuntimeError: super(): __class__ cell not found")
+            return -2251799813685245
+        }
+        cls_v = active_cls.val()
+    }
+    let res = runtime.py_super_new_checked(cls_v, self_arg)
+    if own_self { runtime.py_decref(self_arg) }
+    if own_cls { runtime.py_decref(cls_v) }
+    match res {
+        Ok(sv) => if sv < 0 { sv } else { -2251799813685245 }
+        Err(e) => {
+            discard vm_set_err(e)
+            -2251799813685245
+        }
     }
 }
 
@@ -214,6 +255,9 @@ pub fn vm_delete_subscr(obj Int, idx Int) Result[Int, Text]
         return Ok(runtime.VAL_NONE)
     }
     if k == runtime.KIND_BYTEARRAY {
+        if runtime.py_ba_has_exports(obj) {
+            return Err("BufferError: Existing exports of data: object cannot be re-sized")
+        }
         let n_raw = runtime.read_len(p, runtime.OFF_OB_SIZE)
         let n = if n_raw < 0 { 0 } else if n_raw > 134217728 { 134217728 } else { n_raw }
         let dp = runtime.read_i64(p, runtime.PyByteArrayLayout.type.offset_of(data_ptr))
@@ -386,4 +430,381 @@ pub fn vm_exec_make_function_stk(stk Int, sp_in Int, arg Int, active_cls Int, gd
     if defs != 0 { runtime.py_decref(defs) }
     runtime.write_i64(stk, sp * 8, fnv)
     sp + 1
+}
+
+pub fn vm_try_mappingproxy_or(a Int, b Int) Option[Result[Int, Text]]
+    ensures match result {
+    Some(_) => a != 0 || b != 0
+    None => true
+}
+{
+    if a == 0 && b == 0 { return None }
+    let a_mp = runtime.val_is_ptr(a) && runtime.obj_kind(runtime.val_as_ptr(a)) == runtime.KIND_DICT
+        && (runtime.read_i64(runtime.val_as_ptr(a), runtime.OFF_OB_META) & runtime.DICT_META_PROXY) != 0
+    let b_mp = runtime.val_is_ptr(b) && runtime.obj_kind(runtime.val_as_ptr(b)) == runtime.KIND_DICT
+        && (runtime.read_i64(runtime.val_as_ptr(b), runtime.OFF_OB_META) & runtime.DICT_META_PROXY) != 0
+    if !a_mp && !b_mp { return None }
+    let ua = if a_mp {
+        if (runtime.read_i64(runtime.val_as_ptr(a), runtime.OFF_OB_META) & runtime.RuntimeStdlibStructseqId.DictMetaProxyWrap.tag()) != 0 {
+            let s = runtime.read_i64(runtime.val_as_ptr(a), runtime.DICT_OFF_SHAPE)
+            runtime.py_incref(s)
+            s
+        } else {
+            runtime.py_dict_copy(a)
+        }
+    } else {
+        runtime.py_incref(a)
+        a
+    }
+    let ub = if b_mp {
+        if (runtime.read_i64(runtime.val_as_ptr(b), runtime.OFF_OB_META) & runtime.RuntimeStdlibStructseqId.DictMetaProxyWrap.tag()) != 0 {
+            let s = runtime.read_i64(runtime.val_as_ptr(b), runtime.DICT_OFF_SHAPE)
+            runtime.py_incref(s)
+            s
+        } else {
+            runtime.py_dict_copy(b)
+        }
+    } else {
+        runtime.py_incref(b)
+        b
+    }
+    let r_mp = vm_binop(compiler.OP_BIN_OR, ua, ub)
+    runtime.py_decref(ua)
+    runtime.py_decref(ub)
+    Some(r_mp)
+}
+
+fn vm_await_step_agen(
+    stk runtime.StackBufPtr,
+    sp Int,
+    pc_in Int,
+    sub_it Int,
+    send_v Int,
+    gen_ptr runtime.GenPtr,
+) VmAwaitStep
+    ensures result.sp >= 0
+{
+    if sp < 1 || sp > 67108864 {
+        runtime.py_decref(send_v)
+        return VmAwaitStep { sp = 0, pc = pc_in, did_yield = false, has_err = true, yval = runtime.VAL_NONE }
+    }
+    let sp_sub = runtime.val_as_ptr(sub_it)
+    let ag = runtime.read_i64(sp_sub, runtime.PyOpCallableLayout.type.offset_of(arg1))
+    let st_l = runtime.read_i64(sp_sub, runtime.PyOpCallableLayout.type.offset_of(arg2))
+    let ag_mode = runtime.py_as_int(runtime.py_list_get_fast(st_l, 0))
+    let init_v = runtime.py_list_get_fast(st_l, 1)
+    let started = runtime.py_as_int(runtime.py_list_get_fast(st_l, 2))
+    let agp = runtime.val_as_ptr(ag)
+    var step_res Result[(Bool, Int), Text] = Ok((false, runtime.VAL_NONE))
+    if started == 0 {
+        discard runtime.py_list_set(st_l, 2, runtime.py_int_val(1))
+        if ag_mode == 0 {
+            step_res = vm_gen_step_full(ag, init_v, 0)
+        } else if ag_mode == 1 {
+            let ag_st = runtime.read_i64(agp, runtime.GEN_OFF_STATE)
+            if ag_st == 0 || ag_st == 2 {
+                runtime.write_i64(agp, runtime.GEN_OFF_STATE, 2)
+                runtime.py_incref(init_v)
+                runtime.exc_set(init_v)
+                step_res = Err(runtime.py_exc_format(init_v))
+            } else {
+                step_res = vm_gen_step_full(ag, init_v, 1)
+            }
+        } else {
+            let ag_st = runtime.read_i64(agp, runtime.GEN_OFF_STATE)
+            if ag_st == 0 || ag_st == 2 {
+                runtime.write_i64(agp, runtime.GEN_OFF_STATE, 2)
+                step_res = Ok((false, runtime.VAL_NONE))
+            } else {
+                step_res = vm_gen_step_full(ag, runtime.VAL_NONE, 2)
+            }
+        }
+    } else {
+        step_res = vm_gen_step_full(ag, send_v, 0)
+    }
+    runtime.py_decref(send_v)
+    var out_sp = sp - 1
+    var out_pc = pc_in
+    var out_yield = false
+    var out_err = true
+    var out_yval = runtime.VAL_NONE
+    match step_res {
+        Ok((is_y, yv)) => {
+            if is_y && runtime.read_i64(agp, runtime.GEN_OFF_DELEGATE) != 0 {
+                if !gen_ptr.is_null() { gen_ptr.write_i64(runtime.GEN_OFF_DELEGATE, sub_it) }
+                out_sp = sp; out_pc = wrapping { pc_in - 1 }; out_yield = true; out_err = false; out_yval = yv
+            } else if is_y {
+                if ag_mode == 2 {
+                    runtime.py_decref(yv); runtime.py_decref(sub_it)
+                    discard vm_set_err("RuntimeError: async generator ignored GeneratorExit")
+                } else {
+                    runtime.py_decref(sub_it); stk.write_slot(sp - 1, yv)
+                    out_sp = sp; out_err = false
+                }
+            } else {
+                runtime.py_decref(yv); runtime.py_decref(sub_it)
+                if ag_mode == 2 {
+                    stk.write_slot(sp - 1, runtime.VAL_NONE)
+                    out_sp = sp; out_err = false
+                } else {
+                    runtime.exc_set(runtime.py_exc_new(runtime.EXC_STOP_ASYNC_ITER, ""))
+                }
+            }
+        }
+        Err(e) => {
+            runtime.py_decref(sub_it)
+            if ag_mode == 2 && runtime.exc_occurred()
+                && (runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_GEN_EXIT)
+                || runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_STOP_ASYNC_ITER)) {
+                runtime.exc_clear(); stk.write_slot(sp - 1, runtime.VAL_NONE)
+                out_sp = sp; out_err = false
+            } else if !runtime.exc_occurred() {
+                discard vm_set_err(e)
+            }
+        }
+    }
+    VmAwaitStep { sp = out_sp, pc = out_pc, did_yield = out_yield, has_err = out_err, yval = out_yval }
+}
+
+fn vm_await_step_generic(
+    stk runtime.StackBufPtr,
+    sp Int,
+    pc_in Int,
+    sub_it Int,
+    send_v Int,
+    gen_ptr runtime.GenPtr,
+) VmAwaitStep
+    ensures result.sp >= sp - 1 && result.sp <= sp
+{
+    var step_r Result[Int, Text] = Err("TypeError: __await__() returned non-iterator")
+    if send_v != runtime.VAL_NONE {
+        match runtime.py_getattr_opt(sub_it, "send") {
+            Some(sm) => {
+                step_r = vm_call_value(sm, [send_v], [], [])
+                runtime.py_decref(sm)
+            }
+            None => { step_r = Err("AttributeError: '" ++ runtime.py_type_name(sub_it) ++ "' object has no attribute 'send'") }
+        }
+    } else if runtime.val_is_ptr(sub_it) && runtime.obj_kind(runtime.val_as_ptr(sub_it)) == runtime.KIND_ITER {
+        match runtime.py_iter_next_fallible(sub_it) {
+            Ok(Some(yv)) => { step_r = Ok(yv) }
+            Ok(None) => {
+                runtime.exc_set(runtime.py_exc_new(runtime.EXC_STOP_ITER, ""))
+                step_r = Err("StopIteration")
+            }
+            Err(e) => { step_r = Err(e) }
+        }
+    } else {
+        match runtime.py_getattr_opt(sub_it, "__next__") {
+            Some(nm) => {
+                step_r = vm_call_value(nm, [], [], [])
+                runtime.py_decref(nm)
+            }
+            None => { step_r = Err("TypeError: __await__() returned non-iterator") }
+        }
+    }
+    runtime.py_decref(send_v)
+    match step_r {
+        Ok(yv) => {
+            if !gen_ptr.is_null() { gen_ptr.write_i64(runtime.GEN_OFF_DELEGATE, sub_it) }
+            VmAwaitStep { sp = sp, pc = pc_in - 1, did_yield = true, has_err = false, yval = yv }
+        }
+        Err(e) => {
+            if runtime.exc_occurred() && runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_STOP_ITER) {
+                let ev = runtime.exc_get()
+                let sv = runtime.read_i64(runtime.val_as_ptr(ev), runtime.PyExceptionLayout.type.offset_of(extra_val))
+                let ret_v = if sv != 0 { sv } else { runtime.VAL_NONE }
+                runtime.py_incref(ret_v)
+                runtime.exc_clear()
+                runtime.py_decref(sub_it)
+                stk.write_slot(sp - 1, ret_v)
+                return VmAwaitStep { sp = sp, pc = pc_in, did_yield = false, has_err = false, yval = runtime.VAL_NONE }
+            }
+            runtime.py_decref(sub_it)
+            if !runtime.exc_occurred() { discard vm_set_err(e) }
+            VmAwaitStep { sp = sp - 1, pc = pc_in, did_yield = false, has_err = true, yval = runtime.VAL_NONE }
+        }
+    }
+}
+
+// Synchronous PEP 492 `OP_AWAIT` delegation when driven directly via `coro.send` / `coro.throw` / `coro.close`
+// (outside `asyncio.run`).
+fn vm_exec_await_sync(
+    stk runtime.StackBufPtr,
+    sp_in Int,
+    pc_in Int,
+    gen_ptr runtime.GenPtr,
+) VmAwaitStep
+    ensures result.sp >= 0
+{
+    if sp_in < 1 || sp_in > 67108864 {
+        return VmAwaitStep { sp = 0, pc = pc_in, did_yield = false, has_err = true, yval = runtime.VAL_NONE }
+    }
+    var sp = sp_in
+    let active_del = if !gen_ptr.is_null() { gen_ptr.read_i64(runtime.GEN_OFF_DELEGATE) } else { 0 }
+    var sub_it = 0
+    var send_v = runtime.VAL_NONE
+    if active_del != 0 {
+        if sp < 2 {
+            return VmAwaitStep { sp = 0, pc = pc_in, did_yield = false, has_err = true, yval = runtime.VAL_NONE }
+        }
+        gen_ptr.write_i64(runtime.GEN_OFF_DELEGATE, 0)
+        sp -= 1
+        send_v = stk.read_slot(sp)
+        sub_it = stk.read_slot(sp - 1)
+    } else {
+        let aw = stk.read_slot(sp - 1)
+        if runtime.val_is_ptr(aw)
+            && (runtime.obj_kind(runtime.val_as_ptr(aw)).match(runtime.KIND_COROUTINE | runtime.KIND_GENERATOR)
+            || (runtime.obj_kind(runtime.val_as_ptr(aw)) == runtime.KIND_OP_CALLABLE
+                && runtime.read_i64(runtime.val_as_ptr(aw), runtime.PyOpCallableLayout.type.offset_of(tag)) == runtime.RuntimeObjectAttrsId.OpcallAgenAwait.tag())) {
+            sub_it = aw
+        } else {
+            let aw_m = match runtime.lookup_type_special_bound(aw, "__await__") {
+                Ok(Some(m)) => m
+                Ok(None) => runtime.py_getattr_opt(aw, "__await__") ?? 0
+                Err(e) => {
+                    runtime.py_decref(aw)
+                    if !runtime.exc_occurred() { discard vm_set_err(e) }
+                    return VmAwaitStep { sp = sp - 1, pc = pc_in, did_yield = false, has_err = true, yval = runtime.VAL_NONE }
+                }
+            }
+            if aw_m == 0 {
+                let tn = runtime.py_type_name(aw)
+                runtime.py_decref(aw)
+                discard vm_set_err(f"TypeError: object {tn} can't be used in 'await' expression")
+                return VmAwaitStep { sp = sp - 1, pc = pc_in, did_yield = false, has_err = true, yval = runtime.VAL_NONE }
+            }
+            let ar = vm_call_value(aw_m, [], [], [])
+            runtime.py_decref(aw_m)
+            runtime.py_decref(aw)
+            match ar {
+                Ok(it) => {
+                    sub_it = it
+                    stk.write_slot(sp - 1, sub_it)
+                }
+                Err(e) => {
+                    if !runtime.exc_occurred() { discard vm_set_err(e) }
+                    return VmAwaitStep { sp = sp - 1, pc = pc_in, did_yield = false, has_err = true, yval = runtime.VAL_NONE }
+                }
+            }
+        }
+    }
+    if runtime.val_is_ptr(sub_it)
+        && runtime.obj_kind(runtime.val_as_ptr(sub_it)) == runtime.KIND_OP_CALLABLE
+        && runtime.read_i64(runtime.val_as_ptr(sub_it), runtime.PyOpCallableLayout.type.offset_of(tag)) == runtime.RuntimeObjectAttrsId.OpcallAgenAwait.tag() {
+        let r = vm_await_step_agen(stk, sp, pc_in, sub_it, send_v, gen_ptr)
+        return VmAwaitStep { sp = if r.sp >= 0 { r.sp } else { 0 }, pc = r.pc, did_yield = r.did_yield, has_err = r.has_err, yval = r.yval }
+    }
+    if runtime.val_is_ptr(sub_it)
+        && runtime.obj_kind(runtime.val_as_ptr(sub_it)).match(runtime.KIND_COROUTINE | runtime.KIND_GENERATOR) {
+        match vm_gen_step_full(sub_it, send_v, 0) {
+            Ok((is_y, yv)) => {
+                runtime.py_decref(send_v)
+                if is_y {
+                    if !gen_ptr.is_null() { gen_ptr.write_i64(runtime.GEN_OFF_DELEGATE, sub_it) }
+                    return VmAwaitStep { sp = sp, pc = wrapping { pc_in - 1 }, did_yield = true, has_err = false, yval = yv }
+                }
+                runtime.py_decref(sub_it)
+                stk.write_slot(sp - 1, yv)
+                return VmAwaitStep { sp = sp, pc = pc_in, did_yield = false, has_err = false, yval = runtime.VAL_NONE }
+            }
+            Err(e) => {
+                runtime.py_decref(send_v)
+                runtime.py_decref(sub_it)
+                if !runtime.exc_occurred() { discard vm_set_err(e) }
+                return VmAwaitStep { sp = sp - 1, pc = pc_in, did_yield = false, has_err = true, yval = runtime.VAL_NONE }
+            }
+        }
+    }
+    let g = vm_await_step_generic(stk, sp, pc_in, sub_it, send_v, gen_ptr)
+    VmAwaitStep { sp = if g.sp >= 0 { g.sp } else { 0 }, pc = g.pc, did_yield = g.did_yield, has_err = g.has_err, yval = g.yval }
+}
+
+pub fn vm_exec_code_with_bdict(
+    co Int,
+    gdict Int,
+    lbuf_in Int,
+    nlocals_in Int,
+    closure_tup Int,
+    gen_ptr runtime.GenPtr,
+    active_cls Int,
+    bdict_override Int,
+) Result[Int, Text]
+    ensures match result {
+    Ok(_) => co != 0
+    Err(_) => true
+}
+{
+    if co == 0 { return Err("SystemError: null code object") }
+    let ctrl = runtime.rt_ctrl()
+    var bdict = runtime.init_builtins_dict()
+    var bdict_owned = 0
+    if bdict_override != 0 && runtime.val_is_ptr(bdict_override) {
+        bdict = bdict_override
+    } else {
+        let bsrc = if gdict != 0 && runtime.val_is_ptr(gdict)
+            && runtime.obj_kind(runtime.val_as_ptr(gdict)) == runtime.KIND_DICT {
+            runtime.py_dict_get_str(gdict, "__builtins__") ?? 0
+        } else if active_cls != 0 && runtime.val_is_ptr(active_cls)
+            && runtime.obj_kind(runtime.val_as_ptr(active_cls)) == runtime.KIND_DICT {
+            runtime.py_dict_get_str(active_cls, "__builtins__") ?? 0
+        } else {
+            0
+        }
+        if bsrc != 0 && runtime.val_is_ptr(bsrc) {
+            if runtime.obj_kind(runtime.val_as_ptr(bsrc)) == runtime.KIND_MODULE {
+                let md = runtime.py_module_dict(bsrc)
+                if md != 0 {
+                    runtime.py_incref(md)
+                    bdict = md
+                    bdict_owned = md
+                }
+                runtime.py_decref(bsrc)
+            } else {
+                bdict = bsrc
+                bdict_owned = bsrc
+            }
+        } else if bsrc != 0 {
+            runtime.py_decref(bsrc)
+        }
+    }
+    let rv = vm_exec_code_raw(
+        runtime.CodePtr.from_raw(co),
+        runtime.DictVal.from(gdict),
+        runtime.LocalsBufPtr.from_raw(lbuf_in),
+        nlocals_in,
+        runtime.TupleVal.from(closure_tup),
+        gen_ptr,
+        runtime.ClassScopeVal.from(active_cls),
+        runtime.RtCtrlPtr.from_raw(ctrl),
+        runtime.DictVal.from(bdict),
+    )
+    if bdict_owned != 0 { runtime.py_decref(bdict_owned) }
+    if rv == runtime.VAL_UNBOUND {
+        let msg = if runtime.exc_occurred() { runtime.py_exc_format(runtime.exc_get()) } else { "RuntimeError" }
+        return Err(msg)
+    }
+    Ok(rv)
+}
+
+pub fn vm_exec_code(
+    co Int,
+    gdict Int,
+    lbuf_in Int,
+    nlocals_in Int,
+    closure_tup Int,
+    gen_ptr runtime.GenPtr,
+    active_cls Int,
+) Result[Int, Text]
+    ensures match result {
+    Ok(_) => co != 0
+    Err(_) => true
+}
+{
+    if co == 0 { return Err("SystemError: null code object") }
+    match vm_exec_code_with_bdict(co, gdict, lbuf_in, nlocals_in, closure_tup, gen_ptr, active_cls, 0) {
+        Ok(v) => Ok(v)
+        Err(e) => Err(e)
+    }
 }

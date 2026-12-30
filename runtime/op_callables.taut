@@ -1,5 +1,7 @@
 // runtime/op_callables.taut — OpCallable Dispatch Router & Object/Async/Container/Descriptor Handlers
 
+import pivot.abi
+
 fn opcall_obj_repr(arg1 Int, arg2 Int, args List[Int]) Result[Int, Text]
     ensures match result {
     Ok(v) => v < 0
@@ -133,6 +135,18 @@ fn opcall_object_type(
         let _r = py_class_register_virtual(arg1, args[0])?; return Ok(_r)
     }
     if tag == RuntimeObjectAttrsId.OpcallTypeSubcls.tag() { return Ok(py_get_direct_subclasses(arg1)) }
+    if tag == RuntimeObjectAttrsId.OpcallTypeInstcheck.tag() {
+        if args.len() != 2 { return Err("TypeError: __instancecheck__() takes exactly 2 arguments") }
+        let ok = py_isinstance_check_raw(args[1], args[0])
+        if exc_occurred() { return Err(py_exc_format(exc_get())) }
+        return Ok(val_bool(ok))
+    }
+    if tag == RuntimeObjectAttrsId.OpcallTypeSubcheck.tag() {
+        if args.len() != 2 { return Err("TypeError: __subclasscheck__() takes exactly 2 arguments") }
+        let ok = py_issubclass_raw(args[1], args[0])
+        if exc_occurred() { return Err(py_exc_format(exc_get())) }
+        return Ok(val_bool(ok))
+    }
     if tag == RuntimeObjectAttrsId.OpcallTypePrepare.tag() { return Ok(py_dict_new()) }
     if tag == RuntimeObjectAttrsId.OpcallTypeMro.tag() {
         match py_getattr_opt(arg1, "__mro__") {
@@ -329,14 +343,20 @@ fn opcall_async_exc_ctx(tag Int, arg1 Int, arg2 Int, args List[Int]) Result[Int,
     }
     let cp = val_as_ptr(arg1)
     if tag == RuntimeObjectAttrsId.OpcallCoroClose.tag() {
+        let st_raw = read_i64(cp, GEN_OFF_STATE)
+        let st_c = if st_raw >= 0 && st_raw <= 3 { st_raw } else { 0 }
+        let enter_st = abi.abi_coro_step_enter_state(st_c, if arg2 == 1 { 1 } else { 2 }, 0)
+        if enter_st == -2 {
+            return Err("ValueError: coroutine already executing")
+        }
         if arg2 == 1 {
             let ev = py_agen_throw_make_exc(args)?
-            if read_i64(cp, GEN_OFF_STATE) == 2 {
+            if st_raw == 2 {
                 let msg = py_exc_format(ev)
                 exc_set(ev)
                 return Err(msg)
             }
-            if read_i64(cp, GEN_OFF_STATE) == 0 {
+            if st_raw == 0 {
                 write_i64(cp, GEN_OFF_STATE, 2)
                 let msg = py_exc_format(ev)
                 exc_set(ev)
@@ -345,16 +365,15 @@ fn opcall_async_exc_ctx(tag Int, arg1 Int, arg2 Int, args List[Int]) Result[Int,
             exc_set(ev)
             let rv = coro_step_raw(arg1, VAL_NONE, 2)?
             if read_i64(cp, GEN_OFF_STATE) == 2 {
-                let se = py_exc_new_with_val(EXC_STOP_ITER, "", rv)
+                let se = py_exc_new_stop_iter(rv)
                 py_decref(rv)
                 exc_set(se)
                 return Err("StopIteration")
             }
             return Ok(rv)
         }
-        let st = read_i64(cp, GEN_OFF_STATE)
-        if st == 2 { return Ok(VAL_NONE) }
-        if st == 0 {
+        if st_raw == 2 { return Ok(VAL_NONE) }
+        if st_raw == 0 {
             write_i64(cp, GEN_OFF_STATE, 2)
             return Ok(VAL_NONE)
         }
@@ -363,11 +382,17 @@ fn opcall_async_exc_ctx(tag Int, arg1 Int, arg2 Int, args List[Int]) Result[Int,
         return Ok(VAL_NONE)
     }
     // OPCALL_CORO_SEND
-    if read_i64(cp, GEN_OFF_STATE) == 2 { return Err("RuntimeError: cannot reuse already awaited coroutine") }
+    let st_raw_s = read_i64(cp, GEN_OFF_STATE)
     let sv = if args.len() >= 1 { args[0] } else { VAL_NONE }
+    let st_cs = if st_raw_s >= 0 && st_raw_s <= 3 { st_raw_s } else { 0 }
+    let has_sv = if sv != VAL_NONE { 1 } else { 0 }
+    let enter_s = abi.abi_coro_step_enter_state(st_cs, 0, has_sv)
+    if enter_s == -2 { return Err("ValueError: coroutine already executing") }
+    if enter_s == -1 { return Err("TypeError: can't send non-None value to a just-started coroutine") }
+    if enter_s == 2 { return Err("RuntimeError: cannot reuse already awaited coroutine") }
     let rv = coro_step_raw(arg1, sv, 0)?
     if read_i64(cp, GEN_OFF_STATE) == 2 {
-        let se = py_exc_new_with_val(EXC_STOP_ITER, "", rv)
+        let se = py_exc_new_stop_iter(rv)
         py_decref(rv)
         exc_set(se)
         return Err("StopIteration")
@@ -400,6 +425,9 @@ fn opcall_container_iter(tag Int, arg1 Int, args List[Int]) Result[Int, Text]
         let _r = call_m10_accel_fn(RuntimeStdlibMountRegId.SM10OpContains.tag(), [arg1, args[0]], [], [])?; return Ok(_r)
     }
     if tag == RuntimeObjectAttrsId.OpcallIterSetstate.tag() {
+        if val_is_ptr(arg1) && obj_kind(val_as_ptr(arg1)) == KIND_PARTIAL {
+            let _rp = py_partial_setstate(arg1, args)?; return Ok(_rp)
+        }
         let _r = py_iter_setstate(arg1, args)?; return Ok(_r)
     }
     if tag == RuntimeObjectAttrsId.OpcallContLen.tag() { return Ok(py_int_val(py_len_val(arg1)?)) }
@@ -422,7 +450,14 @@ fn opcall_container_iter(tag Int, arg1 Int, args List[Int]) Result[Int, Text]
         py_incref(arg1)
         return Ok(arg1)
     }
-    match py_iter_length_hint(arg1) {
+    let lh_tgt = if arg1 != 0 {
+        arg1
+    } else if args.len() >= 1 {
+        args[0]
+    } else {
+        return Err("TypeError: __length_hint__() missing self")
+    }
+    match py_iter_length_hint(lh_tgt) {
         Some(n) => Ok(py_int_val(n))
         None => {
             if exc_occurred() { return Err(py_exc_format(exc_get())) }
@@ -853,7 +888,7 @@ pub fn py_call_op_callable(
     if RuntimeObjectAttrsId.from_tag(tag).match(Some(RuntimeObjectAttrsId.OpcallFuncGet) |
         Some(RuntimeObjectAttrsId.OpcallAttrgetter) | Some(RuntimeObjectAttrsId.OpcallItemgetter) |
         Some(RuntimeObjectAttrsId.OpcallMethodcaller)) {
-        let _r = opcall_operator_getter(tag, arg1, args)?; return Ok(_r)
+        let _r = opcall_operator_getter(tag, arg1, arg2, args, kw_names)?; return Ok(_r)
     }
     if RuntimeObjectAttrsId.from_tag(tag).match(Some(RuntimeObjectAttrsId.OpcallStrMaketrans) |
         Some(RuntimeObjectAttrsId.OpcallStrTranslate) | Some(RuntimeObjectAttrsId.OpcallBytesFromhex) |
@@ -880,6 +915,7 @@ pub fn py_call_op_callable(
     }
     if RuntimeObjectAttrsId.from_tag(tag).match(Some(RuntimeObjectAttrsId.OpcallAbcRegister) |
         Some(RuntimeObjectAttrsId.OpcallTypeSubcls) | Some(RuntimeObjectAttrsId.OpcallTypePrepare) |
+        Some(RuntimeObjectAttrsId.OpcallTypeInstcheck) | Some(RuntimeObjectAttrsId.OpcallTypeSubcheck) |
         Some(RuntimeObjectAttrsId.OpcallTypeMro) | Some(RuntimeObjectAttrsId.OpcallObjRepr) |
         Some(RuntimeObjectAttrsId.OpcallObjStr) | Some(RuntimeObjectAttrsId.OpcallObjEq) |
         Some(RuntimeObjectAttrsId.OpcallObjNe) | Some(RuntimeObjectAttrsId.OpcallObjHash) |

@@ -11,7 +11,7 @@ import pivot.abi
 pub record ThreadSlotLayout {
     tid              Int64
     state            UInt32
-    pad_u32          UInt32
+    aux_depths       UInt32
     cur_exc          Int64
     handled_exc_head Int64
     epoch            Int64
@@ -171,6 +171,7 @@ pub fn tid_slot_test_unregister(tid Int) {
     if !s_addr.is_null() && s_addr.atomic_load32(TSLOT_OFF_STATE) == st_active
         && s_addr.atomic_load64(TSLOT_OFF_TID) == tid {
         if tid == current_tid() { tls_slot_set(0) }
+        s_addr.atomic_store32(ThreadSlotLayout.type.offset_of(aux_depths), 0)
         s_addr.atomic_store64(ThreadSlotLayout.type.offset_of(depth_pair), 0)
         s_addr.atomic_store64(TSLOT_OFF_EPOCH, 0)
         s_addr.atomic_store64(TSLOT_OFF_TID, 0)
@@ -358,6 +359,52 @@ pub fn ts_repr_depth_get() Int
     if d < 0 { 0 } else if d > 1048576 { 1048576 } else { d }
 }
 
+/// Zero-GIL per-thread C-call recursion depth (`ThreadSlot.aux_depths` low 16 bits).
+pub fn ts_call_depth_get() Int
+    ensures result >= 0 && result <= 65535
+{
+    let s_addr = tid_slot_addr_c(RtCtrlPtr.current(), current_tid())
+    if s_addr.is_null() { return 0 }
+    let packed = s_addr.atomic_load32(ThreadSlotLayout.type.offset_of(aux_depths))
+    if packed < 0 || packed > 4294967295 { return 0 }
+    abi.abi_aux_depth_call(packed)
+}
+
+@lean_model("proofs/lean4/PivotMetatheory.lean#excUnwindDepthStep_exact")
+pub fn ts_call_depth_set(d Int) {
+    let s_addr = tid_slot_addr_c(RtCtrlPtr.current(), current_tid())
+    if s_addr.is_null() { return }
+    let cur = s_addr.atomic_load32(ThreadSlotLayout.type.offset_of(aux_depths))
+    let cur_ok = if cur >= 0 && cur <= 4294967295 { cur } else { 0 }
+    let tc_d = abi.abi_aux_depth_tc(cur_ok)
+    let call_d = if d < 0 { 0 } else if d > 65535 { 65535 } else { d }
+    let next = abi.abi_aux_depth_pack(call_d, tc_d)
+    s_addr.atomic_store32(ThreadSlotLayout.type.offset_of(aux_depths), next)
+}
+
+/// Zero-GIL per-thread `isinstance`/`issubclass` recursion depth (`ThreadSlot.aux_depths` high 16 bits).
+pub fn ts_typecheck_depth_get() Int
+    ensures result >= 0 && result <= 65535
+{
+    let s_addr = tid_slot_addr_c(RtCtrlPtr.current(), current_tid())
+    if s_addr.is_null() { return 0 }
+    let packed = s_addr.atomic_load32(ThreadSlotLayout.type.offset_of(aux_depths))
+    if packed < 0 || packed > 4294967295 { return 0 }
+    abi.abi_aux_depth_tc(packed)
+}
+
+@lean_model("proofs/lean4/PivotMetatheory.lean#excUnwindDepthStep_exact")
+pub fn ts_typecheck_depth_set(d Int) {
+    let s_addr = tid_slot_addr_c(RtCtrlPtr.current(), current_tid())
+    if s_addr.is_null() { return }
+    let cur = s_addr.atomic_load32(ThreadSlotLayout.type.offset_of(aux_depths))
+    let cur_ok = if cur >= 0 && cur <= 4294967295 { cur } else { 0 }
+    let call_d = abi.abi_aux_depth_call(cur_ok)
+    let tc_d = if d < 0 { 0 } else if d > 65535 { 65535 } else { d }
+    let next = abi.abi_aux_depth_pack(call_d, tc_d)
+    s_addr.atomic_store32(ThreadSlotLayout.type.offset_of(aux_depths), next)
+}
+
 @lean_model("proofs/lean4/PivotMetatheory.lean#excUnwindDepthStep_exact")
 pub fn ts_repr_depth_set(d Int) {
     let s_addr = tid_slot_addr_c(RtCtrlPtr.current(), current_tid())
@@ -514,6 +561,31 @@ pub fn vm_set_int_max_str_digits(lim Int) Result[Int, Text]
     Ok(VAL_NONE)
 }
 
+/// Snapshot `f_locals` onto an escaped `cached_fm` (`rc > 1`) STRICTLY BEFORE `vm_frame_teardown`
+/// frees `node.lbuf` & decrefs locals (kills post-free `lbuf` UAF + double-free on exception unwind!).
+@lean_model("proofs/lean4/PivotMetatheory.lean#excUnwindDepthStep_exact")
+pub fn vm_frame_snapshot_cached_locals(node Int) {
+    if node == 0 { return }
+    let cached_fm = read_i64(node, VmFrameLayout.type.offset_of(cached_fm))
+    if cached_fm == 0 || !val_is_ptr(cached_fm) { return }
+    let fm_p = val_as_ptr(cached_fm)
+    let total_rc = read_u32(fm_p, OFF_OB_REF_LOCAL) + (atomic_load64(fm_p, OFF_OB_REF_SHARED) >> REF_SHARED_SHIFT)
+    let rc_gt1 = if total_rc > 1 { 1 } else { 0 }
+    if abi.abi_frame_teardown_snapshot_ok(1, rc_gt1, 0) == 1 {
+        let dfm = py_module_dict(cached_fm)
+        match py_dict_get_str(dfm, "f_locals") {
+            Some(existing) => { py_decref(existing) }
+            None => {
+                let gd = py_dict_get_str(dfm, "f_globals") ?? py_dict_new()
+                let floc = py_build_frame_locals(node, gd)
+                py_dict_set_str(dfm, "f_locals", floc)
+                py_decref(floc); py_decref(gd)
+            }
+        }
+        py_dict_set_str(dfm, "__pivot_node__", py_int_val(0))
+    }
+}
+
 @lean_model("proofs/lean4/PivotMetatheory.lean#excUnwindDepthStep_exact")
 pub fn vm_frame_pop_unwind(node Int, unwind_exc Bool) {
     if node == 0 { return }
@@ -527,15 +599,6 @@ pub fn vm_frame_pop_unwind(node Int, unwind_exc Bool) {
         let total_rc = read_u32(fm_p, OFF_OB_REF_LOCAL) + (atomic_load64(fm_p, OFF_OB_REF_SHARED) >> REF_SHARED_SHIFT)
         if total_rc > 1 {
             let dfm = py_module_dict(cached_fm)
-            match py_dict_get_str(dfm, "f_locals") {
-                Some(existing) => { py_decref(existing) }
-                None => {
-                    let gd = py_dict_get_str(dfm, "f_globals") ?? py_dict_new()
-                    let floc = py_build_frame_locals(node, gd)
-                    py_dict_set_str(dfm, "f_locals", floc)
-                    py_decref(floc); py_decref(gd)
-                }
-            }
             py_dict_set_str(dfm, "__pivot_node__", py_int_val(0))
         }
     }
@@ -792,4 +855,88 @@ pub fn py_thread_join(tv Int) {
     }
     // Reconcile any cross-thread biased-RC objects queued by joining worker (P0-03)!
     brc_drain_current_thread()
+}
+
+pub fn obj_gc_bits(obj Int) Int
+    ensures result >= 0 && result <= 65535
+{
+    if obj == 0 { return 0 }
+    (read_i64(obj, OFF_OB_META) >> 16) & 65535
+}
+
+@lean_model("proofs/lean4/PivotMetatheory.lean#rcInit_valid")
+pub fn obj_set_immortal(obj Int) {
+    if obj == 0 { return }
+    let meta = read_i64(obj, OFF_OB_META)
+    write_i64(obj, OFF_OB_META, meta | (GC_IMMORTAL << 16))
+    write_i64(obj, OFF_OB_TID, 0)
+}
+
+/// Safe control-block field accessor (`field_id`: 0=jit_enabled, 1=jit_compiled, 2=jit_fails,
+/// 3=jit_calls, 4=jit_deopts, 5=jit_code_bytes, 6=spec_ops, 7=kbc_v2_facts_emitted,
+/// 8=modules_dict, 9=sys_argv, 10=sys_path, 11=osr_compiled, 12=osr_table).
+pub fn rt_ctrl_get_field(ctrl Int, field_id Int) Int
+    requires field_id >= 0 && field_id <= 12
+    ensures ctrl != 0 || result == 0
+{
+    if ctrl == 0 { return 0 }
+    if field_id == 0 { return read_i64(ctrl, PivotCtrlBlock.type.offset_of(jit_enabled)) }
+    if field_id == 1 { return atomic_load64(ctrl, PivotCtrlBlock.type.offset_of(jit_compiled)) }
+    if field_id == 2 { return atomic_load64(ctrl, PivotCtrlBlock.type.offset_of(jit_fails)) }
+    if field_id == 3 { return atomic_load64(ctrl, CTRL_JIT_CALLS) }
+    if field_id == 4 { return atomic_load64(ctrl, CTRL_JIT_DEOPTS) }
+    if field_id == 5 { return atomic_load64(ctrl, PivotCtrlBlock.type.offset_of(jit_code_bytes)) }
+    if field_id == 6 { return atomic_load64(ctrl, PivotCtrlBlock.type.offset_of(spec_ops)) }
+    if field_id == 7 { return atomic_load64(ctrl, PivotCtrlBlock.type.offset_of(kbc_v2_facts_emitted)) }
+    if field_id == 8 { return read_i64(ctrl, PivotCtrlBlock.type.offset_of(modules_dict)) }
+    if field_id == 9 { return read_i64(ctrl, PivotCtrlBlock.type.offset_of(sys_argv)) }
+    if field_id == 10 { return read_i64(ctrl, PivotCtrlBlock.type.offset_of(sys_path)) }
+    if field_id == 11 { return atomic_load64(ctrl, PivotCtrlBlock.type.offset_of(osr_compiled)) }
+    atomic_load64(ctrl, PivotCtrlBlock.type.offset_of(osr_table))
+}
+
+pub fn rt_ctrl_disable_jit(ctrl Int) Int
+    ensures result >= 0 && result <= 1
+    ensures ctrl != 0 || result == 0
+{
+    if ctrl == 0 { return 0 }
+    write_i64(ctrl, PivotCtrlBlock.type.offset_of(jit_enabled), 0)
+    1
+}
+
+pub fn py_exc_prepare_with_args(ev Int, inout out_et Int, inout out_tb Int) Int
+    ensures result >= 0 && result <= 1
+{
+    if ev == 0 || ev == VAL_NONE { return 0 }
+    out_et = match call_core_builtin(B_TYPE, [ev], [], []) {
+        Ok(t) => t
+        Err(_) => VAL_NONE
+    }
+    if val_is_ptr(ev) && obj_kind(val_as_ptr(ev)) == KIND_EXCEPTION {
+        let existing_tb = ObjPtr.from_raw(val_as_ptr(ev)).exc_get_tb()
+        if existing_tb != 0 && existing_tb != VAL_NONE {
+            out_tb = existing_tb
+        } else {
+            out_tb = py_exc_make_default_tb()
+            py_exc_set_tb(ev, out_tb)
+        }
+    }
+    1
+}
+
+pub fn py_marshal_loads_code_obj(bv Int, inout out_co Int) Int
+    ensures result >= 0 && result <= 1
+{
+    let res = call_marshal_atexit_fn(RuntimeStdlibMarshalStrId.SMarshalLoads.tag(), [bv], [], [])
+    match res {
+        Ok(cv) => {
+            if val_is_ptr(cv) && obj_kind(val_as_ptr(cv)) == KIND_CODE_VIEW {
+                let co = read_i64(val_as_ptr(cv), PyCodeViewLayout.type.offset_of(code_ptr))
+                py_decref(cv); out_co = co; return 1
+            }
+            py_decref(cv); 0
+        }
+        // @allow(silent_err_swallow: corrupt/unreadable .pyc marshal falls back to source parsing)
+        Err(_) => 0
+    }
 }

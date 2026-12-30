@@ -100,7 +100,22 @@ pub fn vm_coro_step_from_rt(obj_val Int, send_val Int, mode Int, ctrl_opt Int) I
     }
     let cp = runtime.val_as_ptr(obj_val)
     let st = runtime.read_i64(cp, runtime.GEN_OFF_STATE)
-    if st == 2 {
+    let st_c = if st >= 0 && st <= 3 { st } else { 0 }
+    let m_c = if mode >= 0 && mode <= 2 { mode } else { 0 }
+    let has_sv = if send_val != runtime.VAL_NONE { 1 } else { 0 }
+    let enter_st = abi.abi_coro_step_enter_state(st_c, m_c, has_sv)
+    if enter_st == -2 {
+        discard runtime.py_exc_raise(runtime.EXC_VALUE_ERROR, "coroutine already executing")
+        return runtime.VAL_UNBOUND
+    }
+    if enter_st == -1 {
+        discard runtime.py_exc_raise(
+            runtime.EXC_TYPE_ERROR,
+            "can't send non-None value to a just-started coroutine",
+        )
+        return runtime.VAL_UNBOUND
+    }
+    if enter_st == 2 {
         let rv = runtime.read_i64(cp, runtime.GEN_OFF_RESULT)
         runtime.py_incref(rv)
         return rv
@@ -121,7 +136,7 @@ pub fn vm_coro_step_from_rt(obj_val Int, send_val Int, mode Int, ctrl_opt Int) I
             runtime.write_i64(cp, runtime.PyGenCoroLayout.type.offset_of(sp), sp + 1)
         }
     }
-    runtime.write_i64(cp, runtime.GEN_OFF_STATE, 1)
+    runtime.write_i64(cp, runtime.GEN_OFF_STATE, 3)
     let bdict = runtime.read_i64(ctrl, runtime.PivotCtrlBlock.type.offset_of(builtins_dict))
     let rv = vm_exec_code_raw(
         runtime.CodePtr.from_raw(co),
@@ -135,6 +150,7 @@ pub fn vm_coro_step_from_rt(obj_val Int, send_val Int, mode Int, ctrl_opt Int) I
         runtime.DictVal.from(bdict),
     )
     if rv == runtime.VAL_UNBOUND {
+        runtime.write_i64(cp, runtime.GEN_OFF_STATE, 2)
         if !runtime.exc_occurred_c(ctrl) {
             discard runtime.py_exc_raise(runtime.EXC_RUNTIME_ERROR, "RuntimeError")
         }
@@ -387,6 +403,8 @@ fn vm_call_pos_func_fast(
         runtime.write_i64(lbuf, i * 8, av)
         i += 1
     }
+    let fb_raw = runtime.read_i64(p, runtime.PyFuncLayout.type.offset_of(builtins_dict))
+    let call_bdict = if fb_raw != 0 && runtime.val_is_ptr(fb_raw) { fb_raw } else { bdict }
     let res = vm_exec_code_raw(
         runtime.CodePtr.from_raw(co),
         runtime.DictVal.from(gdict),
@@ -396,7 +414,7 @@ fn vm_call_pos_func_fast(
         runtime.GenPtr.null(),
         runtime.ClassScopeVal.from(runtime.read_i64(p, runtime.PyFuncLayout.type.offset_of(owner_cls_val))),
         runtime.RtCtrlPtr.from_raw(ctrl),
-        runtime.DictVal.from(bdict),
+        runtime.DictVal.from(call_bdict),
     )
     discard free_locals_buf(lbuf, nlocals)
     Some(res)
@@ -467,6 +485,8 @@ fn vm_call_pos_bound_fast(
         runtime.write_i64(lbuf, (i + 1) * 8, av)
         i += 1
     }
+    let fb_raw = runtime.read_i64(fp, runtime.PyFuncLayout.type.offset_of(builtins_dict))
+    let call_bdict = if fb_raw != 0 && runtime.val_is_ptr(fb_raw) { fb_raw } else { bdict }
     let res = vm_exec_code_raw(
         runtime.CodePtr.from_raw(co),
         runtime.DictVal.from(gdict),
@@ -476,7 +496,7 @@ fn vm_call_pos_bound_fast(
         runtime.GenPtr.null(),
         runtime.ClassScopeVal.from(runtime.read_i64(fp, runtime.PyFuncLayout.type.offset_of(owner_cls_val))),
         runtime.RtCtrlPtr.from_raw(ctrl),
-        runtime.DictVal.from(bdict),
+        runtime.DictVal.from(call_bdict),
     )
     discard free_locals_buf(lbuf, nlocals)
     Some(res)
@@ -530,7 +550,12 @@ fn vm_call_pos_builtin_fast(p Int, args_ptr runtime.ArgsBufPtr, nargs Int) Optio
         let a0 = args_ptr.read_arg(0)
         if runtime.val_is_ptr(a0) {
             let p0 = runtime.val_as_ptr(a0)
-            if runtime.obj_kind(p0).match(
+            let k0 = runtime.obj_kind(p0)
+            if k0 == runtime.KIND_DICT
+                && (runtime.read_i64(p0, runtime.OFF_OB_META) & runtime.RuntimeStdlibStructseqId.DictMetaProxyWrap.tag()) != 0 {
+                return None
+            }
+            if k0.match(
                 runtime.KIND_LIST | runtime.KIND_TUPLE | runtime.KIND_DICT
                 | runtime.KIND_SET | runtime.KIND_FROZENSET | runtime.KIND_BYTES | runtime.KIND_BYTEARRAY
             ) {
@@ -604,6 +629,30 @@ pub fn vm_call_pos_raw(callee Int, args_ptr runtime.ArgsBufPtr, nargs Int, ctrl 
 }
 
 pub fn vm_call_value(callee Int, pos List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text]
+    ensures match result {
+    Ok(_) => callee != 0
+    Err(_) => true
+}
+{
+    if callee == 0 {
+        return Err("TypeError: 'float' object is not callable")
+    }
+    let cur = runtime.ts_call_depth_get()
+    let user_lim = runtime.vm_recursion_limit()
+    let hard_lim = if user_lim < 240 { user_lim } else { 240 }
+    let lim = if hard_lim < 1 { 1 } else if hard_lim > 65535 { 65535 } else { hard_lim }
+    if abi.abi_recursion_depth_allowed(cur, lim) == 0 {
+        discard runtime.py_exc_raise(runtime.EXC_RECURSION_ERROR, "maximum recursion depth exceeded")
+        return Err("RecursionError: maximum recursion depth exceeded")
+    }
+    runtime.ts_call_depth_set(cur + 1)
+    let r = vm_call_value_inner(callee, pos, kw_names, kw_vals)
+    runtime.ts_call_depth_set(cur)
+    let _rv = r?
+    Ok(_rv)
+}
+
+fn vm_call_value_inner(callee Int, pos List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text]
     ensures match result {
     Ok(_) => callee != 0
     Err(_) => true
@@ -800,7 +849,29 @@ pub fn vm_instantiate_class_direct(
             inst = nr?
         }
         None => {
-            if runtime.py_class_inherits_builtin(callee, runtime.B_TYPE) && pos.len() >= 3 {
+            if runtime.py_class_inherits_type_proxy(callee, "GenericAlias") {
+                let has_custom_init = match runtime.py_class_lookup(callee, "__init__") {
+                    Some(ifn) => {
+                        let is_def = runtime.val_is_ptr(ifn)
+                            && runtime.obj_kind(runtime.val_as_ptr(ifn)) == runtime.KIND_OP_CALLABLE
+                            && runtime.read_i64(runtime.val_as_ptr(ifn), runtime.PyOpCallableLayout.type.offset_of(tag)) == runtime.RuntimeObjectAttrsId.OpcallObjInit.tag()
+                        runtime.py_decref(ifn)
+                        !is_def
+                    }
+                    None => false
+                }
+                if !has_custom_init {
+                    if kw_names.len() > 0 {
+                        return Err("TypeError: GenericAlias() takes no keyword arguments")
+                    }
+                    if pos.len() != 2 {
+                        return Err(f"TypeError: GenericAlias expected 2 arguments, got {pos.len()}")
+                    }
+                    inst = runtime.py_make_generic_subscript(pos[0], pos[1])
+                } else {
+                    inst = runtime.py_instance_new(callee)
+                }
+            } else if runtime.py_class_inherits_builtin(callee, runtime.B_TYPE) && pos.len() >= 3 {
                 var targs List[Int] = [callee]
                 var ti = 0
                 while ti < pos.len()
@@ -1154,7 +1225,7 @@ fn vm_call_pyfunc(fn_val Int, pos List[Int], kw_names List[Text], kw_vals List[I
         discard free_locals_buf(lbuf, nlocals)
         return Ok(coro)
     }
-    let res = vm_exec_code(
+    let res = vm_exec_code_with_bdict(
         co,
         gdict,
         lbuf,
@@ -1162,6 +1233,7 @@ fn vm_call_pyfunc(fn_val Int, pos List[Int], kw_names List[Text], kw_vals List[I
         closure,
         runtime.GenPtr.null(),
         runtime.read_i64(fp, runtime.PyFuncLayout.type.offset_of(owner_cls_val)),
+        runtime.read_i64(fp, runtime.PyFuncLayout.type.offset_of(builtins_dict)),
     )
     discard free_locals_buf(lbuf, nlocals)
     let rv = res?

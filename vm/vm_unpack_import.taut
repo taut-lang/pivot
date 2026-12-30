@@ -135,18 +135,24 @@ pub fn vm_list_set_slice(lst Int, sl_v Int, val_iter Int) Result[Int, Text]
     Ok(runtime.VAL_NONE)
 }
 
-pub fn vm_global_load_custom(gdict Int, nval Int) Option[Int]
+pub fn vm_global_load_custom(gdict Int, nval Int) Result[Option[Int], Text]
     ensures match result {
-    Some(_) => gdict != 0
-    None => true
+    Ok(_) => true
+    Err(_) => gdict != 0
 }
 {
-    if gdict == 0 { return None }
+    if gdict == 0 { return Ok(None) }
     match vm_load_subscr(gdict, nval) {
-        Ok(v) => Some(v)
-        Err(_) => {
-            runtime.exc_clear()
-            None
+        Ok(v) => Ok(Some(v))
+        Err(msg) => {
+            let is_ke = if (runtime.exc_occurred() && runtime.py_exc_matches_id(runtime.exc_get(), runtime.EXC_KEY_ERROR))
+                || msg.starts_with("KeyError") { 1 } else { 0 }
+            if abi.abi_custom_global_exc_action(is_ke) == 0 {
+                runtime.exc_clear()
+                return Ok(None)
+            }
+            if !runtime.exc_occurred() { discard vm_set_err(msg) }
+            Err(msg)
         }
     }
 }
@@ -707,21 +713,39 @@ pub fn vm_binop_complex_m10(op Int, a Int, b Int) Result[Int, Text]
 }
 {
     if op < 0 { return Err("TypeError: unsupported operand type(s) for complex") }
-    let ar = runtime.py_complex_real(a)
-    let ai = runtime.py_complex_imag(a)
-    let br = runtime.py_complex_real(b)
-    let bi = runtime.py_complex_imag(b)
+    let a_c = runtime.py_is_complex(a)
+    let b_c = runtime.py_is_complex(b)
+    let ar = if a_c {
+        runtime.py_complex_real(a)
+    } else if runtime.py_is_bigint_mp(a) {
+        runtime.py_bigint_as_float_checked(a)?
+    } else {
+        runtime.py_as_float(a)
+    }
+    let ai = if a_c { runtime.py_complex_imag(a) } else { 0.0 }
+    let br = if b_c {
+        runtime.py_complex_real(b)
+    } else if runtime.py_is_bigint_mp(b) {
+        runtime.py_bigint_as_float_checked(b)?
+    } else {
+        runtime.py_as_float(b)
+    }
+    let bi = if b_c { runtime.py_complex_imag(b) } else { 0.0 }
     if op.match(compiler.OP_BIN_ADD | compiler.OP_ADD_INT | compiler.OP_ADD_FLOAT) {
-        return Ok(runtime.py_complex_new(ar + br, ai + bi))
+        let out_i = if !a_c { bi } else if !b_c { ai } else { ai + bi }
+        return Ok(runtime.py_complex_new(ar + br, out_i))
     }
     if op.match(compiler.OP_BIN_SUB | compiler.OP_SUB_INT | compiler.OP_SUB_FLOAT) {
-        return Ok(runtime.py_complex_new(ar - br, ai - bi))
+        let out_i = if !a_c { -bi } else if !b_c { ai } else { ai - bi }
+        return Ok(runtime.py_complex_new(ar - br, out_i))
     }
     if op.match(compiler.OP_BIN_MUL | compiler.OP_MUL_INT | compiler.OP_MUL_FLOAT) {
-        return Ok(runtime.py_complex_new(ar * br - ai * bi, ar * bi + ai * br))
+        if !a_c { return Ok(runtime.py_complex_new(ar * br, ar * bi)) }
+        if !b_c { return Ok(runtime.py_complex_new(ar * br, ai * br)) }
+        return Ok(runtime.py_complex_mul_val(ar, ai, br, bi))
     }
     if op == compiler.OP_BIN_DIV {
-        let _res_v = runtime.py_complex_div_val(ar, ai, br, bi)?; return Ok(_res_v)
+        let _res_v = runtime.py_complex_div_typed(a_c, b_c, ar, ai, br, bi)?; return Ok(_res_v)
     }
     if op == compiler.OP_BIN_POW {
         let _res_v = runtime.py_complex_pow_val(ar, ai, br, bi)?; return Ok(_res_v)
@@ -934,7 +958,8 @@ pub fn vm_compile_from_rt(src_v Int, fn_v Int, mode_v Int, flags_i Int, dont_inh
     ensures (flags_i >= 0 && opt_i >= -1 && opt_i <= 2) || result == -2251799813685245
 {
     let allowed_flags = 0x1FFF610
-    if flags_i < 0 || (flags_i & (~allowed_flags)) != 0 {
+    let real_flags = flags_i & 0x0FFFFFFF
+    if flags_i < 0 || (real_flags & (~allowed_flags)) != 0 {
         discard vm_set_err("ValueError: compile(): unrecognised flags")
         return runtime.VAL_UNBOUND
     }
@@ -991,18 +1016,15 @@ pub fn vm_compile_from_rt(src_v Int, fn_v Int, mode_v Int, flags_i Int, dont_inh
         mode_code = 1
     } else if mode == "single" {
         mode_code = 2
+    } else if mode == "func_type" && (flags_i & 0x0400) != 0 {
+        return vm_compile_to_py_ast(src, fname, mode, eff_future, flags_i)
     } else {
         discard vm_set_err("ValueError: compile() mode must be 'exec', 'eval' or 'single'")
         return runtime.VAL_UNBOUND
     }
     if (flags_i & 0x0400) != 0 {
-        return vm_compile_to_py_ast(src, fname, mode, eff_future)
+        return vm_compile_to_py_ast(src, fname, mode, eff_future, flags_i)
     }
-    if mode_code != 1 && vm_needs_dedent_incomplete(src, flags_i) {
-        discard vm_set_syntax_err_flags("SyntaxError: incomplete input", src, fname, flags_i)
-        return runtime.VAL_UNBOUND
-    }
-    if !vm_emit_compile_warnings(src, fname) { return runtime.VAL_UNBOUND }
     let co_res = if mode_code == 1 {
         compiler.compile_eval_expr(src, fname, opt_i, eff_future)
     } else {
@@ -1010,10 +1032,17 @@ pub fn vm_compile_from_rt(src_v Int, fn_v Int, mode_v Int, flags_i Int, dont_inh
     }
     match co_res {
         Err(e) => {
-            discard vm_set_syntax_err_flags(e, src, fname, flags_i)
+            if !vm_emit_compile_warnings(src, fname, false, eff_future) { return runtime.VAL_UNBOUND }
+            discard vm_set_syntax_err_flags(e, src, fname, flags_i, mode_code == 1)
             runtime.VAL_UNBOUND
         }
         Ok(co) => {
+            if mode_code != 1 && vm_needs_dedent_incomplete(src, flags_i) {
+                if !vm_emit_compile_warnings(src, fname, false, eff_future) { return runtime.VAL_UNBOUND }
+                discard vm_set_syntax_err_flags("SyntaxError: incomplete input", src, fname, flags_i, false)
+                return runtime.VAL_UNBOUND
+            }
+            if !vm_emit_compile_warnings(src, fname, true, eff_future) { return runtime.VAL_UNBOUND }
             if eff_future != 0 {
                 let cur_fl = runtime.read_i64(co, compiler.CodeObjLayout.type.offset_of(flags))
                 runtime.write_i64(
@@ -1071,7 +1100,7 @@ pub fn vm_exec_from_rt(src_v Int, gdict_in Int, ldict_in Int) Int
         exec_src = runtime.py_str_to_text(src_v)
         co_res = compiler.compile_source(exec_src, "<string>")
     }
-    if !exec_src.is_empty() && !vm_emit_compile_warnings(exec_src, "<string>") {
+    if !exec_src.is_empty() && !vm_emit_compile_warnings(exec_src, "<string>", true, 0) {
         if gdict_in == 0 { runtime.py_decref(gdict) }
         return runtime.VAL_UNBOUND
     }
@@ -1158,7 +1187,7 @@ pub fn vm_eval_from_rt(src_v Int, gdict_in Int, ldict_in Int) Int
         eval_src = runtime.py_str_to_text(src_v)
         co_res = compiler.compile_eval_expr(eval_src, "<string>", 0, 0)
     }
-    if !eval_src.is_empty() && !vm_emit_compile_warnings(eval_src, "<string>") {
+    if !eval_src.is_empty() && !vm_emit_compile_warnings(eval_src, "<string>", true, 0) {
         if gdict_in == 0 { runtime.py_decref(gdict) }
         return runtime.VAL_UNBOUND
     }

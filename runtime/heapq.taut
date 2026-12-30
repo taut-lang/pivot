@@ -1,56 +1,121 @@
-// runtime/heapq.taut — Re-Entrancy-Safe `_heapq` Accelerator (`heapify`, `heappush`, `heappop`, `heapreplace`, `heappushpop`)
+// runtime/heapq.taut — Thread-Safe & Re-Entrancy-Safe `_heapq` Accelerator
+// (`heapify`, `heappush`, `heappop`, `heapreplace`, `heappushpop`, `*_max`, `nlargest`, `nsmallest`)
+//
+// Free-threading critical section discipline (`abi.abi_locked_ptr_swap_ok(1, 0)`):
+//   - All reads/writes of `p0` (`OFF_OB_SIZE`, `LIST_OFF_ITEMS`, `PyListLayout.cap`) execute under `py_lock(p0)`.
+//   - Scalar comparisons (`small_int`, `float`) stay lock-held (atomic critical section matching CPython 3.14).
+//   - Arbitrary Python `__lt__` comparisons temporarily release `py_lock(p0)` and re-acquire + re-check bounds.
+//   - All heap-pointer `py_decref` drops are deferred until strictly AFTER `py_unlock(p0)`.
 
-fn heap_siftdown(heap Int, startpos Int, pos_in Int, is_max Bool) Result[Int, Text]
+import abi
+
+fn heap_decref_deferred(vals List[Int]) Int
+    ensures result >= 0 && result == vals.len()
+{
+    var i = 0
+    while i < vals.len()
+        invariant 0 <= i && i <= vals.len()
+    {
+        py_decref(vals[i])
+        i += 1
+    }
+    i
+}
+
+fn heap_lt_locked(p0 Int, a Int, b Int) Result[Bool, Text]
+    ensures match result {
+    Ok(_) => p0 != 0
+    Err(_) => true
+}
+{
+    if p0 == 0 { return Err("SystemError: null heap list") }
+    if val_is_small_int(a) && val_is_small_int(b) {
+        return Ok(val_as_small_int(a) < val_as_small_int(b))
+    }
+    if val_is_float(a) && val_is_float(b) {
+        return Ok(val_as_float(a) < val_as_float(b))
+    }
+    py_unlock(p0)
+    let r = py_richcmp_lt_bool(a, b)
+    py_lock(p0)
+    match r {
+        Ok(b_v) => { return Ok(b_v) }
+        Err(e) => { return Err(e) }
+    }
+}
+
+fn heap_append_locked(p0 Int, item Int) Int
+    ensures p0 != 0 || result == 0
+{
+    if p0 == 0 { return 0 }
+    py_incref(item)
+    let n = read_len(p0, OFF_OB_SIZE)
+    var cap = read_len(p0, PyListLayout.type.offset_of(cap))
+    var items = read_i64(p0, LIST_OFF_ITEMS)
+    if n + 1 > cap {
+        cap = if cap < 4 { 4 } else { cap * 2 }
+        items = RawBufPtr.from_raw(items).realloc(cap * 8).addr()
+        write_i64(p0, LIST_OFF_ITEMS, items)
+        write_i64(p0, PyListLayout.type.offset_of(cap), cap)
+    }
+    write_i64(items, n * 8, item)
+    write_i64(p0, OFF_OB_SIZE, n + 1)
+    list_bump_ver(p0)
+    n + 1
+}
+
+fn heap_siftdown_locked(p0 Int, startpos Int, pos_in Int, is_max Bool, inout to_drop List[Int]) Result[Int, Text]
     ensures match result {
     Ok(n) => n == 0
     Err(_) => true
 }
 {
+    if p0 == 0 { return Err("SystemError: null heap list") }
     let sp = clamp_nonneg_len(startpos)
     var pos = clamp_nonneg_len(pos_in)
-    let p0 = val_as_ptr(heap)
     if pos >= read_len(p0, OFF_OB_SIZE) { return Ok(0) }
     let newitem = read_i64(read_i64(p0, LIST_OFF_ITEMS), pos * 8)
     py_incref(newitem)
     while pos > sp
-        invariant 0 <= pos && pos <= 134217728 && 0 <= sp && sp <= 134217728
+        invariant 0 <= pos && pos <= 134217728 && 0 <= sp && sp <= 134217728 && p0 != 0
     {
         let parentpos = (pos - 1) >> 1
         let cur_len = read_len(p0, OFF_OB_SIZE)
         if parentpos < 0 || parentpos >= cur_len || parentpos > 134217728 {
-            py_decref(newitem)
+            if val_is_ptr(newitem) { to_drop.push(newitem) }
             return Err("IndexError: list index out of range")
         }
         let parent = read_i64(read_i64(p0, LIST_OFF_ITEMS), parentpos * 8)
         py_incref(parent)
-        let cmp_r = if is_max { py_richcmp_lt_bool(parent, newitem) } else { py_richcmp_lt_bool(newitem, parent) }
+        let cmp_r = if is_max { heap_lt_locked(p0, parent, newitem) } else { heap_lt_locked(p0, newitem, parent) }
         match cmp_r {
             Ok(is_lt) => {
                 if is_lt {
                     let cur_len2 = read_len(p0, OFF_OB_SIZE)
                     if pos >= cur_len2 {
-                        py_decref(parent); py_decref(newitem)
+                        if val_is_ptr(parent) { to_drop.push(parent) }
+                        if val_is_ptr(newitem) { to_drop.push(newitem) }
                         return Err("IndexError: list index out of range")
                     }
                     let items2 = read_i64(p0, LIST_OFF_ITEMS)
                     let old_v = read_i64(items2, pos * 8)
                     write_i64(items2, pos * 8, parent)
-                    py_decref(old_v)
+                    if val_is_ptr(old_v) { to_drop.push(old_v) }
                     pos = parentpos
                     continue
                 }
-                py_decref(parent)
+                if val_is_ptr(parent) { to_drop.push(parent) }
             }
             Err(e) => {
-                py_decref(parent)
+                if val_is_ptr(parent) { to_drop.push(parent) }
                 let cur_len2 = read_len(p0, OFF_OB_SIZE)
                 if pos < cur_len2 {
                     let items2 = read_i64(p0, LIST_OFF_ITEMS)
                     let old_v = read_i64(items2, pos * 8)
                     write_i64(items2, pos * 8, newitem)
-                    py_decref(old_v)
-                } else {
-                    py_decref(newitem)
+                    if val_is_ptr(old_v) { to_drop.push(old_v) }
+                } else if val_is_ptr(newitem) {
+                    to_drop.push(newitem)
                 }
                 return Err(e)
             }
@@ -62,20 +127,20 @@ fn heap_siftdown(heap Int, startpos Int, pos_in Int, is_max Bool) Result[Int, Te
         let items_end = read_i64(p0, LIST_OFF_ITEMS)
         let old_v = read_i64(items_end, pos * 8)
         write_i64(items_end, pos * 8, newitem)
-        py_decref(old_v)
+        if val_is_ptr(old_v) { to_drop.push(old_v) }
         return Ok(0)
     }
-    py_decref(newitem)
+    if val_is_ptr(newitem) { to_drop.push(newitem) }
     Err("IndexError: list index out of range")
 }
 
-fn heap_siftup(heap Int, pos_in Int, is_max Bool) Result[Int, Text]
+fn heap_siftup_locked(p0 Int, pos_in Int, is_max Bool, inout to_drop List[Int]) Result[Int, Text]
     ensures match result {
     Ok(n) => n == 0
     Err(_) => true
 }
 {
-    let p0 = val_as_ptr(heap)
+    if p0 == 0 { return Err("SystemError: null heap list") }
     let endpos = clamp_nonneg_len(read_len(p0, OFF_OB_SIZE))
     let startpos = clamp_nonneg_len(pos_in)
     if startpos >= endpos { return Ok(0) }
@@ -84,25 +149,26 @@ fn heap_siftup(heap Int, pos_in Int, is_max Bool) Result[Int, Text]
     py_incref(newitem)
     var childpos = 2 * pos + 1
     while childpos >= 0 && childpos < endpos
-        invariant 0 <= pos && pos <= 134217728 && 0 <= endpos && endpos <= 134217728 && childpos >= 0
+        invariant 0 <= pos && pos <= 134217728 && 0 <= endpos && endpos <= 134217728 && childpos >= 0 && p0 != 0
     {
         let cur_len = read_len(p0, OFF_OB_SIZE)
         if childpos >= cur_len || pos >= cur_len {
-            py_decref(newitem)
+            if val_is_ptr(newitem) { to_drop.push(newitem) }
             return Err("IndexError: list index out of range")
         }
         let rightpos = childpos + 1
         if rightpos < endpos {
             if rightpos >= cur_len {
-                py_decref(newitem)
+                if val_is_ptr(newitem) { to_drop.push(newitem) }
                 return Err("IndexError: list index out of range")
             }
             let items_c = read_i64(p0, LIST_OFF_ITEMS)
             let lv = read_i64(items_c, childpos * 8)
             let rv = read_i64(items_c, rightpos * 8)
             py_incref(lv); py_incref(rv)
-            let cmp_r = if is_max { py_richcmp_lt_bool(rv, lv) } else { py_richcmp_lt_bool(lv, rv) }
-            py_decref(lv); py_decref(rv)
+            let cmp_r = if is_max { heap_lt_locked(p0, rv, lv) } else { heap_lt_locked(p0, lv, rv) }
+            if val_is_ptr(lv) { to_drop.push(lv) }
+            if val_is_ptr(rv) { to_drop.push(rv) }
             match cmp_r {
                 Ok(left_lt) => {
                     if !left_lt { childpos = rightpos }
@@ -113,9 +179,9 @@ fn heap_siftup(heap Int, pos_in Int, is_max Bool) Result[Int, Text]
                         let items_e = read_i64(p0, LIST_OFF_ITEMS)
                         let old_v = read_i64(items_e, pos * 8)
                         write_i64(items_e, pos * 8, newitem)
-                        py_decref(old_v)
-                    } else {
-                        py_decref(newitem)
+                        if val_is_ptr(old_v) { to_drop.push(old_v) }
+                    } else if val_is_ptr(newitem) {
+                        to_drop.push(newitem)
                     }
                     return Err(e)
                 }
@@ -123,7 +189,7 @@ fn heap_siftup(heap Int, pos_in Int, is_max Bool) Result[Int, Text]
         }
         let cur_len2 = read_len(p0, OFF_OB_SIZE)
         if childpos >= cur_len2 || pos >= cur_len2 || childpos > 134217728 {
-            py_decref(newitem)
+            if val_is_ptr(newitem) { to_drop.push(newitem) }
             return Err("IndexError: list index out of range")
         }
         let items2 = read_i64(p0, LIST_OFF_ITEMS)
@@ -131,7 +197,7 @@ fn heap_siftup(heap Int, pos_in Int, is_max Bool) Result[Int, Text]
         py_incref(ch)
         let old_v = read_i64(items2, pos * 8)
         write_i64(items2, pos * 8, ch)
-        py_decref(old_v)
+        if val_is_ptr(old_v) { to_drop.push(old_v) }
         pos = childpos
         childpos = 2 * pos + 1
     }
@@ -140,12 +206,12 @@ fn heap_siftup(heap Int, pos_in Int, is_max Bool) Result[Int, Text]
         let items_end = read_i64(p0, LIST_OFF_ITEMS)
         let old_v = read_i64(items_end, pos * 8)
         write_i64(items_end, pos * 8, newitem)
-        py_decref(old_v)
-        let _sr = heap_siftdown(heap, startpos, pos, is_max)?
+        if val_is_ptr(old_v) { to_drop.push(old_v) }
+        let _sr = heap_siftdown_locked(p0, startpos, pos, is_max, to_drop)?
         if _sr == 0 { return Ok(0) }
         return Err("IndexError: heap siftdown invariant violated")
     }
-    py_decref(newitem)
+    if val_is_ptr(newitem) { to_drop.push(newitem) }
     Err("IndexError: list index out of range")
 }
 
@@ -164,6 +230,186 @@ fn heap_check_list_arg(v Int) Result[Int, Text]
     Ok(0)
 }
 
+fn heap_exec_push(heap Int, item Int, is_max Bool) Result[Int, Text]
+    ensures match result {
+    Ok(v) => v == VAL_NONE
+    Err(_) => true
+}
+{
+    discard heap_check_list_arg(heap)?
+    let p0 = val_as_ptr(heap)
+    var to_drop List[Int] = []
+    let swap_ok = abi.abi_locked_ptr_swap_ok(1, 0) == 1
+    py_lock(p0)
+    let n = heap_append_locked(p0, item)
+    let res = if swap_ok && n > 1 { heap_siftdown_locked(p0, 0, n - 1, is_max, to_drop) } else { Ok(0) }
+    py_unlock(p0)
+    discard heap_decref_deferred(to_drop)
+    discard res?
+    Ok(VAL_NONE)
+}
+
+fn heap_exec_pop(heap Int, is_max Bool) Result[Int, Text]
+    ensures match result {
+    Ok(_) => heap != 0
+    Err(_) => true
+}
+{
+    if heap == 0 { return Err("TypeError: heap argument must be a list") }
+    discard heap_check_list_arg(heap)?
+    let p0 = val_as_ptr(heap)
+    var to_drop List[Int] = []
+    py_lock(p0)
+    let n = read_len(p0, OFF_OB_SIZE)
+    if n == 0 {
+        py_unlock(p0)
+        return Err("IndexError: index out of range")
+    }
+    let items = read_i64(p0, LIST_OFF_ITEMS)
+    let lastelt = read_i64(items, (n - 1) * 8)
+    write_i64(p0, OFF_OB_SIZE, n - 1)
+    list_bump_ver(p0)
+    if n - 1 > 0 {
+        let ret = read_i64(items, 0)
+        write_i64(items, 0, lastelt)
+        let res = heap_siftup_locked(p0, 0, is_max, to_drop)
+        py_unlock(p0)
+        discard heap_decref_deferred(to_drop)
+        match res {
+            Ok(_) => { return Ok(ret) }
+            Err(e) => {
+                py_decref(ret)
+                return Err(e)
+            }
+        }
+    }
+    py_unlock(p0)
+    Ok(lastelt)
+}
+
+fn heap_exec_heapify(heap Int, is_max Bool) Result[Int, Text]
+    ensures match result {
+    Ok(v) => v == VAL_NONE
+    Err(_) => true
+}
+{
+    discard heap_check_list_arg(heap)?
+    let p0 = val_as_ptr(heap)
+    if p0 == 0 { return Err("SystemError: null heap list") }
+    var to_drop List[Int] = []
+    py_lock(p0)
+    let n_raw = clamp_nonneg_len(read_len(p0, OFF_OB_SIZE))
+    let n = if n_raw < 0 { 0 } else { n_raw }
+    var i = n / 2 - 1
+    var err_msg = ""
+    while i >= 0
+        invariant -1 <= i && p0 != 0
+    {
+        match heap_siftup_locked(p0, i, is_max, to_drop) {
+            Ok(_) => {}
+            Err(e) => {
+                err_msg = e
+                break
+            }
+        }
+        i -= 1
+    }
+    list_bump_ver(p0)
+    py_unlock(p0)
+    discard heap_decref_deferred(to_drop)
+    if !err_msg.is_empty() { return Err(err_msg) }
+    Ok(VAL_NONE)
+}
+
+fn heap_exec_replace(heap Int, item Int, is_max Bool) Result[Int, Text]
+    ensures match result {
+    Ok(_) => heap != 0
+    Err(_) => true
+}
+{
+    if heap == 0 { return Err("TypeError: heap argument must be a list") }
+    discard heap_check_list_arg(heap)?
+    let p0 = val_as_ptr(heap)
+    var to_drop List[Int] = []
+    py_lock(p0)
+    if read_len(p0, OFF_OB_SIZE) == 0 {
+        py_unlock(p0)
+        return Err("IndexError: index out of range")
+    }
+    let items = read_i64(p0, LIST_OFF_ITEMS)
+    let ret = read_i64(items, 0)
+    py_incref(item)
+    write_i64(items, 0, item)
+    list_bump_ver(p0)
+    let res = heap_siftup_locked(p0, 0, is_max, to_drop)
+    py_unlock(p0)
+    discard heap_decref_deferred(to_drop)
+    match res {
+        Ok(_) => { return Ok(ret) }
+        Err(e) => {
+            py_decref(ret)
+            return Err(e)
+        }
+    }
+}
+
+fn heap_exec_pushpop(heap Int, item Int, is_max Bool) Result[Int, Text]
+    ensures match result {
+    Ok(_) => heap != 0
+    Err(_) => true
+}
+{
+    if heap == 0 { return Err("TypeError: heap argument must be a list") }
+    discard heap_check_list_arg(heap)?
+    let p0 = val_as_ptr(heap)
+    var to_drop List[Int] = []
+    py_lock(p0)
+    if read_len(p0, OFF_OB_SIZE) > 0 {
+        let top = read_i64(read_i64(p0, LIST_OFF_ITEMS), 0)
+        py_incref(top)
+        let cmp_r = if is_max { heap_lt_locked(p0, item, top) } else { heap_lt_locked(p0, top, item) }
+        match cmp_r {
+            Ok(is_lt) => {
+                if is_lt {
+                    if read_len(p0, OFF_OB_SIZE) == 0 {
+                        py_unlock(p0)
+                        py_decref(top)
+                        discard heap_decref_deferred(to_drop)
+                        return Err("IndexError: list index out of range")
+                    }
+                    let items2 = read_i64(p0, LIST_OFF_ITEMS)
+                    let old_top = read_i64(items2, 0)
+                    py_incref(item)
+                    write_i64(items2, 0, item)
+                    if val_is_ptr(old_top) { to_drop.push(old_top) }
+                    list_bump_ver(p0)
+                    let res = heap_siftup_locked(p0, 0, is_max, to_drop)
+                    py_unlock(p0)
+                    discard heap_decref_deferred(to_drop)
+                    match res {
+                        Ok(_) => { return Ok(top) }
+                        Err(e) => {
+                            py_decref(top)
+                            return Err(e)
+                        }
+                    }
+                }
+                if val_is_ptr(top) { to_drop.push(top) }
+            }
+            Err(e) => {
+                py_unlock(p0)
+                py_decref(top)
+                discard heap_decref_deferred(to_drop)
+                return Err(e)
+            }
+        }
+    }
+    py_unlock(p0)
+    discard heap_decref_deferred(to_drop)
+    py_incref(item)
+    Ok(item)
+}
+
 pub fn call_m3_heapq_fn(sid Int, args List[Int]) Result[Int, Text]
     ensures match result {
     Ok(_) => sid >= 0
@@ -176,100 +422,23 @@ pub fn call_m3_heapq_fn(sid Int, args List[Int]) Result[Int, Text]
     let eff = if is_max { sid - (RuntimeStdlibCollectionsCsvId.SHqPushMax.tag() - RuntimeStdlibCollectionsCsvId.SHqPush.tag()) } else { sid }
     if eff == RuntimeStdlibCollectionsCsvId.SHqPush.tag() {
         if args.len() != 2 { return Err("TypeError: heappush expected 2 arguments") }
-        discard heap_check_list_arg(args[0])?
-        py_list_append(args[0], args[1])
-        let n = py_list_len(args[0])
-        if n > 1 { discard heap_siftdown(args[0], 0, n - 1, is_max)? }
-        return Ok(VAL_NONE)
+        let _r = heap_exec_push(args[0], args[1], is_max)?; return Ok(_r)
     }
     if eff == RuntimeStdlibCollectionsCsvId.SHqPop.tag() {
         if args.len() != 1 { return Err("TypeError: heappop expected 1 argument") }
-        discard heap_check_list_arg(args[0])?
-        let n = py_list_len(args[0])
-        if n == 0 { return Err("IndexError: index out of range") }
-        let lastelt = py_list_pop(args[0], -1, false)?
-        if py_list_len(args[0]) > 0 {
-            let p = val_as_ptr(args[0])
-            let items = read_i64(p, LIST_OFF_ITEMS)
-            let ret = read_i64(items, 0)
-            write_i64(items, 0, lastelt)
-            match heap_siftup(args[0], 0, is_max) {
-                Ok(_) => { return Ok(ret) }
-                Err(e) => {
-                    py_decref(ret)
-                    return Err(e)
-                }
-            }
-        }
-        return Ok(lastelt)
+        let _r = heap_exec_pop(args[0], is_max)?; return Ok(_r)
     }
     if eff == RuntimeStdlibCollectionsCsvId.SHqHeapify.tag() {
         if args.len() != 1 { return Err("TypeError: heapify expected 1 argument") }
-        discard heap_check_list_arg(args[0])?
-        let n = clamp_nonneg_len(py_list_len(args[0]))
-        var i = n / 2 - 1
-        while i >= 0
-            invariant -1 <= i && sid >= 0
-        {
-            discard heap_siftup(args[0], i, is_max)?
-            i -= 1
-        }
-        return Ok(VAL_NONE)
+        let _r = heap_exec_heapify(args[0], is_max)?; return Ok(_r)
     }
     if eff == RuntimeStdlibCollectionsCsvId.SHqReplace.tag() {
         if args.len() != 2 { return Err("TypeError: heapreplace expected 2 arguments") }
-        discard heap_check_list_arg(args[0])?
-        if py_list_len(args[0]) == 0 { return Err("IndexError: index out of range") }
-        let p = val_as_ptr(args[0])
-        let items = read_i64(p, LIST_OFF_ITEMS)
-        let ret = read_i64(items, 0)
-        py_incref(args[1])
-        write_i64(items, 0, args[1])
-        match heap_siftup(args[0], 0, is_max) {
-            Ok(_) => { return Ok(ret) }
-            Err(e) => {
-                py_decref(ret)
-                return Err(e)
-            }
-        }
+        let _r = heap_exec_replace(args[0], args[1], is_max)?; return Ok(_r)
     }
     if eff == RuntimeStdlibCollectionsCsvId.SHqPushpop.tag() {
         if args.len() != 2 { return Err("TypeError: heappushpop expected 2 arguments") }
-        discard heap_check_list_arg(args[0])?
-        if py_list_len(args[0]) > 0 {
-            let p = val_as_ptr(args[0])
-            let top = read_i64(read_i64(p, LIST_OFF_ITEMS), 0)
-            py_incref(top)
-            let cmp_r = if is_max { py_richcmp_lt_bool(args[1], top) } else { py_richcmp_lt_bool(top, args[1]) }
-            let is_lt = match cmp_r {
-                Ok(b) => b
-                Err(e) => {
-                    py_decref(top)
-                    return Err(e)
-                }
-            }
-            if is_lt {
-                if py_list_len(args[0]) == 0 {
-                    py_decref(top)
-                    return Err("IndexError: list index out of range")
-                }
-                let items2 = read_i64(p, LIST_OFF_ITEMS)
-                let old_top = read_i64(items2, 0)
-                py_incref(args[1])
-                write_i64(items2, 0, args[1])
-                py_decref(old_top)
-                match heap_siftup(args[0], 0, is_max) {
-                    Ok(_) => { return Ok(top) }
-                    Err(e) => {
-                        py_decref(top)
-                        return Err(e)
-                    }
-                }
-            }
-            py_decref(top)
-        }
-        py_incref(args[1])
-        return Ok(args[1])
+        let _r = heap_exec_pushpop(args[0], args[1], is_max)?; return Ok(_r)
     }
     if args.len() < 2 { return Err("TypeError: nlargest/nsmallest expects (n, iterable)") }
     let k = py_as_int(args[0])

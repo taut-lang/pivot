@@ -1,0 +1,430 @@
+// runtime/exc_group.taut — PEP 654 `except*` Clause Validation, Custom `.split()`, & Group Recombination
+//
+// Owns:
+//   - `py_exc_group_split_except_star`: full PEP 654 `except*` matching, rejecting `ExceptionGroup` /
+//     callables / non-BaseException types with proper `__context__`, honoring subclass `.split()`
+//     overrides (gh-128049), and wrapping naked exceptions in `ExceptionGroup` / `BaseExceptionGroup`.
+//   - `py_exc_group_combine`: raw-pointer-identity recombination of `(orig, rest, reraised, new_raised)`
+//     so unhashable or broken-`__eq__` exceptions and `FalsyEG` subclasses work without invoking `__eq__`.
+
+import pivot.abi
+import std.ffi
+
+fn eg_attach_context_if_none(ev Int, ctx Int) Bool
+    ensures !result || (ev != 0 && ctx != 0)
+{
+    if ev == 0 || ctx == 0 || ev == ctx { return false }
+    if !val_is_ptr(ev) || obj_kind(val_as_ptr(ev)) != KIND_EXCEPTION { return false }
+    if !val_is_ptr(ctx) || obj_kind(val_as_ptr(ctx)) != KIND_EXCEPTION { return false }
+    let ep = val_as_ptr(ev)
+    let old_ctx = read_i64(ep, PyExceptionLayout.type.offset_of(context))
+    if old_ctx == 0 || old_ctx == VAL_NONE {
+        py_incref(ctx)
+        write_i64(ep, PyExceptionLayout.type.offset_of(context), ctx)
+        return true
+    }
+    false
+}
+
+fn eg_is_exc_group_type_single(v Int) Bool
+    ensures !result || v != 0
+{
+    if v == 0 || !val_is_ptr(v) { return false }
+    let p = val_as_ptr(v)
+    let k = obj_kind(p)
+    if k == KIND_BUILTIN {
+        let bid = read_i64(p, BUILTIN_OFF_ID)
+        let base_t = RuntimeBuiltinsId.BExcBase.tag()
+        return bid == base_t + EXC_EXCEPTION_GROUP || bid == base_t + EXC_BASE_EXC_GROUP
+    }
+    if k == KIND_CLASS {
+        let mro = read_i64(p, PyClassLayout.type.offset_of(mro_tup))
+        if mro != 0 && val_is_ptr(mro) {
+            let n = py_tuple_len(mro)
+            let base_t = RuntimeBuiltinsId.BExcBase.tag()
+            var i = 0
+            while i < n
+                invariant 0 <= i && v != 0
+            {
+                let c = py_tuple_get_borrowed(mro, i)
+                if val_is_ptr(c) && obj_kind(val_as_ptr(c)) == KIND_BUILTIN {
+                    let bid = read_i64(val_as_ptr(c), BUILTIN_OFF_ID)
+                    if bid == base_t + EXC_EXCEPTION_GROUP || bid == base_t + EXC_BASE_EXC_GROUP {
+                        return true
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    false
+}
+
+fn eg_validate_except_star_cond(cond Int, depth Int) Result[Int, Text]
+    ensures match result {
+    Ok(_) => depth >= 0 && depth <= 32
+    Err(_) => true
+}
+{
+    if depth < 0 || depth > 32 {
+        return Err("TypeError: catching classes that do not inherit from BaseException is not allowed")
+    }
+    if !val_is_ptr(cond) {
+        return Err("TypeError: catching classes that do not inherit from BaseException is not allowed")
+    }
+    let p = val_as_ptr(cond)
+    let k = obj_kind(p)
+    if k == KIND_TUPLE {
+        let n_raw = py_tuple_len(cond)
+        let n = if n_raw < 0 { 0 } else if n_raw > 134217728 { 134217728 } else { n_raw }
+        var i = 0
+        while i < n
+            invariant 0 <= i && i <= n && n <= 134217728
+        {
+            let elem = py_tuple_get_borrowed(cond, i)
+            let _ok = eg_validate_except_star_cond(elem, depth + 1)?
+            i += 1
+        }
+        return Ok(1)
+    }
+    if k == KIND_CLASS || (k == KIND_BUILTIN && py_builtin_is_type(read_i64(p, BUILTIN_OFF_ID))) {
+        let is_eg = if eg_is_exc_group_type_single(cond) { 1 } else { 0 }
+        let is_be = if eg_is_exc_type_single(cond) { 1 } else { 0 }
+        if abi.abi_exc_star_cond_allowed(is_eg, is_be) == 1 { return Ok(1) }
+        if is_eg == 1 {
+            return Err("TypeError: catching ExceptionGroup with except* is not allowed. Use except instead.")
+        }
+    }
+    Err("TypeError: catching classes that do not inherit from BaseException is not allowed")
+}
+
+fn eg_raise_with_ctx(eid Int, msg Text, cur Int) ExcGroupSplit
+    ensures result.matched == VAL_NONE && result.rest == VAL_NONE
+{
+    let ev = py_exc_new(eid, msg)
+    discard eg_attach_context_if_none(ev, cur)
+    exc_set(ev)
+    ExcGroupSplit { matched = VAL_NONE, rest = VAL_NONE }
+}
+
+pub fn py_exc_group_split_except_star(cur Int, cond Int) ExcGroupSplit
+    ensures result.matched < 0
+    ensures result.rest < 0
+{
+    match eg_validate_except_star_cond(cond, 0) {
+        Ok(_) => {}
+        Err(e) => {
+            let msg = if e.starts_with("TypeError: ") { e[11..e.len()] } else { e }
+            return eg_raise_with_ctx(EXC_TYPE_ERROR, msg, cur)
+        }
+    }
+    if cur == 0 || cur == VAL_NONE {
+        return ExcGroupSplit { matched = VAL_NONE, rest = VAL_NONE }
+    }
+    if !py_is_exc_group(cur) {
+        let hit = py_isinstance_check(cur, cond)
+        if exc_occurred() {
+            discard eg_attach_context_if_none(exc_get(), cur)
+            return ExcGroupSplit { matched = VAL_NONE, rest = VAL_NONE }
+        }
+        if hit {
+            let tup = py_tuple_new(1)
+            py_tuple_set_init(tup, 0, cur)
+            let eid = if py_exc_matches_id(cur, EXC_EXCEPTION) { EXC_EXCEPTION_GROUP } else { EXC_BASE_EXC_GROUP }
+            let eg = py_exc_group_new(eid, "", tup)
+            py_decref(tup)
+            return ExcGroupSplit { matched = if eg < 0 { eg } else { VAL_NONE }, rest = VAL_NONE }
+        }
+        py_incref(cur)
+        return ExcGroupSplit { matched = VAL_NONE, rest = if cur < 0 { cur } else { VAL_NONE } }
+    }
+    // Check for custom subclass override of `BaseExceptionGroup.split` (gh-128049)
+    let ep = val_as_ptr(cur)
+    let ec = read_i64(ep, PyExceptionLayout.type.offset_of(cls_val))
+    if ec != 0 && val_is_ptr(ec) && obj_kind(val_as_ptr(ec)) == KIND_CLASS {
+        match py_class_lookup(ec, "split") {
+            Some(sf) => {
+                let is_builtin_split = val_is_ptr(sf) && obj_kind(val_as_ptr(sf)) == KIND_BUILTIN
+                    && read_i64(val_as_ptr(sf), BUILTIN_OFF_ID) == RuntimeStdlibPy314Id.MEgSplit.tag()
+                if !is_builtin_split {
+                    let r = py_call_reentrant_exc(sf, [cur, cond], 0)
+                    py_decref(sf)
+                    match r {
+                        Ok(rv) => {
+                            if !val_is_ptr(rv) || obj_kind(val_as_ptr(rv)) != KIND_TUPLE {
+                                let tn = py_type_name(rv)
+                                py_decref(rv)
+                                return eg_raise_with_ctx(EXC_TYPE_ERROR, f"split must return a tuple, not {tn}", cur)
+                            }
+                            let rn = py_tuple_len(rv)
+                            if rn < 2 {
+                                py_decref(rv)
+                                return eg_raise_with_ctx(
+                                    EXC_TYPE_ERROR,
+                                    f"split must return a 2-tuple, got tuple of size {rn}",
+                                    cur
+                                )
+                            }
+                            let mv = py_tuple_get_borrowed(rv, 0)
+                            let rest_v = py_tuple_get_borrowed(rv, 1)
+                            py_incref(mv); py_incref(rest_v)
+                            py_decref(rv)
+                            return ExcGroupSplit {
+                                matched = if mv < 0 { mv } else { VAL_NONE },
+                                rest = if rest_v < 0 { rest_v } else { VAL_NONE },
+                            }
+                        }
+                        Err(ev) => {
+                            discard eg_attach_context_if_none(ev, cur)
+                            exc_set(ev)
+                            return ExcGroupSplit { matched = VAL_NONE, rest = VAL_NONE }
+                        }
+                    }
+                }
+                py_decref(sf)
+            }
+            None => {}
+        }
+    }
+    let sp = py_exc_group_split_depth(cur, cond, 1, true, 0)
+    ExcGroupSplit {
+        matched = if sp.matched < 0 { sp.matched } else { VAL_NONE },
+        rest = if sp.rest < 0 { sp.rest } else { VAL_NONE },
+    }
+}
+
+fn eg_collect_leaf_ptrs(v Int, inout out List[Int], depth Int) Int
+    ensures result >= 0 && result <= 2000000000
+{
+    if v == 0 || v == VAL_NONE || depth > 64 { return 0 }
+    if !py_is_exc_group(v) {
+        out.push(v)
+        return 1
+    }
+    let excs = read_i64(val_as_ptr(v), PyExceptionLayout.type.offset_of(extra_val))
+    let n = clamp_nonneg_len(py_tuple_len(excs))
+    var cnt = 0
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n && 0 <= cnt && cnt <= 2000000000
+    {
+        let sub = py_tuple_get_borrowed(excs, i)
+        let added = eg_collect_leaf_ptrs(sub, out, depth + 1)
+        if added >= 0 && added <= 1000000000 && cnt <= 1000000000 { cnt += added }
+        i += 1
+    }
+    cnt
+}
+
+fn eg_ptr_in_list(v Int, ptrs List[Int]) Bool
+    ensures !result || ptrs.len() > 0
+{
+    var i = 0
+    while i < ptrs.len()
+        invariant 0 <= i && i <= ptrs.len()
+    {
+        if ptrs[i] == v { return true }
+        i += 1
+    }
+    false
+}
+
+fn eg_filter_by_ptrs(cur Int, keep_ptrs List[Int], depth Int) Int
+    ensures result < 0
+{
+    if cur == 0 || cur == VAL_NONE || depth > 64 { return VAL_NONE }
+    if !py_is_exc_group(cur) {
+        if eg_ptr_in_list(cur, keep_ptrs) {
+            py_incref(cur)
+            return if cur < 0 { cur } else { VAL_NONE }
+        }
+        return VAL_NONE
+    }
+    let excs = read_i64(val_as_ptr(cur), PyExceptionLayout.type.offset_of(extra_val))
+    let n = py_tuple_len(excs)
+    var kept List[Int] = []
+    var all_kept = true
+    var i = 0
+    while i < n
+        invariant 0 <= i
+    {
+        let sub = py_tuple_get_borrowed(excs, i)
+        let fsub = eg_filter_by_ptrs(sub, keep_ptrs, depth + 1)
+        if exc_occurred() {
+            var dj = 0
+            while dj < kept.len()
+                invariant 0 <= dj && dj <= kept.len()
+            { py_decref(kept[dj]); dj += 1 }
+            if fsub != VAL_NONE { py_decref(fsub) }
+            return VAL_NONE
+        }
+        if fsub != VAL_NONE {
+            if fsub != sub { all_kept = false }
+            kept.push(fsub)
+        } else {
+            all_kept = false
+        }
+        i += 1
+    }
+    if kept.len() == 0 { return VAL_NONE }
+    if all_kept && kept.len() == n {
+        var dj = 0
+        while dj < kept.len()
+            invariant 0 <= dj && dj <= kept.len()
+        { py_decref(kept[dj]); dj += 1 }
+        py_incref(cur)
+        return if cur < 0 { cur } else { VAL_NONE }
+    }
+    eg_derive_from_list(cur, kept)
+}
+
+pub fn py_exc_group_combine(orig Int, rest Int, reraised_list Int, new_raised_list Int) Int
+    ensures result < 0
+{
+    var unhandled = VAL_NONE
+    let n_rer = if val_is_ptr(reraised_list) && obj_kind(val_as_ptr(reraised_list)) == KIND_LIST {
+        clamp_nonneg_len(py_list_len(reraised_list))
+    } else { 0 }
+    let n_new = if val_is_ptr(new_raised_list) && obj_kind(val_as_ptr(new_raised_list)) == KIND_LIST {
+        clamp_nonneg_len(py_list_len(new_raised_list))
+    } else { 0 }
+
+    if py_is_exc_group(orig) {
+        if n_rer == 0 {
+            if rest != 0 && rest != VAL_NONE {
+                py_incref(rest)
+                unhandled = rest
+            }
+        } else {
+            var keep_ptrs List[Int] = []
+            if rest != 0 && rest != VAL_NONE {
+                discard eg_collect_leaf_ptrs(rest, keep_ptrs, 0)
+            }
+            var ri = 0
+            while ri < n_rer
+                invariant 0 <= ri && ri <= n_rer
+            {
+                let rv = py_list_get_fast(reraised_list, ri)
+                discard eg_collect_leaf_ptrs(rv, keep_ptrs, 0)
+                ri += 1
+            }
+            if keep_ptrs.len() > 0 {
+                unhandled = eg_filter_by_ptrs(orig, keep_ptrs, 0)
+                if exc_occurred() {
+                    if unhandled != VAL_NONE { py_decref(unhandled) }
+                    return VAL_NONE
+                }
+            }
+        }
+    } else {
+        if n_rer > 0 {
+            let r0 = py_list_get_fast(reraised_list, 0)
+            py_incref(r0)
+            unhandled = r0
+        } else if rest != 0 && rest != VAL_NONE {
+            py_incref(rest)
+            unhandled = rest
+        }
+    }
+
+    if n_new == 0 {
+        return if unhandled < 0 { unhandled } else { VAL_NONE }
+    }
+    if unhandled == VAL_NONE && n_new == 1 {
+        let e0 = py_list_get_fast(new_raised_list, 0)
+        py_incref(e0)
+        return if e0 < 0 { e0 } else { VAL_NONE }
+    }
+    let total = n_new + (if unhandled != VAL_NONE { 1 } else { 0 })
+    let tup = py_tuple_new(total)
+    var has_base_only = false
+    var ni = 0
+    while ni < n_new
+        invariant 0 <= ni && ni <= n_new
+    {
+        let ev = py_list_get_fast(new_raised_list, ni)
+        if !py_exc_matches_id(ev, EXC_EXCEPTION) { has_base_only = true }
+        py_tuple_set_init(tup, ni, ev)
+        ni += 1
+    }
+    if unhandled != VAL_NONE {
+        if !py_exc_matches_id(unhandled, EXC_EXCEPTION) { has_base_only = true }
+        py_tuple_set_init(tup, n_new, unhandled)
+        py_decref(unhandled)
+    }
+    let eid = if has_base_only { EXC_BASE_EXC_GROUP } else { EXC_EXCEPTION_GROUP }
+    let eg = py_exc_group_new(eid, "", tup)
+    py_decref(tup)
+    if eg < 0 { eg } else { VAL_NONE }
+}
+
+/// Outcome of custom instance `__lt__` comparison (replaces magic `-1`/`-2`/`-4` sentinels).
+@derive(Eq)
+@ffi.repr(UInt8)
+pub enum InstLtCmp {
+    Less        = 0
+    Equal       = 1
+    Greater     = 2
+    Error       = 3
+    FallThrough = 4
+}
+
+impl InstLtCmp {
+    @deny(wildcard_match)
+    pub pure fn to_cmp_opt(self) Option[Int]
+        ensures match result {
+        Some(v) => v >= -2 && v <= 1
+        None => true
+    }
+    {
+        match self {
+            InstLtCmp.Less => Some(-1)
+            InstLtCmp.Equal => Some(0)
+            InstLtCmp.Greater => Some(1)
+            InstLtCmp.Error => Some(-2)
+            InstLtCmp.FallThrough => None
+        }
+    }
+}
+
+pub fn py_inst_lt_cmp(a Int, b Int, only_custom Bool) InstLtCmp
+    ensures a != 0 || result == InstLtCmp.FallThrough
+{
+    if a == 0 { return InstLtCmp.FallThrough }
+    let pa = val_as_ptr(a)
+    if only_custom {
+        match py_class_lookup(read_i64(pa, PyInstanceLayout.type.offset_of(cls_val)), "__lt__") {
+            Some(ltf) => {
+                let is_cust = !val_is_ptr(ltf) || obj_kind(val_as_ptr(ltf)) != KIND_OP_CALLABLE
+                py_decref(ltf)
+                if !is_cust { return InstLtCmp.FallThrough }
+            }
+            None => { return InstLtCmp.FallThrough }
+        }
+    }
+    match py_getattr_opt(a, "__lt__") {
+        Some(m) => {
+            let r = py_call_reentrant_exc(m, [b], 0)
+            py_decref(m)
+            match r {
+                Ok(rv) => {
+                    if val_is_ptr(rv) && obj_kind(val_as_ptr(rv)) == KIND_NOTIMPL {
+                        py_decref(rv)
+                        return if only_custom { InstLtCmp.FallThrough } else { InstLtCmp.Error }
+                    }
+                    let lt = truthy_or_set_exc(rv); py_decref(rv)
+                    if exc_occurred() { return InstLtCmp.Error }
+                    if lt { return InstLtCmp.Less }
+                    if py_val_eq(a, b) { return InstLtCmp.Equal }
+                    if exc_occurred() { return InstLtCmp.Error }
+                    InstLtCmp.Greater
+                }
+                Err(ev) => {
+                    exc_set(ev)
+                    InstLtCmp.Error
+                }
+            }
+        }
+        None => InstLtCmp.FallThrough
+    }
+}

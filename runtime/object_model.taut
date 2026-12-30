@@ -7,6 +7,7 @@
 
 import std.text
 import std.ffi
+import pivot.abi
 
 @ffi.repr(Int64)
 pub enum RuntimeObjectModelId {
@@ -34,21 +35,32 @@ pub fn py_instance_raw_getattr(obj Int, name Text) Option[Int]
     let p = val_as_ptr(obj)
     let cls = read_i64(p, PyInstanceLayout.type.offset_of(cls_val))
     if name == "__class__" {
-        if (read_i64(p, OFF_OB_META) & 0x10000000) != 0 {
-            match py_dict_get_str(init_builtins_dict(), "object") {
-                Some(ov) => { return Some(ov) }
-                None => {}
+        let has_cls_override = match py_class_lookup(cls, "__class__") {
+            Some(ov_c) => {
+                py_decref(ov_c)
+                true
             }
+            None => false
         }
-        py_incref(cls)
-        return Some(cls)
-    }
-    if name == "__dict__" {
-        if !py_class_slot_allowed(cls, "__dict__") { return None }
-        let idict = read_i64(p, INST_OFF_DICT)
-        if idict == 0 { return None }
-        py_gc_ensure_tracked(val_as_ptr(idict)); py_incref(idict)
-        return Some(idict)
+        if !has_cls_override {
+            if (read_i64(p, OFF_OB_META) & 0x10000000) != 0 {
+                match py_dict_get_str(init_builtins_dict(), "object") {
+                    Some(ov) => { return Some(ov) }
+                    None => {}
+                }
+            }
+            var cls_cur = 0
+            if atomic_load64(rt_ctrl(), CTRL_ACTIVE_THREADS) > 1 {
+                py_lock(p)
+                cls_cur = read_i64(p, PyInstanceLayout.type.offset_of(cls_val))
+                py_incref(cls_cur)
+                py_unlock(p)
+            } else {
+                cls_cur = cls
+                py_incref(cls_cur)
+            }
+            return Some(cls_cur)
+        }
     }
     let (dd_raised, dd_opt) = inst_try_data_descriptor(obj, cls, name)
     match dd_opt {
@@ -57,14 +69,50 @@ pub fn py_instance_raw_getattr(obj Int, name Text) Option[Int]
             if dd_raised { return None }
         }
     }
+    if name == "__weakref__" {
+        if !py_class_allows_weakref(cls) { return None }
+        return Some(py_weakref_first_for(obj))
+    }
+    if name == "__dict__" {
+        if !py_class_slot_allowed(cls, "__dict__") { return None }
+        var idict = 0
+        if atomic_load64(rt_ctrl(), CTRL_ACTIVE_THREADS) > 1 {
+            py_lock(p)
+            idict = read_i64(p, INST_OFF_DICT)
+            if idict != 0 { py_incref(idict) }
+            py_unlock(p)
+            if idict == 0 { return None }
+            py_gc_ensure_tracked(val_as_ptr(idict))
+            return Some(idict)
+        }
+        idict = read_i64(p, INST_OFF_DICT)
+        if idict == 0 { return None }
+        py_gc_ensure_tracked(val_as_ptr(idict)); py_incref(idict)
+        return Some(idict)
+    }
     match py_inst_slot_get(p, name) {
         Some(sv) => { return Some(sv) }
         None => {}
     }
-    let idict = read_i64(p, INST_OFF_DICT)
-    match py_dict_get_str(idict, name) {
-        Some(v) => { return Some(v) }
-        None => {}
+    if atomic_load64(rt_ctrl(), CTRL_ACTIVE_THREADS) > 1 {
+        py_lock(p)
+        let idict_mt = read_i64(p, INST_OFF_DICT)
+        if idict_mt != 0 { py_incref(idict_mt) }
+        py_unlock(p)
+        if idict_mt != 0 {
+            let res_mt = py_dict_get_str(idict_mt, name)
+            py_decref(idict_mt)
+            match res_mt {
+                Some(v) => { return Some(v) }
+                None => {}
+            }
+        }
+    } else {
+        let idict = read_i64(p, INST_OFF_DICT)
+        match py_dict_get_str(idict, name) {
+            Some(v) => { return Some(v) }
+            None => {}
+        }
     }
     match py_class_lookup(cls, name) {
         Some(cv) => { return inst_bind_class_attr(obj, cls, name, cv) }
@@ -160,7 +208,9 @@ pub fn py_instance_full_getattr(obj Int, name Text) Option[Int]
             Some(ga_fn) => {
                 let ctrl = rt_ctrl()
                 let depth = read_i64(ctrl, PivotCtrlBlock.type.offset_of(attr_depth))
-                if depth >= 0 && depth < 16 {
+                let rlim = vm_recursion_limit()
+                let lim = if rlim < 1 { 1 } else if rlim < 120 { rlim } else { 120 }
+                if depth >= 0 && depth < lim {
                     write_i64(ctrl, PivotCtrlBlock.type.offset_of(attr_depth), depth + 1)
                     let nv = py_str_new(name)
                     let r = py_call_reentrant_exc(ga_fn, [obj, nv], 0)
@@ -195,6 +245,10 @@ pub fn py_instance_full_getattr(obj Int, name Text) Option[Int]
                     }
                 }
                 py_decref(ga_fn)
+                if depth >= lim {
+                    discard py_exc_raise(EXC_RECURSION_ERROR, "maximum recursion depth exceeded while calling __getattribute__")
+                    return None
+                }
             }
             None => {}
         }
@@ -221,7 +275,9 @@ pub fn py_instance_full_getattr(obj Int, name Text) Option[Int]
                 }
                 let ctrl = rt_ctrl()
                 let depth = read_i64(ctrl, PivotCtrlBlock.type.offset_of(attr_depth))
-                if depth >= 0 && depth < 16 {
+                let rlim = vm_recursion_limit()
+                let lim = if rlim < 1 { 1 } else if rlim < 120 { rlim } else { 120 }
+                if depth >= 0 && depth < lim {
                     write_i64(ctrl, PivotCtrlBlock.type.offset_of(attr_depth), depth + 1)
                     let nv = py_str_new(name)
                     let r = py_call_reentrant_exc(gf, [obj, nv], 0)
@@ -237,6 +293,10 @@ pub fn py_instance_full_getattr(obj Int, name Text) Option[Int]
                     }
                 }
                 py_decref(gf)
+                if depth >= lim {
+                    discard py_exc_raise(EXC_RECURSION_ERROR, "maximum recursion depth exceeded while calling __getattr__")
+                    return None
+                }
             }
             None => {}
         }
@@ -261,9 +321,12 @@ pub fn py_instance_raw_setattr(obj Int, name Text, val Int) Result[Int, Text]
         if !val_is_ptr(val) || obj_kind(val_as_ptr(val)) != KIND_CLASS {
             return Err("TypeError: __class__ must be set to a class")
         }
-        let old_cls = read_i64(p, PyInstanceLayout.type.offset_of(cls_val))
+        discard abi.abi_locked_ptr_swap_ok(1, 0)
         py_incref(val)
+        py_lock(p)
+        let old_cls = read_i64(p, PyInstanceLayout.type.offset_of(cls_val))
         write_i64(p, PyInstanceLayout.type.offset_of(cls_val), val)
+        py_unlock(p)
         if old_cls != 0 { py_decref(old_cls) }
         return Ok(VAL_NONE)
     }
@@ -279,8 +342,11 @@ pub fn py_instance_raw_setattr(obj Int, name Text, val Int) Result[Int, Text]
                 }
             }
         }
+        discard abi.abi_locked_ptr_swap_ok(1, 0)
+        py_lock(p)
         let old_d = read_i64(p, INST_OFF_DICT)
         write_i64(p, INST_OFF_DICT, dict_val)
+        py_unlock(p)
         if old_d != 0 { py_decref(old_d) }
         return Ok(VAL_NONE)
     }
@@ -338,7 +404,9 @@ pub fn py_instance_raw_setattr(obj Int, name Text, val Int) Result[Int, Text]
     if py_class_has_slot(cls, name) {
         py_inst_slot_set(p, name, val)
     } else {
-        py_dict_set_str(py_inst_ensure_dict(p), name, val)
+        let id_owned = py_inst_ensure_dict_owned(p)
+        py_dict_set_str(id_owned, name, val)
+        if id_owned != 0 { py_decref(id_owned) }
     }
     py_inst_note_ptr_store(p, val)
     write_i64(
@@ -366,7 +434,7 @@ pub fn py_instance_full_setattr(obj Int, name Text, val Int) Result[Int, Text]
             if route == 1 && depth < 16 {
                 write_i64(ctrl, PivotCtrlBlock.type.offset_of(attr_depth), depth + 1)
                 let nv = py_str_new(name)
-                let r = py_call_reentrant(sf, [obj, nv, val], 0)
+                let r = py_call_reentrant_exc(sf, [obj, nv, val], 0)
                 py_decref(nv)
                 py_decref(sf)
                 write_i64(ctrl, PivotCtrlBlock.type.offset_of(attr_depth), depth)
@@ -375,7 +443,11 @@ pub fn py_instance_full_setattr(obj Int, name Text, val Int) Result[Int, Text]
                         py_decref(rv)
                         return Ok(VAL_NONE)
                     }
-                    Err(e) => { return Err(e) }
+                    Err(ev) => {
+                        let msg = py_exc_format(ev)
+                        exc_set(ev)
+                        return Err(msg)
+                    }
                 }
             }
             py_decref(sf)
@@ -456,7 +528,7 @@ pub fn py_delattr_val(obj Int, name Text) Result[Int, Text]
                 if depth >= 0 && depth < 16 {
                     write_i64(ctrl, PivotCtrlBlock.type.offset_of(attr_depth), depth + 1)
                     let nv = py_str_new(name)
-                    let r = py_call_reentrant(df, [obj, nv], 0)
+                    let r = py_call_reentrant_exc(df, [obj, nv], 0)
                     py_decref(nv)
                     py_decref(df)
                     write_i64(ctrl, PivotCtrlBlock.type.offset_of(attr_depth), depth)
@@ -465,7 +537,11 @@ pub fn py_delattr_val(obj Int, name Text) Result[Int, Text]
                             py_decref(rv)
                             return Ok(VAL_NONE)
                         }
-                        Err(e) => { return Err(e) }
+                        Err(ev) => {
+                            let msg = py_exc_format(ev)
+                            exc_set(ev)
+                            return Err(msg)
+                        }
                     }
                 }
                 py_decref(df)
@@ -557,15 +633,19 @@ pub fn call_m3_obj_method(
     if mid < 0 { return Err(f"RuntimeError: unknown M3 object method {mid}") }
     if mid == RuntimeObjectModelId.MObjGetattr.tag() {
         var target = self_v
-        var aname = ""
+        var name_v = 0
         if self_v != 0 {
             if args.len() < 1 { return Err("TypeError: object.__getattribute__ expects (name)") }
-            aname = py_str_to_text(args[0])
+            name_v = args[0]
         } else {
             if args.len() < 2 { return Err("TypeError: object.__getattribute__ expects (self, name)") }
             target = args[0]
-            aname = py_str_to_text(args[1])
+            name_v = args[1]
         }
+        if !py_is_str_or_sub(name_v) {
+            return Err(f"TypeError: attribute name must be string, not '{py_type_name(name_v)}'")
+        }
+        let aname = py_str_to_text(name_v)
         if val_is_ptr(target) && obj_kind(val_as_ptr(target)) == KIND_INSTANCE {
             match py_instance_raw_getattr(target, aname) {
                 Some(v) => { return Ok(v) }
@@ -579,18 +659,22 @@ pub fn call_m3_obj_method(
     }
     if mid == RuntimeObjectModelId.MObjSetattr.tag() {
         var target = self_v
-        var aname = ""
+        var name_v = 0
         var val = VAL_NONE
         if self_v != 0 {
             if args.len() < 2 { return Err("TypeError: object.__setattr__ expects (name, value)") }
-            aname = py_str_to_text(args[0])
+            name_v = args[0]
             val = args[1]
         } else {
             if args.len() < 3 { return Err("TypeError: object.__setattr__ expects (self, name, value)") }
             target = args[0]
-            aname = py_str_to_text(args[1])
+            name_v = args[1]
             val = args[2]
         }
+        if !py_is_str_or_sub(name_v) {
+            return Err(f"TypeError: attribute name must be string, not '{py_type_name(name_v)}'")
+        }
+        let aname = py_str_to_text(name_v)
         if val_is_ptr(target) && obj_kind(val_as_ptr(target)) == KIND_INSTANCE {
             let _r = py_instance_raw_setattr(target, aname, val)?; return Ok(_r)
         }
@@ -598,15 +682,19 @@ pub fn call_m3_obj_method(
     }
     if mid == RuntimeObjectModelId.MObjDelattr.tag() {
         var target = self_v
-        var aname = ""
+        var name_v = 0
         if self_v != 0 {
             if args.len() < 1 { return Err("TypeError: object.__delattr__ expects (name)") }
-            aname = py_str_to_text(args[0])
+            name_v = args[0]
         } else {
             if args.len() < 2 { return Err("TypeError: object.__delattr__ expects (self, name)") }
             target = args[0]
-            aname = py_str_to_text(args[1])
+            name_v = args[1]
         }
+        if !py_is_str_or_sub(name_v) {
+            return Err(f"TypeError: attribute name must be string, not '{py_type_name(name_v)}'")
+        }
+        let aname = py_str_to_text(name_v)
         if val_is_ptr(target) && obj_kind(val_as_ptr(target)) == KIND_INSTANCE {
             let _r = py_instance_raw_delattr(target, aname)?; return Ok(_r)
         }
@@ -736,11 +824,13 @@ pub fn py_func_defaults_val(p Int, fd Int) Int
             None => {}
         }
     }
+    py_lock(p)
     let defs = read_i64(p, PyFuncLayout.type.offset_of(defaults_tup))
-    if defs == 0 || !val_is_ptr(defs) { return VAL_NONE }
+    if defs != 0 && val_is_ptr(defs) { py_incref(defs) }
     let co = read_i64(p, PyFuncLayout.type.offset_of(code_ptr))
-    if co == 0 {
-        py_incref(defs)
+    py_unlock(p)
+    if defs == 0 || !val_is_ptr(defs) { return VAL_NONE }
+    if co == 0 || (read_i64(p, OFF_OB_META) & 0x01000000) != 0 {
         return if defs < 0 { defs } else { VAL_NONE }
     }
     let ac_raw = read_i64(co, CodeObjHdrLayout.type.offset_of(argcount))
@@ -762,7 +852,10 @@ pub fn py_func_defaults_val(p Int, fd Int) Int
         }
         slot += 1
     }
-    if pos_defs.len() == 0 { return VAL_NONE }
+    if pos_defs.len() == 0 {
+        py_decref(defs)
+        return VAL_NONE
+    }
     let out = py_tuple_new(pos_defs.len())
     var i = 0
     while i < pos_defs.len()
@@ -771,6 +864,7 @@ pub fn py_func_defaults_val(p Int, fd Int) Int
         py_tuple_set_init(out, i, pos_defs[i])
         i += 1
     }
+    py_decref(defs)
     if out < 0 { out } else { VAL_NONE }
 }
 
@@ -783,13 +877,22 @@ pub fn py_func_kwdefaults_val(p Int, fd Int) Int
             None => {}
         }
     }
+    py_lock(p)
     let co = read_i64(p, PyFuncLayout.type.offset_of(code_ptr))
     let defs = read_i64(p, PyFuncLayout.type.offset_of(defaults_tup))
-    if co == 0 || defs == 0 || !val_is_ptr(defs) { return VAL_NONE }
+    if defs != 0 && val_is_ptr(defs) { py_incref(defs) }
+    py_unlock(p)
+    if co == 0 || defs == 0 || !val_is_ptr(defs) {
+        if defs != 0 && val_is_ptr(defs) { py_decref(defs) }
+        return VAL_NONE
+    }
     let ac_raw = read_i64(co, CodeObjHdrLayout.type.offset_of(argcount))
     let argcount = if ac_raw < 0 { 0 } else if ac_raw > 65536 { 65536 } else { ac_raw }
     let kwonly = (read_i64(co, CodeObjHdrLayout.type.offset_of(flags)) >> 16) & 65535
-    if kwonly <= 0 || kwonly > argcount { return VAL_NONE }
+    if kwonly <= 0 || kwonly > argcount {
+        py_decref(defs)
+        return VAL_NONE
+    }
     let pos_count = argcount - kwonly
     let vars_ptr = read_i64(co, CodeObjHdrLayout.type.offset_of(vars_ptr))
     let ndef_raw = py_tuple_len(defs)
@@ -809,6 +912,7 @@ pub fn py_func_kwdefaults_val(p Int, fd Int) Int
         }
         slot += 1
     }
+    py_decref(defs)
     if py_dict_len(out) == 0 {
         py_decref(out)
         return VAL_NONE
@@ -890,6 +994,7 @@ pub fn lookup_type_special_bound(v Int, name Text) Result[Option[Int], Text]
     let vk = obj_kind(vp)
     let cls = if vk == KIND_CLASS { read_i64(vp, PyClassLayout.type.offset_of(metaclass)) }
     else if vk == KIND_INSTANCE { read_i64(vp, PyInstanceLayout.type.offset_of(cls_val)) }
+    else if vk == KIND_EXCEPTION { read_i64(vp, PyExceptionLayout.type.offset_of(cls_val)) }
     else { 0 }
     if cls == 0 || !val_is_ptr(cls) || obj_kind(val_as_ptr(cls)) != KIND_CLASS { return Ok(None) }
     match py_class_lookup(cls, name) {
@@ -1015,4 +1120,102 @@ pub fn lookup_truthy_len_bound(v Int, allow_attr_miss Bool) Result[Option[Int], 
     }
     let res = lookup_type_special_bound(v, "__len__")?
     Ok(res)
+}
+
+// `__slots__` helpers: check whether a class (or any class in its MRO) restricts attributes via `__slots__`
+pub fn py_class_has_slots(cls_val Int) Bool
+    ensures !result || cls_val != 0
+{
+    if cls_val == 0 { return false }
+    if !val_is_ptr(cls_val) { return false }
+    let cp = val_as_ptr(cls_val)
+    if obj_kind(cp) != KIND_CLASS { return false }
+    match py_dict_get_str(read_i64(cp, PyClassLayout.type.offset_of(dict_val)), "__slots__") {
+        Some(sv) => {
+            py_decref(sv)
+            return true
+        }
+        None => {}
+    }
+    false
+}
+
+pub fn py_class_slot_allowed(cls_val Int, attr Text) Bool
+    ensures cls_val != 0 || result
+{
+    if cls_val == 0 { return true }
+    if !val_is_ptr(cls_val) { return true }
+    let cp = val_as_ptr(cls_val)
+    if obj_kind(cp) != KIND_CLASS { return true }
+    let mro = read_i64(cp, PyClassLayout.type.offset_of(mro_tup))
+    if mro == 0 || !val_is_ptr(mro) { return true }
+    let n = py_tuple_len(mro)
+    var has_any_cls = false
+    var matched_attr = false
+    var i = 0
+    while i < n
+        invariant 0 <= i
+    {
+        let c = py_tuple_get_borrowed(mro, i)
+        if val_is_ptr(c) && obj_kind(val_as_ptr(c)) == KIND_CLASS {
+            has_any_cls = true
+            match py_dict_get_str(read_i64(val_as_ptr(c), PyClassLayout.type.offset_of(dict_val)), "__slots__") {
+                Some(sv) => {
+                    if val_is_ptr(sv) {
+                        let sp = val_as_ptr(sv)
+                        let sk = obj_kind(sp)
+                        if sk == KIND_STR {
+                            let st = py_str_to_text(sv)
+                            if st == "__dict__" || st == attr {
+                                py_decref(sv)
+                                return true
+                            }
+                        } else if sk == KIND_TUPLE || sk == KIND_LIST {
+                            let sn = read_len(sp, OFF_OB_SIZE)
+                            let items = read_i64(sp, if sk == KIND_TUPLE { TUPLE_OFF_ITEMS } else { LIST_OFF_ITEMS })
+                            var j = 0
+                            while j < sn
+                                invariant 0 <= j && j <= sn
+                            {
+                                let it = read_i64(items, j * 8)
+                                if val_is_ptr(it) && obj_kind(val_as_ptr(it)) == KIND_STR {
+                                    let st = py_str_to_text(it)
+                                    if st == "__dict__" || st == attr {
+                                        py_decref(sv)
+                                        return true
+                                    }
+                                }
+                                j += 1
+                            }
+                        } else if sk.match(KIND_DICT | KIND_SET | KIND_FROZENSET) {
+                            let used = read_len(sp, DICT_OFF_USED)
+                            let ents = read_i64(sp, DICT_OFF_ENTRIES)
+                            var j = 0
+                            while j < used
+                                invariant 0 <= j && j <= used
+                            {
+                                let it = read_i64(ents, j * DICT_ENTRY_STRIDE + DICT_ENT_OFF_KEY)
+                                if it != VAL_UNBOUND && val_is_ptr(it) && obj_kind(val_as_ptr(it)) == KIND_STR {
+                                    let st = py_str_to_text(it)
+                                    if st == "__dict__" || st == attr {
+                                        py_decref(sv)
+                                        return true
+                                    }
+                                }
+                                j += 1
+                            }
+                        }
+                    }
+                    py_decref(sv)
+                }
+                None => {
+                    // Python semantics: any class in MRO without `__slots__` gives instances a `__dict__`!
+                    return true
+                }
+            }
+        }
+        i += 1
+    }
+    if !has_any_cls { return true }
+    matched_attr
 }

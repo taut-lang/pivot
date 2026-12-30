@@ -109,6 +109,27 @@ pub fn py_exc_new_with_val(exc_id Int, msg Text, extra_val Int) Int
     val_ptr(obj.as(MutPtr[CVoid]))
 }
 
+/// Construct a PEP 380 `StopIteration` carrying exact return value `rv` in both `.value` and `.args`.
+pub fn py_exc_new_stop_iter(rv Int) Int
+    ensures result < 0
+{
+    let smsg = if rv == VAL_NONE { "" } else { py_val_to_str(rv) }
+    let se = py_exc_new_with_val(EXC_STOP_ITER, smsg, rv)
+    let ed = py_exc_get_dict(se, true)
+    if ed != 0 {
+        let tup = if rv == VAL_NONE {
+            py_tuple_new(0)
+        } else {
+            let t1 = py_tuple_new(1)
+            py_tuple_set_init(t1, 0, rv)
+            t1
+        }
+        py_dict_set_str(ed, "__pivot_args__", tup)
+        py_decref(tup)
+    }
+    se
+}
+
 pub fn py_exc_new_with_cls(exc_id Int, cls_val Int, tname Text, msg Text) Int
     ensures result < 0
 {
@@ -531,10 +552,14 @@ pub fn py_class_new_checked(name Text, bases_tup Int, dict_val_in Int) Result[In
 {
     var dict_val = dict_val_in
     var own_dict = false
-    if val_is_ptr(dict_val_in) && obj_kind(val_as_ptr(dict_val_in)) != KIND_DICT {
+    if val_is_ptr(dict_val_in) && obj_kind(val_as_ptr(dict_val_in)) == KIND_DICT {
+        dict_val = py_dict_copy(dict_val_in)
+        own_dict = true
+    } else if val_is_ptr(dict_val_in) && obj_kind(val_as_ptr(dict_val_in)) != KIND_DICT {
         match py_inst_dict_backing(dict_val_in) {
             Some(bd) => {
-                dict_val = bd
+                dict_val = py_dict_copy(bd)
+                py_decref(bd)
                 own_dict = true
             }
             None => {
@@ -592,6 +617,7 @@ pub fn py_class_new_checked(name Text, bases_tup Int, dict_val_in Int) Result[In
         }
     }
     var qn_val = 0
+    var cls_cell_v = 0
     if val_is_ptr(dict_val) && obj_kind(val_as_ptr(dict_val)) == KIND_DICT {
         let qk = py_str_new("__qualname__")
         match py_dict_del(dict_val, qk) {
@@ -599,6 +625,19 @@ pub fn py_class_new_checked(name Text, bases_tup Int, dict_val_in Int) Result[In
             None => {}
         }
         py_decref(qk)
+        let cck = py_str_new("__classcell__")
+        match py_dict_del(dict_val, cck) {
+            Some(ccv) => { cls_cell_v = ccv }
+            None => {}
+        }
+        py_decref(cck)
+        if cls_cell_v != 0 && (!val_is_ptr(cls_cell_v) || obj_kind(val_as_ptr(cls_cell_v)) != KIND_CELL) {
+            let tn = py_type_name(cls_cell_v)
+            py_decref(cls_cell_v)
+            if qn_val != 0 { py_decref(qn_val) }
+            if own_dict { py_decref(dict_val) }
+            return Err(f"TypeError: __classcell__ must be a nonlocal cell, not {tn}")
+        }
     }
     if qn_val == 0 { qn_val = py_str_new(name) }
     let obj = obj_alloc(KIND_CLASS, PyClassLayout.type.size)
@@ -636,10 +675,15 @@ pub fn py_class_new_checked(name Text, bases_tup Int, dict_val_in Int) Result[In
     match compute_c3_mro(cls_v, eff_bases) {
         Ok(mro_tup) => {
             write_i64(obj, PyClassLayout.type.offset_of(mro_tup), mro_tup)
+            if cls_cell_v != 0 {
+                py_cell_set(cls_cell_v, cls_v)
+                py_decref(cls_cell_v)
+            }
             discard py_register_direct_subclass(cls_v, eff_bases)
             Ok(cls_v)
         }
         Err(e) => {
+            if cls_cell_v != 0 { py_decref(cls_cell_v) }
             py_decref(cls_v)
             Err(e)
         }
@@ -798,24 +842,20 @@ pub fn py_isinstance_check(obj Int, ty Int) Bool
     ensures !result || ty != 0
 {
     if ty == 0 { return false }
-    if !val_is_ptr(ty) { return false }
-    if obj_kind(val_as_ptr(ty)) == KIND_TUPLE {
-        let n = py_tuple_len(ty)
-        var i = 0
-        while i < n
-            invariant 0 <= i
-        {
-            if py_isinstance_check(obj, py_tuple_get_borrowed(ty, i)) { return true }
-            i += 1
-        }
+    let cur = ts_typecheck_depth_get()
+    let fd_raw = vm_current_frame_depth()
+    let fd = if fd_raw < 0 { 0 } else if fd_raw > 65535 { 65535 } else { fd_raw }
+    let tot = cur + fd
+    let rlim = vm_recursion_limit()
+    let lim = if rlim < 1 { 1 } else if rlim < 250 { rlim } else { 250 }
+    if abi.abi_recursion_depth_allowed(tot, lim) == 0 {
+        discard py_exc_raise(EXC_RECURSION_ERROR, "maximum recursion depth exceeded in isinstance()")
         return false
     }
-    if py_io_is_base_cls(obj, ty) { return true }
-    match py_meta_instancecheck(obj, ty) {
-        Some(ok) => { return ok }
-        None => {}
-    }
-    py_isinstance_check_raw(obj, ty)
+    ts_typecheck_depth_set(cur + 1)
+    let ok = py_isinstance_check_inner(obj, ty)
+    ts_typecheck_depth_set(cur)
+    ok
 }
 
 pub fn py_generic_alias_is_union(ga_val Int) Bool
@@ -824,61 +864,34 @@ pub fn py_generic_alias_is_union(ga_val Int) Bool
     if ga_val == 0 { return false }
     if !val_is_ptr(ga_val) || obj_kind(val_as_ptr(ga_val)) != KIND_GENERIC_ALIAS { return false }
     let orig = read_i64(val_as_ptr(ga_val), GENERIC_ALIAS_OFF_ORIGIN)
-    val_is_ptr(orig) && obj_kind(val_as_ptr(orig)) == KIND_BUILTIN
-        && read_i64(val_as_ptr(orig), BUILTIN_OFF_ID) == RuntimeStdlibNetTypingId.STypUnion.tag()
+    if val_is_ptr(orig) && obj_kind(val_as_ptr(orig)) == KIND_BUILTIN
+        && read_i64(val_as_ptr(orig), BUILTIN_OFF_ID) == RuntimeStdlibNetTypingId.STypUnion.tag() {
+        return true
+    }
+    let u_orig = get_typing_union_singleton()
+    let eq = orig == u_orig || py_val_eq(orig, u_orig)
+    py_decref(u_orig)
+    eq
 }
 
 pub fn py_issubclass(sub_cls Int, target_cls Int) Bool
     ensures !result || target_cls != 0
 {
     if target_cls == 0 { return false }
-    if val_is_ptr(target_cls) && obj_kind(val_as_ptr(target_cls)) == KIND_TUPLE {
-        let tn = py_tuple_len(target_cls)
-        var ti = 0
-        while ti < tn
-            invariant 0 <= ti
-        {
-            if py_issubclass(sub_cls, py_tuple_get_borrowed(target_cls, ti)) { return true }
-            if exc_occurred() { return false }
-            ti += 1
-        }
+    let cur = ts_typecheck_depth_get()
+    let fd_raw = vm_current_frame_depth()
+    let fd = if fd_raw < 0 { 0 } else if fd_raw > 65535 { 65535 } else { fd_raw }
+    let tot = cur + fd
+    let rlim = vm_recursion_limit()
+    let lim = if rlim < 1 { 1 } else if rlim < 250 { rlim } else { 250 }
+    if abi.abi_recursion_depth_allowed(tot, lim) == 0 {
+        discard py_exc_raise(EXC_RECURSION_ERROR, "maximum recursion depth exceeded in issubclass()")
         return false
     }
-    if py_generic_alias_is_union(target_cls) {
-        let args_t = read_i64(val_as_ptr(target_cls), PyGenericAliasLayout.type.offset_of(args_tup))
-        return py_issubclass(sub_cls, args_t)
-    }
-    if val_is_ptr(target_cls) && obj_kind(val_as_ptr(target_cls)) == KIND_CLASS {
-        let meta = read_i64(val_as_ptr(target_cls), PyClassLayout.type.offset_of(metaclass))
-        if meta != 0 && val_is_ptr(meta) && obj_kind(val_as_ptr(meta)) == KIND_CLASS {
-            match py_class_lookup(meta, "__subclasscheck__") {
-                Some(m) => {
-                    if val_is_ptr(m) && obj_kind(val_as_ptr(m)) == KIND_FUNC {
-                        let r = py_call_reentrant_exc(m, [target_cls, sub_cls], 0)
-                        py_decref(m)
-                        match r {
-                            Ok(rv) => {
-                                let ok = py_val_truthy(rv)
-                                py_decref(rv)
-                                return ok
-                            }
-                            Err(ev) => {
-                                exc_set(ev)
-                                return false
-                            }
-                        }
-                    } else {
-                        py_decref(m)
-                    }
-                }
-                None => {}
-            }
-        }
-    } else if !abc_is_class_obj(target_cls) {
-        exc_set(py_exc_new(EXC_TYPE_ERROR, "issubclass() arg 2 must be a class, a tuple of classes, or a union"))
-        return false
-    }
-    py_issubclass_raw(sub_cls, target_cls)
+    ts_typecheck_depth_set(cur + 1)
+    let ok = py_issubclass_inner(sub_cls, target_cls)
+    ts_typecheck_depth_set(cur)
+    ok
 }
 
 pub fn py_issubclass_raw(sub_cls Int, target_cls Int) Bool
@@ -1124,6 +1137,7 @@ pub fn py_generator_new(func_val Int, nlocals Int, init_locals_ptr LocalsBufPtr)
     write_i64(obj, PyGenCoroLayout.type.offset_of(with_buf), 0)
     write_i64(obj, PyGenCoroLayout.type.offset_of(with_sp), 0)
     write_i64(obj, PyGenCoroLayout.type.offset_of(with_cap), 0)
+    write_i64(obj, PyGenCoroLayout.type.offset_of(exc_state), 0)
     val_ptr(obj.as(MutPtr[CVoid]))
 }
 
@@ -1175,6 +1189,7 @@ pub fn py_coro_new(fn_val Int, nlocals Int, lbuf_init Int) Int
     write_i64(obj, PyGenCoroLayout.type.offset_of(with_buf), 0)
     write_i64(obj, PyGenCoroLayout.type.offset_of(with_sp), 0)
     write_i64(obj, PyGenCoroLayout.type.offset_of(with_cap), 0)
+    write_i64(obj, PyGenCoroLayout.type.offset_of(exc_state), 0)
     val_ptr(obj.as(MutPtr[CVoid]))
 }
 
@@ -1186,112 +1201,25 @@ pub fn py_type_var_new(name Text) Int
     if r < 0 { r } else { VAL_NONE }
 }
 
-pub fn py_type_alias_new(name Text, val Int, tp_tup Int) Int
+pub fn py_type_alias_new_ext(name Text, val Int, tp_tup Int, mod_v Int, is_lazy Bool) Int
     ensures result < 0
 {
     let obj = obj_alloc(KIND_TYPE_ALIAS, PyTypeAliasLayout.type.size)
+    if is_lazy {
+        write_i64(obj, OFF_OB_META, read_i64(obj, OFF_OB_META) | TA_META_LAZY)
+    }
     py_incref(val)
     py_incref(tp_tup)
+    if mod_v != 0 { py_incref(mod_v) }
     write_i64(obj, PyTypeAliasLayout.type.offset_of(name_str), py_str_new(name))
     write_i64(obj, PyTypeAliasLayout.type.offset_of(val), val)
     write_i64(obj, PyTypeAliasLayout.type.offset_of(type_params), tp_tup)
+    write_i64(obj, PyTypeAliasLayout.type.offset_of(mod_val), if mod_v != 0 { mod_v } else { VAL_NONE })
     val_ptr(obj.as(MutPtr[CVoid]))
 }
 
-// `__slots__` helpers: check whether a class (or any class in its MRO) restricts attributes via `__slots__`
-pub fn py_class_has_slots(cls_val Int) Bool
-    ensures !result || cls_val != 0
+pub fn py_type_alias_new(name Text, val Int, tp_tup Int) Int
+    ensures result < 0
 {
-    if cls_val == 0 { return false }
-    if !val_is_ptr(cls_val) { return false }
-    let cp = val_as_ptr(cls_val)
-    if obj_kind(cp) != KIND_CLASS { return false }
-    match py_dict_get_str(read_i64(cp, PyClassLayout.type.offset_of(dict_val)), "__slots__") {
-        Some(sv) => {
-            py_decref(sv)
-            return true
-        }
-        None => {}
-    }
-    false
-}
-
-pub fn py_class_slot_allowed(cls_val Int, attr Text) Bool
-    ensures cls_val != 0 || result
-{
-    if cls_val == 0 { return true }
-    if !val_is_ptr(cls_val) { return true }
-    let cp = val_as_ptr(cls_val)
-    if obj_kind(cp) != KIND_CLASS { return true }
-    let mro = read_i64(cp, PyClassLayout.type.offset_of(mro_tup))
-    if mro == 0 || !val_is_ptr(mro) { return true }
-    let n = py_tuple_len(mro)
-    var has_any_cls = false
-    var matched_attr = false
-    var i = 0
-    while i < n
-        invariant 0 <= i
-    {
-        let c = py_tuple_get_borrowed(mro, i)
-        if val_is_ptr(c) && obj_kind(val_as_ptr(c)) == KIND_CLASS {
-            has_any_cls = true
-            match py_dict_get_str(read_i64(val_as_ptr(c), PyClassLayout.type.offset_of(dict_val)), "__slots__") {
-                Some(sv) => {
-                    if val_is_ptr(sv) {
-                        let sp = val_as_ptr(sv)
-                        let sk = obj_kind(sp)
-                        if sk == KIND_STR {
-                            let st = py_str_to_text(sv)
-                            if st == "__dict__" || st == attr {
-                                py_decref(sv)
-                                return true
-                            }
-                        } else if sk == KIND_TUPLE || sk == KIND_LIST {
-                            let sn = read_len(sp, OFF_OB_SIZE)
-                            let items = read_i64(sp, if sk == KIND_TUPLE { TUPLE_OFF_ITEMS } else { LIST_OFF_ITEMS })
-                            var j = 0
-                            while j < sn
-                                invariant 0 <= j && j <= sn
-                            {
-                                let it = read_i64(items, j * 8)
-                                if val_is_ptr(it) && obj_kind(val_as_ptr(it)) == KIND_STR {
-                                    let st = py_str_to_text(it)
-                                    if st == "__dict__" || st == attr {
-                                        py_decref(sv)
-                                        return true
-                                    }
-                                }
-                                j += 1
-                            }
-                        } else if sk.match(KIND_DICT | KIND_SET | KIND_FROZENSET) {
-                            let used = read_len(sp, DICT_OFF_USED)
-                            let ents = read_i64(sp, DICT_OFF_ENTRIES)
-                            var j = 0
-                            while j < used
-                                invariant 0 <= j && j <= used
-                            {
-                                let it = read_i64(ents, j * DICT_ENTRY_STRIDE + DICT_ENT_OFF_KEY)
-                                if it != VAL_UNBOUND && val_is_ptr(it) && obj_kind(val_as_ptr(it)) == KIND_STR {
-                                    let st = py_str_to_text(it)
-                                    if st == "__dict__" || st == attr {
-                                        py_decref(sv)
-                                        return true
-                                    }
-                                }
-                                j += 1
-                            }
-                        }
-                    }
-                    py_decref(sv)
-                }
-                None => {
-                    // Python semantics: any class in MRO without `__slots__` gives instances a `__dict__`!
-                    return true
-                }
-            }
-        }
-        i += 1
-    }
-    if !has_any_cls { return true }
-    matched_attr
+    py_type_alias_new_ext(name, val, tp_tup, VAL_NONE, false)
 }
