@@ -120,9 +120,19 @@ fn opcall_unbound_method(
         i += 1
     }
     if nm.match("__lt__" | "__le__" | "__gt__" | "__ge__" | "__eq__" | "__ne__") && rest.len() == 1 {
-        let (ur, own_r) = py_unwrap_num_sub(rest[0])
+        let (ur0, own_r0) = opcall_unwrap_unbound_self(base_bid, rest[0])
+        let (ur, own_r) = if own_r0 { (ur0, true) } else { py_unwrap_num_sub(rest[0]) }
         let rhs = if own_r { ur } else { rest[0] }
-        let out = if nm == "__eq__" {
+        let out = if base_bid == B_DICT && (!val_is_ptr(rhs) || obj_kind(val_as_ptr(rhs)) != KIND_DICT) {
+            Ok(py_notimpl_val())
+        } else if base_bid == B_LIST && (!val_is_ptr(rhs) || obj_kind(val_as_ptr(rhs)) != KIND_LIST) {
+            Ok(py_notimpl_val())
+        } else if base_bid == B_TUPLE && (!val_is_ptr(rhs) || obj_kind(val_as_ptr(rhs)) != KIND_TUPLE) {
+            Ok(py_notimpl_val())
+        } else if (base_bid == B_SET || base_bid == B_FROZENSET)
+            && (!val_is_ptr(rhs) || !obj_kind(val_as_ptr(rhs)).match(KIND_SET | KIND_FROZENSET)) {
+            Ok(py_notimpl_val())
+        } else if nm == "__eq__" {
             Ok(val_bool(py_val_eq(self_arg, rhs)))
         } else if nm == "__ne__" {
             Ok(val_bool(!py_val_eq(self_arg, rhs)))
@@ -390,32 +400,76 @@ fn opcall_str_translate(arg1 Int, args List[Int]) Result[Int, Text]
     if args.len() < 1 { return Err("TypeError: translate() takes exactly one argument") }
     let s = py_str_to_text(arg1)
     let tbl = args[0]
+    let n = s.len()
     var tb = text.TextBuilder.new()
     var i = 0
-    while i < s.len()
-        invariant 0 <= i && i <= s.len()
+    while i < n
+        invariant 0 <= i && i <= n && n == s.len()
     {
-        let b = s.byte_at(i)
-        let kv = py_int_val(b)
-        var handled = false
-        if val_is_ptr(tbl) && obj_kind(val_as_ptr(tbl)) == KIND_DICT {
-            match py_dict_get_opt(tbl, kv) {
-                Some(mv) => {
-                    handled = true
-                    if mv == VAL_NONE {
-                        // delete char
-                    } else if py_is_int(mv) {
-                        tb.push_byte(py_as_int(mv) & 255)
-                    } else if val_is_ptr(mv) && obj_kind(val_as_ptr(mv)) == KIND_STR {
-                        tb.push(py_str_to_text(mv))
-                    }
-                    py_decref(mv)
-                }
-                None => {}
+        let b0 = s.byte_at(i)
+        var cp = b0
+        var step = 1
+        if b0 >= 128 {
+            if (b0 & 0xE0) == 0xC0 && i + 1 < n {
+                cp = ((b0 & 0x1F) << 6) | (s.byte_at(i + 1) & 0x3F)
+                step = 2
+            } else if (b0 & 0xF0) == 0xE0 && i + 2 < n {
+                cp = ((b0 & 0x0F) << 12) | ((s.byte_at(i + 1) & 0x3F) << 6) | (s.byte_at(i + 2) & 0x3F)
+                step = 3
+            } else if (b0 & 0xF8) == 0xF0 && i + 3 < n {
+                cp = ((b0 & 0x07) << 18) | ((s.byte_at(i + 1) & 0x3F) << 12) | ((s.byte_at(i + 2) & 0x3F) << 6) | (s.byte_at(i + 3) & 0x3F)
+                step = 4
             }
         }
-        if !handled { tb.push_byte(b) }
-        i += 1
+        let kv = py_int_val(cp)
+        var handled = false
+        var mv_opt Option[Int] = None
+        if val_is_ptr(tbl) && obj_kind(val_as_ptr(tbl)) == KIND_DICT {
+            mv_opt = py_dict_get_opt(tbl, kv)
+        } else if val_is_ptr(tbl) {
+            match py_getitem_simple(tbl, kv) {
+                Ok(v) => { mv_opt = Some(v) }
+                Err(e) => {
+                    if !e.starts_with("KeyError") && !e.starts_with("LookupError") && !e.starts_with("IndexError") {
+                        return Err(e)
+                    }
+                    if exc_occurred() { exc_clear() }
+                }
+            }
+        }
+        match mv_opt {
+            Some(mv) => {
+                handled = true
+                if mv == VAL_NONE {
+                    // delete char
+                } else if py_is_int(mv) {
+                    let rep_cp = py_as_int(mv)
+                    if rep_cp < 0 || rep_cp > 1114111 {
+                        py_decref(mv)
+                        return Err("ValueError: character mapping must be in range(0x110000)")
+                    }
+                    push_utf8_scalar(tb, rep_cp)
+                } else if val_is_ptr(mv) && obj_kind(val_as_ptr(mv)) == KIND_STR {
+                    tb.push(py_str_to_text(mv))
+                } else {
+                    py_decref(mv)
+                    return Err("TypeError: character mapping must return integer, None or str")
+                }
+                py_decref(mv)
+            }
+            None => {}
+        }
+        if !handled {
+            var j = 0
+            while j < step && i + j < n
+                invariant 0 <= j && 0 <= i && n == s.len()
+            {
+                tb.push_byte(s.byte_at(i + j))
+                j += 1
+            }
+        }
+        let next_i = i + step
+        i = if next_i > i && next_i <= n { next_i } else { n }
     }
     Ok(py_str_new(tb.finish()))
 }
@@ -798,6 +852,7 @@ fn opcall_numeric(
         return Ok(arg1)
     }
     // OPCALL_NUM_METH
+    if nm == "__bool__" { return Ok(val_bool(py_val_truthy(arg1))) }
     if nm == "__index__" || nm == "__int__" {
         if py_is_int(arg1) {
             if val_is_bool(arg1) { return Ok(py_int_val(if arg1 == VAL_TRUE { 1 } else { 0 })) }

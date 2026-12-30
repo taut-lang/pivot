@@ -1,6 +1,7 @@
 // runtime/stdlib_io_buf.taut — Buffered `_io` Wrapper `peek`, `read`, `readinto`, `readline`, `seek`, `tell`
 
 import std.text
+import pivot.abi
 
 fn io_get_peek_buf(id Int) Int
     ensures id != 0 || result == 0
@@ -80,11 +81,62 @@ pub fn io_wrapper_read_buf(id Int, inner Int, args List[Int]) Result[Int, Text]
         }
     }
     let cur = io_get_peek_buf(id)
+    let req = if args.len() >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
     if cur == 0 {
+        let is_t = match py_dict_get_str(id, "_is_text") {
+            Some(tv) => {
+                let b = tv == VAL_TRUE
+                py_decref(tv)
+                b
+            }
+            None => false
+        }
+        if !is_t && req > 0 && val_is_ptr(inner) && obj_kind(val_as_ptr(inner)) == KIND_INSTANCE {
+            let first = io_delegate_call(inner, "read", [py_int_val(req)])?
+            if !val_is_ptr(first) || !obj_kind(val_as_ptr(first)).match(KIND_BYTES | KIND_BYTEARRAY) {
+                return Ok(first)
+            }
+            let flen = clamp_nonneg_len(read_len(val_as_ptr(first), OFF_OB_SIZE))
+            if flen == 0 || flen >= req { return Ok(first) }
+            var total = flen
+            var cap = if req <= 134217728 { req } else { 134217728 }
+            if cap < total { cap = total }
+            let buf = mem_alloc(if cap > 0 { cap } else { 1 })
+            let fdp = read_i64(val_as_ptr(first), if obj_kind(val_as_ptr(first)) == KIND_BYTEARRAY { PyByteArrayLayout.type.offset_of(data_ptr) } else { BYTES_OFF_DATA })
+            mem_copy(buf, fdp, flen)
+            py_decref(first)
+            var st_it = 0
+            while total < req && total < cap
+                invariant 0 <= st_it && 0 <= total && total <= cap
+            {
+                st_it = wrapping { st_it + 1 }
+                if st_it < 0 { st_it = 0 }
+                let rem = cap - total
+                let chunk = match io_delegate_call(inner, "read", [py_int_val(rem)]) {
+                    Ok(v) => v
+                    Err(e) => {
+                        mem_free(buf.as(MutPtr[CVoid]))
+                        return Err(e)
+                    }
+                }
+                let (okc, cdp, clen_raw, _, _) = py_get_buffer_info(chunk)
+                let clen = clamp_nonneg_len(clen_raw)
+                if !okc || clen <= 0 {
+                    py_decref(chunk)
+                    break
+                }
+                let take = if clen > cap - total { cap - total } else { clen }
+                if take > 0 { mem_copy(addr_add(buf, total), cdp, take) }
+                total += take
+                py_decref(chunk)
+            }
+            let out = py_bytes_new_raw(buf.as(Ptr[UInt8]), total)
+            mem_free(buf.as(MutPtr[CVoid]))
+            return Ok(out)
+        }
         let _res_v = io_delegate_call(inner, "read", args)?
         return Ok(_res_v)
     }
-    let req = if args.len() >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
     if req == 0 {
         py_decref(cur)
         return Ok(py_bytes_empty())
@@ -457,19 +509,21 @@ pub fn py_bio_readline_impl(p Int, args List[Int]) Result[Int, Text]
 }
 {
     if p == 0 { return Err("SystemError: null BytesIO") }
+    let lim = if args.len() >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
     if (read_i64(p, PyBytesIOLayout.type.offset_of(flags)) & 8) != 0 {
-        let _res_v = py_io_fd_readline(p, true)?
+        let _res_v = py_io_fd_readline(p, true, lim)?
         return Ok(_res_v)
     }
     let cur_len = read_len(p, OFF_OB_SIZE)
     let pos = read_len(p, PyBytesIOLayout.type.offset_of(pos))
     let buf = read_i64(p, PyBytesIOLayout.type.offset_of(buf))
-    let lim = if args.len() >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
+    let lim_c = if lim < -1 { -1 } else if lim > 134217728 { 134217728 } else { lim }
+    let max_b = abi.abi_readline_clamp_limit(lim_c, 134217728)
     var end = pos
     while end < cur_len
         invariant pos <= end
     {
-        if lim >= 0 && end - pos >= lim { break }
+        if end - pos >= max_b { break }
         let b = read_u8(buf, end)
         end += 1
         if b == 10 { break }
@@ -479,17 +533,19 @@ pub fn py_bio_readline_impl(p Int, args List[Int]) Result[Int, Text]
     Ok(out)
 }
 
-pub fn py_io_readlines_impl(self_val Int, is_b Bool) Result[Int, Text]
+pub fn py_io_readlines_impl(self_val Int, is_b Bool, args List[Int]) Result[Int, Text]
     ensures match result {
     Ok(_) => self_val != 0
     Err(_) => true
 }
 {
     if self_val == 0 { return Err("TypeError: expected IO stream") }
+    let hint = if args.len() >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
     let out = py_list_new(8)
+    var total = 0
     var st_it = 0
     while true
-        invariant 0 <= st_it
+        invariant 0 <= st_it && 0 <= total
     {
         st_it = wrapping { st_it + 1 }
         if st_it < 0 { st_it = 0 }
@@ -507,6 +563,8 @@ pub fn py_io_readlines_impl(self_val Int, is_b Bool) Result[Int, Text]
         }
         py_list_append(out, ln)
         py_decref(ln)
+        if lsz > 0 && total < 1073741824 { total += lsz }
+        if hint > 0 && total >= hint { break }
     }
     Ok(out)
 }
@@ -614,7 +672,9 @@ fn call_m10_io_wrapper_init(
         py_decref(mv)
         py_dict_set_str(id, "_inner", inner); py_dict_set_str(id, "_is_text", VAL_FALSE)
         py_dict_set_str(id, "closed", VAL_FALSE); py_dict_set_str(id, "closefd", val_bool(closefd))
-        let ms = py_str_new(mode); py_dict_set_str(id, "mode", ms); py_decref(ms)
+        py_dict_set_str(id, "_blksize", py_int_val(8192))
+        py_dict_set_str(id, "_finalizing", VAL_FALSE)
+        let ms = py_str_new(bmode); py_dict_set_str(id, "mode", ms); py_decref(ms)
         py_dict_set_str(id, "name", args[0]); py_decref(inner)
         return Ok(VAL_NONE)
     }
@@ -661,6 +721,18 @@ fn call_m10_io_wrapper_write(id Int, inner Int, args List[Int]) Result[Int, Text
 }
 {
     if args.len() < 1 { return Err("TypeError: write() expects 1 argument") }
+    let is_cl = match py_dict_get_str(id, "closed") {
+        Some(cv) => {
+            let b = if cv == VAL_TRUE { 1 } else { 0 }
+            py_decref(cv)
+            b
+        }
+        None => 0
+    }
+    let fchk = abi.abi_fileio_fd_errno(0, is_cl, 0, 1, 1, 1)
+    if fchk == 1 { return Err("ValueError: I/O operation on closed file.") }
+    if fchk == 9 { return Err("OSError: [Errno 9] Bad file descriptor") }
+    if fchk == 2 { return Err("io.UnsupportedOperation: not writable") }
     let is_t = match py_dict_get_str(id, "_is_text") {
         Some(tv) => {
             let b = tv == VAL_TRUE
@@ -703,28 +775,39 @@ fn call_m10_io_wrapper_write(id Int, inner Int, args List[Int]) Result[Int, Text
     Ok(py_int_val(clen))
 }
 
-fn io_wrapper_readlines_all(self_val Int) Result[Int, Text]
+fn io_wrapper_readlines_all(self_val Int, args List[Int]) Result[Int, Text]
     ensures match result {
     Ok(_) => self_val != 0
     Err(_) => true
 }
 {
     if self_val == 0 { return Err("TypeError: expected IO stream") }
+    var hint = -1
+    if args.len() >= 1 && args[0] != VAL_NONE {
+        hint = match py_try_index(args[0]) {
+            Some(h) => h
+            None => { return Err(f"TypeError: argument should be integer or None, not '{py_type_name(args[0])}'") }
+        }
+    }
     let out = py_list_new(8)
     var err_m = ""
+    var total_read = 0
     var st_it = 0
     while true
-        invariant 0 <= st_it
+        invariant 0 <= st_it && 0 <= total_read
     {
         st_it = wrapping { st_it + 1 }
         if st_it < 0 { st_it = 0 }
         match call_m10_io_wrapper_method(RuntimeStdlibIoWrappersId.M10IoReadline.tag(), self_val, [], [], []) {
             Ok(ln) => {
-                if val_is_ptr(ln) && read_len(val_as_ptr(ln), OFF_OB_SIZE) == 0 {
+                let ln_sz = if val_is_ptr(ln) { clamp_nonneg_len(read_len(val_as_ptr(ln), OFF_OB_SIZE)) } else { 0 }
+                if ln_sz == 0 {
                     py_decref(ln)
                     break
                 }
                 py_list_append(out, ln); py_decref(ln)
+                total_read = if total_read <= 1073741824 - ln_sz { total_read + ln_sz } else { 1073741824 }
+                if hint > 0 && total_read >= hint { break }
             }
             Err(e) => {
                 err_m = e
@@ -896,7 +979,7 @@ pub fn call_m10_io_wrapper_method(
         if !custom_nl.is_empty() { io_text_readline_custom_nl(id, inner, custom_nl, args) }
         else { match io_wrapper_readline_buf(id, inner, args) { Ok(v) => io_decode_if_text(id, v) Err(e) => Err(e) } }
     } else if mid == RuntimeStdlibIoWrappersId.M10IoReadlines.tag() {
-        io_wrapper_readlines_all(self_val)
+        io_wrapper_readlines_all(self_val, args)
     } else if mid == RuntimeStdlibIoWrappersId.M10IoWrite.tag() {
         call_m10_io_wrapper_write(id, inner, args)
     } else if mid == RuntimeStdlibIoWrappersId.M10IoWritelines.tag() {
