@@ -92,6 +92,8 @@ pub enum RuntimeObjectAttrsId {
     OpcallAgenClose = 86
     OpcallAgenAwait = 87
     OpcallListInit = 88
+    OpcallTypeInstcheck = 89
+    OpcallTypeSubcheck = 90
     BFormat = 1703
     BAscii = 1704
     BEval = 1705
@@ -182,6 +184,33 @@ pub fn py_contextvar_new(name_v Int, has_def Bool, def_val Int) Int
 // =========================================================================
 // KIND_FUNC Full Attributes & Writable `__dict__`
 // =========================================================================
+pub fn py_func_dict_ensure_owned(fp Int) Int
+    ensures fp != 0 || result == 0
+{
+    if fp == 0 { return 0 }
+    py_lock(fp)
+    let fd = read_i64(fp, PyFuncLayout.type.offset_of(func_dict))
+    if fd != 0 {
+        py_incref(fd)
+        py_unlock(fp)
+        return fd
+    }
+    py_unlock(fp)
+    let nd = py_dict_new_cap(8)
+    py_lock(fp)
+    let fd2 = read_i64(fp, PyFuncLayout.type.offset_of(func_dict))
+    if fd2 != 0 {
+        py_incref(fd2)
+        py_unlock(fp)
+        py_decref(nd)
+        return fd2
+    }
+    py_incref(nd)
+    write_i64(fp, PyFuncLayout.type.offset_of(func_dict), nd)
+    py_unlock(fp)
+    nd
+}
+
 pub fn py_func_dict_ensure(fp Int) Int
     ensures fp != 0 || result == 0
 {
@@ -189,7 +218,15 @@ pub fn py_func_dict_ensure(fp Int) Int
     let fd = read_i64(fp, PyFuncLayout.type.offset_of(func_dict))
     if fd != 0 { return fd }
     let nd = py_dict_new_cap(8)
+    py_lock(fp)
+    let fd2 = read_i64(fp, PyFuncLayout.type.offset_of(func_dict))
+    if fd2 != 0 {
+        py_unlock(fp)
+        py_decref(nd)
+        return fd2
+    }
     write_i64(fp, PyFuncLayout.type.offset_of(func_dict), nd)
+    py_unlock(fp)
     nd
 }
 
@@ -296,6 +333,23 @@ pub fn py_inst_dict_backing(obj Int) Option[Int]
     Some(nd)
 }
 
+pub fn py_inst_tuple_backing(obj Int) Option[Int]
+    ensures match result {
+    Some(_) => obj != 0
+    None => true
+}
+{
+    if obj == 0 || !val_is_ptr(obj) { return None }
+    let p = val_as_ptr(obj)
+    if obj_kind(p) != KIND_INSTANCE { return None }
+    let b64 = read_i64(p, PyInstanceLayout.type.offset_of(backing))
+    if b64 != 0 && val_is_ptr(b64) && obj_kind(val_as_ptr(b64)) == KIND_TUPLE {
+        py_incref(b64)
+        return Some(b64)
+    }
+    py_dict_get_str(read_i64(p, INST_OFF_DICT), "__tuple_val__")
+}
+
 pub fn py_inst_list_backing(obj Int) Option[Int]
     ensures match result {
     Some(_) => obj != 0
@@ -349,6 +403,28 @@ pub fn py_inst_set_backing(obj Int) Option[Int]
             Some(ns)
         }
     }
+}
+
+pub fn py_inst_deque_backing(obj Int) Option[Int]
+    ensures match result {
+    Some(_) => obj != 0
+    None => true
+}
+{
+    if obj == 0 || !val_is_ptr(obj) { return None }
+    let p = val_as_ptr(obj)
+    if obj_kind(p) != KIND_INSTANCE { return None }
+    let cls = read_i64(p, PyInstanceLayout.type.offset_of(cls_val))
+    if !py_class_inherits_builtin(cls, S_COL_DEQUE) { return None }
+    let b64 = read_i64(p, PyInstanceLayout.type.offset_of(backing))
+    if b64 != 0 && val_is_ptr(b64) && obj_kind(val_as_ptr(b64)) == KIND_DEQUE {
+        py_incref(b64)
+        return Some(b64)
+    }
+    let nd = py_deque_new(-1)
+    write_i64(p, PyInstanceLayout.type.offset_of(backing), nd)
+    py_incref(nd)
+    Some(nd)
 }
 
 pub fn py_is_virtual_subclass(sub_cls Int, target_cls Int) Bool
@@ -434,9 +510,67 @@ pub fn py_module_getattr_m10(p Int, name Text) Option[Int]
     None
 }
 
+@lean_model("proofs/lean4/PivotMetatheory.lean#dictProbeWrite_safe")
+fn dir_add_slots_names(seen Int, cls_dict Int) {
+    match py_dict_get_str(cls_dict, "__slots__") {
+        Some(sv) => {
+            if val_is_ptr(sv) {
+                let sp = val_as_ptr(sv)
+                let sk = obj_kind(sp)
+                if sk == KIND_STR {
+                    py_dict_set(seen, sv, VAL_NONE)
+                } else if sk == KIND_TUPLE || sk == KIND_LIST {
+                    let sn = clamp_nonneg_len(read_len(sp, OFF_OB_SIZE))
+                    let arr = read_i64(sp, if sk == KIND_TUPLE { TUPLE_OFF_ITEMS } else { LIST_OFF_ITEMS })
+                    var si = 0
+                    while si < sn
+                        invariant 0 <= si && si <= sn
+                    {
+                        let el = read_i64(arr, si * 8)
+                        if val_is_ptr(el) && obj_kind(val_as_ptr(el)) == KIND_STR {
+                            py_dict_set(seen, el, VAL_NONE)
+                        }
+                        si += 1
+                    }
+                }
+            }
+            py_decref(sv)
+        }
+        None => {}
+    }
+}
+
 pub fn py_dir_m10(obj Int) Int
     ensures result < 0
 {
+    if !val_is_ptr(obj) {
+        let out = py_list_new(16)
+        let attrs = if obj == VAL_NONE {
+            ["__bool__", "__class__", "__doc__", "__eq__", "__ge__", "__gt__", "__hash__", "__le__", "__lt__", "__ne__",
+                "__repr__", "__str__"]
+        } else if py_is_int(obj) {
+            ["__abs__", "__add__", "__and__", "__bool__", "__ceil__", "__eq__", "__float__", "__floor__", "__floordiv__",
+                "__ge__", "__gt__", "__hash__", "__index__", "__int__", "__invert__", "__le__", "__lshift__", "__lt__",
+                "__mod__", "__mul__", "__ne__", "__neg__", "__or__", "__pos__", "__pow__", "__repr__", "__rshift__",
+                "__str__", "__sub__", "__truediv__", "__trunc__", "__xor__", "as_integer_ratio", "bit_count",
+                "bit_length", "conjugate", "denominator", "from_bytes", "imag", "numerator", "real", "to_bytes"]
+        } else {
+            ["__abs__", "__add__", "__bool__", "__ceil__", "__eq__", "__float__", "__floor__", "__floordiv__", "__ge__",
+                "__gt__", "__hash__", "__int__", "__le__", "__lt__", "__mod__", "__mul__", "__ne__", "__neg__",
+                "__pos__", "__pow__", "__repr__", "__str__", "__sub__", "__truediv__", "__trunc__", "as_integer_ratio",
+                "conjugate", "fromhex", "hex", "imag", "is_integer", "real"]
+        }
+        var ai = 0
+        while ai < attrs.len()
+            invariant 0 <= ai && ai <= attrs.len()
+        {
+            let sv = py_str_new(attrs[ai])
+            py_list_append(out, sv)
+            py_decref(sv)
+            ai += 1
+        }
+        return if out < 0 { out } else { VAL_NONE }
+    }
     let p = val_as_ptr(obj)
     let k = obj_kind(p)
     if k == KIND_MODULE {
@@ -457,6 +591,24 @@ pub fn py_dir_m10(obj Int) Int
                 ii += 1
             }
             py_decref(iks)
+        }
+        if k == KIND_CLASS {
+            let cls_attrs = [
+                "__bases__", "__class__", "__delattr__", "__dict__", "__dir__", "__doc__", "__eq__",
+                "__format__", "__ge__", "__getattribute__", "__getstate__", "__gt__", "__hash__",
+                "__init__", "__init_subclass__", "__le__", "__lt__", "__mro__", "__name__", "__ne__",
+                "__new__", "__qualname__", "__reduce__", "__reduce_ex__", "__repr__", "__setattr__",
+                "__sizeof__", "__str__", "__subclasshook__", "mro"
+            ]
+            var ci_a = 0
+            while ci_a < cls_attrs.len()
+                invariant 0 <= ci_a && ci_a <= cls_attrs.len()
+            {
+                let sv_a = py_str_new(cls_attrs[ci_a])
+                py_dict_set(seen, sv_a, VAL_NONE)
+                py_decref(sv_a)
+                ci_a += 1
+            }
         }
         let cls = if k == KIND_CLASS { obj } else { read_i64(p, PyInstanceLayout.type.offset_of(cls_val)) }
         if val_is_ptr(cls) && obj_kind(val_as_ptr(cls)) == KIND_CLASS {
@@ -479,6 +631,7 @@ pub fn py_dir_m10(obj Int) Int
                             ci += 1
                         }
                         py_decref(cks)
+                        dir_add_slots_names(seen, read_i64(val_as_ptr(c), PyClassLayout.type.offset_of(dict_val)))
                     }
                     mi += 1
                 }
@@ -531,6 +684,27 @@ pub fn py_dir_m10(obj Int) Int
         discard py_list_sort_full(out, [], [])
         return if out < 0 { out } else { VAL_NONE }
     }
+    if k == KIND_MEMVIEW {
+        let out = py_list_new(18)
+        let mv_attrs = [
+            "c_contiguous", "cast", "contiguous", "f_contiguous", "format", "hex", "itemsize", "nbytes",
+            "ndim", "obj", "readonly", "release", "shape", "strides", "suboffsets", "tobytes", "tolist", "toreadonly"
+        ]
+        var mi = 0
+        while mi < mv_attrs.len()
+            invariant 0 <= mi && mi <= mv_attrs.len()
+        {
+            let sv = py_str_new(mv_attrs[mi])
+            py_list_append(out, sv)
+            py_decref(sv)
+            mi += 1
+        }
+        return if out < 0 { out } else { VAL_NONE }
+    }
+    if k == KIND_GENERIC_ALIAS {
+        let out = py_generic_alias_dir(obj)
+        return if out < 0 { out } else { VAL_NONE }
+    }
     if k == KIND_BUILTIN || k == KIND_GENERATOR {
         let out = py_dir_extra_m10(k, p)
         return if out < 0 { out } else { VAL_NONE }
@@ -539,17 +713,28 @@ pub fn py_dir_m10(obj Int) Int
     if out < 0 { out } else { VAL_NONE }
 }
 
-pub fn py_len_val(v Int) Result[Int, Text]
+pub fn py_len_val(v_in Int) Result[Int, Text]
     ensures match result {
-    Ok(_) => v != 0
+    Ok(_) => v_in != 0
     Err(_) => true
 }
 {
-    if v == 0 || !val_is_ptr(v) { return Err(f"TypeError: object of type '{py_type_name(v)}' has no len()") }
-    let p = val_as_ptr(v)
-    let k = obj_kind(p)
+    if v_in == 0 || !val_is_ptr(v_in) { return Err(f"TypeError: object of type '{py_type_name(v_in)}' has no len()") }
+    var v = v_in
+    var p = val_as_ptr(v)
+    var k = obj_kind(p)
+    if k == KIND_DICT && (read_i64(p, OFF_OB_META) & RuntimeStdlibStructseqId.DictMetaProxyWrap.tag()) != 0 {
+        v = read_i64(p, DICT_OFF_SHAPE)
+        if v == 0 || !val_is_ptr(v) { return Err(f"TypeError: object of type '{py_type_name(v)}' has no len()") }
+        p = val_as_ptr(v)
+        k = obj_kind(p)
+    }
     if k == KIND_MEMVIEW {
-        let isz = (read_i64(p, MEMVIEW_OFF_FLAGS) >> 8) & 255
+        let fl = read_i64(p, MEMVIEW_OFF_FLAGS)
+        if (fl & (RuntimeStdlibBufferId.MvFlagReleased.tag() | RuntimeStdlibBufferId.MvFlagReleasing.tag())) != 0 {
+            return Err("ValueError: operation forbidden on released memoryview object")
+        }
+        let isz = (fl >> 8) & 255
         return Ok(read_i64(p, OFF_OB_SIZE) / (if isz > 0 { isz } else { 1 }))
     }
     if k == KIND_STR { return Ok(py_str_char_len(p)) }
@@ -593,8 +778,16 @@ pub fn py_len_val(v Int) Result[Int, Text]
             }
             None => {}
         }
+        match py_inst_deque_backing(v) {
+            Some(bdq) => {
+                let n = read_i64(val_as_ptr(bdq), OFF_OB_SIZE)
+                py_decref(bdq)
+                return Ok(n)
+            }
+            None => {}
+        }
         let idict = read_i64(p, INST_OFF_DICT)
-        match py_dict_get_str(idict, "__tuple_val__") {
+        match py_inst_tuple_backing(v) {
             Some(tv) => {
                 let n = py_tuple_len(tv)
                 py_decref(tv)
@@ -615,6 +808,21 @@ pub fn py_len_val(v Int) Result[Int, Text]
                 let n = read_i64(val_as_ptr(bv), OFF_OB_SIZE)
                 py_decref(bv)
                 return Ok(n)
+            }
+            None => {}
+        }
+        match lookup_type_special_bound(v, "__len__")? {
+            Some(m) => {
+                let r = py_call_reentrant_exc(m, [], 0)
+                py_decref(m)
+                match r {
+                    Ok(lv) => { return Ok(py_len_result_to_ssize(lv)?) }
+                    Err(ev) => {
+                        let msg = py_exc_format(ev)
+                        exc_set(ev)
+                        return Err(msg)
+                    }
+                }
             }
             None => {}
         }
@@ -744,4 +952,23 @@ pub fn py_is_hashable(v Int) Bool
 {
     if !val_is_ptr(v) { return true }
     py_is_hashable_depth(v, 0)
+}
+
+pure fn opcall_qualname_prefix(tag Int) Text {
+    match RuntimeObjectAttrsId.from_tag(tag) {
+        Some(RuntimeObjectAttrsId.OpcallDictFromkeys) => "dict."
+        Some(RuntimeObjectAttrsId.OpcallIntFromBytes) | Some(RuntimeObjectAttrsId.OpcallIntBitlen)
+            | Some(RuntimeObjectAttrsId.OpcallIntBitcnt) | Some(RuntimeObjectAttrsId.OpcallIntTobytes)
+            | Some(RuntimeObjectAttrsId.OpcallIntRatio) => "int."
+        Some(RuntimeObjectAttrsId.OpcallFloatFromhex) | Some(RuntimeObjectAttrsId.OpcallFloatFromnum)
+            | Some(RuntimeObjectAttrsId.OpcallFloatGetfmt) | Some(RuntimeObjectAttrsId.OpcallFloatIsint)
+            | Some(RuntimeObjectAttrsId.OpcallFloatHex) | Some(RuntimeObjectAttrsId.OpcallFloatRatio) => "float."
+        Some(RuntimeObjectAttrsId.OpcallStrMaketrans) | Some(RuntimeObjectAttrsId.OpcallStrTranslate)
+            | Some(RuntimeObjectAttrsId.OpcallStrIsident) => "str."
+        Some(RuntimeObjectAttrsId.OpcallBytesMktrans) | Some(RuntimeObjectAttrsId.OpcallBytesFromhex)
+            | Some(RuntimeObjectAttrsId.OpcallBytesHex) | Some(RuntimeObjectAttrsId.OpcallBytesTrans) => "bytes."
+        Some(RuntimeObjectAttrsId.OpcallBaFromhex) => "bytearray."
+        Some(RuntimeObjectAttrsId.OpcallComplexConj) => "complex."
+        _ => ""
+    }
 }

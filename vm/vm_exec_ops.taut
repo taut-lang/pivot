@@ -598,11 +598,16 @@ fn vm_report_missing_attr(obj Int, name_val Int) Bool
     if name_val == 0 { return false }
     if !runtime.exc_occurred() {
         let aname = runtime.py_str_to_text(name_val)
-        if runtime.val_is_ptr(obj) && runtime.obj_kind(runtime.val_as_ptr(obj)) == runtime.KIND_MODULE {
-            discard vm_set_err(runtime.py_module_missing_attr_err(runtime.val_as_ptr(obj), aname))
+        let msg = if runtime.val_is_ptr(obj) && runtime.obj_kind(runtime.val_as_ptr(obj)) == runtime.KIND_MODULE {
+            let full = runtime.py_module_missing_attr_err(runtime.val_as_ptr(obj), aname)
+            if full.starts_with("AttributeError: ") { full[16..full.len()] } else { full }
         } else {
-            discard vm_set_err("AttributeError: '" ++ runtime.py_type_name(obj) ++ "' object has no attribute '" ++ f"{aname}" ++ "'")
+            f"'{runtime.py_type_name(obj)}' object has no attribute '{aname}'"
         }
+        let ev = runtime.py_exc_new(runtime.EXC_ATTR_ERROR, msg)
+        discard runtime.py_exc_setattr_extra(ev, "name", name_val)
+        discard runtime.py_exc_setattr_extra(ev, "obj", obj)
+        runtime.exc_set(ev)
         return true
     }
     false
@@ -670,6 +675,19 @@ fn vm_exec_member_fmt_op(op Int, aux Int, arg Int, ctx VmFrameCtx, st_in VmExecS
         return st
     }
     if op == compiler.OP_LOAD_SUBSCR {
+        if aux == 1 && st.sp >= 2 {
+            let idx_v = st.stk.read_slot(st.sp - 1)
+            let obj_v = st.stk.read_slot(st.sp - 2)
+            if runtime.val_is_small_int(idx_v) && runtime.val_as_small_int(idx_v) < 0 {
+                match runtime.py_len_val(obj_v) {
+                    Ok(lv) => {
+                        let pos_i = lv + runtime.val_as_small_int(idx_v)
+                        if pos_i >= 0 { st.stk.write_slot(st.sp - 1, runtime.py_int_val(pos_i)) }
+                    }
+                    Err(_) => { runtime.exc_clear() }
+                }
+            }
+        }
         let ss = vm_exec_load_subscr(st.stk, st.sp, ctx.ctrl)
         st.sp = ss.sp; st.has_err = ss.has_err
         return st
@@ -706,11 +724,11 @@ fn vm_exec_member_fmt_op(op Int, aux Int, arg Int, ctx VmFrameCtx, st_in VmExecS
         runtime.py_decref(spv)
     } else {
         spec = runtime.py_str_to_text(ctx.consts_ptr.read_i64(arg * 8))
+        if spec == ":" { spec = "" }
     }
     let v = st.stk.read_slot(st.sp - 1)
-    match runtime.py_format_val_checked(v, spec) {
-        Ok(fs) => {
-            let sv = runtime.py_str_new(fs)
+    match vm_exec_format_value(v, spec) {
+        Ok(sv) => {
             runtime.py_decref(v)
             st.stk.write_slot(st.sp - 1, sv)
         }
@@ -722,6 +740,51 @@ fn vm_exec_member_fmt_op(op Int, aux Int, arg Int, ctx VmFrameCtx, st_in VmExecS
         }
     }
     st
+}
+
+fn vm_exec_format_value(v Int, spec Text) Result[Int, Text]
+    ensures match result {
+    Ok(rv) => rv < 0
+    Err(_) => true
+}
+{
+    if !spec.starts_with("!") && runtime.val_is_ptr(v)
+        && runtime.obj_kind(runtime.val_as_ptr(v)) == runtime.KIND_INSTANCE {
+        match runtime.py_lookup_special_method(v, "__format__") {
+            Some(m) => {
+                let sp_v = runtime.py_str_new(spec)
+                let cr = runtime.py_call_reentrant_exc(m, [sp_v], 0)
+                runtime.py_decref(sp_v); runtime.py_decref(m)
+                match cr {
+                    Ok(rv) => {
+                        if !runtime.py_is_str_or_sub(rv) {
+                            let tn = runtime.py_type_name(rv)
+                            runtime.py_decref(rv)
+                            return Err(f"TypeError: __format__ must return a str, not {tn}")
+                        }
+                        if rv < 0 { return Ok(rv) }
+                        runtime.py_decref(rv)
+                        return Err("RuntimeError: invalid __format__ return")
+                    }
+                    Err(ev) => {
+                        let msg = runtime.py_exc_format(ev)
+                        runtime.exc_set(ev)
+                        return Err(msg)
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    match runtime.py_format_val_checked(v, spec) {
+        Ok(fs) => {
+            let sv = runtime.py_str_new(fs)
+            if sv < 0 { return Ok(sv) }
+            return Err("RuntimeError: invalid formatted str")
+        }
+        Err(e) => { return Err(e) }
+    }
+    Err("RuntimeError: invalid formatted str")
 }
 
 fn vm_exec_container_op(op Int, aux Int, arg Int, ctx VmFrameCtx, st_in VmExecState) VmExecState
@@ -867,7 +930,7 @@ fn vm_exec_call_class_op(op Int, aux Int, arg Int, ctx VmFrameCtx, st_in VmExecS
     if op == compiler.OP_CALL {
         if ctx.frame_node != 0 { runtime.vm_frame_set_pc(ctx.frame_node, st.pc - 1) }
         let ss = vm_exec_call_op(
-            st.stk, st.sp, arg, ctx.active_cls, ctx.lbuf, ctx.nlocals, ctx.cells_buf, ctx.cells_len, ctx.ctrl, ctx.bdict, ctx.cur_tid
+            st.stk, st.sp, arg, ctx.co, ctx.active_cls, ctx.lbuf, ctx.nlocals, ctx.cells_buf, ctx.cells_len, ctx.ctrl, ctx.bdict, ctx.cur_tid
         )
         st.sp = ss.sp; st.has_err = ss.has_err; return st
     }
@@ -947,7 +1010,12 @@ fn vm_exec_meta_import_op(op Int, aux Int, arg Int, ctx VmFrameCtx, st_in VmExec
         let nm_v = st.stk.read_slot(st.sp)
         let tp_v = st.stk.read_slot(st.sp + 1)
         let val_v = st.stk.read_slot(st.sp + 2)
-        let ta = runtime.py_type_alias_new(runtime.py_str_to_text(nm_v), val_v, tp_v)
+        let gd = ctx.gdict.val()
+        let mod_v = if runtime.val_is_ptr(gd) && runtime.obj_kind(runtime.val_as_ptr(gd)) == runtime.KIND_DICT {
+            runtime.py_dict_get_str(gd, "__name__") ?? runtime.VAL_NONE
+        } else { runtime.VAL_NONE }
+        let ta = runtime.py_type_alias_new_ext(runtime.py_str_to_text(nm_v), val_v, tp_v, mod_v, aux == 1)
+        if mod_v != runtime.VAL_NONE { runtime.py_decref(mod_v) }
         runtime.py_decref(nm_v); runtime.py_decref(tp_v); runtime.py_decref(val_v)
         st.stk.write_slot(st.sp, ta); st.sp += 1
         return st
@@ -964,6 +1032,22 @@ fn vm_exec_meta_import_op(op Int, aux Int, arg Int, ctx VmFrameCtx, st_in VmExec
             }
             else if tk == runtime.KIND_CLASS {
                 runtime.write_i64(tp, runtime.PyClassLayout.type.offset_of(type_params_tup), tp_v)
+                let cdict = runtime.read_i64(tp, runtime.PyClassLayout.type.offset_of(dict_val))
+                runtime.py_dict_set_str(cdict, "__parameters__", tp_v)
+                match runtime.py_class_lookup(tgt, "__class_getitem__") {
+                    Some(cgi) => { runtime.py_decref(cgi) }
+                    None => {
+                        let gen_gi = runtime.py_classmethod_new(
+                            runtime.py_builtin_new(
+                                runtime.RuntimeStdlibMountRegId.SM10TypGenGetitem.tag(),
+                                "__class_getitem__",
+                                0
+                            )
+                        )
+                        runtime.py_dict_set_str(cdict, "__class_getitem__", gen_gi)
+                        runtime.py_decref(gen_gi)
+                    }
+                }
             }
             else { runtime.py_decref(tp_v) }
         } else { runtime.py_decref(tp_v) }
@@ -981,10 +1065,34 @@ fn vm_exec_meta_import_op(op Int, aux Int, arg Int, ctx VmFrameCtx, st_in VmExec
         return st
     }
     if op == compiler.CompilerOpcodeId.OpSplitExcGroup.tag() {
+        if aux == 1 {
+            let new_r = st.stk.read_slot(st.sp - 1)
+            let rer = st.stk.read_slot(st.sp - 2)
+            let rest_v = st.stk.read_slot(st.sp - 3)
+            let orig_v = st.stk.read_slot(st.sp - 4)
+            let comb = runtime.py_exc_group_combine(orig_v, rest_v, rer, new_r)
+            runtime.py_decref(new_r); runtime.py_decref(rer)
+            runtime.py_decref(rest_v); runtime.py_decref(orig_v)
+            st.sp -= 3
+            if runtime.exc_occurred() {
+                runtime.py_decref(comb)
+                st.sp -= 1
+                st.has_err = true
+                return st
+            }
+            st.stk.write_slot(st.sp - 1, comb)
+            return st
+        }
         let exc_ty = st.stk.read_slot(st.sp - 1)
         let cur = st.stk.read_slot(st.sp - 2)
         let sp = runtime.py_exc_group_split_by(cur, exc_ty, true)
         runtime.py_decref(exc_ty); runtime.py_decref(cur)
+        if runtime.exc_occurred() {
+            runtime.py_decref(sp.rest); runtime.py_decref(sp.matched)
+            st.sp -= 2
+            st.has_err = true
+            return st
+        }
         st.stk.write_slot(st.sp - 2, sp.rest); st.stk.write_slot(st.sp - 1, sp.matched)
         return st
     }
@@ -1150,6 +1258,12 @@ fn vm_exec_exc_with_op(op Int, arg Int, ctx VmFrameCtx, st_in VmExecState) VmExe
         if arg == 1 { runtime.exc_enter_except() }
         else if arg == 2 { runtime.exc_leave_except() }
         else if arg == 3 { runtime.exc_restore_from_handled() }
+        else if arg == 4 {
+            st.sp -= 1
+            let ev = st.stk.read_slot(st.sp)
+            runtime.exc_push_handled(ev)
+            runtime.py_decref(ev)
+        }
         else { runtime.exc_clear() }
     } else if op == compiler.OP_SETUP_WITH {
         let ws = vm_exec_setup_with(

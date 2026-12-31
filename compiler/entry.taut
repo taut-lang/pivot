@@ -9,6 +9,9 @@ impl FnCompiler {
     fn compile_return_stmt(inout self, s front.Stmt) Int
         ensures result >= -1 && result <= 0
     {
+        if self.except_star_depth > 0 {
+            return self.fail(f"SyntaxError at line {s.line}: 'break', 'continue' and 'return' cannot appear in an except* block")
+        }
         if self.is_module || self.is_class {
             return self.fail("SyntaxError: 'return' outside function")
         }
@@ -75,10 +78,17 @@ impl FnCompiler {
             return 0
         }
         discard self.emit(CompilerOpcodeId.OpClearExc.tag(), 0, 1)
-        self.finals.push(FinallyCtx { body = [], has_try = false, kind = 2 })
+        let ex_try = self.emit(OP_SETUP_TRY, 0, 0)
+        self.finals.push(FinallyCtx { body = [], has_try = true, kind = 2 })
         if self.compile_stmts(h.body) < 0 { return -1 }
         discard self.finals.pop()
+        discard self.emit(OP_POP_TRY, 0, 0)
         discard self.emit(CompilerOpcodeId.OpClearExc.tag(), 0, 2)
+        let j_ok = self.emit(OP_JUMP, 0, 0)
+        self.patch_jump(ex_try, self.ins.len())
+        discard self.emit(CompilerOpcodeId.OpClearExc.tag(), 0, 2)
+        discard self.emit(OP_RAISE_VARARGS, 0, 0)
+        self.patch_jump(j_ok, self.ins.len())
         0
     }
 
@@ -168,6 +178,63 @@ fn emit_module_docstring(inout mc FnCompiler, ast front.AstModule) Int
     0
 }
 
+pure fn is_known_future_feature(name Text) Bool {
+    name.match("nested_scopes" | "generators" | "division" | "absolute_import" | "with_statement" |
+        "print_function" | "unicode_literals" | "barry_as_FLUFL" | "generator_stop" | "annotations")
+}
+
+fn validate_module_future_stmts(ast front.AstModule) Result[Int, Text]
+    ensures match result {
+    Ok(v) => v == 0
+    Err(_) => true
+}
+{
+    var seen_non_future = 0
+    var si = 0
+    while si < ast.body.len()
+        invariant 0 <= si && si <= ast.body.len() && (seen_non_future == 0 || seen_non_future == 1)
+    {
+        let sid = ast.body[si]
+        if sid >= 0 && sid < ast.stmts.len() {
+            let st = ast.stmts[sid]
+            let is_fut = st.kind == front.FrontStmtId.StImportfrom.tag()
+                && (st.name == "__future__" || st.name.ends_with(".__future__"))
+            if is_fut {
+                let is_rel = if st.op > 0 || st.name != "__future__" { 1 } else { 0 }
+                let scol = if st.b > 0 { st.b } else { 1 }
+                let sline = if st.line > 0 { st.line } else { 1 }
+                if abi.abi_future_stmt_allowed(seen_non_future, is_rel) == 0 {
+                    return Err(f"SyntaxError at line {sline}, col {scol}: from __future__ imports must occur at the beginning of the file")
+                }
+                if is_rel == 1 {
+                    seen_non_future = 1
+                } else {
+                    var ni = 0
+                    while ni < st.names.len()
+                        invariant 0 <= ni && ni <= st.names.len()
+                    {
+                        let fnm = st.names[ni]
+                        let ncol = if ni < st.targets.len() && st.targets[ni] > 0 { st.targets[ni] } else { scol }
+                        if fnm == "braces" { return Err(f"SyntaxError at line {sline}, col {ncol}: not a chance") }
+                        if !is_known_future_feature(fnm) {
+                            return Err(f"SyntaxError at line {sline}, col {ncol}: future feature {fnm} is not defined")
+                        }
+                        ni += 1
+                    }
+                }
+            } else if si == 0 && st.kind == front.FrontStmtId.StExpr.tag()
+                && st.a >= 0 && st.a < ast.exprs.len()
+                && ast.exprs[st.a].kind == front.FrontExprId.ExStr.tag() {
+                // Module docstring is ONLY allowed as the very first statement (si == 0).
+            } else {
+                seen_non_future = 1
+            }
+        }
+        si += 1
+    }
+    Ok(0)
+}
+
 fn emit_module_annotations(inout mc FnCompiler, ast front.AstModule) Int
     ensures result >= -1 && result <= 0
 {
@@ -192,9 +259,28 @@ fn emit_module_annotations(inout mc FnCompiler, ast front.AstModule) Int
         si += 1
     }
     let (mann_names, mann_exes, mann_srcs) = mc.collect_class_annotations(ast.body)
-    if mann_names.len() > 0 && !has_future_ann {
-        if mc.compile_annotate_fn(mann_names, mann_exes, mann_srcs) < 0 { return -1 }
-        mc.emit_store_name("__annotate__")
+    if mann_names.len() > 0 {
+        if has_future_ann {
+            var mi = 0
+            while mi < mann_names.len() && mi < mann_srcs.len()
+                invariant 0 <= mi && mi <= mann_names.len()
+            {
+                let kn = runtime.py_str_new(mann_names[mi])
+                runtime.obj_set_immortal(runtime.val_as_ptr(kn))
+                let ci_kn = mc.add_const(kn)
+                discard mc.emit(OP_LOAD_CONST, 0, ci_kn)
+                let sv = runtime.py_str_new(mann_srcs[mi])
+                runtime.obj_set_immortal(runtime.val_as_ptr(sv))
+                let ci_sv = mc.add_const(sv)
+                discard mc.emit(OP_LOAD_CONST, 0, ci_sv)
+                mi += 1
+            }
+            discard mc.emit(CompilerOpcodeId.OpBuildMap.tag(), 0, mann_names.len())
+            mc.emit_store_name("__annotations__")
+        } else {
+            if mc.compile_annotate_fn(mann_names, mann_exes, mann_srcs) < 0 { return -1 }
+            mc.emit_store_name("__annotate__")
+        }
     }
     0
 }
@@ -205,6 +291,7 @@ pub fn compile_module_opts(ast front.AstModule, name Text, optimize Int) Result[
     Err(_) => true
 }
 {
+    discard validate_module_future_stmts(ast)?
     var mc = FnCompiler.new(ast, name, true, false, collections.Set[Text].new())
     mc.optimize = optimize
     discard mc.collect_nested_globals(ast.body)
@@ -215,7 +302,10 @@ pub fn compile_module_opts(ast front.AstModule, name Text, optimize Int) Result[
     discard mc.emit(OP_LOAD_CONST, 0, ci)
     discard mc.emit(OP_RETURN_VALUE, 0, 0)
     let co = mc.finalize_code()
-    if co >= 0 { Ok(co) } else { Err(mc.err) }
+    if co >= 0 {
+        discard code_set_filename_tree(co, name)
+        Ok(co)
+    } else { Err(mc.err) }
 }
 
 pub fn compile_module(ast front.AstModule, name Text) Result[Int, Text]
@@ -255,7 +345,8 @@ pub fn compile_source_full(src Text, name Text, optimize Int, is_single Bool, fu
 }
 {
     let ast = front.parse_python_flags(src, future_flags)?
-    var mc = FnCompiler.new(ast, name, true, false, collections.Set[Text].new())
+    discard validate_module_future_stmts(ast)?
+    var mc = FnCompiler.new(ast, "<module>", true, false, collections.Set[Text].new())
     mc.optimize = optimize
     mc.is_single = is_single
     mc.future_flags = future_flags
@@ -269,7 +360,10 @@ pub fn compile_source_full(src Text, name Text, optimize Int, is_single Bool, fu
     discard mc.emit(OP_LOAD_CONST, 0, ci)
     discard mc.emit(OP_RETURN_VALUE, 0, 0)
     let co = mc.finalize_code()
-    if co >= 0 { Ok(co) } else { Err(mc.err) }
+    if co >= 0 {
+        discard code_set_filename_tree(co, name)
+        Ok(co)
+    } else { Err(mc.err) }
 }
 
 pub fn compile_source(src Text, name Text) Result[Int, Text]
@@ -290,17 +384,20 @@ pub fn compile_eval_expr(src Text, name Text, optimize Int, future_flags Int) Re
 {
     let trimmed = src.trim()
     if trimmed.is_empty() { return Err("SyntaxError: unexpected EOF while parsing") }
-    let ast = front.parse_python_flags(f"({trimmed})\n", future_flags)?
+    let ast = front.parse_python_flags(f"({trimmed})\n", future_flags | 0x20000000)?
     if ast.body.len() != 1 { return Err("SyntaxError: invalid syntax") }
     let sid0 = ast.body[0]
     if sid0 < 0 || sid0 >= ast.stmts.len() { return Err("SyntaxError: invalid syntax") }
     let s0 = ast.stmts[sid0]
     if s0.kind != front.FrontStmtId.StExpr.tag() { return Err("SyntaxError: invalid syntax") }
-    var mc = FnCompiler.new(ast, name, true, false, collections.Set[Text].new())
+    var mc = FnCompiler.new(ast, "<module>", true, false, collections.Set[Text].new())
     mc.optimize = optimize
     mc.future_flags = future_flags
     if mc.compile_expr(s0.a) < 0 { return Err(mc.err) }
     discard mc.emit(OP_RETURN_VALUE, 0, 0)
     let co = mc.finalize_code()
-    if co >= 0 { Ok(co) } else { Err(mc.err) }
+    if co >= 0 {
+        discard code_set_filename_tree(co, name)
+        Ok(co)
+    } else { Err(mc.err) }
 }

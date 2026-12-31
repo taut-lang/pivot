@@ -158,7 +158,8 @@ fn vm_validate_class_bases(bases Int) Result[Int, Text]
             if bbid.match(
                 runtime.B_BOOL | runtime.B_RANGE | runtime.B_SLICE | runtime.B_MEMVIEW
                 | runtime.S_TLIB_TEMPLATE | runtime.S_TLIB_INTERP
-            ) || (bbid == runtime.B_TYPE_PROXY && bnm.match("Template" | "Interpolation" | "TemplateIter")) {
+            )
+                || (bbid == runtime.B_TYPE_PROXY && bnm.match("Template" | "Interpolation" | "TemplateIter" | "TypeAliasType")) {
                 return Err(f"TypeError: type '{bnm}' is not an acceptable base type")
             }
         }
@@ -223,10 +224,6 @@ fn vm_construct_class_obj(
                 match runtime.py_class_new_checked(cls_name, bases, cdict) {
                     Ok(c) => {
                         cls = c
-                        if runtime.val_is_ptr(classcell)
-                            && runtime.obj_kind(runtime.val_as_ptr(classcell)) == runtime.KIND_CELL {
-                            runtime.py_cell_set(classcell, cls)
-                        }
                         match runtime.py_invoke_init_subclass(cls, ckwn, ckwv) {
                             Ok(_) => {}
                             Err(e) => {
@@ -464,7 +461,22 @@ pub fn vm_exec_build_class(
         }
     }
     if runtime.val_is_ptr(classcell) && runtime.obj_kind(runtime.val_as_ptr(classcell)) == runtime.KIND_CELL {
-        runtime.py_cell_set(classcell, cls)
+        let is_cls_res = runtime.val_is_ptr(cls) && runtime.obj_kind(runtime.val_as_ptr(cls)) == runtime.KIND_CLASS
+        if is_cls_res {
+            let cur_cc = runtime.py_cell_get(classcell)
+            if cur_cc == runtime.VAL_UNBOUND || cur_cc == 0 {
+                runtime.py_decref(classcell); runtime.py_decref(cls); runtime.py_decref(bases); runtime.py_decref(cdict)
+                return Err(f"RuntimeError: __class__ not set defining '{cls_name}' as {cls_name}. Was __classcell__ propagated to type.__new__?")
+            }
+            if cur_cc != cls {
+                let c_repr = runtime.py_val_to_repr(cur_cc)
+                let k_repr = runtime.py_val_to_repr(cls)
+                runtime.py_decref(cur_cc)
+                runtime.py_decref(classcell); runtime.py_decref(cls); runtime.py_decref(bases); runtime.py_decref(cdict)
+                return Err(f"TypeError: __class__ set to {c_repr} defining '{cls_name}' as {k_repr}")
+            }
+            runtime.py_decref(cur_cc)
+        }
     }
     runtime.py_decref(classcell)
     let fin = vm_finish_built_class(cls, cls_name, bases, cdict, metaclass, used_custom_meta, ckwn, ckwv, gdict)
@@ -486,9 +498,24 @@ pub fn vm_match_seq_ok(subj Int, need Int, is_star Bool) Bool
     if !runtime.val_is_ptr(subj) { return false }
     let p = runtime.val_as_ptr(subj)
     let k = runtime.obj_kind(p)
-    if k != runtime.KIND_LIST && k != runtime.KIND_TUPLE { return false }
-    let sz = runtime.read_i64(p, runtime.OFF_OB_SIZE)
-    if is_star { sz >= need } else { sz == need }
+    if k.match(runtime.KIND_STR | runtime.KIND_BYTES | runtime.KIND_BYTEARRAY) { return false }
+    if k.match(runtime.KIND_LIST | runtime.KIND_TUPLE | runtime.KIND_ARRAY | runtime.KIND_DEQUE) {
+        let sz = runtime.read_i64(p, runtime.OFF_OB_SIZE)
+        return if is_star { sz >= need } else { sz == need }
+    }
+    if k == runtime.KIND_RANGE || k == runtime.KIND_MEMVIEW {
+        let sz = match runtime.py_len_val(subj) { Ok(lv) => lv, Err(_) => { runtime.exc_clear(); return false } }
+        return if is_star { sz >= need } else { sz == need }
+    }
+    if k == runtime.KIND_INSTANCE {
+        let cls = runtime.read_i64(p, runtime.PyInstanceLayout.type.offset_of(cls_val))
+        if vm_match_cls_seq_map_kind(cls) == 1 {
+            if is_star && need == 0 { return true }
+            let sz = match runtime.py_len_val(subj) { Ok(lv) => lv, Err(_) => { runtime.exc_clear(); return false } }
+            return if is_star { sz >= need } else { sz == need }
+        }
+    }
+    false
 }
 
 pub fn vm_match_map_ok(subj Int, need Int) Bool
@@ -498,12 +525,26 @@ pub fn vm_match_map_ok(subj Int, need Int) Bool
     if !runtime.val_is_ptr(subj) { return false }
     let p = runtime.val_as_ptr(subj)
     let k = runtime.obj_kind(p)
-    if k == runtime.KIND_DICT { return runtime.read_i64(p, runtime.OFF_OB_SIZE) >= need }
+    if k == runtime.KIND_DICT {
+        let sz = match runtime.py_len_val(subj) { Ok(lv) => lv, Err(_) => { runtime.exc_clear(); return false } }
+        return sz >= need
+    }
     if k == runtime.KIND_DEFAULTDICT {
         return runtime.py_dict_len(runtime.read_i64(p, runtime.PyDefaultDictLayout.type.offset_of(dict))) >= need
     }
     if k == runtime.KIND_COUNTER {
         return runtime.py_dict_len(runtime.read_i64(p, runtime.PyCounterLayout.type.offset_of(dict))) >= need
+    }
+    if k == runtime.KIND_ORDERED_DICT {
+        return runtime.py_dict_len(runtime.read_i64(p, runtime.PyOrderedDictLayout.type.offset_of(dict))) >= need
+    }
+    if k == runtime.KIND_INSTANCE {
+        let cls = runtime.read_i64(p, runtime.PyInstanceLayout.type.offset_of(cls_val))
+        if vm_match_cls_seq_map_kind(cls) == 2 {
+            if need == 0 { return true }
+            let sz = match runtime.py_len_val(subj) { Ok(lv) => lv, Err(_) => { runtime.exc_clear(); return false } }
+            return sz >= need
+        }
     }
     false
 }
@@ -515,14 +556,28 @@ pub fn vm_map_contains_key(subj Int, key Int) Bool
     if !runtime.val_is_ptr(subj) { return false }
     let p = runtime.val_as_ptr(subj)
     let k = runtime.obj_kind(p)
-    if k == runtime.KIND_DICT { return runtime.py_dict_contains(subj, key) }
+    if k == runtime.KIND_DICT {
+        let d = if (runtime.read_i64(p, runtime.OFF_OB_META) & runtime.RuntimeStdlibStructseqId.DictMetaProxyWrap.tag()) != 0 {
+            runtime.read_i64(p, runtime.DICT_OFF_SHAPE)
+        } else { subj }
+        return runtime.py_dict_contains(d, key)
+    }
     if k == runtime.KIND_DEFAULTDICT {
         return runtime.py_dict_contains(runtime.read_i64(p, runtime.PyDefaultDictLayout.type.offset_of(dict)), key)
     }
     if k == runtime.KIND_COUNTER {
         return runtime.py_dict_contains(runtime.read_i64(p, runtime.PyCounterLayout.type.offset_of(dict)), key)
     }
-    false
+    if k == runtime.KIND_ORDERED_DICT {
+        return runtime.py_dict_contains(runtime.read_i64(p, runtime.PyOrderedDictLayout.type.offset_of(dict)), key)
+    }
+    match vm_contains(key, subj) {
+        Ok(ok) => ok
+        Err(_) => {
+            runtime.exc_clear()
+            false
+        }
+    }
 }
 
 pub fn vm_unpack_seq_items(seq Int, expected Int) Result[List[Int], Text]
@@ -702,15 +757,42 @@ fn vm_set_err(msg Text) Int
     ety
 }
 
+pub fn vm_set_unbound_deref_err_co(co Int, arg Int, n_own_cells Int) Int
+    ensures result == 1 || result == 2
+{
+    var vname = ""
+    if co != 0 && arg >= 0 {
+        let ntot = runtime.read_i64(co, compiler.CODE_OFF_NCELLS)
+        let cmap = runtime.read_i64(co, compiler.CODE_OFF_CELL_MAP_PTR)
+        if cmap != 0 && arg < ntot {
+            let nm_v = runtime.read_i64(cmap, (ntot + arg) * 8)
+            if runtime.val_is_ptr(nm_v) && runtime.obj_kind(runtime.val_as_ptr(nm_v)) == runtime.KIND_STR {
+                vname = runtime.py_str_to_text(nm_v)
+            }
+        }
+    }
+    if arg < n_own_cells {
+        let msg = if vname.is_empty() {
+            "UnboundLocalError: cannot access local variable where it is not associated with a value"
+        } else {
+            f"UnboundLocalError: cannot access local variable '{vname}' where it is not associated with a value"
+        }
+        discard vm_set_err(msg)
+        return 1
+    }
+    let msg = if vname.is_empty() {
+        "NameError: cannot access free variable where it is not associated with a value in enclosing scope"
+    } else {
+        f"NameError: cannot access free variable '{vname}' where it is not associated with a value in enclosing scope"
+    }
+    discard vm_set_err(msg)
+    2
+}
+
 pub fn vm_set_unbound_deref_err(arg Int, n_own_cells Int) Int
     ensures result == 1 || result == 2
 {
-    if arg < n_own_cells {
-        discard vm_set_err("UnboundLocalError: cannot access local variable where it is not associated with a value")
-        return 1
-    }
-    discard vm_set_err("NameError: cannot access free variable where it is not associated with a value in enclosing scope")
-    2
+    vm_set_unbound_deref_err_co(0, arg, n_own_cells)
 }
 
 fn quicken_opcode(ins_ptr runtime.InsBufPtr, pc Int, new_op Int) Bool
@@ -729,41 +811,6 @@ fn quicken_opcode(ins_ptr runtime.InsBufPtr, pc Int, new_op Int) Bool
     ins_ptr.atomic_store_instr(pc, upd)
     discard runtime.atomic_add64(runtime.rt_ctrl(), runtime.PivotCtrlBlock.type.offset_of(spec_ops), 1)
     true
-}
-
-pub fn vm_exec_code(
-    co Int,
-    gdict Int,
-    lbuf_in Int,
-    nlocals_in Int,
-    closure_tup Int,
-    gen_ptr runtime.GenPtr,
-    active_cls Int,
-) Result[Int, Text]
-    ensures match result {
-    Ok(_) => co != 0
-    Err(_) => true
-}
-{
-    if co == 0 { return Err("SystemError: null code object") }
-    let ctrl = runtime.rt_ctrl()
-    let bdict = runtime.init_builtins_dict()
-    let rv = vm_exec_code_raw(
-        runtime.CodePtr.from_raw(co),
-        runtime.DictVal.from(gdict),
-        runtime.LocalsBufPtr.from_raw(lbuf_in),
-        nlocals_in,
-        runtime.TupleVal.from(closure_tup),
-        gen_ptr,
-        runtime.ClassScopeVal.from(active_cls),
-        runtime.RtCtrlPtr.from_raw(ctrl),
-        runtime.DictVal.from(bdict),
-    )
-    if rv == runtime.VAL_UNBOUND {
-        let msg = if runtime.exc_occurred() { runtime.py_exc_format(runtime.exc_get()) } else { "RuntimeError" }
-        return Err(msg)
-    }
-    Ok(rv)
 }
 
 pub pure fn classify_err_type(msg Text) Int
@@ -886,7 +933,11 @@ pub fn vm_exec_set_annotate(tgt Int, afn Int) Bool
         let tp = runtime.val_as_ptr(tgt)
         let tk = runtime.obj_kind(tp)
         if tk == runtime.KIND_FUNC {
-            runtime.write_i64(tp, runtime.PyFuncLayout.type.offset_of(annotate_fn_val), afn)
+            if runtime.val_is_ptr(afn) && runtime.obj_kind(runtime.val_as_ptr(afn)) == runtime.KIND_DICT {
+                runtime.write_i64(tp, runtime.PyFuncLayout.type.offset_of(ann_cache_dict), afn)
+            } else {
+                runtime.write_i64(tp, runtime.PyFuncLayout.type.offset_of(annotate_fn_val), afn)
+            }
             return true
         }
         if tk == runtime.KIND_CLASS {
@@ -939,6 +990,20 @@ pub fn rebind_class_member(mv Int, cdict Int, gdict Int, cls Int) Bool
             gdict,
             cls
         )
+        return true
+    } else if mk == runtime.KIND_TYPE_ALIAS {
+        let ta_v = runtime.read_i64(mp, runtime.PyTypeAliasLayout.type.offset_of(val))
+        discard rebind_class_func(ta_v, cdict, gdict, 0)
+        if runtime.val_is_ptr(gdict) && runtime.obj_kind(runtime.val_as_ptr(gdict)) == runtime.KIND_DICT {
+            match runtime.py_dict_get_str(gdict, "__name__") {
+                Some(mn) => {
+                    let old_m = runtime.read_i64(mp, runtime.PyTypeAliasLayout.type.offset_of(mod_val))
+                    runtime.write_i64(mp, runtime.PyTypeAliasLayout.type.offset_of(mod_val), mn)
+                    if old_m != 0 { runtime.py_decref(old_m) }
+                }
+                None => {}
+            }
+        }
         return true
     } else if mk == runtime.KIND_INSTANCE {
         let bp = runtime.py_inst_get_backing_prop(mv)

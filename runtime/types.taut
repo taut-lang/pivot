@@ -17,8 +17,17 @@ pub fn ensure_singletons() Int
     let existing = read_i64(ctrl, PivotCtrlBlock.type.offset_of(singletons))
     if existing > 0 { return existing }
 
-    // Allocate C-ABI PyTypeObject table (32 kinds * PYTYPE_TBL_STRIDE bytes each)
-    let ttab = RawBufPtr.alloc(32 * PYTYPE_TBL_STRIDE)
+    // Allocate C-ABI PyTypeObject table (PYTYPE_TBL_SLOTS kinds * PYTYPE_TBL_STRIDE bytes each)
+    let tp_name_off = PyTypeObjLayout.type.offset_of(tp_name)
+    let tp_meth_off = PyTypeObjLayout.type.offset_of(tp_methods)
+    let tp_sz = PyTypeObjLayout.type.size
+    if abi.abi_layout_field_in_struct(tp_name_off, 8, 8, tp_sz) != 1
+        || abi.abi_layout_field_in_struct(tp_meth_off, 8, 8, tp_sz) != 1
+        || abi.abi_layout_disjoint_fields(tp_name_off, 8, tp_meth_off, 8) != 1
+    {
+        return 0
+    }
+    let ttab = RawBufPtr.alloc(PYTYPE_TBL_SLOTS * PYTYPE_TBL_STRIDE)
     write_i64(ctrl, PivotCtrlBlock.type.offset_of(type_table), ttab.addr())
     discard init_type_entry(ttab, ObjKind.IntBig, "int")
     discard init_type_entry(ttab, ObjKind.FloatBox, "float")
@@ -77,8 +86,12 @@ fn init_type_entry(ttab RawBufPtr, kind ObjKind, name Text) Int
     ensures result >= 0 && result < 64
 {
     let kt = kind.tag().as(Int)
-    let k = if kt >= 0 && kt < 64 { kt } else { 0 }
-    let base = addr_add(ttab.addr(), k * PYTYPE_TBL_STRIDE)
+    let k = if kt >= 0 && kt < PYTYPE_TBL_SLOTS { kt } else { 0 }
+    let esz = PyTypeObjLayout.type.size
+    let off = if esz >= 1 && esz <= 4096 {
+        abi.abi_layout_table_entry_off(k, PYTYPE_TBL_STRIDE, PYTYPE_TBL_SLOTS, esz)
+    } else { -1 }
+    let base = addr_add(ttab.addr(), if off >= 0 { off } else { 0 })
     let nb = name.to_bytes()
     let nl = clamp_nonneg_len(nb.len())
     let cstr = RawBufPtr.alloc(nl + 1)
@@ -447,13 +460,34 @@ pub fn py_is_str_or_sub(v Int) Bool
     false
 }
 
+pub fn py_is_bytes_or_sub(v Int) Bool
+    ensures !result || v != 0
+{
+    if v == 0 || !val_is_ptr(v) { return false }
+    let p = val_as_ptr(v)
+    let k = obj_kind(p)
+    if k == KIND_BYTES { return true }
+    if k == KIND_INSTANCE {
+        match py_dict_get_str(read_i64(p, INST_OFF_DICT), "__bytes_val__") {
+            Some(bv) => {
+                let ok = val_is_ptr(bv) && obj_kind(val_as_ptr(bv)) == KIND_BYTES
+                py_decref(bv)
+                return ok
+            }
+            None => {}
+        }
+    }
+    false
+}
+
 pub fn py_str_to_text(v Int) Text
     ensures result.len() >= 0
 {
     if v == 0 { return "" }
     if !val_is_ptr(v) { return "" }
     let p = val_as_ptr(v)
-    if obj_kind(p) == KIND_INSTANCE {
+    let k = obj_kind(p)
+    if k == KIND_INSTANCE {
         match py_dict_get_str(read_i64(p, INST_OFF_DICT), "__str_val__") {
             Some(sv) => {
                 let out = if val_is_ptr(sv) && obj_kind(val_as_ptr(sv)) == KIND_STR {
@@ -467,6 +501,17 @@ pub fn py_str_to_text(v Int) Text
             None => { return "" }
         }
     }
+    if k < 0 || k > 255 || abi.abi_obj_kind_is_str_layout(k) != 1 { return "" }
+    py_raw_str_to_text(p)
+}
+
+pub fn py_bytes_to_text(v Int) Text
+    ensures result.len() >= 0
+{
+    if v == 0 || !val_is_ptr(v) { return "" }
+    let p = val_as_ptr(v)
+    let k = obj_kind(p)
+    if k != KIND_BYTES && k != KIND_BYTEARRAY { return "" }
     py_raw_str_to_text(p)
 }
 
@@ -910,12 +955,24 @@ pub fn py_get_buffer_info(v Int) (Bool, Int, Int, Int, Bool) {
         return (true, read_i64(p, MEMVIEW_OFF_DATA), read_len(p, OFF_OB_SIZE), if isz > 0 { isz } else { 1 }, ro)
     }
     if k == KIND_INSTANCE {
+        let arr_bk = read_i64(p, PyInstanceLayout.type.offset_of(backing))
+        if arr_bk != 0 && val_is_ptr(arr_bk) && obj_kind(val_as_ptr(arr_bk)) == KIND_ARRAY {
+            return py_get_buffer_info(arr_bk)
+        }
         let id = read_i64(p, INST_OFF_DICT)
         if id != 0 {
             match py_dict_get_str(id, "__bytes_val__") {
                 Some(bv) => {
                     let info = py_get_buffer_info(bv)
                     py_decref(bv)
+                    return if info.3 >= 1 { info } else { (info.0, info.1, info.2, 1, info.4) }
+                }
+                None => {}
+            }
+            match py_dict_get_str(id, "__pivot_ba_base__") {
+                Some(bav) => {
+                    let info = py_get_buffer_info(bav)
+                    py_decref(bav)
                     return if info.3 >= 1 { info } else { (info.0, info.1, info.2, 1, info.4) }
                 }
                 None => {}
@@ -1048,39 +1105,25 @@ pub fn py_memview_new(owner_val Int) Result[Int, Text]
     Ok(mv)
 }
 
-// Zero-copy contiguous slice of a memoryview (`mv[lo:hi]` shares exact underlying memory!)
+// Zero-copy contiguous/strided slice of a memoryview (element-indexed, supports re-entrant release during slice_adjust!)
 pub fn py_memview_subslice(mv_val Int, lo_in Int, hi_in Int) Int
     ensures result < 0
 {
-    let p = val_as_ptr(mv_val)
-    let dp = read_i64(p, MEMVIEW_OFF_DATA)
-    let owner_p = read_i64(p, MEMVIEW_OFF_OWNER)
-    let fl = read_i64(p, MEMVIEW_OFF_FLAGS) & (~RuntimeStdlibBufferId.MvFlagOwnRel.tag())
-    let lo = clamp_nonneg_len(lo_in)
-    let hi = clamp_nonneg_len(hi_in)
-    let nlen = if hi > lo { hi - lo } else { 0 }
-    if owner_p != 0 {
-        py_incref_ptr(owner_p)
-        discard py_ba_inc_exports(owner_p)
-    }
-    let obj = obj_alloc(KIND_MEMVIEW, MEMVIEW_OBJ_SIZE)
-    write_i64(obj, OFF_OB_SIZE, nlen)
-    write_i64(obj, MEMVIEW_OFF_DATA, addr_add(dp, lo))
-    write_i64(obj, MEMVIEW_OFF_OWNER, owner_p)
-    write_i64(obj, MEMVIEW_OFF_FLAGS, fl)
-    write_i64(obj, MEMVIEW_OFF_SHAPE, 0)
-    write_i64(obj, MEMVIEW_OFF_PY_OWNER, 0)
-    write_i64(obj, MEMVIEW_OFF_INNER, 0)
-    val_ptr(obj.as(MutPtr[CVoid]))
+    py_memview_subslice_strided(mv_val, lo_in, hi_in, 1)
 }
 
-pub fn py_memview_subslice_strided(mv_val Int, lo_in Int, hi_in Int, step Int) Int
+pub fn py_memview_subslice_from_snap(
+    dp Int,
+    owner_p Int,
+    py_own Int,
+    fl_in Int,
+    lo_in Int,
+    hi_in Int,
+    step Int,
+) Int
     ensures result < 0
 {
-    let p = val_as_ptr(mv_val)
-    let dp = read_i64(p, MEMVIEW_OFF_DATA)
-    let owner_p = read_i64(p, MEMVIEW_OFF_OWNER)
-    let fl = read_i64(p, MEMVIEW_OFF_FLAGS) & (~RuntimeStdlibBufferId.MvFlagOwnRel.tag())
+    let fl = fl_in & (~(RuntimeStdlibBufferId.MvFlagOwnRel.tag() | RuntimeStdlibBufferId.MvFlagHasHash.tag()))
     let isz0 = (fl >> 8) & 255
     let isz = if isz0 > 0 && isz0 <= 255 { isz0 } else { 1 }
     let orig_st = if (fl & 4) != 0 { fl >> 32 } else { isz }
@@ -1104,16 +1147,33 @@ pub fn py_memview_subslice_strided(mv_val Int, lo_in Int, hi_in Int, step Int) I
         py_incref_ptr(owner_p)
         discard py_ba_inc_exports(owner_p)
     }
+    if py_own != 0 { py_incref(py_own) }
     let obj = obj_alloc(KIND_MEMVIEW, MEMVIEW_OBJ_SIZE)
     write_i64(obj, OFF_OB_SIZE, cnt * isz)
     write_i64(obj, MEMVIEW_OFF_DATA, new_dp)
     write_i64(obj, MEMVIEW_OFF_OWNER, owner_p)
-    let base_fl = (fl & 0xFFFFFFFF) | 4
-    write_i64(obj, MEMVIEW_OFF_FLAGS, base_fl | (new_st << 32))
+    let out_fl = if new_st == isz {
+        (fl & 0xFFFFFFFF) & (~4)
+    } else {
+        ((fl & 0xFFFFFFFF) | 4) | (new_st << 32)
+    }
+    write_i64(obj, MEMVIEW_OFF_FLAGS, out_fl)
     write_i64(obj, MEMVIEW_OFF_SHAPE, 0)
-    write_i64(obj, MEMVIEW_OFF_PY_OWNER, 0)
+    write_i64(obj, MEMVIEW_OFF_PY_OWNER, py_own)
     write_i64(obj, MEMVIEW_OFF_INNER, 0)
+    write_i64(obj, MEMVIEW_OFF_HASH, 0)
     val_ptr(obj.as(MutPtr[CVoid]))
+}
+
+pub fn py_memview_subslice_strided(mv_val Int, lo_in Int, hi_in Int, step Int) Int
+    ensures result < 0
+{
+    let p = val_as_ptr(mv_val)
+    let dp = read_i64(p, MEMVIEW_OFF_DATA)
+    let owner_p = read_i64(p, MEMVIEW_OFF_OWNER)
+    let py_own = read_i64(p, MEMVIEW_OFF_PY_OWNER)
+    let fl = read_i64(p, MEMVIEW_OFF_FLAGS)
+    py_memview_subslice_from_snap(dp, owner_p, py_own, fl, lo_in, hi_in, step)
 }
 
 pub fn py_slice_new(start Int, stop Int, step Int, flags Int) Int

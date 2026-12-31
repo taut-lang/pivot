@@ -61,6 +61,19 @@ pub fn py_code_line_at(co Int, pc Int) Int
     if fl > 0 { fl } else { 1 }
 }
 
+pub fn py_code_raw_line_at(co Int, pc Int) Int
+    ensures result >= 0
+{
+    if co == 0 { return 0 }
+    let lptr = read_i64(co, CodeObjHdrLayout.type.offset_of(lines_ptr))
+    let n_ins = read_len(co, CodeObjHdrLayout.type.offset_of(ins_len))
+    if lptr != 0 && pc >= 0 && pc < n_ins {
+        let ln = abi.abi_pos_line(read_i64(lptr, pc * 8))
+        if ln > 0 { return ln }
+    }
+    0
+}
+
 pub fn py_exc_make_tb_at(node Int, lineno Int, lasti Int, next_tb Int) Int
     ensures result < 0
 {
@@ -174,6 +187,8 @@ pub fn py_build_frame_from_node(node Int, rem_back Int) Int
             if dfm_c != 0 && val_is_ptr(dfm_c) {
                 let co_c = read_i64(node, VmFrameLayout.type.offset_of(co))
                 let f_pc_c = vm_frame_get_pc(node)
+                let pc_cl_c = if f_pc_c < -1 { -1 } else if f_pc_c > 2147483647 { 2147483647 } else { f_pc_c }
+                py_dict_set_str(dfm_c, "f_lasti", py_int_val(abi.abi_frame_lasti_from_pc(pc_cl_c)))
                 if co_c != 0 { py_dict_set_str(dfm_c, "f_lineno", py_int_val(py_code_line_at(co_c, f_pc_c))) }
                 if rem_back > 0 {
                     let prev_c = read_i64(node, VmFrameLayout.type.offset_of(prev_frame))
@@ -211,6 +226,7 @@ pub fn py_build_frame_from_node(node Int, rem_back Int) Int
     let g = if g_raw != 0 { g_raw } else { read_i64(rt_ctrl(), PivotCtrlBlock.type.offset_of(cur_gdict)) }
     let gd = if g != 0 { g } else { py_dict_new() }
     py_dict_set_str(dfm, "f_globals", gd)
+    py_dict_set_str(dfm, "f_builtins", init_builtins_dict())
     if node != 0 {
         py_dict_set_str(dfm, "__pivot_node__", py_int_val(node))
     } else {
@@ -229,10 +245,20 @@ pub fn py_build_frame_from_node(node Int, rem_back Int) Int
     let co = if node != 0 { read_i64(node, VmFrameLayout.type.offset_of(co)) } else { 0 }
     let f_pc = if node != 0 { vm_frame_get_pc(node) } else { 0 }
     let f_ln = if co != 0 { py_code_line_at(co, f_pc) } else { 1 }
+    let pc_cl = if f_pc < -1 { -1 } else if f_pc > 2147483647 { 2147483647 } else { f_pc }
+    py_dict_set_str(dfm, "f_lasti", py_int_val(abi.abi_frame_lasti_from_pc(pc_cl)))
     py_dict_set_str(dfm, "f_lineno", py_int_val(f_ln))
+    py_dict_set_str(dfm, "f_trace", VAL_NONE)
+    py_dict_set_str(dfm, "f_trace_lines", VAL_TRUE)
+    py_dict_set_str(dfm, "f_trace_opcodes", VAL_FALSE)
     reg_s(dfm, "clear", RuntimeStdlibOsPosixId.SM10GcNoop.tag())
     if co != 0 {
-        let fv = py_dict_get_str(gd, "__file__") ?? 0
+        let gd_k = if val_is_ptr(gd) { obj_kind(val_as_ptr(gd)) } else { 0 }
+        let fv = if gd_k >= 0 && gd_k <= 255 && abi.abi_obj_kind_has_dict_layout(gd_k) == 1 && gd_k == KIND_DICT {
+            py_dict_get_str(gd, "__file__") ?? 0
+        } else {
+            0
+        }
         let fc = CodePtr.from_raw(co).to_code_view_compiled(fv, 0)
         if fv != 0 { py_decref(fv) }
         py_dict_set_str(dfm, "f_code", fc)
@@ -287,11 +313,11 @@ pub fn py_unwrap_seq_inst(v Int) Int
     ensures v != 0 || result == 0
 {
     if v == 0 { return 0 }
-    let id = read_i64(val_as_ptr(v), INST_OFF_DICT)
-    match py_dict_get_str(id, "__tuple_val__") {
+    match py_inst_tuple_backing(v) {
         Some(tv) => { return tv }
         None => {}
     }
+    let id = read_i64(val_as_ptr(v), INST_OFF_DICT)
     match py_dict_get_str(id, "__str_val__") {
         Some(sv) => { return sv }
         None => {}
@@ -435,6 +461,26 @@ pub fn py_exc_getattr_extra(obj Int, name Text) Option[Int]
         return Some(VAL_NONE)
     }
     if name.match("name" | "path") { return Some(VAL_NONE) }
+    if ec != 0 && val_is_ptr(ec) && obj_kind(val_as_ptr(ec)) == KIND_CLASS && name != "__getattr__" {
+        match py_class_lookup(ec, "__getattr__") {
+            Some(gm) => {
+                let nv = py_str_new(name)
+                let gr = py_call_reentrant_exc(gm, [obj, nv], 0)
+                py_decref(nv)
+                py_decref(gm)
+                match gr {
+                    Ok(rv) => { return Some(rv) }
+                    Err(ev) => {
+                        let is_ae = val_is_ptr(ev) && obj_kind(val_as_ptr(ev)) == KIND_EXCEPTION
+                            && read_i64(val_as_ptr(ev), PyExceptionLayout.type.offset_of(exc_id)) == EXC_ATTR_ERROR
+                        if is_ae { py_decref(ev) } else { exc_set(ev) }
+                        return None
+                    }
+                }
+            }
+            None => {}
+        }
+    }
     None
 }
 
@@ -774,7 +820,7 @@ pub pure fn py_builtin_module_name(bid Int) Text
     ensures result.len() >= 0
 {
     if bid >= 2076 && bid <= 2095 { return "_json" }
-    if bid >= 1950 && bid <= 1985 { return "_operator" }
+    if (bid >= 1950 && bid <= 1986) || (bid >= 2430 && bid <= 2444) { return "_operator" }
     if bid >= 2045 && bid <= 2055 { return "itertools" }
     if bid >= 2400 && bid <= 2406 { return "time" }
     if bid >= 2410 && bid <= 2412 { return "_abc" }
@@ -782,6 +828,8 @@ pub pure fn py_builtin_module_name(bid Int) Text
     if bid >= 1200 && bid <= 1229 { return "itertools" }
     if bid >= 1440 && bid <= 1459 { return "_bisect" }
     if (bid >= 1420 && bid <= 1439) || (bid >= 910 && bid <= 916) || (bid >= 990 && bid <= 994) { return "_heapq" }
+    if bid == S_FT_PARTIAL { return "functools" }
+    if bid == S_IO_STRINGIO || bid == S_IO_BYTESIO { return "_io" }
     if bid >= 1230 && bid <= 1249 { return "_functools" }
     if bid.match(1990 | 1991 | S_COL_DEQUE | S_COL_COUNTER | S_COL_DEFAULTDICT | S_COL_ODICT) {
         return "collections"
@@ -789,6 +837,10 @@ pub pure fn py_builtin_module_name(bid Int) Text
     if bid == 1992 || bid == 1993 { return "_string" }
     if bid >= 1995 && bid <= 1999 { return "_weakref" }
     if bid >= 2017 && bid <= 2021 { return "_abc" }
+    if (bid >= 2005 && bid <= 2011) || bid == 2015 || bid == 2022
+        || (bid >= 2240 && bid <= 2245) || (bid >= 2300 && bid <= 2317) {
+        return "_codecs"
+    }
     "builtins"
 }
 
@@ -1002,7 +1054,10 @@ pub fn py_exc_to_str(p Int) Text
                         }
                         Err(_) => {}
                     }
-                } else { py_decref(sm) }
+                } else {
+                    py_decref(sm)
+                    return py_exc_to_repr(val_ptr(p.as(MutPtr[CVoid])))
+                }
             }
             None => {}
         }
@@ -1073,6 +1128,25 @@ pub fn py_exc_to_repr(v Int) Text
 {
     let p = val_as_ptr(v)
     let ec = read_i64(p, PyExceptionLayout.type.offset_of(cls_val))
+    if ec != 0 && val_is_ptr(ec) && obj_kind(val_as_ptr(ec)) == KIND_CLASS {
+        match py_class_lookup(ec, "__repr__") {
+            Some(rm) => {
+                if val_is_ptr(rm) && obj_kind(val_as_ptr(rm)) == KIND_FUNC {
+                    let r = py_call_reentrant(rm, [v], 0)
+                    py_decref(rm)
+                    match r {
+                        Ok(rv) => {
+                            let s = py_val_to_str(rv)
+                            py_decref(rv)
+                            return s
+                        }
+                        Err(_) => {}
+                    }
+                } else { py_decref(rm) }
+            }
+            None => {}
+        }
+    }
     let nm = if ec != 0 && val_is_ptr(ec) && obj_kind(val_as_ptr(ec)) == KIND_CLASS {
         py_str_to_text(read_i64(val_as_ptr(ec), CLASS_OFF_NAME))
     } else { exc_type_name(read_i64(p, PyExceptionLayout.type.offset_of(exc_id))) }
@@ -1168,6 +1242,7 @@ pub fn py_unwrap_num_sub(v Int) (Int, Bool)
     let id = read_i64(val_as_ptr(v), INST_OFF_DICT)
     match py_dict_get_str(id, "__int_val__") { Some(iv) => { return (iv, true) } None => {} }
     match py_dict_get_str(id, "__float_val__") { Some(fv) => { return (fv, true) } None => {} }
+    match py_dict_get_str(id, "__complex_val__") { Some(cv) => { return (cv, true) } None => {} }
     match py_int_enum_value(v) { Some(i) => { return (py_int_val(i), true) } None => {} }
     (v, false)
 }
@@ -1179,75 +1254,4 @@ pub fn py_bind_op(tag Int, obj Int, name Text) Int
     let bm = py_bound_method_new(fn_v, obj)
     py_decref(fn_v)
     if bm < 0 { bm } else { VAL_NONE }
-}
-
-/// Outcome of custom instance `__lt__` comparison (replaces magic `-1`/`-2`/`-4` sentinels).
-@derive(Eq)
-@ffi.repr(UInt8)
-pub enum InstLtCmp {
-    Less        = 0
-    Equal       = 1
-    Greater     = 2
-    Error       = 3
-    FallThrough = 4
-}
-
-impl InstLtCmp {
-    @deny(wildcard_match)
-    pub pure fn to_cmp_opt(self) Option[Int]
-        ensures match result {
-        Some(v) => v >= -2 && v <= 1
-        None => true
-    }
-    {
-        match self {
-            InstLtCmp.Less => Some(-1)
-            InstLtCmp.Equal => Some(0)
-            InstLtCmp.Greater => Some(1)
-            InstLtCmp.Error => Some(-2)
-            InstLtCmp.FallThrough => None
-        }
-    }
-}
-
-pub fn py_inst_lt_cmp(a Int, b Int, only_custom Bool) InstLtCmp
-    ensures a != 0 || result == InstLtCmp.FallThrough
-{
-    if a == 0 { return InstLtCmp.FallThrough }
-    let pa = val_as_ptr(a)
-    if only_custom {
-        match py_class_lookup(read_i64(pa, PyInstanceLayout.type.offset_of(cls_val)), "__lt__") {
-            Some(ltf) => {
-                let is_cust = !val_is_ptr(ltf) || obj_kind(val_as_ptr(ltf)) != KIND_OP_CALLABLE
-                py_decref(ltf)
-                if !is_cust { return InstLtCmp.FallThrough }
-            }
-            None => { return InstLtCmp.FallThrough }
-        }
-    }
-    match py_getattr_opt(a, "__lt__") {
-        Some(m) => {
-            let r = py_call_reentrant_exc(m, [b], 0)
-            py_decref(m)
-            match r {
-                Ok(rv) => {
-                    if val_is_ptr(rv) && obj_kind(val_as_ptr(rv)) == KIND_NOTIMPL {
-                        py_decref(rv)
-                        return if only_custom { InstLtCmp.FallThrough } else { InstLtCmp.Error }
-                    }
-                    let lt = truthy_or_set_exc(rv); py_decref(rv)
-                    if exc_occurred() { return InstLtCmp.Error }
-                    if lt { return InstLtCmp.Less }
-                    if py_val_eq(a, b) { return InstLtCmp.Equal }
-                    if exc_occurred() { return InstLtCmp.Error }
-                    InstLtCmp.Greater
-                }
-                Err(ev) => {
-                    exc_set(ev)
-                    InstLtCmp.Error
-                }
-            }
-        }
-        None => InstLtCmp.FallThrough
-    }
 }

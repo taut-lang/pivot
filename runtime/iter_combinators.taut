@@ -437,7 +437,20 @@ fn iter_step_sequence(ip Int) Result[Option[Int], Text] {
             }
         }
     }
-    let tgt = read_i64(ip, PyIterLayout.type.offset_of(target))
+    let mt = atomic_load64(rt_ctrl(), CTRL_ACTIVE_THREADS) > 1
+    var tgt = 0
+    if mt {
+        py_lock(ip)
+        tgt = read_i64(ip, PyIterLayout.type.offset_of(target))
+        if tgt != 0 { py_incref(tgt) }
+        py_unlock(ip)
+        if tgt == 0 || !val_is_ptr(tgt) {
+            if tgt != 0 { py_decref(tgt) }
+            return Ok(None)
+        }
+    } else {
+        tgt = read_i64(ip, PyIterLayout.type.offset_of(target))
+    }
     let tp = val_as_ptr(tgt)
     let tk = obj_kind(tp)
     if tk == KIND_INSTANCE {
@@ -447,6 +460,7 @@ fn iter_step_sequence(ip Int) Result[Option[Int], Text] {
             Some(gm) => {
                 let r = py_call_reentrant_exc(gm, [py_int_val(idx)], 0)
                 py_decref(gm)
+                if mt { py_decref(tgt) }
                 match r {
                     Ok(v) => { return Ok(Some(v)) }
                     Err(ev) => {
@@ -462,14 +476,30 @@ fn iter_step_sequence(ip Int) Result[Option[Int], Text] {
                 }
             }
             None => {
+                if mt { py_decref(tgt) }
                 iter_exhaust_release(ip)
                 return Ok(None)
             }
         }
     }
+    if tk == KIND_DEQUE {
+        let idx = read_len(ip, PyIterLayout.type.offset_of(cur))
+        let n = read_len(tp, OFF_OB_SIZE)
+        if idx >= n {
+            if mt { py_decref(tgt) }
+            iter_exhaust_release(ip)
+            return Ok(None)
+        }
+        write_i64(ip, PyIterLayout.type.offset_of(cur), idx + 1)
+        let dv = py_deque_get(tgt, idx)
+        if mt { py_decref(tgt) }
+        return Ok(Some(dv?))
+    }
     if tk == KIND_LIST {
-        if atomic_load64(rt_ctrl(), CTRL_ACTIVE_THREADS) > 1 {
-            return Ok(py_list_iter_step_locked(tgt, ip))
+        if mt {
+            let res_l = py_list_iter_step_locked(tgt, ip)
+            py_decref(tgt)
+            return Ok(res_l)
         }
         let idx = read_len(ip, PyIterLayout.type.offset_of(cur))
         let n = read_len(tp, OFF_OB_SIZE)
@@ -487,38 +517,95 @@ fn iter_step_sequence(ip Int) Result[Option[Int], Text] {
         }
         return Ok(Some(v))
     }
-    let idx = read_len(ip, PyIterLayout.type.offset_of(cur))
-    let n = read_len(tp, OFF_OB_SIZE)
-    if idx >= n {
-        iter_exhaust_release(ip)
-        return Ok(None)
+    if tk == KIND_MEMVIEW {
+        let fl = read_i64(tp, MEMVIEW_OFF_FLAGS)
+        if (fl & (RuntimeStdlibBufferId.MvFlagReleased.tag() | RuntimeStdlibBufferId.MvFlagReleasing.tag())) != 0 {
+            if mt { py_decref(tgt) }
+            return Err("ValueError: operation forbidden on released memoryview object")
+        }
+        let isz0 = (fl >> 8) & 255
+        let isz = if isz0 > 0 { isz0 } else { 1 }
+        let n = read_len(tp, OFF_OB_SIZE) / isz
+        let idx = read_len(ip, PyIterLayout.type.offset_of(cur))
+        if idx >= n {
+            if mt { py_decref(tgt) }
+            iter_exhaust_release(ip)
+            return Ok(None)
+        }
+        write_i64(ip, PyIterLayout.type.offset_of(cur), idx + 1)
+        let ev = py_memview_elem_get(tp, idx)
+        if mt { py_decref(tgt) }
+        return Ok(Some(ev?))
     }
-    write_i64(ip, PyIterLayout.type.offset_of(cur), idx + 1)
+    var idx = 0
+    if mt {
+        py_lock(ip)
+        idx = read_len(ip, PyIterLayout.type.offset_of(cur))
+        let n_mt = read_len(tp, OFF_OB_SIZE)
+        if idx < n_mt {
+            write_i64(ip, PyIterLayout.type.offset_of(cur), idx + 1)
+        }
+        py_unlock(ip)
+        if idx >= n_mt {
+            py_decref(tgt)
+            iter_exhaust_release(ip)
+            return Ok(None)
+        }
+    } else {
+        idx = read_len(ip, PyIterLayout.type.offset_of(cur))
+        let n = read_len(tp, OFF_OB_SIZE)
+        if idx >= n {
+            iter_exhaust_release(ip)
+            return Ok(None)
+        }
+        write_i64(ip, PyIterLayout.type.offset_of(cur), idx + 1)
+    }
     if tk == KIND_TUPLE {
         let v = read_i64(read_i64(tp, TUPLE_OFF_ITEMS), idx * 8)
         py_incref(v)
+        if mt { py_decref(tgt) }
         return Ok(Some(v))
     }
     if tk == KIND_STR {
+        let n = read_len(tp, OFF_OB_SIZE)
         let dp = read_i64(tp, PyStrLayout.type.offset_of(data_ptr))
         let b = read_u8(dp, idx)
         var step = 1
         if b >= 0xF0 && idx + 4 <= n { step = 4 }
         else if b >= 0xE0 && idx + 3 <= n { step = 3 }
         else if b >= 0xC0 && idx + 2 <= n { step = 2 }
-        write_i64(ip, PyIterLayout.type.offset_of(cur), idx + step)
-        return Ok(Some(py_str_from_bytes_raw(addr_add(dp, idx).as(Ptr[UInt8]), step)))
+        if step > 1 {
+            if mt {
+                py_lock(ip)
+                write_i64(ip, PyIterLayout.type.offset_of(cur), idx + step)
+                py_unlock(ip)
+            } else {
+                write_i64(ip, PyIterLayout.type.offset_of(cur), idx + step)
+            }
+        }
+        let sv = py_str_from_bytes_raw(addr_add(dp, idx).as(Ptr[UInt8]), step)
+        if mt { py_decref(tgt) }
+        return Ok(Some(sv))
     }
-    if tk.match(KIND_BYTES | KIND_BYTEARRAY | KIND_MEMVIEW) {
-        return Ok(Some(py_int_val(read_u8(read_i64(tp, BYTES_OFF_DATA), idx))))
+    if tk.match(KIND_BYTES | KIND_BYTEARRAY) {
+        let bv = py_int_val(read_u8(read_i64(tp, BYTES_OFF_DATA), idx))
+        if mt { py_decref(tgt) }
+        return Ok(Some(bv))
     }
-    if tk == KIND_ARRAY { return Ok(Some(py_array_get(tgt, idx))) }
+    if tk == KIND_ARRAY {
+        let av = py_array_get(tgt, idx)
+        if mt { py_decref(tgt) }
+        return Ok(Some(av))
+    }
     if tk == KIND_STRUCT_ARRAY {
-        match py_struct_array_get(tgt, idx) {
+        let sr = py_struct_array_get(tgt, idx)
+        if mt { py_decref(tgt) }
+        match sr {
             Ok(v) => { return Ok(Some(v)) }
             Err(_) => { return Ok(None) }
         }
     }
+    if mt { py_decref(tgt) }
     Ok(None)
 }
 
@@ -535,23 +622,49 @@ pub fn py_iter_chain_step(ip Int) Result[Option[Int], Text]
     {
         st_it = wrapping { st_it + 1 }
         if st_it < 0 { st_it = 0 }
+        py_lock(ip)
         let cur = read_i64(ip, PyIterLayout.type.offset_of(target))
+        if cur != 0 { py_incref(cur) }
+        py_unlock(ip)
         if cur != 0 {
-            match py_iter_next_fallible(cur)? {
-                Some(v) => { return Ok(Some(v)) }
-                None => {
+            let nr = py_iter_next_fallible(cur)
+            match nr {
+                Ok(Some(v)) => {
                     py_decref(cur)
-                    write_i64(ip, PyIterLayout.type.offset_of(target), 0)
+                    return Ok(Some(v))
+                }
+                Ok(None) => {
+                    discard abi.abi_locked_ptr_swap_ok(1, 0)
+                    py_lock(ip)
+                    var old_c = 0
+                    if read_i64(ip, PyIterLayout.type.offset_of(target)) == cur {
+                        old_c = cur
+                        write_i64(ip, PyIterLayout.type.offset_of(target), 0)
+                    }
+                    py_unlock(ip)
+                    py_decref(cur)
+                    if old_c != 0 { py_decref(old_c) }
+                }
+                Err(e) => {
+                    py_decref(cur)
+                    return Err(e)
                 }
             }
         }
+        py_lock(ip)
         let outer = read_i64(ip, PyIterLayout.type.offset_of(orig_dict))
+        if outer != 0 { py_incref(outer) }
+        py_unlock(ip)
         if outer == 0 {
+            py_lock(ip)
             write_i64(ip, PyIterLayout.type.offset_of(step_or_flag), 8)
+            py_unlock(ip)
             return Ok(None)
         }
-        match py_iter_next_fallible(outer)? {
-            Some(next_src) => {
+        let or_res = py_iter_next_fallible(outer)
+        match or_res {
+            Ok(Some(next_src)) => {
+                py_decref(outer)
                 let next_it = match py_iter_new(next_src) {
                     Ok(nit) => {
                         py_decref(next_src)
@@ -562,15 +675,90 @@ pub fn py_iter_chain_step(ip Int) Result[Option[Int], Text]
                         return Err(e)
                     }
                 }
+                discard abi.abi_locked_ptr_swap_ok(1, 0)
+                py_lock(ip)
+                let prev_t = read_i64(ip, PyIterLayout.type.offset_of(target))
                 write_i64(ip, PyIterLayout.type.offset_of(target), next_it)
+                py_unlock(ip)
+                if prev_t != 0 { py_decref(prev_t) }
             }
-            None => {
-                py_decref(outer)
-                write_i64(ip, PyIterLayout.type.offset_of(orig_dict), 0)
+            Ok(None) => {
+                discard abi.abi_locked_ptr_swap_ok(1, 0)
+                py_lock(ip)
+                var old_o = 0
+                if read_i64(ip, PyIterLayout.type.offset_of(orig_dict)) == outer {
+                    old_o = outer
+                    write_i64(ip, PyIterLayout.type.offset_of(orig_dict), 0)
+                }
                 write_i64(ip, PyIterLayout.type.offset_of(step_or_flag), 8)
+                py_unlock(ip)
+                py_decref(outer)
+                if old_o != 0 { py_decref(old_o) }
                 return Ok(None)
+            }
+            Err(e) => {
+                py_decref(outer)
+                return Err(e)
             }
         }
     }
     Ok(None)
+}
+
+pub fn py_iter_repeat_step(ip Int) Option[Int]
+    ensures match result {
+    Some(_) => ip != 0
+    None => true
+}
+{
+    if ip == 0 { return None }
+    let rem = read_i64(ip, PyIterLayout.type.offset_of(cur))
+    if rem == 0 {
+        write_i64(ip, PyIterLayout.type.offset_of(step_or_flag), 8)
+        return None
+    }
+    if rem > 0 { write_i64(ip, PyIterLayout.type.offset_of(cur), rem - 1) }
+    let v = read_i64(ip, PyIterLayout.type.offset_of(orig_dict))
+    py_incref(v)
+    Some(v)
+}
+
+pub fn py_iter_chain_new(args List[Int], from_iterable Bool) Result[Int, Text]
+    ensures match result {
+    Ok(v) => v < 0
+    Err(_) => true
+}
+{
+    var outer = 0
+    if from_iterable {
+        if args.len() != 1 { return Err("TypeError: chain.from_iterable() takes exactly one argument") }
+        outer = py_iter_new(args[0])?
+    } else {
+        let tup = py_tuple_new(args.len())
+        var i = 0
+        while i < args.len()
+            invariant 0 <= i && i <= args.len()
+        {
+            py_tuple_set_init(tup, i, args[i])
+            i += 1
+        }
+        outer = match py_iter_new(tup) {
+            Ok(it) => {
+                py_decref(tup)
+                it
+            }
+            Err(e) => {
+                py_decref(tup)
+                return Err(e)
+            }
+        }
+    }
+    let it = obj_alloc(KIND_ITER, PyIterLayout.type.size)
+    write_i64(it, PyIterLayout.type.offset_of(target), 0)
+    write_i64(it, PyIterLayout.type.offset_of(cur), 0)
+    write_i64(it, PyIterLayout.type.offset_of(step_or_flag), 12)
+    write_i64(it, PyIterLayout.type.offset_of(orig_dict), outer)
+    write_i64(it, PyIterLayout.type.offset_of(exp_shape), 0)
+    let out = val_ptr(it.as(MutPtr[CVoid]))
+    if out < 0 { Ok(out) } else { Ok(VAL_NONE) }
 }

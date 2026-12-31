@@ -1,6 +1,7 @@
 // runtime/stdlib_io_buf.taut — Buffered `_io` Wrapper `peek`, `read`, `readinto`, `readline`, `seek`, `tell`
 
 import std.text
+import pivot.abi
 
 fn io_get_peek_buf(id Int) Int
     ensures id != 0 || result == 0
@@ -80,11 +81,62 @@ pub fn io_wrapper_read_buf(id Int, inner Int, args List[Int]) Result[Int, Text]
         }
     }
     let cur = io_get_peek_buf(id)
+    let req = if args.len() >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
     if cur == 0 {
+        let is_t = match py_dict_get_str(id, "_is_text") {
+            Some(tv) => {
+                let b = tv == VAL_TRUE
+                py_decref(tv)
+                b
+            }
+            None => false
+        }
+        if !is_t && req > 0 && val_is_ptr(inner) && obj_kind(val_as_ptr(inner)) == KIND_INSTANCE {
+            let first = io_delegate_call(inner, "read", [py_int_val(req)])?
+            if !val_is_ptr(first) || !obj_kind(val_as_ptr(first)).match(KIND_BYTES | KIND_BYTEARRAY) {
+                return Ok(first)
+            }
+            let flen = clamp_nonneg_len(read_len(val_as_ptr(first), OFF_OB_SIZE))
+            if flen == 0 || flen >= req { return Ok(first) }
+            var total = flen
+            var cap = if req <= 134217728 { req } else { 134217728 }
+            if cap < total { cap = total }
+            let buf = mem_alloc(if cap > 0 { cap } else { 1 })
+            let fdp = read_i64(val_as_ptr(first), if obj_kind(val_as_ptr(first)) == KIND_BYTEARRAY { PyByteArrayLayout.type.offset_of(data_ptr) } else { BYTES_OFF_DATA })
+            mem_copy(buf, fdp, flen)
+            py_decref(first)
+            var st_it = 0
+            while total < req && total < cap
+                invariant 0 <= st_it && 0 <= total && total <= cap
+            {
+                st_it = wrapping { st_it + 1 }
+                if st_it < 0 { st_it = 0 }
+                let rem = cap - total
+                let chunk = match io_delegate_call(inner, "read", [py_int_val(rem)]) {
+                    Ok(v) => v
+                    Err(e) => {
+                        mem_free(buf.as(MutPtr[CVoid]))
+                        return Err(e)
+                    }
+                }
+                let (okc, cdp, clen_raw, _, _) = py_get_buffer_info(chunk)
+                let clen = clamp_nonneg_len(clen_raw)
+                if !okc || clen <= 0 {
+                    py_decref(chunk)
+                    break
+                }
+                let take = if clen > cap - total { cap - total } else { clen }
+                if take > 0 { mem_copy(addr_add(buf, total), cdp, take) }
+                total += take
+                py_decref(chunk)
+            }
+            let out = py_bytes_new_raw(buf.as(Ptr[UInt8]), total)
+            mem_free(buf.as(MutPtr[CVoid]))
+            return Ok(out)
+        }
         let _res_v = io_delegate_call(inner, "read", args)?
         return Ok(_res_v)
     }
-    let req = if args.len() >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
     if req == 0 {
         py_decref(cur)
         return Ok(py_bytes_empty())
@@ -457,39 +509,55 @@ pub fn py_bio_readline_impl(p Int, args List[Int]) Result[Int, Text]
 }
 {
     if p == 0 { return Err("SystemError: null BytesIO") }
+    let lim = py_io_as_opt_index(args, -1)?
     if (read_i64(p, PyBytesIOLayout.type.offset_of(flags)) & 8) != 0 {
-        let _res_v = py_io_fd_readline(p, true)?
+        let _res_v = py_io_fd_readline(p, true, lim)?
         return Ok(_res_v)
     }
+    py_lock(p)
     let cur_len = read_len(p, OFF_OB_SIZE)
     let pos = read_len(p, PyBytesIOLayout.type.offset_of(pos))
     let buf = read_i64(p, PyBytesIOLayout.type.offset_of(buf))
-    let lim = if args.len() >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
+    let lim_c = if lim < -1 { -1 } else if lim > 134217728 { 134217728 } else { lim }
+    let max_b = abi.abi_readline_clamp_limit(lim_c, 134217728)
     var end = pos
     while end < cur_len
         invariant pos <= end
     {
-        if lim >= 0 && end - pos >= lim { break }
+        if end - pos >= max_b { break }
         let b = read_u8(buf, end)
         end += 1
         if b == 10 { break }
     }
-    let out = py_bytes_new_raw(addr_add(buf, pos).as(Ptr[UInt8]), if end > pos { end - pos } else { 0 })
+    let take = if end > pos { end - pos } else { 0 }
+    let tmp = if take > 0 && buf != 0 {
+        let tb = mem_alloc(take)
+        mem_copy(tb, addr_add(buf, pos), take)
+        tb
+    } else { 0 }
     write_i64(p, PyBytesIOLayout.type.offset_of(pos), end)
+    py_unlock(p)
+    let out = if tmp != 0 {
+        let bv = py_bytes_new_raw(tmp.as(Ptr[UInt8]), take)
+        mem_free(tmp.as(MutPtr[CVoid]))
+        bv
+    } else { py_bytes_empty() }
     Ok(out)
 }
 
-pub fn py_io_readlines_impl(self_val Int, is_b Bool) Result[Int, Text]
+pub fn py_io_readlines_impl(self_val Int, is_b Bool, args List[Int]) Result[Int, Text]
     ensures match result {
     Ok(_) => self_val != 0
     Err(_) => true
 }
 {
     if self_val == 0 { return Err("TypeError: expected IO stream") }
+    let hint = if args.len() >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
     let out = py_list_new(8)
+    var total = 0
     var st_it = 0
     while true
-        invariant 0 <= st_it
+        invariant 0 <= st_it && 0 <= total
     {
         st_it = wrapping { st_it + 1 }
         if st_it < 0 { st_it = 0 }
@@ -507,6 +575,8 @@ pub fn py_io_readlines_impl(self_val Int, is_b Bool) Result[Int, Text]
         }
         py_list_append(out, ln)
         py_decref(ln)
+        if lsz > 0 && total < 1073741824 { total += lsz }
+        if hint > 0 && total >= hint { break }
     }
     Ok(out)
 }
@@ -541,6 +611,79 @@ pub fn io_base_iter_next_impl(mid Int, self_val Int) Result[Int, Text]
     Ok(ln)
 }
 
+@lean_model("proofs/lean4/PivotMetatheory.lean#rtIoReadAvail_exact")
+fn io_file_init_impl(id Int, args List[Int], kw_names List[Text], kw_vals List[Int]) Result[Int, Text]
+    ensures match result {
+    Ok(v) => v == VAL_NONE
+    Err(_) => true
+}
+{
+    if args.len() < 1 { return Err("TypeError: FileIO() missing required argument 'file'") }
+    var mode_v = if args.len() >= 2 && args[1] != VAL_NONE { args[1] } else { 0 }
+    var closefd = if args.len() >= 3 { py_val_truthy(args[2]) } else { true }
+    var ki = 0
+    while ki < kw_names.len() && ki < kw_vals.len()
+        invariant 0 <= ki
+    {
+        if kw_names[ki] == "mode" && kw_vals[ki] != VAL_NONE { mode_v = kw_vals[ki] }
+        if kw_names[ki] == "closefd" { closefd = py_val_truthy(kw_vals[ki]) }
+        ki += 1
+    }
+    var mode = "r"
+    if mode_v != 0 {
+        if !val_is_ptr(mode_v) || obj_kind(val_as_ptr(mode_v)) != KIND_STR {
+            return Err(f"TypeError: FileIO() argument 'mode' must be str, not {py_type_name(mode_v)}")
+        }
+        mode = py_str_to_text(mode_v)
+    }
+    if mode.is_empty() || mode.contains("t") || mode.contains("U") {
+        return Err(f"ValueError: invalid mode: '{mode}'")
+    }
+    let bmode = if mode.contains("b") { mode } else { f"{mode}b" }
+    let mv = py_str_new(bmode)
+    let inner_r = call_m10_builtin(RuntimeObjectAttrsId.BOpen.tag(), [args[0], mv], ["closefd"], [val_bool(closefd)])
+    py_decref(mv)
+    let inner = match inner_r {
+        Ok(v) => v
+        Err(e) => {
+            if e.starts_with("ValueError:") && !e.contains(mode) {
+                return Err(f"ValueError: invalid mode: '{mode}'")
+            }
+            return Err(e)
+        }
+    }
+    let norm_mode = if val_is_ptr(inner) && obj_kind(val_as_ptr(inner)) == KIND_BYTESIO {
+        py_io_mode_text(read_i64(val_as_ptr(inner), PyBytesIOLayout.type.offset_of(flags)), true)
+    } else { bmode }
+    var blk_sz = 4096
+    if val_is_ptr(inner) && obj_kind(val_as_ptr(inner)) == KIND_BYTESIO {
+        let fdi = read_i64(val_as_ptr(inner), PyBytesIOLayout.type.offset_of(os_fd))
+        if fdi >= 0 {
+            match py_posix_fstat([py_int_val(fdi)]) {
+                Ok(stv) => {
+                    match py_getattr_opt(stv, "st_blksize") {
+                        Some(bv) => {
+                            let bi = py_as_int(bv)
+                            if bi > 0 { blk_sz = bi }
+                            py_decref(bv)
+                        }
+                        None => { exc_clear() }
+                    }
+                    py_decref(stv)
+                }
+                Err(_) => { exc_clear() }
+            }
+        }
+    }
+    py_dict_set_str(id, "_inner", inner); py_dict_set_str(id, "_is_text", VAL_FALSE)
+    py_dict_set_str(id, "closed", VAL_FALSE); py_dict_set_str(id, "closefd", val_bool(closefd))
+    py_dict_set_str(id, "_blksize", py_int_val(blk_sz))
+    py_dict_set_str(id, "_finalizing", VAL_FALSE)
+    let ms = py_str_new(norm_mode); py_dict_set_str(id, "mode", ms); py_decref(ms)
+    py_decref(inner)
+    Ok(VAL_NONE)
+}
+
 fn call_m10_io_wrapper_init(
     mid Int,
     id Int,
@@ -554,41 +697,96 @@ fn call_m10_io_wrapper_init(
 }
 {
     if mid == RuntimeStdlibIoWrappersId.M10IoSioInit.tag() {
+        if args.len() > 2 {
+            return Err(f"TypeError: StringIO() takes at most 2 positional arguments ({args.len()} given)")
+        }
         var init_v = if args.len() >= 1 { args[0] } else { VAL_NONE }
+        var has_nl = args.len() >= 2
+        var nl_v = if args.len() >= 2 { args[1] } else { VAL_NONE }
         var ki = 0
         while ki < kw_names.len() && ki < kw_vals.len()
             invariant 0 <= ki
         {
             if kw_names[ki] == "initial_value" { init_v = kw_vals[ki] }
+            else if kw_names[ki] == "newline" {
+                nl_v = kw_vals[ki]
+                has_nl = true
+            }
+            else { return Err(f"TypeError: '{kw_names[ki]}' is an invalid keyword argument for StringIO()") }
             ki += 1
+        }
+        var nl_mode = 0
+        var nl_store = py_str_new("\n")
+        if has_nl {
+            nl_mode = py_sio_parse_nl_mode(nl_v)?
+            py_decref(nl_store)
+            py_incref(nl_v)
+            nl_store = nl_v
         }
         var init_s = ""
         if init_v != VAL_NONE {
-            if !val_is_ptr(init_v) || obj_kind(val_as_ptr(init_v)) != KIND_STR {
-                return Err(f"TypeError: initial_value must be str or None, not {py_type_name(init_v)}")
+            init_s = match py_str_extract_raw(init_v) {
+                Some(s) => s
+                None => {
+                    py_decref(nl_store)
+                    return Err(f"TypeError: initial_value must be str or None, not {py_type_name(init_v)}")
+                }
             }
-            init_s = py_str_to_text(init_v)
         }
-        let inner = py_stringio_new(init_s)
+        let inner = py_stringio_new("")
+        let ip = val_as_ptr(inner)
+        write_i64(ip, PyStringIOLayout.type.offset_of(flags), nl_mode << 12)
+        if !init_s.is_empty() {
+            let trans = py_sio_translate_write(ip, init_s)
+            discard py_sio_write_text_at_pos(ip, trans)
+            write_i64(ip, SIO_OFF_POS, 0)
+        }
         py_dict_set_str(id, "_inner", inner); py_dict_set_str(id, "_is_text", VAL_FALSE)
-        py_dict_set_str(id, "closed", VAL_FALSE); py_dict_set_str(id, "newlines", VAL_NONE)
+        py_dict_set_str(id, "closed", VAL_FALSE)
+        py_dict_set_str(id, "_sio_nl_val", nl_store); py_decref(nl_store)
+        let nlm = py_nl_mask_to_val((read_i64(ip, PyStringIOLayout.type.offset_of(flags)) >> 9) & 7)
+        py_dict_set_str(id, "newlines", nlm); if nlm != VAL_NONE { py_decref(nlm) }
         py_decref(inner)
         return Ok(VAL_NONE)
     }
     if mid == RuntimeStdlibIoWrappersId.M10IoBioInit.tag() {
+        if args.len() > 1 {
+            return Err(f"TypeError: BytesIO() takes at most 1 positional argument ({args.len()} given)")
+        }
         var init_v = if args.len() >= 1 { args[0] } else { VAL_NONE }
         var ki = 0
         while ki < kw_names.len() && ki < kw_vals.len()
             invariant 0 <= ki
         {
             if kw_names[ki] == "initial_bytes" { init_v = kw_vals[ki] }
+            else { return Err(f"TypeError: '{kw_names[ki]}' is an invalid keyword argument for BytesIO()") }
             ki += 1
+        }
+        match py_dict_get_str(id, "_inner") {
+            Some(old_in) => {
+                let has_exp = val_is_ptr(old_in) && obj_kind(val_as_ptr(old_in)) == KIND_BYTESIO
+                    && read_i64(val_as_ptr(old_in), PyBytesIOLayout.type.offset_of(exports)) > 0
+                py_decref(old_in)
+                if has_exp {
+                    return Err("BufferError: Existing exports of data: object cannot be re-sized")
+                }
+            }
+            None => {}
         }
         var inner = 0
         if init_v != VAL_NONE {
-            let (ok, dp, blen, _, _) = py_get_buffer_info(init_v)
-            if !ok { return Err("TypeError: a bytes-like object is required") }
+            let mv = match py_memview_new_with_flags(init_v, 0) {
+                Ok(v) => v
+                Err(_) => {
+                    if exc_occurred() { exc_clear() }
+                    return Err("TypeError: a bytes-like object is required")
+                }
+            }
+            let mvp = val_as_ptr(mv)
+            let blen = clamp_nonneg_len(read_len(mvp, OFF_OB_SIZE))
+            let dp = read_i64(mvp, MEMVIEW_OFF_DATA)
             inner = py_bytesio_new(dp.as(Ptr[UInt8]), blen)
+            discard py_memview_release_impl(mv); py_decref(mv)
         } else {
             inner = py_bytesio_new(0.as(Ptr[UInt8]), 0)
         }
@@ -597,25 +795,7 @@ fn call_m10_io_wrapper_init(
         return Ok(VAL_NONE)
     }
     if mid == RuntimeStdlibIoWrappersId.M10IoFileInit.tag() {
-        if args.len() < 1 { return Err("TypeError: FileIO() missing required argument 'file'") }
-        var mode = if args.len() >= 2 && args[1] != VAL_NONE { py_str_to_text(args[1]) } else { "r" }
-        var closefd = if args.len() >= 3 { py_val_truthy(args[2]) } else { true }
-        var ki = 0
-        while ki < kw_names.len() && ki < kw_vals.len()
-            invariant 0 <= ki
-        {
-            if kw_names[ki] == "mode" && kw_vals[ki] != VAL_NONE { mode = py_str_to_text(kw_vals[ki]) }
-            if kw_names[ki] == "closefd" { closefd = py_val_truthy(kw_vals[ki]) }
-            ki += 1
-        }
-        let bmode = if mode.contains("b") { mode } else { f"{mode}b" }
-        let mv = py_str_new(bmode)
-        let inner = call_m10_builtin(RuntimeObjectAttrsId.BOpen.tag(), [args[0], mv], ["closefd"], [val_bool(closefd)])?
-        py_decref(mv)
-        py_dict_set_str(id, "_inner", inner); py_dict_set_str(id, "_is_text", VAL_FALSE)
-        py_dict_set_str(id, "closed", VAL_FALSE); py_dict_set_str(id, "closefd", val_bool(closefd))
-        let ms = py_str_new(mode); py_dict_set_str(id, "mode", ms); py_decref(ms)
-        py_dict_set_str(id, "name", args[0]); py_decref(inner)
+        discard io_file_init_impl(id, args, kw_names, kw_vals)?
         return Ok(VAL_NONE)
     }
     if mid == RuntimeStdlibIoWrappersId.M10IoBufInit.tag() {
@@ -661,6 +841,18 @@ fn call_m10_io_wrapper_write(id Int, inner Int, args List[Int]) Result[Int, Text
 }
 {
     if args.len() < 1 { return Err("TypeError: write() expects 1 argument") }
+    let is_cl = match py_dict_get_str(id, "closed") {
+        Some(cv) => {
+            let b = if cv == VAL_TRUE { 1 } else { 0 }
+            py_decref(cv)
+            b
+        }
+        None => 0
+    }
+    let fchk = abi.abi_fileio_fd_errno(0, is_cl, 0, 1, 1, 1)
+    if fchk == 1 { return Err("ValueError: I/O operation on closed file.") }
+    if fchk == 9 { return Err("OSError: [Errno 9] Bad file descriptor") }
+    if fchk == 2 { return Err("io.UnsupportedOperation: not writable") }
     let is_t = match py_dict_get_str(id, "_is_text") {
         Some(tv) => {
             let b = tv == VAL_TRUE
@@ -670,14 +862,23 @@ fn call_m10_io_wrapper_write(id Int, inner Int, args List[Int]) Result[Int, Text
         None => false
     }
     if !is_t {
-        let _res_v = io_delegate_call(inner, "write", args)?
+        let wr_r = io_delegate_call(inner, "write", args)
+        if val_is_ptr(inner) && obj_kind(val_as_ptr(inner)) == KIND_STRINGIO {
+            let nlm = py_nl_mask_to_val((read_i64(val_as_ptr(inner), PyStringIOLayout.type.offset_of(flags)) >> 9) & 7)
+            py_dict_set_str(id, "newlines", nlm); if nlm != VAL_NONE { py_decref(nlm) }
+        }
+        let _res_v = wr_r?
         return Ok(_res_v)
     }
     if !val_is_ptr(args[0]) || obj_kind(val_as_ptr(args[0])) != KIND_STR {
         return Err(f"TypeError: write() argument must be str, not {py_type_name(args[0])}")
     }
-    let s = py_str_to_text(args[0])
+    let s_raw = py_str_to_text(args[0])
     let clen = py_str_char_len(val_as_ptr(args[0]))
+    let cnl = io_text_custom_newline(id)
+    let nlc = if cnl == "\r" { 3 } else if cnl == "\r\n" { 4 } else { 0 }
+    let nla = abi.abi_textio_write_nl_action(nlc)
+    let s = if nla == 1 { s_raw.replace_all("\n", "\r") } else if nla == 2 { s_raw.replace_all("\n", "\r\n") } else { s_raw }
     let enc = io_get_str_attr(id, "encoding", "utf-8")
     let errs = io_get_str_attr(id, "errors", "strict")
     let el = to_ascii_lower(enc).replace_all("-", "_")
@@ -703,28 +904,39 @@ fn call_m10_io_wrapper_write(id Int, inner Int, args List[Int]) Result[Int, Text
     Ok(py_int_val(clen))
 }
 
-fn io_wrapper_readlines_all(self_val Int) Result[Int, Text]
+fn io_wrapper_readlines_all(self_val Int, args List[Int]) Result[Int, Text]
     ensures match result {
     Ok(_) => self_val != 0
     Err(_) => true
 }
 {
     if self_val == 0 { return Err("TypeError: expected IO stream") }
+    var hint = -1
+    if args.len() >= 1 && args[0] != VAL_NONE {
+        hint = match py_try_index(args[0]) {
+            Some(h) => h
+            None => { return Err(f"TypeError: argument should be integer or None, not '{py_type_name(args[0])}'") }
+        }
+    }
     let out = py_list_new(8)
     var err_m = ""
+    var total_read = 0
     var st_it = 0
     while true
-        invariant 0 <= st_it
+        invariant 0 <= st_it && 0 <= total_read
     {
         st_it = wrapping { st_it + 1 }
         if st_it < 0 { st_it = 0 }
         match call_m10_io_wrapper_method(RuntimeStdlibIoWrappersId.M10IoReadline.tag(), self_val, [], [], []) {
             Ok(ln) => {
-                if val_is_ptr(ln) && read_len(val_as_ptr(ln), OFF_OB_SIZE) == 0 {
+                let ln_sz = if val_is_ptr(ln) { clamp_nonneg_len(read_len(val_as_ptr(ln), OFF_OB_SIZE)) } else { 0 }
+                if ln_sz == 0 {
                     py_decref(ln)
                     break
                 }
                 py_list_append(out, ln); py_decref(ln)
+                total_read = if total_read <= 1073741824 - ln_sz { total_read + ln_sz } else { 1073741824 }
+                if hint > 0 && total_read >= hint { break }
             }
             Err(e) => {
                 err_m = e
@@ -773,6 +985,100 @@ fn io_wrapper_writelines_all(self_val Int, args List[Int]) Result[Int, Text]
     if em.len() > 0 { Err(em) } else { Ok(VAL_NONE) }
 }
 
+@lean_model("proofs/lean4/PivotMetatheory.lean#rtIoReadAvail_exact")
+fn io_file_repr_impl(self_val Int, id Int) Result[Int, Text] {
+    let p = val_as_ptr(self_val)
+    if !ObjPtr.from_raw(p).repr_enter() {
+        return Err("RuntimeError: reentrant call inside <_io.FileIO.__repr__>")
+    }
+    let cls = read_i64(p, PyInstanceLayout.type.offset_of(cls_val))
+    let cp = val_as_ptr(cls)
+    let cname = py_str_to_text(read_i64(cp, CLASS_OFF_NAME))
+    let cdict = read_i64(cp, PyClassLayout.type.offset_of(dict_val))
+    let mod_s = match py_dict_get_str(cdict, "__module__") {
+        Some(mv) => {
+            let s = if val_is_ptr(mv) && obj_kind(val_as_ptr(mv)) == KIND_STR { py_str_to_text(mv) } else { "_io" }
+            py_decref(mv); s
+        }
+        None => "_io"
+    }
+    let qual_s = match py_dict_get_str(cdict, "__qualname__") {
+        Some(qv) => {
+            let s = if val_is_ptr(qv) && obj_kind(val_as_ptr(qv)) == KIND_STR { py_str_to_text(qv) } else { cname }
+            py_decref(qv); s
+        }
+        None => cname
+    }
+    let full = f"{mod_s}.{qual_s}"
+    if io_is_closed(id) {
+        ObjPtr.from_raw(p).repr_leave()
+        return Ok(py_str_new(f"<{full} [closed]>"))
+    }
+    let mode_s = io_get_str_attr(id, "mode", "rb")
+    let cf_str = match py_dict_get_str(id, "closefd") {
+        Some(v) => {
+            let s = if py_val_truthy(v) { "True" } else { "False" }
+            py_decref(v)
+            s
+        }
+        None => "True"
+    }
+    match py_dict_get_str(id, "name") {
+        Some(nv) => {
+            let nr = py_val_to_repr(nv)
+            py_decref(nv)
+            if exc_occurred() {
+                ObjPtr.from_raw(p).repr_leave()
+                return Err(py_exc_format(exc_get()))
+            }
+            ObjPtr.from_raw(p).repr_leave()
+            return Ok(py_str_new(f"<{full} name={nr} mode='{mode_s}' closefd={cf_str}>"))
+        }
+        None => {}
+    }
+    let fd_i = match py_dict_get_str(id, "_inner") {
+        Some(inn) => {
+            let f = if val_is_ptr(inn) && obj_kind(val_as_ptr(inn)) == KIND_BYTESIO {
+                read_i64(val_as_ptr(inn), PyBytesIOLayout.type.offset_of(os_fd))
+            } else { -1 }
+            py_decref(inn); f
+        }
+        None => -1
+    }
+    ObjPtr.from_raw(p).repr_leave()
+    Ok(py_str_new(f"<{full} fd={fd_i} mode='{mode_s}' closefd={cf_str}>"))
+}
+
+@lean_model("proofs/lean4/PivotMetatheory.lean#rtIoReadAvail_exact")
+fn io_file_setattr_impl(self_val Int, args List[Int]) Result[Int, Text] {
+    if args.len() < 2 { return Err("TypeError: __setattr__ expects 2 arguments") }
+    let aname = py_str_to_text(args[0])
+    if aname.match("mode" | "closed" | "_blksize" | "closefd") {
+        return Err(f"AttributeError: attribute '{aname}' of '_io.FileIO' objects is not writable")
+    }
+    if aname == "_finalizing" {
+        if !val_is_bool(args[1]) {
+            return Err("TypeError: attribute value type must be bool")
+        }
+    }
+    let _rv = py_instance_raw_setattr(self_val, aname, args[1])?
+    Ok(_rv)
+}
+
+@lean_model("proofs/lean4/PivotMetatheory.lean#rtIoReadAvail_exact")
+fn io_file_delattr_impl(self_val Int, args List[Int]) Result[Int, Text] {
+    if args.len() < 1 { return Err("TypeError: __delattr__ expects 1 argument") }
+    let aname = py_str_to_text(args[0])
+    if aname == "_finalizing" {
+        return Err("TypeError: can't delete numeric/char attribute")
+    }
+    if aname.match("mode" | "closed" | "_blksize" | "closefd") {
+        return Err(f"AttributeError: attribute '{aname}' of '_io.FileIO' objects is not writable")
+    }
+    let _rv = py_instance_raw_delattr(self_val, aname)?
+    Ok(_rv)
+}
+
 pub fn call_m10_io_wrapper_method(
     mid Int,
     self_in Int,
@@ -804,10 +1110,41 @@ pub fn call_m10_io_wrapper_method(
         return Err("TypeError: expected _io stream object")
     }
     let id = read_i64(val_as_ptr(self_val), INST_OFF_DICT)
+    if mid == RuntimeStdlibIoWrappersId.M10IoFileRepr.tag() {
+        let _res_v = io_file_repr_impl(self_val, id)?; return Ok(_res_v)
+    }
+    if mid == RuntimeStdlibIoWrappersId.M10IoFileSetattr.tag() {
+        let _res_v = io_file_setattr_impl(self_val, args)?; return Ok(_res_v)
+    }
+    if mid == RuntimeStdlibIoWrappersId.M10IoFileDelattr.tag() {
+        let _res_v = io_file_delattr_impl(self_val, args)?; return Ok(_res_v)
+    }
     if RuntimeStdlibIoWrappersId.from_tag(mid).match(Some(RuntimeStdlibIoWrappersId.M10IoSioInit) |
         Some(RuntimeStdlibIoWrappersId.M10IoBioInit) | Some(RuntimeStdlibIoWrappersId.M10IoFileInit) |
         Some(RuntimeStdlibIoWrappersId.M10IoBufInit) | Some(RuntimeStdlibIoWrappersId.M10IoTxtInit)) {
-        let _res_v = call_m10_io_wrapper_init(mid, id, args, kw_names, kw_vals)?; return Ok(_res_v)
+        let _res_v = call_m10_io_wrapper_init(mid, id, args, kw_names, kw_vals)?
+        if mid == RuntimeStdlibIoWrappersId.M10IoFileInit.tag() && args.len() >= 1 {
+            match py_setattr_val(self_val, "name", args[0]) {
+                Ok(v) => { py_decref(v) }
+                Err(e) => {
+                    if py_is_int(args[0]) {
+                        match py_dict_get_str(id, "_inner") {
+                            Some(inn) => {
+                                if val_is_ptr(inn) && obj_kind(val_as_ptr(inn)) == KIND_BYTESIO {
+                                    let ip = val_as_ptr(inn)
+                                    let fl = read_i64(ip, PyBytesIOLayout.type.offset_of(flags))
+                                    write_i64(ip, PyBytesIOLayout.type.offset_of(flags), fl & (~2))
+                                }
+                                py_decref(inn)
+                            }
+                            None => {}
+                        }
+                    }
+                    return Err(e)
+                }
+            }
+        }
+        return Ok(_res_v)
     }
     if mid == RuntimeStdlibIoWrappersId.M10IoEnter.tag() || mid == RuntimeStdlibIoWrappersId.M10IoIter.tag() {
         if io_is_closed(id) { return Err("ValueError: I/O operation on closed file.") }
@@ -826,8 +1163,29 @@ pub fn call_m10_io_wrapper_method(
         return Ok(ln)
     }
     if mid == RuntimeStdlibIoWrappersId.M10IoDetach.tag() {
+        let can_detach = match py_dict_get_str(id, "buffer") {
+            Some(bv) => {
+                py_decref(bv)
+                true
+            }
+            None => match py_dict_get_str(id, "raw") {
+                Some(rv) => {
+                    py_decref(rv)
+                    true
+                }
+                None => false
+            }
+        }
+        if !can_detach {
+            let _uv = io_raise_unsupported_op("detach")?
+            return Ok(_uv)
+        }
         match py_dict_get_str(id, "_inner") {
             Some(inn) => {
+                if inn == VAL_NONE {
+                    py_decref(inn)
+                    return Err("ValueError: underlying buffer has been detached")
+                }
                 py_dict_set_str(id, "_inner", VAL_NONE)
                 return Ok(inn)
             }
@@ -849,15 +1207,35 @@ pub fn call_m10_io_wrapper_method(
         return Ok(VAL_NONE)
     }
     let inner = py_dict_get_str(id, "_inner") ?? VAL_NONE
+    if mid == RuntimeStdlibIoWrappersId.M10IoGetstate.tag() {
+        let r = py_io_wrapper_getstate(id, inner)
+        if inner != VAL_NONE { py_decref(inner) }
+        let _rv = r?; return Ok(_rv)
+    }
+    if mid == RuntimeStdlibIoWrappersId.M10IoSetstate.tag() {
+        let r = py_io_wrapper_setstate(self_val, id, inner, args)
+        if inner != VAL_NONE { py_decref(inner) }
+        let _rv = r?; return Ok(_rv)
+    }
     if mid == RuntimeStdlibIoWrappersId.M10IoClose.tag() {
-        py_dict_set_str(id, "closed", VAL_TRUE)
         if inner != VAL_NONE {
-            discard io_delegate_call(inner, "close", [])
+            let cr = io_delegate_call(inner, "close", [])
             py_decref(inner)
+            let cv = cr?
+            py_decref(cv)
         }
+        py_dict_set_str(id, "closed", VAL_TRUE)
         return Ok(VAL_NONE)
     }
     if inner == VAL_NONE { return Err("ValueError: I/O operation on uninitialized or detached file") }
+    if args.len() < 1 && RuntimeStdlibIoWrappersId.from_tag(mid).match(
+        Some(RuntimeStdlibIoWrappersId.M10IoReadinto) | Some(RuntimeStdlibIoWrappersId.M10IoReadinto1) |
+        Some(RuntimeStdlibIoWrappersId.M10IoSeek) | Some(RuntimeStdlibIoWrappersId.M10IoWrite) |
+        Some(RuntimeStdlibIoWrappersId.M10IoWritelines)
+    ) {
+        py_decref(inner)
+        return Err("TypeError: missing required positional argument")
+    }
     if mid == RuntimeStdlibIoWrappersId.M10IoFileno.tag() {
         match py_getattr_opt(inner, "fileno") {
             Some(fm) => { py_decref(fm) }
@@ -896,7 +1274,7 @@ pub fn call_m10_io_wrapper_method(
         if !custom_nl.is_empty() { io_text_readline_custom_nl(id, inner, custom_nl, args) }
         else { match io_wrapper_readline_buf(id, inner, args) { Ok(v) => io_decode_if_text(id, v) Err(e) => Err(e) } }
     } else if mid == RuntimeStdlibIoWrappersId.M10IoReadlines.tag() {
-        io_wrapper_readlines_all(self_val)
+        io_wrapper_readlines_all(self_val, args)
     } else if mid == RuntimeStdlibIoWrappersId.M10IoWrite.tag() {
         call_m10_io_wrapper_write(id, inner, args)
     } else if mid == RuntimeStdlibIoWrappersId.M10IoWritelines.tag() {

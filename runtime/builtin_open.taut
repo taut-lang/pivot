@@ -6,6 +6,7 @@
 
 import std.os.fs
 import std.text
+import pivot.abi
 
 @lean_model("proofs/lean4/PivotMetatheory.lean#rtIoReadAvail_exact")
 fn py_decode_text_bytes(bs Bytes, enc_in Text, errs_in Text, univ_nl Bool) Result[Text, Text] {
@@ -178,13 +179,52 @@ pub fn py_sio_check_pending_err(p Int) Result[Int, Text] {
     Ok(0)
 }
 
+pub fn py_sio_char_len(p Int) Int
+    ensures result >= 0
+{
+    if p == 0 { return 0 }
+    let blen = clamp_nonneg_len(read_len(p, PyStringIOLayout.type.offset_of(len)))
+    let buf = read_i64(p, PyStringIOLayout.type.offset_of(buf))
+    var i = 0
+    var chars = 0
+    while i < blen
+        invariant 0 <= i && i <= blen && blen <= 134217728 && 0 <= chars && chars <= 134217728
+    {
+        let b = read_u8(buf, i)
+        let step = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+        i = if i + step <= blen { i + step } else { blen }
+        if chars < 134217728 { chars += 1 }
+    }
+    chars
+}
+
 @lean_model("proofs/lean4/PivotMetatheory.lean#rtIoReadAvail_exact")
-pub fn py_flush_text_encoded(path_s Text, txt Text, enc_v Int, err_v Int) {
+pub fn py_flush_text_encoded(path_s Text, txt Text, enc_v Int, err_v Int, append_only Bool) {
+    if append_only && txt.is_empty() { return }
     let enc = if enc_v != 0 && val_is_ptr(enc_v) { py_str_to_text(enc_v) } else { "utf-8" }
     let errs = if err_v != 0 && val_is_ptr(err_v) { py_str_to_text(err_v) } else { "strict" }
     let enc_l = to_ascii_lower(enc).replace_all("_", "-")
+    var bs = Bytes.new(0)
+    if append_only && fs.exists(path_s) {
+        match fs.read_bytes(path_s) {
+            Ok(prev) => { bs = prev }
+            Err(_) => {} // @allow(silent_err_swallow: unreadable append target falls back to fresh buffer)
+        }
+    }
     if (enc_l == "utf-8" || enc_l == "utf8") && errs == "strict" {
-        discard fs.OsFs.write(path_s, txt)
+        if !append_only {
+            discard fs.OsFs.write(path_s, txt)
+            return
+        }
+        let tn = clamp_nonneg_len(txt.len())
+        var ti = 0
+        while ti < tn && ti < txt.len()
+            invariant 0 <= ti && ti <= tn
+        {
+            bs.push((txt.byte_at(ti) & 255).as(UInt8))
+            ti += 1
+        }
+        discard fs.write_bytes(path_s, bs)
         return
     }
     match py_str_encode_codec(txt, enc, errs) {
@@ -192,7 +232,6 @@ pub fn py_flush_text_encoded(path_s Text, txt Text, enc_v Int, err_v Int) {
             let bp = val_as_ptr(bv)
             let bn = clamp_nonneg_len(read_len(bp, OFF_OB_SIZE))
             let bdp = read_i64(bp, BYTES_OFF_DATA)
-            var bs = Bytes.new(0)
             var i = 0
             while i < bn
                 invariant 0 <= i && i <= bn
@@ -203,7 +242,9 @@ pub fn py_flush_text_encoded(path_s Text, txt Text, enc_v Int, err_v Int) {
             py_decref(bv)
             discard fs.write_bytes(path_s, bs)
         }
-        Err(_) => { discard fs.OsFs.write(path_s, txt) }
+        Err(_) => {
+            if !append_only { discard fs.OsFs.write(path_s, txt) }
+        }
     }
 }
 
@@ -391,7 +432,15 @@ fn open_binary_file(path_s Text, mode Text, nm_v Int, closefd Bool) Result[Int, 
 }
 
 @lean_model("proofs/lean4/PivotMetatheory.lean#rtIoReadAvail_exact")
-fn open_text_file(path_s Text, mode Text, nm_v Int, encoding Text, errors Text, univ_nl Bool) Result[Int, Text] {
+fn open_text_file(
+    path_s Text,
+    mode Text,
+    nm_v Int,
+    encoding Text,
+    errors Text,
+    univ_nl Bool,
+    nl_code Int
+) Result[Int, Text] {
     if mode.contains("x") && !path_s.is_empty() && fs.exists(path_s) {
         py_decref(nm_v)
         return Err(f"FileExistsError: [Errno 17] File exists: '{path_s}'")
@@ -413,9 +462,22 @@ fn open_text_file(path_s Text, mode Text, nm_v Int, encoding Text, errors Text, 
             }
         }
         var init_s = ""
+        var append_raw = false
         if (mode.contains("a") || mode.contains("r")) && !mode.contains("w") && !path_s.is_empty() {
-            match fs.OsFs.read(path_s) {
-                Ok(s) => { init_s = s }
+            match fs.read_bytes(path_s) {
+                Ok(bs) => {
+                    match py_decode_text_bytes(bs, encoding, errors, false) {
+                        Ok(s) => { init_s = s }
+                        Err(e) => {
+                            if mode.contains("a") && !mode.contains("+") {
+                                append_raw = true
+                            } else {
+                                py_decref(nm_v)
+                                return Err(e)
+                            }
+                        }
+                    }
+                }
                 Err(_) => {
                     if mode.contains("r") {
                         py_decref(nm_v)
@@ -425,6 +487,16 @@ fn open_text_file(path_s Text, mode Text, nm_v Int, encoding Text, errors Text, 
             }
         }
         let sio = py_stringio_new(init_s)
+        let nl_act = if nl_code >= 0 && nl_code <= 4 { abi.abi_textio_write_nl_action(nl_code) } else { 0 }
+        let sio_nl_mode = if nl_act == 1 { 3 } else if nl_act == 2 { 4 } else { 0 }
+        if sio_nl_mode != 0 {
+            let p_sio = val_as_ptr(sio)
+            write_i64(
+                p_sio,
+                PyStringIOLayout.type.offset_of(flags),
+                (read_i64(p_sio, PyStringIOLayout.type.offset_of(flags)) & (~(7 << 12))) | (sio_nl_mode << 12)
+            )
+        }
         if univ_nl {
             write_i64(
                 val_as_ptr(sio),
@@ -432,7 +504,15 @@ fn open_text_file(path_s Text, mode Text, nm_v Int, encoding Text, errors Text, 
                 read_i64(val_as_ptr(sio), PyStringIOLayout.type.offset_of(flags)) | 256
             )
         }
-        if mode.contains("a") { write_i64(val_as_ptr(sio), SIO_OFF_POS, init_s.len()) }
+        if append_raw {
+            write_i64(
+                val_as_ptr(sio),
+                PyStringIOLayout.type.offset_of(flags),
+                read_i64(val_as_ptr(sio), PyStringIOLayout.type.offset_of(flags)) | 1048576
+            )
+        } else if mode.contains("a") {
+            write_i64(val_as_ptr(sio), SIO_OFF_POS, py_sio_char_len(val_as_ptr(sio)))
+        }
         py_sio_set_codec(sio, encoding, errors)
         discard py_io_set_disk_path(sio, nm_v, true)
         discard py_io_set_mode_bits(sio, mode)
@@ -532,9 +612,12 @@ fn call_builtin_open(args List[Int], kw_names List[Text], kw_vals List[Int]) Res
     }
     var has_nl_arg = false
     var empty_nl = false
+    var nl_code = 0
     if nargs >= 6 && args[5] != VAL_NONE {
         has_nl_arg = true
-        empty_nl = py_str_to_text(args[5]).is_empty()
+        let nls = py_str_to_text(args[5])
+        empty_nl = nls.is_empty()
+        nl_code = if nls == "" { 1 } else if nls == "\n" { 2 } else if nls == "\r" { 3 } else if nls == "\r\n" { 4 } else { 0 }
     }
     var univ_nl = !has_nl_arg
     var opener_fn = 0
@@ -556,7 +639,9 @@ fn call_builtin_open(args List[Int], kw_names List[Text], kw_vals List[Int]) Res
         if kw_names[ki] == "newline" && kw_vals[ki] != VAL_NONE {
             has_nl_arg = true
             univ_nl = false
-            empty_nl = py_str_to_text(kw_vals[ki]).is_empty()
+            let nls = py_str_to_text(kw_vals[ki])
+            empty_nl = nls.is_empty()
+            nl_code = if nls == "" { 1 } else if nls == "\n" { 2 } else if nls == "\r" { 3 } else if nls == "\r\n" { 4 } else { 0 }
         }
         if kw_names[ki] == "opener" && kw_vals[ki] != VAL_NONE { opener_fn = kw_vals[ki] }
         if kw_names[ki] == "closefd" { closefd = py_val_truthy(kw_vals[ki]) }
@@ -600,8 +685,21 @@ fn call_builtin_open(args List[Int], kw_names List[Text], kw_vals List[Int]) Res
         return Ok(io_v)
     }
     if py_is_int(args[0]) {
+        if val_is_bool(args[0]) {
+            discard py_emit_warning("bool is used as a file descriptor", "RuntimeWarning")?
+        }
         let fd_i = py_as_int(args[0])
         if fd_i < 0 { return Err("ValueError: negative file descriptor") }
+        if posix_fd_lookup_path(fd_i).is_none() {
+            match fs.fstat(fd_i) {
+                Err(e) => { return Err(os_posix_err_to_py(e, "open", "")) }
+                Ok(st) => {
+                    if (st.mode & 0o170000) == 0o040000 {
+                        return Err("IsADirectoryError: [Errno 21] Is a directory")
+                    }
+                }
+            }
+        }
         let is_b = mode.contains("b")
         let is_w = mode.contains("w") || mode.contains("a") || mode.contains("x") || mode.contains("+")
         let io_v = py_io_open_os_fd(fd_i, is_b, is_w, closefd)
@@ -630,16 +728,49 @@ fn call_builtin_open(args List[Int], kw_names List[Text], kw_vals List[Int]) Res
         }
         return Ok(io_v)
     }
+    let is_ss = if py_is_str_or_sub(args[0]) { 1 } else { 0 }
+    let is_bs = if py_is_bytes_or_sub(args[0]) { 1 } else { 0 }
+    let is_po = if val_is_ptr(args[0]) && obj_kind(val_as_ptr(args[0])) == KIND_PATH { 1 } else { 0 }
+    var has_fp = 0
+    if is_ss == 0 && is_bs == 0 && is_po == 0 && val_is_ptr(args[0]) && obj_kind(val_as_ptr(args[0])) == KIND_INSTANCE {
+        match py_getattr_opt(args[0], "__fspath__") {
+            Some(fm) => {
+                py_decref(fm)
+                has_fp = 1
+            }
+            None => { exc_clear() }
+        }
+    }
+    if abi.abi_fspath_kind_allowed(is_ss, is_bs, is_po, has_fp) == 0 {
+        return Err(f"TypeError: expected str, bytes or os.PathLike object, not {py_type_name(args[0])}")
+    }
     let path_s = py_val_to_path_text(args[0])
     if text_has_nul(path_s) { return Err("ValueError: embedded null byte") }
     if !path_s.is_empty() && fs.is_dir(path_s) {
         return Err(f"IsADirectoryError: [Errno 21] Is a directory: '{path_s}'")
     }
+    if mode.contains("b") && buffering == 0 {
+        let mods = init_stdlib_modules()
+        match py_dict_get_str(mods, "_io") {
+            Some(mio) => {
+                match py_dict_get_str(py_module_dict(mio), "FileIO") {
+                    Some(fcls) => {
+                        let mv = py_str_new(mode)
+                        let r = py_call_reentrant(fcls, [args[0], mv, val_bool(closefd)], 0)
+                        py_decref(mv); py_decref(fcls); py_decref(mio)
+                        return r
+                    }
+                    None => { py_decref(mio) }
+                }
+            }
+            None => {}
+        }
+    }
     let nm_v = if val_is_ptr(args[0]) && obj_kind(val_as_ptr(args[0])) == KIND_BYTES {
         py_incref(args[0]); args[0]
     } else { py_str_new(path_s) }
     if mode.contains("b") { return open_binary_file(path_s, mode, nm_v, closefd) }
-    open_text_file(path_s, mode, nm_v, encoding, errors, univ_nl)
+    open_text_file(path_s, mode, nm_v, encoding, errors, univ_nl, nl_code)
 }
 
 @lean_model("proofs/lean4/PivotMetatheory.lean#rtIoReadAvail_exact")

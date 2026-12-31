@@ -5,6 +5,7 @@
 
 import pivot.front
 import pivot.runtime
+import std.text
 
 fn ast_get_cls(dast Int, name Text) Int
     ensures dast != 0 || result < 0
@@ -524,11 +525,33 @@ fn ast_convert_stmt(ast front.AstModule, sid Int, dast Int) Int
         return nd
     }
     if k == front.FrontStmtId.StFor.tag() {
-        let nd = ast_mk_node(dast, "For")
+        let nd = ast_mk_node(dast, if (s.op & 1) != 0 { "AsyncFor" } else { "For" })
         discard ast_set_attr_owned(nd, "target", ast_convert_expr(ast, s.a, dast, "Store"))
         discard ast_set_attr_owned(nd, "iter", ast_convert_expr(ast, s.b, dast, "Load"))
         discard ast_set_attr_owned(nd, "body", ast_convert_stmts(ast, s.body, dast))
         discard ast_set_attr_owned(nd, "orelse", ast_convert_stmts(ast, s.orelse, dast))
+        discard ast_set_attr(nd, "type_comment", runtime.VAL_NONE)
+        discard ast_set_loc(nd, s.line, 0, 0)
+        return nd
+    }
+    if k == front.FrontStmtId.StWith.tag() {
+        let nd = ast_mk_node(dast, if (s.op & 1) != 0 { "AsyncWith" } else { "With" })
+        let items = runtime.py_list_new(1)
+        let wi = ast_mk_node(dast, "withitem")
+        discard ast_set_attr_owned(wi, "context_expr", ast_convert_expr(ast, s.a, dast, "Load"))
+        if s.b >= 0 {
+            discard ast_set_attr_owned(wi, "optional_vars", ast_convert_expr(ast, s.b, dast, "Store"))
+        } else if !s.name.is_empty() {
+            let nv = ast_mk_node(dast, "Name")
+            discard ast_set_attr_owned(nv, "id", runtime.py_str_new(s.name))
+            discard ast_set_attr_owned(nv, "ctx", ast_mk_node(dast, "Store"))
+            discard ast_set_attr_owned(wi, "optional_vars", nv)
+        } else {
+            discard ast_set_attr(wi, "optional_vars", runtime.VAL_NONE)
+        }
+        runtime.py_list_append(items, wi); runtime.py_decref(wi)
+        discard ast_set_attr_owned(nd, "items", items)
+        discard ast_set_attr_owned(nd, "body", ast_convert_stmts(ast, s.body, dast))
         discard ast_set_attr(nd, "type_comment", runtime.VAL_NONE)
         discard ast_set_loc(nd, s.line, 0, 0)
         return nd
@@ -619,23 +642,522 @@ fn ast_convert_stmt(ast front.AstModule, sid Int, dast Int) Int
     nd
 }
 
-pub fn vm_compile_to_py_ast(src Text, fname Text, mode Text, eff_future Int) Int
+record AstTypeCommentEntry {
+    line        Int
+    body        Text
+    standalone  Bool
+    used        Bool
+}
+
+pure fn ast_is_ignore_ident_char(b Int) Bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b >= 128
+}
+
+pure fn ast_find_comment_hash(line Text) Int {
+    let n = line.len()
+    var i = 0
+    var q = 0
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        let b = line.byte_at(i)
+        if q != 0 {
+            if b == 92 {
+                i += 2
+                continue
+            }
+            if b == q { q = 0 }
+        } else {
+            if b == 34 || b == 39 { q = b }
+            else if b == 35 { return i }
+        }
+        i += 1
+    }
+    -1
+}
+
+fn ast_scan_type_comments(
+    src Text,
+    dast Int,
+    inout ignores List[Int],
+    inout comments List[AstTypeCommentEntry],
+) Int
+    ensures result >= 0
+{
+    let lines = src.split("\n")
+    var li = 0
+    while li < lines.len()
+        invariant 0 <= li && li <= lines.len()
+    {
+        let raw_ln = lines[li]
+        let ln = if raw_ln.ends_with("\r") && raw_ln.len() >= 1 { raw_ln[0..raw_ln.len() - 1] } else { raw_ln }
+        let hpos = ast_find_comment_hash(ln)
+        if hpos >= 0 && hpos + 1 <= ln.len() {
+            let before = ln[0..hpos].trim()
+            let after_h = ln[hpos + 1..ln.len()].trim()
+            if after_h.starts_with("type:") {
+                let raw_after = after_h[5..after_h.len()]
+                let body = raw_after.trim()
+                var is_ign = false
+                var ign_tag = ""
+                if body == "ignore" {
+                    is_ign = true
+                } else if body.starts_with("ignore") && body.len() > 6 {
+                    let nb = body.byte_at(6) & 255
+                    if !ast_is_ignore_ident_char(nb) {
+                        is_ign = true
+                        let ipos = raw_after.find("ignore") ?? -1
+                        if ipos >= 0 && ipos + 6 <= raw_after.len() {
+                            ign_tag = raw_after[ipos + 6..raw_after.len()]
+                        }
+                    }
+                }
+                if is_ign {
+                    let ti = ast_mk_node(dast, "TypeIgnore")
+                    discard ast_set_attr(ti, "lineno", runtime.py_int_val(li + 1))
+                    discard ast_set_attr_owned(ti, "tag", runtime.py_str_new(ign_tag))
+                    ignores.push(ti)
+                } else if !body.is_empty() {
+                    comments.push(AstTypeCommentEntry {
+                            line = li + 1,
+                            body = body,
+                            standalone = before.is_empty(),
+                            used = false,
+                    })
+                }
+            }
+        }
+        li += 1
+    }
+    comments.len()
+}
+
+fn ast_take_tc_at_line(inout comments List[AstTypeCommentEntry], line Int, standalone_only Bool) Option[Text]
+    ensures match result {
+    Some(_) => line >= 0
+    None => true
+}
+{
+    if line < 0 { return None }
+    var i = 0
+    while i < comments.len()
+        invariant 0 <= i && i <= comments.len()
+    {
+        if comments[i].line == line && !comments[i].used && (!standalone_only || comments[i].standalone) {
+            comments[i].used = true
+            return Some(comments[i].body)
+        }
+        i += 1
+    }
+    None
+}
+
+pure fn ast_check_feature_version(ast front.AstModule, src Text, feat_ver Int) Text {
+    if feat_ver >= 8 { return "" }
+    if feat_ver < 5 {
+        var si = 0
+        while si < ast.stmts.len()
+            invariant 0 <= si && si <= ast.stmts.len()
+        {
+            let s = ast.stmts[si]
+            if (s.kind == front.FrontStmtId.StFuncdef.tag()
+                || s.kind == front.FrontStmtId.StFor.tag()
+                || s.kind == front.FrontStmtId.StWith.tag()) && (s.op & 1) != 0 {
+                return "SyntaxError: async syntax is only supported in Python 3.5 and greater"
+            }
+            si += 1
+        }
+        var ei = 0
+        while ei < ast.exprs.len()
+            invariant 0 <= ei && ei <= ast.exprs.len()
+        {
+            let e = ast.exprs[ei]
+            if e.kind == front.FrontExprId.ExBinop.tag() && e.op == front.FrontBinOpId.BinMatmul.tag() {
+                return "SyntaxError: The '@' operator is only supported in Python 3.5 and greater"
+            }
+            ei += 1
+        }
+    }
+    if feat_ver < 6 {
+        let lines = src.split("\n")
+        var li = 0
+        while li < lines.len()
+            invariant 0 <= li && li <= lines.len()
+        {
+            let ln = lines[li]
+            if ln.contains("async for") && (ln.contains("[") || ln.contains("(") || ln.contains("{")) {
+                return "SyntaxError: Asynchronous comprehensions are only supported in Python 3.6 and greater"
+            }
+            var ci = 1
+            while ci + 1 < ln.len()
+                invariant 1 <= ci
+            {
+                let b = ln.byte_at(ci)
+                if b == 35 { break }
+                if b == 95 {
+                    let prev = ln.byte_at(ci - 1)
+                    let nxt = ln.byte_at(ci + 1)
+                    if prev >= 48 && prev <= 57
+                        && ((nxt >= 48 && nxt <= 57) || (nxt >= 65 && nxt <= 70) || (nxt >= 97 && nxt <= 102)) {
+                        return "SyntaxError: Underscores in numeric literals are only supported in Python 3.6 and greater"
+                    }
+                }
+                ci += 1
+            }
+            li += 1
+        }
+    }
+    if feat_ver < 8 {
+        var si = 0
+        while si < ast.stmts.len()
+            invariant 0 <= si && si <= ast.stmts.len()
+        {
+            let s = ast.stmts[si]
+            if s.kind == front.FrontStmtId.StFuncdef.tag() {
+                var pi = 0
+                while pi < s.params.len()
+                    invariant 0 <= pi && pi <= s.params.len()
+                {
+                    if s.params[pi].is_posonly {
+                        return "SyntaxError: Positional-only parameters are only supported in Python 3.8 and greater"
+                    }
+                    pi += 1
+                }
+            }
+            si += 1
+        }
+    }
+    ""
+}
+
+fn ast_attach_def_arg_tcs(
+    py_func Int,
+    def_line Int,
+    sig_end_line Int,
+    src_lines List[Text],
+    inout comments List[AstTypeCommentEntry],
+) Int
+    ensures result >= 0
+{
+    let args_nd = match runtime.py_getattr_opt(py_func, "args") {
+        Some(v) => v
+        None => { return 0 }
+    }
+    var arg_nodes List[Int] = []
+    let fld_names = ["posonlyargs", "args"]
+    var fi = 0
+    while fi < fld_names.len()
+        invariant 0 <= fi && fi <= fld_names.len()
+    {
+        match runtime.py_getattr_opt(args_nd, fld_names[fi]) {
+            Some(lst) => {
+                let n = runtime.py_list_len(lst)
+                var j = 0
+                while j < n
+                    invariant 0 <= j
+                {
+                    let a = runtime.py_list_get_fast(lst, j)
+                    runtime.py_incref(a)
+                    arg_nodes.push(a)
+                    j += 1
+                }
+                runtime.py_decref(lst)
+            }
+            None => {}
+        }
+        fi += 1
+    }
+    let single_flds = ["vararg", "kwarg"]
+    fi = 0
+    while fi < single_flds.len()
+        invariant 0 <= fi && fi <= single_flds.len()
+    {
+        match runtime.py_getattr_opt(args_nd, single_flds[fi]) {
+            Some(av) => {
+                if av != runtime.VAL_NONE { arg_nodes.push(av) } else { runtime.py_decref(av) }
+            }
+            None => {}
+        }
+        fi += 1
+    }
+    var ai = 0
+    while ai < arg_nodes.len()
+        invariant 0 <= ai && ai <= arg_nodes.len()
+    {
+        let an = arg_nodes[ai]
+        let aname = match runtime.py_getattr_opt(an, "arg") {
+            Some(sv) => {
+                let t = runtime.py_str_to_text(sv)
+                runtime.py_decref(sv)
+                t
+            }
+            None => ""
+        }
+        var ln = def_line
+        while ln <= sig_end_line && ln >= 1 && ln <= src_lines.len()
+            invariant def_line <= ln
+        {
+            let ltxt = src_lines[ln - 1]
+            let hpos = ast_find_comment_hash(ltxt)
+            if hpos > 0 {
+                let code_part = ltxt[0..hpos].trim()
+                if !aname.is_empty() && (code_part == aname || code_part.starts_with(f"{aname},")
+                    || code_part.starts_with(f"{aname} ") || code_part.starts_with(f"{aname}=")
+                    || code_part.starts_with(f"*{aname}") || code_part.starts_with(f"**{aname}")) {
+                    match ast_take_tc_at_line(comments, ln, false) {
+                        Some(tc) => {
+                            discard ast_set_attr_owned(an, "type_comment", runtime.py_str_new(tc))
+                            break
+                        }
+                        None => {}
+                    }
+                }
+            }
+            ln += 1
+        }
+        runtime.py_decref(an)
+        ai += 1
+    }
+    runtime.py_decref(args_nd)
+    0
+}
+
+fn ast_apply_type_comments_list(
+    ast front.AstModule,
+    ids List[Int],
+    py_list Int,
+    src_lines List[Text],
+    inout comments List[AstTypeCommentEntry],
+) Text
+    ensures result.len() >= 0
+{
+    let n = runtime.py_list_len(py_list)
+    var i = 0
+    while i < ids.len() && i < n
+        invariant 0 <= i && i <= ids.len()
+    {
+        let sid = ids[i]
+        let nd = runtime.py_list_get_fast(py_list, i)
+        if sid >= 0 && sid < ast.stmts.len() {
+            let s = ast.stmts[sid]
+            let k = s.kind
+            if k == front.FrontStmtId.StAssign.tag() || k == front.FrontStmtId.StFor.tag()
+                || k == front.FrontStmtId.StWith.tag() {
+                match ast_take_tc_at_line(comments, s.line, false) {
+                    Some(tc) => { discard ast_set_attr_owned(nd, "type_comment", runtime.py_str_new(tc)) }
+                    None => {}
+                }
+            }
+            if k == front.FrontStmtId.StFuncdef.tag() {
+                var sig_end = s.line
+                var body_start = if s.body.len() > 0 && s.body[0] >= 0 && s.body[0] < ast.stmts.len() {
+                    ast.stmts[s.body[0]].line
+                } else { src_lines.len() + 1 }
+                var ln = s.line
+                while ln < body_start && ln >= 1 && ln <= src_lines.len()
+                    invariant s.line <= ln
+                {
+                    let ltxt = src_lines[ln - 1]
+                    let hp = ast_find_comment_hash(ltxt)
+                    let code_p = if hp >= 0 { ltxt[0..hp].trim() } else { ltxt.trim() }
+                    if code_p.ends_with(":") {
+                        sig_end = ln
+                        break
+                    }
+                    ln += 1
+                }
+                discard ast_attach_def_arg_tcs(nd, s.line, sig_end, src_lines, comments)
+                let hdr_tc = ast_take_tc_at_line(comments, sig_end, false)
+                var body_tc Option[Text] = None
+                var bln = sig_end + 1
+                while bln < body_start && bln >= 1 && bln <= src_lines.len()
+                    invariant sig_end + 1 <= bln
+                {
+                    let bt = src_lines[bln - 1].trim()
+                    if bt.is_empty() {
+                        bln += 1
+                        continue
+                    }
+                    body_tc = ast_take_tc_at_line(comments, bln, true)
+                    break
+                }
+                match hdr_tc {
+                    Some(h) => {
+                        match body_tc {
+                            Some(_) => { return "SyntaxError: Cannot have two type comments on def" }
+                            None => { discard ast_set_attr_owned(nd, "type_comment", runtime.py_str_new(h)) }
+                        }
+                    }
+                    None => {
+                        match body_tc {
+                            Some(b) => { discard ast_set_attr_owned(nd, "type_comment", runtime.py_str_new(b)) }
+                            None => {}
+                        }
+                    }
+                }
+            }
+            if s.body.len() > 0 {
+                match runtime.py_getattr_opt(nd, "body") {
+                    Some(bl) => {
+                        let e1 = ast_apply_type_comments_list(ast, s.body, bl, src_lines, comments)
+                        runtime.py_decref(bl)
+                        if !e1.is_empty() { return e1 }
+                    }
+                    None => {}
+                }
+            }
+            if s.orelse.len() > 0 {
+                match runtime.py_getattr_opt(nd, "orelse") {
+                    Some(ol) => {
+                        let e2 = ast_apply_type_comments_list(ast, s.orelse, ol, src_lines, comments)
+                        runtime.py_decref(ol)
+                        if !e2.is_empty() { return e2 }
+                    }
+                    None => {}
+                }
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+fn ast_parse_func_type(src Text, fname Text, dast Int, eff_future Int) Int
+    ensures dast != 0 || result < 0
+{
+    if dast == 0 { return -2251799813685248 }
+    let tr = src.trim()
+    let n = tr.len()
+    if n < 5 || tr.byte_at(0) != 40 {
+        discard vm_set_syntax_err("SyntaxError: invalid syntax", src, fname)
+        return runtime.VAL_UNBOUND
+    }
+    var depth = 0
+    var close_p = -1
+    var i = 0
+    while i < n
+        invariant 0 <= i && i <= n
+    {
+        let b = tr.byte_at(i)
+        if b.match(40 | 91 | 123) { depth += 1 }
+        else if b.match(41 | 93 | 125) {
+            depth -= 1
+            if depth == 0 && b == 41 {
+                close_p = i
+                break
+            }
+        }
+        i += 1
+    }
+    if close_p < 1 {
+        discard vm_set_syntax_err("SyntaxError: invalid syntax", src, fname)
+        return runtime.VAL_UNBOUND
+    }
+    let after = tr[close_p + 1..n].trim()
+    if !after.starts_with("->") {
+        discard vm_set_syntax_err("SyntaxError: invalid syntax", src, fname)
+        return runtime.VAL_UNBOUND
+    }
+    let ret_s = after[2..after.len()].trim()
+    let ret_ast = match front.parse_python_flags(ret_s, eff_future) {
+        Ok(a) => a
+        Err(e) => {
+            discard vm_set_syntax_err(e, src, fname)
+            return runtime.VAL_UNBOUND
+        }
+    }
+    if ret_ast.body.len() != 1 || ret_ast.body[0] < 0 || ret_ast.body[0] >= ret_ast.stmts.len()
+        || ret_ast.stmts[ret_ast.body[0]].kind != front.FrontStmtId.StExpr.tag() {
+        discard vm_set_syntax_err("SyntaxError: invalid syntax", src, fname)
+        return runtime.VAL_UNBOUND
+    }
+    let ret_nd = ast_convert_expr(ret_ast, ret_ast.stmts[ret_ast.body[0]].a, dast, "Load")
+    let args_inner = tr[1..close_p].trim()
+    let argtypes = runtime.py_list_new(4)
+    let ain_len = args_inner.len()
+    if ain_len > 0 {
+        var seen_star = false
+        var seen_dstar = false
+        var start = 0
+        var d2 = 0
+        var j = 0
+        while j <= ain_len
+            invariant 0 <= j && j <= ain_len + 1 && 0 <= start && start <= ain_len && ain_len == args_inner.len()
+        {
+            let at_end = j == ain_len
+            let ch = if !at_end { args_inner.byte_at(j) } else { 44 }
+            if !at_end {
+                if ch.match(40 | 91 | 123) { d2 += 1 }
+                else if ch.match(41 | 93 | 125) { d2 -= 1 }
+            }
+            if at_end || (ch == 44 && d2 == 0) {
+                var part = if start <= j && j <= ain_len { args_inner[start..j].trim() } else { "" }
+                if part.is_empty() {
+                    if !at_end {
+                        runtime.py_decref(argtypes); runtime.py_decref(ret_nd)
+                        discard vm_set_syntax_err("SyntaxError: invalid syntax", src, fname)
+                        return runtime.VAL_UNBOUND
+                    }
+                } else {
+                    if seen_dstar {
+                        runtime.py_decref(argtypes); runtime.py_decref(ret_nd)
+                        discard vm_set_syntax_err("SyntaxError: invalid syntax", src, fname)
+                        return runtime.VAL_UNBOUND
+                    }
+                    if part.starts_with("**") {
+                        seen_dstar = true
+                        part = part[2..part.len()].trim()
+                    } else if part.starts_with("*") {
+                        if seen_star {
+                            runtime.py_decref(argtypes); runtime.py_decref(ret_nd)
+                            discard vm_set_syntax_err("SyntaxError: invalid syntax", src, fname)
+                            return runtime.VAL_UNBOUND
+                        }
+                        seen_star = true
+                        part = part[1..part.len()].trim()
+                    } else if seen_star {
+                        runtime.py_decref(argtypes); runtime.py_decref(ret_nd)
+                        discard vm_set_syntax_err("SyntaxError: invalid syntax", src, fname)
+                        return runtime.VAL_UNBOUND
+                    }
+                    let pa = match front.parse_python_flags(part, eff_future) {
+                        Ok(a) => a
+                        Err(e) => {
+                            runtime.py_decref(argtypes); runtime.py_decref(ret_nd)
+                            discard vm_set_syntax_err(e, src, fname)
+                            return runtime.VAL_UNBOUND
+                        }
+                    }
+                    if pa.body.len() != 1 || pa.body[0] < 0 || pa.body[0] >= pa.stmts.len()
+                        || pa.stmts[pa.body[0]].kind != front.FrontStmtId.StExpr.tag() {
+                        runtime.py_decref(argtypes); runtime.py_decref(ret_nd)
+                        discard vm_set_syntax_err("SyntaxError: invalid syntax", src, fname)
+                        return runtime.VAL_UNBOUND
+                    }
+                    let an = ast_convert_expr(pa, pa.stmts[pa.body[0]].a, dast, "Load")
+                    runtime.py_list_append(argtypes, an); runtime.py_decref(an)
+                }
+                start = if j + 1 <= ain_len { j + 1 } else { ain_len }
+            }
+            j += 1
+        }
+    }
+    let root = ast_mk_node(dast, "FunctionType")
+    discard ast_set_attr_owned(root, "argtypes", argtypes)
+    discard ast_set_attr_owned(root, "returns", ret_nd)
+    root
+}
+
+pub fn vm_compile_to_py_ast(src Text, fname Text, mode Text, eff_future Int, flags_i Int) Int
     ensures mode.len() > 0 || result == -2251799813685245
 {
     if mode.len() == 0 {
         discard vm_set_err("ValueError: compile() mode must be 'exec', 'eval' or 'single'")
         return -2251799813685245
     }
-    if mode != "exec" && mode != "eval" && mode != "single" {
+    if mode != "exec" && mode != "eval" && mode != "single" && mode != "func_type" {
         discard vm_set_err("ValueError: compile() mode must be 'exec', 'eval' or 'single'")
         return -2251799813685245
-    }
-    let ast = match front.parse_python_flags(src, eff_future) {
-        Ok(a) => a
-        Err(e) => {
-            discard vm_set_syntax_err(e, src, fname)
-            return runtime.VAL_UNBOUND
-        }
     }
     let mods = runtime.init_stdlib_modules()
     let dast = match runtime.py_dict_get_str(mods, "_ast") {
@@ -648,6 +1170,23 @@ pub fn vm_compile_to_py_ast(src Text, fname Text, mode Text, eff_future Int) Int
             discard vm_set_err("RuntimeError: _ast module unavailable")
             return runtime.VAL_UNBOUND
         }
+    }
+    if mode == "func_type" {
+        return ast_parse_func_type(src, fname, dast, eff_future)
+    }
+    let ast = match front.parse_python_flags(src, eff_future) {
+        Ok(a) => a
+        Err(e) => {
+            discard vm_set_syntax_err(e, src, fname)
+            return runtime.VAL_UNBOUND
+        }
+    }
+    let fv_enc = (flags_i >> 28) & 0xFF
+    let feat_ver = if fv_enc > 0 { fv_enc - 1 } else { 14 }
+    let fv_err = ast_check_feature_version(ast, src, feat_ver)
+    if !fv_err.is_empty() {
+        discard vm_set_syntax_err(fv_err, src, fname)
+        return runtime.VAL_UNBOUND
     }
     if mode == "eval" {
         if ast.body.len() != 1 {
@@ -674,7 +1213,39 @@ pub fn vm_compile_to_py_ast(src Text, fname Text, mode Text, eff_future Int) Int
         return root
     }
     let root = ast_mk_node(dast, "Module")
-    discard ast_set_attr_owned(root, "body", ast_convert_stmts(ast, ast.body, dast))
-    discard ast_set_attr_owned(root, "type_ignores", runtime.py_list_new(0))
+    let body_list = ast_convert_stmts(ast, ast.body, dast)
+    let ti_list = runtime.py_list_new(0)
+    if (flags_i & 0x1000) != 0 {
+        var ignores List[Int] = []
+        var comments List[AstTypeCommentEntry] = []
+        discard ast_scan_type_comments(src, dast, ignores, comments)
+        var ii = 0
+        while ii < ignores.len()
+            invariant 0 <= ii && ii <= ignores.len()
+        {
+            runtime.py_list_append(ti_list, ignores[ii]); runtime.py_decref(ignores[ii])
+            ii += 1
+        }
+        let src_lines = src.split("\n")
+        let tc_err = ast_apply_type_comments_list(ast, ast.body, body_list, src_lines, comments)
+        if !tc_err.is_empty() {
+            runtime.py_decref(body_list); runtime.py_decref(ti_list); runtime.py_decref(root)
+            discard vm_set_syntax_err(tc_err, src, fname)
+            return runtime.VAL_UNBOUND
+        }
+        var ci = 0
+        while ci < comments.len()
+            invariant 0 <= ci && ci <= comments.len()
+        {
+            if !comments[ci].used {
+                runtime.py_decref(body_list); runtime.py_decref(ti_list); runtime.py_decref(root)
+                discard vm_set_syntax_err(f"SyntaxError at line {comments[ci].line}: invalid syntax", src, fname)
+                return runtime.VAL_UNBOUND
+            }
+            ci += 1
+        }
+    }
+    discard ast_set_attr_owned(root, "body", body_list)
+    discard ast_set_attr_owned(root, "type_ignores", ti_list)
     root
 }

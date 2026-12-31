@@ -55,6 +55,7 @@ fn py_bytesio_new(src_ptr Ptr[UInt8], n_in Int) Int
     write_i64(obj, PyBytesIOLayout.type.offset_of(name_str), 0)
     write_i64(obj, PyBytesIOLayout.type.offset_of(flags), 0)
     write_i64(obj, PyBytesIOLayout.type.offset_of(os_fd), -1)
+    write_i64(obj, PyBytesIOLayout.type.offset_of(exports), 0)
     val_ptr(obj.as(MutPtr[CVoid]))
 }
 
@@ -73,6 +74,27 @@ pub fn py_io_set_disk_path(io_v Int, path_v Int, writable Bool) Bool
     true
 }
 
+@lean_model("proofs/lean4/PivotMetatheory.lean#rtIoReadAvail_exact")
+fn py_io_resync_external_trunc(p Int, len_off Int, pos_off Int) {
+    if p == 0 { return }
+    let fl = read_i64(p, PyStringIOLayout.type.offset_of(flags))
+    if (fl & 1) == 0 || (fl & 8) != 0 { return }
+    let cur_len = read_i64(p, len_off)
+    if cur_len <= 0 { return }
+    let nm = read_i64(p, PyStringIOLayout.type.offset_of(name_str))
+    if nm == 0 || !val_is_ptr(nm) { return }
+    let path_s = py_val_to_path_text(nm)
+    if path_s.is_empty() { return }
+    match fs.stat_posix(path_s) {
+        Ok(st) => {
+            let dsz = st.size; let pos = read_i64(p, pos_off)
+            if obj_kind(p) == KIND_BYTESIO && dsz >= 0 && dsz < cur_len && pos <= dsz { write_i64(p, len_off, dsz) }
+            else if obj_kind(p) != KIND_BYTESIO && dsz == 0 && pos == 0 { write_i64(p, len_off, 0) }
+        }
+        Err(_) => {}
+    }
+}
+
 fn py_io_flush_disk(p Int, is_bytes Bool) Bool
     ensures !result || p != 0
 {
@@ -80,8 +102,10 @@ fn py_io_flush_disk(p Int, is_bytes Bool) Bool
     let fl = read_i64(p, PyStringIOLayout.type.offset_of(flags))
     if (fl & 1) == 0 || (fl & 8) != 0 { return false }
     let nm = read_i64(p, PyStringIOLayout.type.offset_of(name_str))
-    if nm == 0 || !val_is_ptr(nm) || obj_kind(val_as_ptr(nm)) != KIND_STR { return false }
-    let path_s = py_str_to_text(nm)
+    if nm == 0 || !val_is_ptr(nm) { return false }
+    let nmk = obj_kind(val_as_ptr(nm))
+    if nmk != KIND_STR && nmk != KIND_BYTES { return false }
+    let path_s = py_val_to_path_text(nm)
     if path_s.is_empty() || !fs.exists(path_s) { return false }
     if is_bytes {
         let n = clamp_nonneg_len(read_i64(p, OFF_OB_SIZE))
@@ -98,12 +122,15 @@ fn py_io_flush_disk(p Int, is_bytes Bool) Bool
         discard fs.write_bytes(path_s, bs)
     } else {
         let sv = py_str_from_bytes_raw(read_i64(p, PyStringIOLayout.type.offset_of(buf)).as(Ptr[UInt8]), read_i64(p, PyStringIOLayout.type.offset_of(len)))
+        let is_app = (fl & 1048576) != 0
         py_flush_text_encoded(
-            path_s,
-            py_str_to_text(sv),
-            read_i64(p, PyStringIOLayout.type.offset_of(encoding)),
-            read_i64(p, PyStringIOLayout.type.offset_of(errors))
+            path_s, py_str_to_text(sv), read_i64(p, PyStringIOLayout.type.offset_of(encoding)),
+            read_i64(p, PyStringIOLayout.type.offset_of(errors)), is_app
         )
+        if is_app {
+            write_i64(p, PyStringIOLayout.type.offset_of(len), 0)
+            write_i64(p, SIO_OFF_POS, 0)
+        }
         py_decref(sv)
     }
     true
@@ -113,6 +140,8 @@ fn io_buf_write(p Int, buf_off Int, len_off Int, cap_off Int, pos_off Int, src_p
     ensures result >= 0
 {
     let n = clamp_nonneg_len(n_in)
+    if n == 0 { return 0 }
+    py_lock(p)
     let pos = clamp_nonneg_len(read_len(p, pos_off))
     let cur_len = clamp_nonneg_len(read_len(p, len_off))
     let end_pos = pos + n
@@ -134,11 +163,137 @@ fn io_buf_write(p Int, buf_off Int, len_off Int, cap_off Int, pos_off Int, src_p
         write_i64(p, buf_off, buf)
         write_i64(p, cap_off, nc)
     }
+    if pos > cur_len && pos <= 268435456 { mem_zero(addr_add(buf, cur_len), pos - cur_len) }
     let src_addr = src_ptr.as(Int)
     if n > 0 && src_addr != 0 { mem_copy(addr_add(buf, pos), src_addr, n) }
     write_i64(p, pos_off, end_pos)
     if end_pos > cur_len { write_i64(p, len_off, end_pos) }
+    py_unlock(p)
     n
+}
+
+pub fn py_sio_char_to_byte(buf Int, byte_len Int, char_pos Int) (Int, Int)
+    ensures result.0 >= 0 && result.1 >= 0
+{
+    let blen = clamp_nonneg_len(byte_len)
+    let cpos = if char_pos < 0 { 0 } else { char_pos }
+    var i = 0
+    var chars = 0
+    while i < blen && chars < cpos
+        invariant 0 <= i && i <= blen && blen <= 134217728 && 0 <= chars && chars <= cpos
+    {
+        let b = read_u8(buf, i)
+        let step = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+        i = if i + step <= blen { i + step } else { blen }
+        chars += 1
+    }
+    let extra = if cpos > chars { cpos - chars } else { 0 }
+    (i, extra)
+}
+
+pub fn py_str_extract_raw(sv Int) Option[Text]
+    ensures match result {
+    Some(_) => sv != 0
+    None => true
+}
+{
+    if sv == 0 || !val_is_ptr(sv) { return None }
+    let sp = val_as_ptr(sv)
+    let sk = obj_kind(sp)
+    if sk == KIND_STR { return Some(py_str_to_text(sv)) }
+    if sk == KIND_INSTANCE {
+        let cls = read_i64(sp, PyInstanceLayout.type.offset_of(cls_val))
+        if py_class_inherits_builtin(cls, B_STR) {
+            match py_dict_get_str(read_i64(sp, INST_OFF_DICT), "__str_val__") {
+                Some(iv) => {
+                    let s = py_str_to_text(iv)
+                    py_decref(iv)
+                    return Some(s)
+                }
+                None => { return Some("") }
+            }
+        }
+    }
+    None
+}
+
+fn py_text_char_len(s Text) Int
+    ensures result >= 0
+{
+    let n = s.len()
+    var i = 0
+    var chars = 0
+    while i < n
+        invariant 0 <= i && i <= n && n == s.len() && 0 <= chars
+    {
+        let b = s.byte_at(i)
+        let step = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+        i = if i + step <= n { i + step } else { n }
+        chars += 1
+    }
+    chars
+}
+
+fn py_sio_translate_write(p Int, raw_s Text) Text
+    ensures result.len() >= 0
+{
+    let fl = read_i64(p, PyStringIOLayout.type.offset_of(flags))
+    let nl_mode = (fl >> 12) & 7
+    if nl_mode == 1 {
+        var mask = (fl >> 9) & 7
+        let out = py_scan_and_translate_nl(raw_s, true, mask)
+        write_i64(p, PyStringIOLayout.type.offset_of(flags), (fl & (~(7 << 9))) | ((mask & 7) << 9))
+        return out
+    }
+    if nl_mode == 2 {
+        var mask = (fl >> 9) & 7
+        let out = py_scan_and_translate_nl(raw_s, false, mask)
+        write_i64(p, PyStringIOLayout.type.offset_of(flags), (fl & (~(7 << 9))) | ((mask & 7) << 9))
+        return out
+    }
+    if nl_mode == 3 { return raw_s.replace_all("\n", "\r") }
+    if nl_mode == 4 { return raw_s.replace_all("\n", "\r\n") }
+    raw_s
+}
+
+fn py_sio_write_text_at_pos(p Int, s Text) Int
+    ensures result >= 0
+{
+    let slen = clamp_nonneg_len(s.len())
+    let schars = py_text_char_len(s)
+    if slen == 0 { return 0 }
+    py_lock(p)
+    let cur_blen = clamp_nonneg_len(read_len(p, PyStringIOLayout.type.offset_of(len)))
+    let pos_c = clamp_nonneg_len(read_len(p, SIO_OFF_POS))
+    let old_buf = read_i64(p, PyStringIOLayout.type.offset_of(buf))
+    let (b_start, extra_nul) = py_sio_char_to_byte(old_buf, cur_blen, pos_c)
+    let (b_after, _) = if extra_nul == 0 && b_start < cur_blen {
+        py_sio_char_to_byte(old_buf, cur_blen, pos_c + schars)
+    } else {
+        (cur_blen, 0)
+    }
+    let tail_len = if b_after < cur_blen { cur_blen - b_after } else { 0 }
+    let pad = clamp_nonneg_len(extra_nul)
+    let new_blen = b_start + pad + slen + tail_len
+    let new_cap = if new_blen > 64 { new_blen * 2 } else { 64 }
+    let nbuf = mem_alloc(new_cap)
+    if b_start > 0 { mem_copy(nbuf, old_buf, b_start) }
+    if pad > 0 { mem_zero(addr_add(nbuf, b_start), pad) }
+    var si = 0
+    while si < slen && si < s.len()
+        invariant 0 <= si && si <= slen
+    {
+        write_u8(nbuf, b_start + pad + si, s.byte_at(si))
+        si += 1
+    }
+    if tail_len > 0 { mem_copy(addr_add(nbuf, b_start + pad + slen), addr_add(old_buf, b_after), tail_len) }
+    write_i64(p, PyStringIOLayout.type.offset_of(buf), nbuf)
+    write_i64(p, PyStringIOLayout.type.offset_of(len), new_blen)
+    write_i64(p, PyStringIOLayout.type.offset_of(cap), new_cap)
+    write_i64(p, SIO_OFF_POS, pos_c + schars)
+    py_unlock(p)
+    if old_buf != 0 { mem_free(old_buf.as(MutPtr[CVoid])) }
+    schars
 }
 
 // =========================================================================
@@ -175,7 +330,26 @@ fn lookup_sio_attr(obj_val Int, p Int, attr Text) Option[Int]
     if attr == "__reduce__" || attr == "__reduce_ex__" {
         return Some(py_op_callable_new(RuntimeObjectAttrsId.OpcallObjReduce.tag(), obj_val, 0, attr))
     }
-    if attr.match("readable" | "writable" | "seekable") {
+    if attr == "readable" {
+        let fl = read_i64(p, PyStringIOLayout.type.offset_of(flags))
+        let sid = if py_io_is_write_only(fl) {
+            RuntimeStdlibMountRegId.SM10GcFalse.tag()
+        } else {
+            RuntimeStdlibMountRegId.SM10ThrTrue.tag()
+        }
+        return Some(py_builtin_new(sid, attr, 0))
+    }
+    if attr == "writable" {
+        let fl = read_i64(p, PyStringIOLayout.type.offset_of(flags))
+        let code = (fl >> 4) & 15
+        let sid = if code == 1 {
+            RuntimeStdlibMountRegId.SM10GcFalse.tag()
+        } else {
+            RuntimeStdlibMountRegId.SM10ThrTrue.tag()
+        }
+        return Some(py_builtin_new(sid, attr, 0))
+    }
+    if attr == "seekable" {
         return Some(py_builtin_new(RuntimeStdlibMountRegId.SM10ThrTrue.tag(), attr, 0))
     }
     if attr == "isatty" { return Some(py_builtin_new(RuntimeStdlibIoRngId.MIoIsatty.tag(), attr, obj_val)) }
@@ -228,7 +402,26 @@ fn lookup_bio_attr(obj_val Int, p Int, attr Text) Option[Int]
     if attr == "__reduce__" || attr == "__reduce_ex__" {
         return Some(py_op_callable_new(RuntimeObjectAttrsId.OpcallObjReduce.tag(), obj_val, 0, attr))
     }
-    if attr.match("readable" | "writable" | "seekable") {
+    if attr == "readable" {
+        let fl = read_i64(p, PyBytesIOLayout.type.offset_of(flags))
+        let sid = if py_io_is_write_only(fl) {
+            RuntimeStdlibMountRegId.SM10GcFalse.tag()
+        } else {
+            RuntimeStdlibMountRegId.SM10ThrTrue.tag()
+        }
+        return Some(py_builtin_new(sid, attr, 0))
+    }
+    if attr == "writable" {
+        let fl = read_i64(p, PyBytesIOLayout.type.offset_of(flags))
+        let code = (fl >> 4) & 15
+        let sid = if code == 1 {
+            RuntimeStdlibMountRegId.SM10GcFalse.tag()
+        } else {
+            RuntimeStdlibMountRegId.SM10ThrTrue.tag()
+        }
+        return Some(py_builtin_new(sid, attr, 0))
+    }
+    if attr == "seekable" {
         return Some(py_builtin_new(RuntimeStdlibMountRegId.SM10ThrTrue.tag(), attr, 0))
     }
     if attr == "isatty" { return Some(py_builtin_new(RuntimeStdlibIoRngId.MIoIsatty.tag(), attr, obj_val)) }
@@ -264,17 +457,21 @@ fn py_sio_read_univ_nl(p Int, req Int, stop_on_nl Bool) Int
         py_str_new("")
     } else {
         let cur_len = clamp_nonneg_len(read_len(p, PyStringIOLayout.type.offset_of(len)))
-        let pos = clamp_nonneg_len(read_len(p, SIO_OFF_POS))
+        let pos_c = clamp_nonneg_len(read_len(p, SIO_OFF_POS))
         let buf = read_i64(p, PyStringIOLayout.type.offset_of(buf))
-        if req == 0 || pos >= cur_len {
+        let (start_b, extra_n) = py_sio_char_to_byte(buf, cur_len, pos_c)
+        let sb = if start_b < 0 { 0 } else if start_b > cur_len { cur_len } else { start_b }
+        if req == 0 || extra_n > 0 || sb >= cur_len {
             py_str_new("")
         } else {
             var fl = read_i64(p, PyStringIOLayout.type.offset_of(flags))
             var tb = text.TextBuilder.new()
-            var i = pos
+            var i = sb
             var chars = 0
+            var buf_chars = 0
             while i < cur_len && (req < 0 || chars < req)
                 invariant 0 <= i && i <= cur_len && cur_len <= 134217728 && 0 <= chars && chars <= 134217728
+                && 0 <= buf_chars && buf_chars <= 134217728
             {
                 let b = read_u8(buf, i)
                 if b == 13 {
@@ -282,10 +479,12 @@ fn py_sio_read_univ_nl(p Int, req Int, stop_on_nl Bool) Int
                         fl = fl | 2048
                         tb.push_byte(10)
                         i += 2
+                        if buf_chars < 134217727 { buf_chars += 2 }
                     } else {
                         fl = fl | 512
                         tb.push_byte(10)
                         i += 1
+                        if buf_chars < 134217728 { buf_chars += 1 }
                     }
                     if chars < 134217728 { chars += 1 }
                     if stop_on_nl { break }
@@ -293,6 +492,7 @@ fn py_sio_read_univ_nl(p Int, req Int, stop_on_nl Bool) Int
                     fl = fl | 1024
                     tb.push_byte(10)
                     i += 1
+                    if buf_chars < 134217728 { buf_chars += 1 }
                     if chars < 134217728 { chars += 1 }
                     if stop_on_nl { break }
                 } else {
@@ -304,11 +504,12 @@ fn py_sio_read_univ_nl(p Int, req Int, stop_on_nl Bool) Int
                         tb.push_byte(read_u8(buf, i))
                         i += 1
                     }
+                    if buf_chars < 134217728 { buf_chars += 1 }
                     if chars < 134217728 { chars += 1 }
                 }
             }
             write_i64(p, PyStringIOLayout.type.offset_of(flags), fl)
-            write_i64(p, SIO_OFF_POS, i)
+            write_i64(p, SIO_OFF_POS, pos_c + buf_chars)
             py_str_new(tb.finish())
         }
     }
@@ -325,31 +526,30 @@ fn call_sio_method(mid Int, self_val Int, args List[Int]) Result[Int, Text]
     let p = val_as_ptr(self_val)
     if mid == RuntimeStdlibIoRngId.MSioWrite.tag() {
         if args.len() < 1 { return Err("TypeError: write() expects 1 argument") }
-        let sv = args[0]
-        if !val_is_ptr(sv) || obj_kind(val_as_ptr(sv)) != KIND_STR {
-            return Err(f"TypeError: string argument expected, got '{py_type_name(sv)}'")
+        let raw_s = match py_str_extract_raw(args[0]) {
+            Some(s) => s
+            None => { return Err(f"TypeError: string argument expected, got '{py_type_name(args[0])}'") }
         }
-        let sp = val_as_ptr(sv)
-        let n = read_i64(sp, OFF_OB_SIZE)
-        let dp = read_i64(sp, PyStrLayout.type.offset_of(data_ptr))
         if (read_i64(p, PyStringIOLayout.type.offset_of(flags)) & 8) != 0 {
-            let _r = py_io_fd_write(p, dp, n)?
+            let tmp_sv = py_str_new(raw_s)
+            let sp = val_as_ptr(tmp_sv)
+            let n = read_i64(sp, OFF_OB_SIZE)
+            let dp = read_i64(sp, PyStrLayout.type.offset_of(data_ptr))
+            let fr = py_io_fd_write(p, dp, n)
+            py_decref(tmp_sv)
+            let _r = fr?
             return Ok(_r)
         }
-        let wr = io_buf_write(
-            p,
-            PyStringIOLayout.type.offset_of(buf),
-            PyStringIOLayout.type.offset_of(len),
-            PyStringIOLayout.type.offset_of(cap),
-            SIO_OFF_POS,
-            dp.as(Ptr[UInt8]),
-            n
-        )
+        let orig_chars = py_text_char_len(raw_s)
+        if orig_chars == 0 { return Ok(py_int_val(0)) }
+        py_io_resync_external_trunc(p, PyStringIOLayout.type.offset_of(len), SIO_OFF_POS)
+        let trans_s = py_sio_translate_write(p, raw_s)
+        discard py_sio_write_text_at_pos(p, trans_s)
         discard py_io_flush_disk(p, false)
-        return Ok(py_int_val(wr))
+        return Ok(py_int_val(orig_chars))
     }
     if mid == RuntimeStdlibIoRngId.MSioRead.tag() {
-        let req = if args.len() >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
+        let req = py_io_as_opt_index(args, -1)?
         if (read_i64(p, PyStringIOLayout.type.offset_of(flags)) & 8) != 0 {
             let _r = py_io_fd_read(p, req, false)?
             return Ok(_r)
@@ -358,55 +558,82 @@ fn call_sio_method(mid Int, self_val Int, args List[Int]) Result[Int, Text]
             return Ok(py_sio_read_univ_nl(p, req, false))
         }
         let cur_len = clamp_nonneg_len(read_len(p, PyStringIOLayout.type.offset_of(len)))
-        let pos = clamp_nonneg_len(read_len(p, SIO_OFF_POS))
-        if pos >= cur_len { return Ok(py_str_new("")) }
+        let pos_c = clamp_nonneg_len(read_len(p, SIO_OFF_POS))
         let buf = read_i64(p, PyStringIOLayout.type.offset_of(buf))
-        var end_pos = cur_len
-        if req == 0 {
-            end_pos = pos
-        } else if req > 0 {
-            end_pos = pos
-            var chars = 0
-            while end_pos < cur_len && chars < req
-                invariant 0 <= end_pos && end_pos <= cur_len && cur_len <= 134217728 && 0 <= chars && chars <= 134217728
-                && mid >= 0
-            {
-                let b = read_u8(buf, end_pos)
-                let step = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
-                end_pos = if end_pos + step <= cur_len { end_pos + step } else { cur_len }
-                if chars < 134217728 { chars += 1 }
-            }
+        let (b_pos_raw, extra_n) = py_sio_char_to_byte(buf, cur_len, pos_c)
+        let b_pos = clamp_nonneg_len(b_pos_raw)
+        if extra_n > 0 || b_pos >= cur_len || req == 0 { return Ok(py_str_new("")) }
+        var end_pos = b_pos
+        var chars = 0
+        while end_pos < cur_len && (req < 0 || chars < req)
+            invariant 0 <= end_pos && end_pos <= cur_len && cur_len <= 134217728 && 0 <= chars && chars <= 134217728
+            && mid >= 0
+        {
+            let b = read_u8(buf, end_pos)
+            let step = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+            end_pos = if end_pos + step <= cur_len { end_pos + step } else { cur_len }
+            if chars < 134217728 { chars += 1 }
         }
-        let take = if end_pos > pos { end_pos - pos } else { 0 }
-        let out = py_str_from_bytes_raw(addr_add(buf, pos).as(Ptr[UInt8]), take)
-        write_i64(p, SIO_OFF_POS, pos + take)
+        let take = if end_pos > b_pos { end_pos - b_pos } else { 0 }
+        let out = py_str_from_bytes_raw(addr_add(buf, b_pos).as(Ptr[UInt8]), take)
+        write_i64(p, SIO_OFF_POS, pos_c + chars)
         return Ok(out)
     }
     if mid == RuntimeStdlibIoRngId.MSioReadline.tag() {
+        let lim = py_io_as_opt_index(args, -1)?
         if (read_i64(p, PyStringIOLayout.type.offset_of(flags)) & 8) != 0 {
-            let _r = py_io_fd_readline(p, false)?
+            let _r = py_io_fd_readline(p, false, lim)?
             return Ok(_r)
         }
         let cur_len = clamp_nonneg_len(read_len(p, PyStringIOLayout.type.offset_of(len)))
-        let pos = clamp_nonneg_len(read_len(p, SIO_OFF_POS))
-        if pos >= cur_len { py_sio_check_pending_err(p)? }
+        let pos_c = clamp_nonneg_len(read_len(p, SIO_OFF_POS))
+        let buf = read_i64(p, PyStringIOLayout.type.offset_of(buf))
+        let (b_pos_raw, extra_n) = py_sio_char_to_byte(buf, cur_len, pos_c)
+        let b_pos = clamp_nonneg_len(b_pos_raw)
+        if extra_n > 0 || b_pos >= cur_len { py_sio_check_pending_err(p)? }
         if (read_i64(p, PyStringIOLayout.type.offset_of(flags)) & 256) != 0 {
-            let lim = if args.len() >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
             return Ok(py_sio_read_univ_nl(p, lim, true))
         }
-        if pos >= cur_len { return Ok(py_str_new("")) }
-        let buf = read_i64(p, PyStringIOLayout.type.offset_of(buf))
-        var end = pos
-        while end < cur_len
-            invariant 0 <= end && end <= cur_len && cur_len <= 134217728 && mid >= 0
+        if extra_n > 0 || b_pos >= cur_len || lim == 0 { return Ok(py_str_new("")) }
+        let lim_c = if lim < -1 { -1 } else if lim > 134217728 { 134217728 } else { lim }
+        let max_chars = abi.abi_readline_clamp_limit(lim_c, 134217728)
+        let nl_mode = (read_i64(p, PyStringIOLayout.type.offset_of(flags)) >> 12) & 7
+        var end = b_pos
+        var chars = 0
+        var stop = false
+        while !stop && end < cur_len && chars < max_chars
+            invariant 0 <= end && end <= cur_len && cur_len <= 134217728 && 0 <= chars && chars <= 134217728 && mid >= 0
         {
             let b = read_u8(buf, end)
-            end += 1
-            if b == 10 { break }
+            let step = if b < 128 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+            var n_end = if end + step <= cur_len { end + step } else { cur_len }
+            var n_chars = if chars < 134217728 { chars + 1 } else { 134217728 }
+            if nl_mode == 2 {
+                if b == 10 { stop = true }
+                else if b == 13 {
+                    if n_end < cur_len && read_u8(buf, n_end) == 10 && n_chars < max_chars {
+                        n_end = n_end + 1
+                        if n_chars < 134217728 { n_chars = n_chars + 1 }
+                    }
+                    stop = true
+                }
+            } else if nl_mode == 3 {
+                if b == 13 { stop = true }
+            } else if nl_mode == 4 {
+                if b == 13 && n_end < cur_len && read_u8(buf, n_end) == 10 && n_chars < max_chars {
+                    n_end = n_end + 1
+                    if n_chars < 134217728 { n_chars = n_chars + 1 }
+                    stop = true
+                }
+            } else {
+                if b == 10 { stop = true }
+            }
+            if n_end >= 0 && n_end <= cur_len { end = n_end } else { end = cur_len }
+            if n_chars >= 0 && n_chars <= 134217728 { chars = n_chars } else { chars = 134217728 }
         }
-        let take = if end > pos && end >= 0 { end - pos } else { 0 }
-        let out = py_str_from_bytes_raw(addr_add(buf, pos).as(Ptr[UInt8]), take)
-        write_i64(p, SIO_OFF_POS, end)
+        let take = if end > b_pos && end >= 0 { end - b_pos } else { 0 }
+        let out = py_str_from_bytes_raw(addr_add(buf, b_pos).as(Ptr[UInt8]), take)
+        write_i64(p, SIO_OFF_POS, pos_c + chars)
         return Ok(out)
     }
     if mid == RuntimeStdlibIoRngId.MSioGetvalue.tag() {
@@ -427,7 +654,7 @@ fn call_sio_method(mid Int, self_val Int, args List[Int]) Result[Int, Text]
     if mid == RuntimeStdlibIoRngId.MSioClose.tag() {
         discard py_io_flush_disk(p, false)
         write_i64(p, PyStringIOLayout.type.offset_of(flags), read_i64(p, PyStringIOLayout.type.offset_of(flags)) | 4)
-        if read_i64(p, PyStringIOLayout.type.offset_of(os_fd)) >= 0 { py_io_fd_close(p) }
+        if read_i64(p, PyStringIOLayout.type.offset_of(os_fd)) >= 0 { discard py_io_fd_close_checked(p)? }
         return Ok(VAL_NONE)
     }
     if mid == RuntimeStdlibIoRngId.MSioEnter.tag() {
@@ -459,41 +686,83 @@ fn call_bio_method(mid Int, self_val Int, args List[Int]) Result[Int, Text]
     }
     if mid == RuntimeStdlibIoRngId.MBioWrite.tag() {
         if args.len() < 1 { return Err("TypeError: write() expects 1 argument") }
-        let (ok, dp, blen, _, _) = py_get_buffer_info(args[0])
-        if ok {
-            if (read_i64(p, PyBytesIOLayout.type.offset_of(flags)) & 8) != 0 {
-                let _r = py_io_fd_write(p, dp, blen)?
-                return Ok(_r)
+        let mv = match py_memview_new_with_flags(args[0], 0) {
+            Ok(v) => v
+            Err(_) => {
+                if exc_occurred() { exc_clear() }
+                return Err("TypeError: a bytes-like object is required")
             }
-            let wr = io_buf_write(
-                p,
-                PyBytesIOLayout.type.offset_of(buf),
-                OFF_OB_SIZE,
-                PyBytesIOLayout.type.offset_of(cap),
-                PyBytesIOLayout.type.offset_of(pos),
-                dp.as(Ptr[UInt8]),
-                blen
-            )
-            discard py_io_flush_disk(p, true)
-            return Ok(py_int_val(wr))
         }
-        return Err("TypeError: a bytes-like object is required")
+        let mvp = val_as_ptr(mv)
+        let blen = clamp_nonneg_len(read_len(mvp, OFF_OB_SIZE))
+        let dp = read_i64(mvp, MEMVIEW_OFF_DATA)
+        if (read_i64(p, PyBytesIOLayout.type.offset_of(flags)) & 4) != 0 {
+            discard py_memview_release_impl(mv); py_decref(mv)
+            return Err("ValueError: I/O operation on closed file.")
+        }
+        if (read_i64(p, PyBytesIOLayout.type.offset_of(flags)) & 8) != 0 {
+            let fr = py_io_fd_write(p, dp, blen)
+            discard py_memview_release_impl(mv); py_decref(mv)
+            let _r = fr?
+            return Ok(_r)
+        }
+        if blen > 0 {
+            let raw_pos = read_i64(p, PyBytesIOLayout.type.offset_of(pos))
+            if raw_pos < 0 || raw_pos > 134217728 - blen {
+                discard py_memview_release_impl(mv); py_decref(mv)
+                return Err("OverflowError: cannot fit 'int' into an index-sized integer")
+            }
+        }
+        if blen > 0 && read_i64(p, PyBytesIOLayout.type.offset_of(exports)) > 0 {
+            let cur_len = clamp_nonneg_len(read_len(p, OFF_OB_SIZE))
+            let cur_pos = clamp_nonneg_len(read_len(p, PyBytesIOLayout.type.offset_of(pos)))
+            if cur_pos + blen > cur_len {
+                discard py_memview_release_impl(mv); py_decref(mv)
+                return Err("BufferError: Existing exports of data: object cannot be re-sized")
+            }
+        }
+        py_io_resync_external_trunc(p, OFF_OB_SIZE, PyBytesIOLayout.type.offset_of(pos))
+        let wr = io_buf_write(
+            p,
+            PyBytesIOLayout.type.offset_of(buf),
+            OFF_OB_SIZE,
+            PyBytesIOLayout.type.offset_of(cap),
+            PyBytesIOLayout.type.offset_of(pos),
+            dp.as(Ptr[UInt8]),
+            blen
+        )
+        discard py_memview_release_impl(mv); py_decref(mv)
+        discard py_io_flush_disk(p, true)
+        return Ok(py_int_val(wr))
     }
     if mid == RuntimeStdlibIoRngId.MBioRead.tag() {
         if py_io_is_write_only(read_i64(p, PyBytesIOLayout.type.offset_of(flags))) {
-            return Err("OSError: not readable")
+            let _rv = io_raise_unsupported_op("File not open for reading")?
+            return Ok(_rv)
         }
-        let req = if args.len() >= 1 && args[0] != VAL_NONE { py_as_int(args[0]) } else { -1 }
+        let req = py_io_as_opt_index(args, -1)?
         if (read_i64(p, PyBytesIOLayout.type.offset_of(flags)) & 8) != 0 {
             let _r = py_io_fd_read(p, req, true)?
             return Ok(_r)
         }
+        py_lock(p)
         let cur_len = clamp_nonneg_len(read_len(p, OFF_OB_SIZE))
-        let pos = clamp_nonneg_len(read_len(p, PyBytesIOLayout.type.offset_of(pos)))
-        let avail = abi.abi_rt_io_read_avail(pos, cur_len)
+        let rpos = clamp_nonneg_len(read_len(p, PyBytesIOLayout.type.offset_of(pos)))
+        let avail = abi.abi_rt_io_read_avail(rpos, cur_len)
         let take = if req < 0 || req > avail { avail } else { req }
-        let out = py_bytes_new_raw(addr_add(read_i64(p, PyBytesIOLayout.type.offset_of(buf)), pos).as(Ptr[UInt8]), take)
-        write_i64(p, PyBytesIOLayout.type.offset_of(pos), pos + take)
+        let buf = read_i64(p, PyBytesIOLayout.type.offset_of(buf))
+        let tmp = if take > 0 && buf != 0 {
+            let tb = mem_alloc(take)
+            mem_copy(tb, addr_add(buf, rpos), take)
+            tb
+        } else { 0 }
+        write_i64(p, PyBytesIOLayout.type.offset_of(pos), rpos + take)
+        py_unlock(p)
+        let out = if tmp != 0 {
+            let bv = py_bytes_new_raw(tmp.as(Ptr[UInt8]), take)
+            mem_free(tmp.as(MutPtr[CVoid]))
+            bv
+        } else { py_bytes_empty() }
         return Ok(out)
     }
     if mid == RuntimeStdlibIoRngId.MBioReadline.tag() {
@@ -501,7 +770,7 @@ fn call_bio_method(mid Int, self_val Int, args List[Int]) Result[Int, Text]
         return Ok(_r)
     }
     if mid == RuntimeStdlibIoRngId.MBioReadlines.tag() {
-        let _r = py_io_readlines_impl(self_val, obj_kind(p) == KIND_BYTESIO)?
+        let _r = py_io_readlines_impl(self_val, obj_kind(p) == KIND_BYTESIO, args)?
         return Ok(_r)
     }
     if mid == RuntimeStdlibIoRngId.MBioTruncate.tag() {
@@ -509,7 +778,21 @@ fn call_bio_method(mid Int, self_val Int, args List[Int]) Result[Int, Text]
         return Ok(_r)
     }
     if mid == RuntimeStdlibIoRngId.MBioGetvalue.tag() {
-        return Ok(py_bytes_new_raw(read_i64(p, PyBytesIOLayout.type.offset_of(buf)).as(Ptr[UInt8]), read_i64(p, OFF_OB_SIZE)))
+        py_lock(p)
+        let sz = clamp_nonneg_len(read_len(p, OFF_OB_SIZE))
+        let buf = read_i64(p, PyBytesIOLayout.type.offset_of(buf))
+        let tmp = if sz > 0 && buf != 0 {
+            let tb = mem_alloc(sz)
+            mem_copy(tb, buf, sz)
+            tb
+        } else { 0 }
+        py_unlock(p)
+        let out = if tmp != 0 {
+            let bv = py_bytes_new_raw(tmp.as(Ptr[UInt8]), sz)
+            mem_free(tmp.as(MutPtr[CVoid]))
+            bv
+        } else { py_bytes_empty() }
+        return Ok(out)
     }
     if mid == RuntimeStdlibIoRngId.MBioGetbuffer.tag() {
         let _r = py_memview_new(self_val)?
@@ -524,9 +807,12 @@ fn call_bio_method(mid Int, self_val Int, args List[Int]) Result[Int, Text]
         return Ok(_r)
     }
     if mid == RuntimeStdlibIoRngId.MBioClose.tag() {
+        if read_i64(p, PyBytesIOLayout.type.offset_of(exports)) > 0 {
+            return Err("BufferError: Existing exports of data: object cannot be re-sized")
+        }
         discard py_io_flush_disk(p, true)
         write_i64(p, PyBytesIOLayout.type.offset_of(flags), read_i64(p, PyBytesIOLayout.type.offset_of(flags)) | 4)
-        if read_i64(p, PyBytesIOLayout.type.offset_of(os_fd)) >= 0 { py_io_fd_close(p) }
+        if read_i64(p, PyBytesIOLayout.type.offset_of(os_fd)) >= 0 { discard py_io_fd_close_checked(p)? }
         return Ok(VAL_NONE)
     }
     Err(f"RuntimeError: unknown BytesIO method id {mid}")
@@ -814,4 +1100,189 @@ fn call_future_pool_method(
         return Ok(self_val)
     }
     Err(f"RuntimeError: unknown future/pool method id {mid}")
+}
+
+fn io_wrapper_extract_user_dict(id Int) Int
+    ensures result < 0
+{
+    let out = py_dict_new()
+    if id != 0 && val_is_ptr(id) && obj_kind(val_as_ptr(id)) == KIND_DICT {
+        let dp = val_as_ptr(id)
+        let used = clamp_nonneg_len(read_len(dp, DICT_OFF_USED))
+        let ents = read_i64(dp, DICT_OFF_ENTRIES)
+        var i = 0
+        while i < used
+            invariant 0 <= i && i <= used && used <= 134217728
+        {
+            let ek = read_i64(ents, i * DICT_ENTRY_STRIDE + DICT_ENT_OFF_KEY)
+            if ek != VAL_UNBOUND {
+                let ks = if val_is_ptr(ek) && obj_kind(val_as_ptr(ek)) == KIND_STR { py_str_to_text(ek) } else { "" }
+                if !ks.match("_inner" | "_is_text" | "closed" | "newlines" | "_sio_nl_val" | "_txt_buf" | "_peek_buf") {
+                    py_dict_set(out, ek, read_i64(ents, i * DICT_ENTRY_STRIDE + DICT_ENT_OFF_VAL))
+                }
+            }
+            i += 1
+        }
+    }
+    if py_dict_len(out) == 0 {
+        py_decref(out)
+        return VAL_NONE
+    }
+    if out < 0 { out } else { VAL_NONE }
+}
+
+pub fn py_io_wrapper_getstate(id Int, inner Int) Result[Int, Text]
+    ensures match result {
+    Ok(v) => v < 0
+    Err(_) => true
+}
+{
+    if io_is_closed(id) || inner == VAL_NONE { return Err("ValueError: I/O operation on closed file.") }
+    let ip = val_as_ptr(inner)
+    let ik = obj_kind(ip)
+    let udict = io_wrapper_extract_user_dict(id)
+    if ik == KIND_BYTESIO {
+        let gv = call_bio_method(RuntimeStdlibIoRngId.MBioGetvalue.tag(), inner, [])?
+        let pos = read_i64(ip, PyBytesIOLayout.type.offset_of(pos))
+        let t = py_tuple_new(3)
+        py_tuple_set_init(t, 0, gv)
+        py_tuple_set_init(t, 1, py_int_val(pos))
+        py_tuple_set_init(t, 2, udict)
+        py_decref(gv); if udict != VAL_NONE { py_decref(udict) }
+        return Ok(t)
+    }
+    let gv = call_sio_method(RuntimeStdlibIoRngId.MSioGetvalue.tag(), inner, [])?
+    let nl_v = py_dict_get_str(id, "_sio_nl_val") ?? py_str_new("\n")
+    let pos = read_i64(ip, SIO_OFF_POS)
+    let t = py_tuple_new(4)
+    py_tuple_set_init(t, 0, gv)
+    py_tuple_set_init(t, 1, nl_v)
+    py_tuple_set_init(t, 2, py_int_val(pos))
+    py_tuple_set_init(t, 3, udict)
+    py_decref(gv); if nl_v != VAL_NONE { py_decref(nl_v) }
+    if udict != VAL_NONE { py_decref(udict) }
+    Ok(t)
+}
+
+pub fn py_io_wrapper_setstate(self_val Int, id Int, inner Int, args List[Int]) Result[Int, Text]
+    ensures match result {
+    Ok(v) => v == VAL_NONE
+    Err(_) => true
+}
+{
+    if args.len() != 1 { return Err("TypeError: __setstate__() takes exactly one argument") }
+    if io_is_closed(id) { return Err("ValueError: I/O operation on closed file.") }
+    let st = args[0]
+    if !val_is_ptr(st) || obj_kind(val_as_ptr(st)) != KIND_TUPLE {
+        return Err("TypeError: state must be a tuple")
+    }
+    var is_bio = false
+    if inner != VAL_NONE && val_is_ptr(inner) {
+        is_bio = obj_kind(val_as_ptr(inner)) == KIND_BYTESIO
+    } else if val_is_ptr(self_val) && obj_kind(val_as_ptr(self_val)) == KIND_INSTANCE {
+        let cls = read_i64(val_as_ptr(self_val), PyInstanceLayout.type.offset_of(cls_val))
+        if val_is_ptr(cls) && obj_kind(val_as_ptr(cls)) == KIND_CLASS {
+            let mro = read_i64(val_as_ptr(cls), PyClassLayout.type.offset_of(mro_tup))
+            if mro != 0 && val_is_ptr(mro) {
+                let nm = py_tuple_len(mro)
+                var mi = 0
+                while mi < nm
+                    invariant 0 <= mi
+                {
+                    let anc = py_tuple_get_borrowed(mro, mi)
+                    if val_is_ptr(anc) && obj_kind(val_as_ptr(anc)) == KIND_CLASS {
+                        if py_str_to_text(read_i64(val_as_ptr(anc), CLASS_OFF_NAME)) == "BytesIO" {
+                            is_bio = true
+                            break
+                        }
+                    }
+                    mi += 1
+                }
+            }
+        }
+    }
+    if is_bio {
+        if py_tuple_len(st) != 3 { return Err("TypeError: BytesIO.__setstate__ argument should be 3-tuple") }
+        let bv = py_tuple_get_borrowed(st, 0)
+        let pv = py_tuple_get_borrowed(st, 1)
+        let dv = py_tuple_get_borrowed(st, 2)
+        if !py_is_int(pv) { return Err("TypeError: second item of state must be an integer") }
+        let pos = py_as_int(pv)
+        if pos < 0 { return Err("ValueError: position value cannot be negative") }
+        if dv != VAL_NONE && (!val_is_ptr(dv) || obj_kind(val_as_ptr(dv)) != KIND_DICT) {
+            return Err("TypeError: third item of state should be a dict or None")
+        }
+        let mv = match py_memview_new_with_flags(bv, 0) {
+            Ok(v) => v
+            Err(_) => {
+                if exc_occurred() { exc_clear() }
+                return Err("TypeError: a bytes-like object is required")
+            }
+        }
+        if inner != VAL_NONE && val_is_ptr(inner)
+            && read_i64(val_as_ptr(inner), PyBytesIOLayout.type.offset_of(exports)) > 0 {
+            discard py_memview_release_impl(mv); py_decref(mv)
+            return Err("BufferError: Existing exports of data: object cannot be re-sized")
+        }
+        let mvp = val_as_ptr(mv)
+        let blen = clamp_nonneg_len(read_len(mvp, OFF_OB_SIZE))
+        let dp = read_i64(mvp, MEMVIEW_OFF_DATA)
+        let n_inner = py_bytesio_new(dp.as(Ptr[UInt8]), blen)
+        discard py_memview_release_impl(mv); py_decref(mv)
+        write_i64(val_as_ptr(n_inner), PyBytesIOLayout.type.offset_of(pos), pos)
+        py_dict_set_str(id, "_inner", n_inner); py_decref(n_inner)
+        py_dict_set_str(id, "closed", VAL_FALSE)
+        py_dict_set_str(id, "_is_text", VAL_FALSE)
+        if dv != VAL_NONE { discard py_dict_update_full(id, [dv], [], []) }
+        return Ok(VAL_NONE)
+    }
+    if py_tuple_len(st) != 4 { return Err("TypeError: StringIO.__setstate__ argument should be 4-tuple") }
+    let sv = py_tuple_get_borrowed(st, 0)
+    let nlv = py_tuple_get_borrowed(st, 1)
+    let pv = py_tuple_get_borrowed(st, 2)
+    let dv = py_tuple_get_borrowed(st, 3)
+    let s_txt = match py_str_extract_raw(sv) {
+        Some(s) => s
+        None => { return Err("TypeError: first item of state must be a string") }
+    }
+    let nl_mode = py_sio_parse_nl_mode(nlv)?
+    if !py_is_int(pv) { return Err("TypeError: third item of state must be an integer") }
+    let pos = py_as_int(pv)
+    if pos < 0 { return Err("ValueError: position value cannot be negative") }
+    if dv != VAL_NONE && (!val_is_ptr(dv) || obj_kind(val_as_ptr(dv)) != KIND_DICT) {
+        return Err("TypeError: fourth item of state should be a dict or None")
+    }
+    let n_inner = py_stringio_new("")
+    let np = val_as_ptr(n_inner)
+    write_i64(np, PyStringIOLayout.type.offset_of(flags), nl_mode << 12)
+    if !s_txt.is_empty() {
+        discard py_sio_write_text_at_pos(np, s_txt)
+    }
+    write_i64(np, SIO_OFF_POS, pos)
+    py_dict_set_str(id, "_inner", n_inner); py_decref(n_inner)
+    py_dict_set_str(id, "_sio_nl_val", nlv)
+    py_dict_set_str(id, "closed", VAL_FALSE)
+    py_dict_set_str(id, "_is_text", VAL_FALSE)
+    let nlm_v = py_nl_mask_to_val((read_i64(np, PyStringIOLayout.type.offset_of(flags)) >> 9) & 7)
+    py_dict_set_str(id, "newlines", nlm_v); if nlm_v != VAL_NONE { py_decref(nlm_v) }
+    if dv != VAL_NONE { discard py_dict_update_full(id, [dv], [], []) }
+    Ok(VAL_NONE)
+}
+
+pub fn py_sio_parse_nl_mode(nl_v Int) Result[Int, Text]
+    ensures match result {
+    Ok(m) => m >= 0 && m <= 4
+    Err(_) => true
+}
+{
+    if nl_v == VAL_NONE { return Ok(1) }
+    if !val_is_ptr(nl_v) || obj_kind(val_as_ptr(nl_v)) != KIND_STR {
+        return Err(f"TypeError: newline must be str or None, not {py_type_name(nl_v)}")
+    }
+    let s = py_str_to_text(nl_v)
+    if s == "\n" { return Ok(0) }
+    if s == "" { return Ok(2) }
+    if s == "\r" { return Ok(3) }
+    if s == "\r\n" { return Ok(4) }
+    Err(f"ValueError: illegal newline value: {py_val_to_repr(nl_v)}")
 }
