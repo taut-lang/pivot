@@ -65,8 +65,10 @@ fn py_isinstance_builtin_tid(obj Int, ty Int, tp Int, tid Int) Bool
             || is_inst_of_builtin(obj, B_CLASSMETHOD)
         B_STATICMETHOD => (val_is_ptr(obj) && obj_kind(val_as_ptr(obj)) == KIND_STATICMETHOD)
             || is_inst_of_builtin(obj, B_STATICMETHOD)
-        B_MEMVIEW => val_is_ptr(obj) && obj_kind(val_as_ptr(obj)) == KIND_MEMVIEW
-        B_MEMORYVIEW_T => val_is_ptr(obj) && obj_kind(val_as_ptr(obj)) == KIND_MEMVIEW
+        B_MEMVIEW | B_MEMORYVIEW_T => val_is_ptr(obj) && obj_kind(val_as_ptr(obj)) == KIND_MEMVIEW
+        B_RANGE => val_is_ptr(obj) && obj_kind(val_as_ptr(obj)) == KIND_RANGE
+        S_HMAC_TYPE => val_is_ptr(obj) && obj_kind(val_as_ptr(obj)) == RuntimeMemId.KindHash.tag()
+            && py_hash_is_hmac(val_as_ptr(obj))
         B_TYPE => val_is_ptr(obj) && (obj_kind(val_as_ptr(obj)) == KIND_CLASS
             || (obj_kind(val_as_ptr(obj)) == KIND_BUILTIN && py_builtin_is_type(read_i64(val_as_ptr(obj), BUILTIN_OFF_ID))))
         B_OBJECT => true
@@ -139,16 +141,18 @@ pub fn py_isinstance_check_raw(obj Int, ty Int) Bool
                 let cnm = py_str_to_text(read_i64(tp, CLASS_OFF_NAME))
                 let is_mem = (read_i64(op, PyStringIOLayout.type.offset_of(flags)) & 8) == 0
                     && read_i64(op, PyStringIOLayout.type.offset_of(name_str)) == 0
-                if cnm.match("TextIOBase" | "_TextIOBase" | "IOBase" | "_IOBase") || (is_mem && cnm == "StringIO") {
+                if cnm.match("TextIOBase" | "_TextIOBase" | "IOBase" | "_IOBase")
+                    || (is_mem && cnm == "StringIO") || (!is_mem && cnm == "TextIOWrapper") {
                     return true
                 }
             }
             if ok == KIND_BYTESIO {
                 let cnm = py_str_to_text(read_i64(tp, CLASS_OFF_NAME))
-                let is_mem = (read_i64(op, PyBytesIOLayout.type.offset_of(flags)) & 8) == 0
-                    && read_i64(op, PyStringIOLayout.type.offset_of(name_str)) == 0
+                let fl_b = read_i64(op, PyBytesIOLayout.type.offset_of(flags))
+                let is_mem = (fl_b & 8) == 0 && read_i64(op, PyStringIOLayout.type.offset_of(name_str)) == 0
                 if cnm.match("BufferedIOBase" | "_BufferedIOBase" | "IOBase" | "_IOBase")
-                    || (is_mem && cnm == "BytesIO") {
+                    || (is_mem && cnm == "BytesIO")
+                    || (!is_mem && cnm.match("BufferedReader" | "BufferedWriter" | "BufferedRandom")) {
                     return true
                 }
             }
@@ -308,6 +312,12 @@ fn py_getattr_unboxed_scalar(obj Int, name Text) Option[Int]
         }
         if name == "as_integer_ratio" {
             return Some(py_op_callable_new(RuntimeObjectAttrsId.OpcallIntRatio.tag(), obj, 0, "as_integer_ratio"))
+        }
+        if name == "is_integer" {
+            return Some(py_op_callable_new(RuntimeObjectAttrsId.OpcallFloatIsint.tag(), obj, 1, "is_integer"))
+        }
+        if name == "__sizeof__" {
+            return Some(py_builtin_new(RuntimeStdlibNetTypingId.MObjSizeof.tag(), "__sizeof__", obj))
         }
         if name.match("__index__" | "__int__" | "__ceil__" | "__floor__" | "__trunc__" | "__float__") {
             return Some(py_op_callable_new(RuntimeObjectAttrsId.OpcallNumMeth.tag(), obj, 0, name))
@@ -495,13 +505,7 @@ fn py_getattr_super_obj(p Int, name Text) Option[Int]
     if p == 0 { return None }
     let start_cls = read_i64(p, PySuperLayout.type.offset_of(start_cls))
     let target = read_i64(p, PySuperLayout.type.offset_of(obj_val))
-    let search_cls = if target == 0 || target == VAL_NONE {
-        0
-    } else if val_is_ptr(target) && obj_kind(val_as_ptr(target)) == KIND_INSTANCE {
-        read_i64(val_as_ptr(target), PyInstanceLayout.type.offset_of(cls_val))
-    } else if val_is_ptr(target) && obj_kind(val_as_ptr(target)) == KIND_EXCEPTION {
-        read_i64(val_as_ptr(target), PyExceptionLayout.type.offset_of(cls_val))
-    } else { target }
+    let (search_cls, target_is_inst) = py_super_resolve_target(start_cls, target)
     if name == "__thisclass__" {
         let out = if start_cls != 0 { start_cls } else { VAL_NONE }
         py_incref(out)
@@ -524,8 +528,6 @@ fn py_getattr_super_obj(p Int, name Text) Option[Int]
         }
     }
     if search_cls == 0 { return None }
-    let target_is_inst = val_is_ptr(target)
-        && !abc_is_class_obj(target)
     match py_class_lookup_after(search_cls, start_cls, name) {
         Some(cv) => {
             if val_is_ptr(cv) {
@@ -537,19 +539,21 @@ fn py_getattr_super_obj(p Int, name Text) Option[Int]
                 }
                 if ck == KIND_OP_CALLABLE && name != "__new__"
                     && read_i64(cp, PyOpCallableLayout.type.offset_of(arg2)) <= 0 {
-                    if !target_is_inst { return Some(cv) }
                     let otag = read_i64(cp, PyOpCallableLayout.type.offset_of(tag))
+                    if !target_is_inst || otag < 0 || otag > 255 || abi.abi_opcall_is_method_descr(otag) == 0 {
+                        return Some(cv)
+                    }
                     if otag == RuntimeObjectAttrsId.OpcallObjReduce.tag()
                         || otag == RuntimeObjectAttrsId.OpcallObjGetstate.tag() {
-                        py_decref(cv)
-                        return Some(py_op_callable_new(otag, target, 1, name))
+                        py_decref(cv); return Some(py_op_callable_new(otag, target, 1, name))
                     }
                     let bm = py_bound_method_new(cv, target); py_decref(cv); return Some(bm)
                 }
-                if ck == KIND_BUILTIN && name != "__new__"
-                    && read_i64(cp, PyBuiltinLayout.type.offset_of(self_val)) == 0
-                    && !py_builtin_is_type(read_i64(cp, BUILTIN_OFF_ID)) {
-                    if !target_is_inst { return Some(cv) }
+                if ck == KIND_BUILTIN && name != "__new__" {
+                    let is_md = if (read_i64(cp, OFF_OB_META) & BUILTIN_META_METHOD_DESCR) != 0 { 1 } else { 0 }
+                    let is_tp = if py_builtin_is_type(read_i64(cp, BUILTIN_OFF_ID)) { 1 } else { 0 }
+                    let has_sv = if read_i64(cp, PyBuiltinLayout.type.offset_of(self_val)) != 0 { 1 } else { 0 }
+                    if !target_is_inst || abi.abi_builtin_descr_bind_ok(is_md, is_tp, has_sv) == 0 { return Some(cv) }
                     let bm = py_bound_method_new(cv, target); py_decref(cv); return Some(bm)
                 }
                 if ck == KIND_CLASSMETHOD {
@@ -1259,41 +1263,4 @@ pub fn py_instance_raw_delattr(obj Int, name Text) Result[Int, Text]
         }
         None => { return Err(f"AttributeError: '{py_type_name(obj)}' object has no attribute '{name}'") }
     }
-}
-
-/// CPython 3.14 PEP 307 `object.__getstate__()` preserving both `__dict__` and `__slots__` state.
-pub fn py_inst_default_getstate(obj Int) Int
-    ensures result < 0
-{
-    if !val_is_ptr(obj) || obj_kind(val_as_ptr(obj)) != KIND_INSTANCE { return VAL_NONE }
-    let p = val_as_ptr(obj)
-    if py_inst_is_compact_slots(p) {
-        let sc = py_compact_slots_to_dict(p)
-        if py_dict_len(sc) > 0 {
-            let tup = py_tuple_new(2)
-            py_tuple_set_init(tup, 0, VAL_NONE)
-            py_tuple_set_init(tup, 1, sc)
-            py_decref(sc)
-            return if tup < 0 { tup } else { VAL_NONE }
-        }
-        py_decref(sc)
-        return VAL_NONE
-    }
-    let id = read_i64(p, INST_OFF_DICT)
-    let sd = read_i64(p, INST_OFF_SLOTS_DICT)
-    let has_id = id != 0 && py_dict_len(id) > 0
-    let has_sd = sd != 0 && py_dict_len(sd) > 0
-    if has_sd {
-        let tup = py_tuple_new(2)
-        if has_id {
-            let ic = py_dict_copy(id); py_tuple_set_init(tup, 0, ic); py_decref(ic)
-        } else { py_tuple_set_init(tup, 0, VAL_NONE) }
-        let sc = py_dict_copy(sd); py_tuple_set_init(tup, 1, sc); py_decref(sc)
-        return if tup < 0 { tup } else { VAL_NONE }
-    }
-    if has_id {
-        let ic = py_dict_copy(id)
-        return if ic < 0 { ic } else { VAL_NONE }
-    }
-    VAL_NONE
 }

@@ -333,6 +333,47 @@ fn abc_ensure_set(cls Int, key Text) Int
     ns
 }
 
+fn abc_builtin_base_provides(cls Int, nm Text) Bool
+    ensures !result || cls != 0
+{
+    if cls == 0 || !val_is_ptr(cls) || obj_kind(val_as_ptr(cls)) != KIND_CLASS { return false }
+    let mro = read_i64(val_as_ptr(cls), PyClassLayout.type.offset_of(mro_tup))
+    if mro == 0 || !val_is_ptr(mro) || obj_kind(val_as_ptr(mro)) != KIND_TUPLE { return false }
+    let n = py_tuple_len(mro)
+    var i = 0
+    while i < n
+        invariant 0 <= i
+    {
+        let b = py_tuple_get_borrowed(mro, i)
+        if val_is_ptr(b) && obj_kind(val_as_ptr(b)) == KIND_BUILTIN {
+            let bid = read_i64(val_as_ptr(b), BUILTIN_OFF_ID)
+            if bid == B_DICT && nm.match("__getitem__" | "__setitem__" | "__delitem__" | "__len__" | "__iter__" |
+                "__contains__" | "keys" | "items" | "values" | "get" | "pop" | "popitem" | "clear" | "update" | "setdefault" | "copy") {
+                return true
+            }
+            if (bid == B_LIST || bid == B_TUPLE)
+                && nm.match("__getitem__" | "__len__" | "__iter__" | "__contains__" | "__reversed__" | "index" | "count") {
+                return true
+            }
+            if bid == B_LIST
+                && nm.match("__setitem__" | "__delitem__" | "insert" | "append" | "clear" | "reverse" | "extend" | "pop" |
+                "remove" | "__iadd__") {
+                return true
+            }
+            if (bid == B_SET || bid == B_FROZENSET) && nm.match("__contains__" | "__iter__" | "__len__") {
+                return true
+            }
+            if bid == B_SET && nm.match("add" | "discard" | "clear" | "pop" | "remove") { return true }
+            if bid.match(B_STR | B_BYTES | B_BYTEARRAY)
+                && nm.match("__getitem__" | "__len__" | "__iter__" | "__contains__" | "index" | "count") {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
 fn abc_val_is_abstract(v Int) Result[Bool, Text]
     ensures match result {
     Ok(_) => true
@@ -423,14 +464,19 @@ pub fn py_abc_init_impl(cls Int) Result[Int, Text]
                                         Ok(Some(nm_v)) => {
                                             if val_is_ptr(nm_v) && obj_kind(val_as_ptr(nm_v)) == KIND_STR {
                                                 let nm_s = py_str_to_text(nm_v)
+                                                let has_slot = if py_class_has_direct_slot(cls, nm_s)
+                                                    || abc_builtin_base_provides(cls, nm_s) { 1 } else { 0 }
                                                 exc_clear()
                                                 match py_getattr_opt(cls, nm_s) {
                                                     Some(cur_v) => {
                                                         let ab_r = abc_val_is_abstract(cur_v)
                                                         py_decref(cur_v)
                                                         match ab_r {
-                                                            Ok(true) => { py_dict_set(abs_set, nm_v, VAL_NONE) }
-                                                            Ok(false) => {}
+                                                            Ok(is_ab) => {
+                                                                if abi.abi_abc_slot_remains_abstract(has_slot, if is_ab { 1 } else { 0 }) == 1 {
+                                                                    py_dict_set(abs_set, nm_v, VAL_NONE)
+                                                                }
+                                                            }
                                                             Err(e) => {
                                                                 py_decref(nm_v); py_decref(it); py_decref(bam); py_decref(abs_set)
                                                                 return Err(e)
@@ -468,6 +514,26 @@ pub fn py_abc_init_impl(cls Int) Result[Int, Text]
     py_decref(abs_set)
     py_dict_set_str(cd, "__abstractmethods__", fz)
     py_decref(fz)
+    // CPython 3.10+ `_abc_init`: consume `__abc_tpflags__` and enforce mutual exclusion of
+    // `Py_TPFLAGS_SEQUENCE` (1 << 5) and `Py_TPFLAGS_MAPPING` (1 << 6).
+    let tpk = py_str_new("__abc_tpflags__")
+    match py_dict_del(cd, tpk) {
+        Some(fv) => {
+            if py_is_int(fv) {
+                let fbits = py_as_int(fv) & 0x60
+                let has_seq = if (fbits & 0x20) != 0 { 1 } else { 0 }
+                let has_map = if (fbits & 0x40) != 0 { 1 } else { 0 }
+                if abi.abi_abc_tpflags_valid(has_seq, has_map) == 0 {
+                    py_decref(fv); py_decref(tpk)
+                    return Err("TypeError: __abc_tpflags__ cannot be both Py_TPFLAGS_SEQUENCE and Py_TPFLAGS_MAPPING")
+                }
+                if fbits != 0 { py_dict_set_str(cd, "_abc_tpflags", py_int_val(fbits)) }
+            }
+            py_decref(fv)
+        }
+        None => {}
+    }
+    py_decref(tpk)
     let reg = py_set_new(); py_dict_set_str(cd, "_abc_registry", reg); py_decref(reg)
     let cache = py_set_new(); py_dict_set_str(cd, "_abc_cache", cache); py_decref(cache)
     let ncache = py_set_new(); py_dict_set_str(cd, "_abc_negative_cache", ncache); py_decref(ncache)
@@ -676,6 +742,27 @@ pub fn py_abc_register_impl(cls Int, sub Int) Result[Int, Text]
     }
     let reg = abc_ensure_set(cls, "_abc_registry")
     py_dict_set(reg, sub, VAL_NONE)
+    if val_is_ptr(cls) && obj_kind(val_as_ptr(cls)) == KIND_CLASS
+        && py_str_to_text(read_i64(val_as_ptr(cls), CLASS_OFF_NAME)) == "MutableSequence"
+        && val_is_ptr(sub) && obj_kind(val_as_ptr(sub)) == KIND_BUILTIN
+        && read_i64(val_as_ptr(sub), BUILTIN_OFF_ID) == B_BYTEARRAY {
+        let mods = read_i64(rt_ctrl(), PivotCtrlBlock.type.offset_of(modules_dict))
+        if mods != 0 {
+            match py_dict_get_str(mods, "array") {
+                Some(m_arr) => {
+                    match py_dict_get_str(py_module_dict(m_arr), "array") {
+                        Some(at) => {
+                            py_dict_set(reg, at, VAL_NONE)
+                            py_decref(at)
+                        }
+                        None => {}
+                    }
+                    py_decref(m_arr)
+                }
+                None => {}
+            }
+        }
+    }
     py_decref(reg)
     abc_counter_bump()
     py_incref(sub)

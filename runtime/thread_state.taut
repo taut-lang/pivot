@@ -3,7 +3,7 @@
 // and Thread-Local Execution Frame Stack for `locals()`/`vars()`/`globals()` (P1-28).
 
 import std.ffi
-import std.sync
+import std.time as stime
 import pivot.abi
 
 /// Per-OS-thread 80-byte QSBR / BRC / exception / VM-frame slot layout.
@@ -739,16 +739,8 @@ pub fn py_lock_obj_acquire(lv Int, blocking Bool) Bool
         }
         return false
     }
-    var spins = 0
-    while !atomic_cas32(p, PyLockObjLayout.type.offset_of(lock_word), 0, 1)
-        invariant 0 <= spins && spins <= 128
-    {
-        if spins >= 128 {
-            sync.sleep_ms(0)
-            spins = 0
-        } else {
-            spins += 1
-        }
+    if !atomic_cas32(p, PyLockObjLayout.type.offset_of(lock_word), 0, 1) {
+        spinlock_wait_slow(p, PyLockObjLayout.type.offset_of(lock_word))
     }
     atomic_store64(p, PyLockObjLayout.type.offset_of(owner_tid), tid)
     if rec >= 0 { write_i64(p, PyLockObjLayout.type.offset_of(rec_count), 1) }
@@ -782,12 +774,14 @@ pub fn py_thread_obj_new(target Int, args_tup Int, kwargs_dict Int, name Text) I
     write_i64(obj, PyThreadObjLayout.type.offset_of(state), 0)
     write_i64(obj, PyThreadObjLayout.type.offset_of(name_str), py_str_new(name))
     write_i64(obj, PyThreadObjLayout.type.offset_of(vm_hook), 0)
+    write_i64(obj, PyThreadObjLayout.type.offset_of(child_tid), 0)
     val_ptr(obj.as(MutPtr[CVoid]))
 }
 
 fn py_thread_trampoline(tp Int) Int
     ensures result == 0 || result == 1
 {
+    atomic_store64(tp, PyThreadObjLayout.type.offset_of(child_tid), current_tid())
     // P0-04 fail-closed: NEVER execute user bytecode without a registered QSBR slot!
     if !thread_register_qsbr_only() {
         atomic_store64(tp, PyThreadObjLayout.type.offset_of(state), 2)
@@ -803,6 +797,26 @@ fn py_thread_trampoline(tp Int) Int
         let rv = NativeFnPtr.from(hook_u).call3(target, args_v, kwargs_v)
         py_decref(rv)
     }
+    if exc_occurred() {
+        let ev = exc_get()
+        py_incref(ev)
+        exc_clear()
+        if !py_exc_matches_id(ev, EXC_SYSTEM_EXIT) {
+            if val_is_ptr(ev) && obj_kind(val_as_ptr(ev)) == KIND_EXCEPTION {
+                let etb = ObjPtr.from_raw(val_as_ptr(ev)).exc_get_tb()
+                if etb == 0 || etb == VAL_NONE {
+                    let dtb = py_exc_make_default_tb()
+                    py_exc_set_tb(ev, dtb)
+                    py_decref(dtb)
+                } else {
+                    py_decref(etb)
+                }
+            }
+            let em = f"Exception ignored in thread started by {py_val_to_repr(target)}"
+            py_invoke_unraisablehook(ev, em, VAL_NONE)
+        }
+        py_decref(ev)
+    }
     // Release callable/args immediately so completed thread handles never retain cycles with `threading.Thread`.
     write_i64(tp, PyThreadObjLayout.type.offset_of(target), 0)
     write_i64(tp, PyThreadObjLayout.type.offset_of(args_val), 0)
@@ -815,6 +829,39 @@ fn py_thread_trampoline(tp Int) Int
     py_decref_ptr(tp)
     thread_exit_qsbr()
     0
+}
+
+/// Cold out-of-line thread-state wait loop (`A-09` cold-bloat split): centralizes `rt_thread_sleep_ms`
+/// polling for `py_thread_start`, `py_thread_join`, and `py_thread_join_timeout`.
+fn thread_wait_state_poll(
+    tp Int,
+    off1 Int,
+    exp1 Int,
+    off2 Int,
+    exp2 Int,
+    max_iters Int,
+    has_timeout Bool,
+    timeout_ns Int,
+) Bool
+    ensures !result || tp != 0
+{
+    if tp == 0 { return false }
+    let start_ns = if has_timeout { stime.monotonic_ns() } else { 0 }
+    var it = 0
+    while atomic_load64(tp, off1) == exp1
+        && (off2 < 0 || atomic_load64(tp, off2) == exp2)
+        && (max_iters <= 0 || it < max_iters)
+        invariant 0 <= it
+    {
+        if has_timeout {
+            let elapsed = wrapping { stime.monotonic_ns() - start_ns }
+            if elapsed >= timeout_ns { return false }
+        }
+        rt_thread_sleep_ms(1)
+        it = wrapping { it + 1 }
+        if it < 0 { it = 0 }
+    }
+    true
 }
 
 pub fn py_thread_start(tv Int) Result[Int, Text]
@@ -841,20 +888,76 @@ pub fn py_thread_start(tv Int) Result[Int, Text]
         py_decref_ptr(tp)
         return Err("RuntimeError: can't start new thread")
     }
-    write_i64(tp, PyThreadObjLayout.type.offset_of(os_handle), th_h)
+    atomic_store64(tp, PyThreadObjLayout.type.offset_of(os_handle), th_h)
+    discard thread_wait_state_poll(
+        tp,
+        PyThreadObjLayout.type.offset_of(child_tid),
+        0,
+        PyThreadObjLayout.type.offset_of(state),
+        1,
+        200,
+        false,
+        0,
+    )
+    if atomic_load64(tp, PyThreadObjLayout.type.offset_of(child_tid)) == 0 {
+        atomic_store64(tp, PyThreadObjLayout.type.offset_of(child_tid), th_h)
+    }
     Ok(VAL_NONE)
 }
 
 @lean_model("proofs/lean4/PivotMetatheory.lean#qsbr_active_old_reader_blocked")
 pub fn py_thread_join(tv Int) {
     let tp = val_as_ptr(tv)
-    let h = read_i64(tp, PyThreadObjLayout.type.offset_of(os_handle))
-    if h != 0 {
-        write_i64(tp, PyThreadObjLayout.type.offset_of(os_handle), 0)
+    let h = atomic_load64(tp, PyThreadObjLayout.type.offset_of(os_handle))
+    if h != 0 && atomic_cas64(tp, PyThreadObjLayout.type.offset_of(os_handle), h, 0) {
         os_thread_join(h)
+    } else {
+        discard thread_wait_state_poll(
+            tp,
+            PyThreadObjLayout.type.offset_of(state),
+            1,
+            -1,
+            0,
+            0,
+            false,
+            0,
+        )
     }
     // Reconcile any cross-thread biased-RC objects queued by joining worker (P0-03)!
     brc_drain_current_thread()
+}
+
+pub fn py_thread_join_timeout(tv Int, has_timeout Bool, timeout_ns Int) Result[Int, Text]
+    ensures match result {
+    Ok(v) => v == VAL_NONE
+    Err(_) => true
+}
+{
+    let tp = val_as_ptr(tv)
+    let ctid = atomic_load64(tp, PyThreadObjLayout.type.offset_of(child_tid))
+    if ctid != 0 && ctid == current_tid() {
+        return Err("RuntimeError: Cannot join current thread")
+    }
+    if has_timeout {
+        if timeout_ns <= 0 {
+            if atomic_load64(tp, PyThreadObjLayout.type.offset_of(state)) == 2 { py_thread_join(tv) }
+            return Ok(VAL_NONE)
+        }
+        if !thread_wait_state_poll(
+            tp,
+            PyThreadObjLayout.type.offset_of(state),
+            1,
+            -1,
+            0,
+            0,
+            true,
+            timeout_ns,
+        ) {
+            return Ok(VAL_NONE)
+        }
+    }
+    py_thread_join(tv)
+    Ok(VAL_NONE)
 }
 
 pub fn obj_gc_bits(obj Int) Int

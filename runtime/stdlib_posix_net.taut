@@ -1,6 +1,7 @@
 // runtime/stdlib_posix_net.taut — Built-in `_socket`, `_posixsubprocess`, `select`, `resource`,
 // Real POSIX Process/Pipe/Chdir Primitives & Native `sys.meta_path` Finder (`_PivotMetaFinder`)
 
+import pivot.abi
 import std.ffi
 import std.os.env
 import std.os.fs
@@ -89,6 +90,7 @@ extern "C" {
     fn umask(mask CUInt) CUInt
     fn poll(fds MutPtr[CVoid], nfds UInt64, timeout CInt) CInt
     fn signal(sig CInt, handler SigHandlerPtr) SigHandlerPtr
+    fn siginterrupt(sig CInt, flag CInt) CInt
 }
 
 @target(os = "windows")
@@ -226,6 +228,14 @@ fn posix_fd_rw_raw(is_write Bool, fd fs.Fd, buf RawBufPtr, n Int) Int
     }
 }
 
+/// Platform-independent PEP 475 EINTR retry policy wrapper (wired to `abi_eintr_retry_action`).
+pub fn py_eintr_decide_retry(is_eintr Int, raised Int) Int
+    requires (is_eintr == 0 || is_eintr == 1) && (raised == 0 || raised == 1)
+    ensures result == 0 || result == 1 || result == 2
+{
+    abi.abi_eintr_retry_action(is_eintr, raised)
+}
+
 @target(unix)
 fn os_read_fd(fd fs.Fd, buf RawBufPtr, n Int) Result[Int, Text]
     ensures match result {
@@ -234,15 +244,40 @@ fn os_read_fd(fd fs.Fd, buf RawBufPtr, n Int) Result[Int, Text]
 }
 {
     if n < 0 { return Err("ValueError: negative read size") }
-    let got = posix_fd_rw_raw(false, fd, buf, n)
-    if got < 0 {
+    var retries = 0
+    while retries < 1024
+        invariant 0 <= retries && retries <= 1024
+    {
+        let got = posix_fd_rw_raw(false, fd, buf, n)
+        if got >= 0 {
+            if py_has_pending_signals() { discard py_run_pending_signals()? }
+            return Ok(got)
+        }
+        let is_eintr = if py_has_pending_signals() { 1 } else { 0 }
+        var raised = 0
+        var sig_err = ""
+        if is_eintr == 1 {
+            match py_run_pending_signals() {
+                Ok(_) => {}
+                Err(e) => {
+                    raised = 1
+                    sig_err = e
+                }
+            }
+        }
+        let act = py_eintr_decide_retry(is_eintr, raised)
+        if act == 1 { return Err(sig_err) }
+        if act == 2 {
+            retries += 1
+            continue
+        }
         match fs.fstat(fd.raw()) {
             Err(e) => { return Err(os_posix_err_to_py(e, "read", "")) }
             Ok(_) => {}
         }
         return Err("OSError: [Errno 5] os.read failed")
     }
-    Ok(got)
+    Err("OSError: [Errno 4] Interrupted system call")
 }
 
 @target(os = "windows")
@@ -264,15 +299,40 @@ fn os_write_fd(fd fs.Fd, buf RawBufPtr, n Int) Result[Int, Text]
 }
 {
     if n < 0 { return Err("ValueError: negative write size") }
-    let w = posix_fd_rw_raw(true, fd, buf, n)
-    if w < 0 {
+    var retries = 0
+    while retries < 1024
+        invariant 0 <= retries && retries <= 1024
+    {
+        let w = posix_fd_rw_raw(true, fd, buf, n)
+        if w >= 0 {
+            if py_has_pending_signals() { discard py_run_pending_signals()? }
+            return Ok(w)
+        }
+        let is_eintr = if py_has_pending_signals() { 1 } else { 0 }
+        var raised = 0
+        var sig_err = ""
+        if is_eintr == 1 {
+            match py_run_pending_signals() {
+                Ok(_) => {}
+                Err(e) => {
+                    raised = 1
+                    sig_err = e
+                }
+            }
+        }
+        let act = py_eintr_decide_retry(is_eintr, raised)
+        if act == 1 { return Err(sig_err) }
+        if act == 2 {
+            retries += 1
+            continue
+        }
         match fs.fstat(fd.raw()) {
             Err(e) => { return Err(os_posix_err_to_py(e, "write", "")) }
             Ok(_) => {}
         }
         return Err("OSError: [Errno 5] write to fd failed")
     }
-    Ok(w)
+    Err("OSError: [Errno 4] Interrupted system call")
 }
 
 @target(os = "windows")
@@ -303,20 +363,9 @@ pub fn os_close_fd(fd fs.Fd) Result[Int, Text] {
 }
 
 @target(unix)
-fn posix_dup_raw(is_dup2 Bool, a fs.Fd, b fs.Fd) Int {
-    unsafe {
-        if is_dup2 {
-            dup2(a.raw().wrapping_as(Int32), b.raw().wrapping_as(Int32)).as(Int)
-        } else {
-            dup(a.raw().wrapping_as(Int32)).as(Int)
-        }
-    }
-}
-
-@target(unix)
 @lean_model("proofs/lean4/PivotMetatheory.lean#rtIoReadAvail_exact")
 fn os_dup(fd fs.Fd) Result[fs.Fd, Text] {
-    let r = posix_dup_raw(false, fd, fd)
+    let r = posix_proc_ctl(2, fd.raw(), 0)
     if r < 0 { return Err("OSError: dup failed") }
     Ok(fs.Fd.from(r))
 }
@@ -331,7 +380,7 @@ fn os_dup(fd fs.Fd) Result[fs.Fd, Text] {
 @target(unix)
 @lean_model("proofs/lean4/PivotMetatheory.lean#rtIoReadAvail_exact")
 fn os_dup2(a fs.Fd, b fs.Fd) Result[fs.Fd, Text] {
-    let r = posix_dup_raw(true, a, b)
+    let r = posix_proc_ctl(3, a.raw(), b.raw())
     if r < 0 { return Err("OSError: dup2 failed") }
     Ok(fs.Fd.from(r))
 }
@@ -394,16 +443,55 @@ fn os_hostname_raw() Text {
 @target(os = "windows")
 fn os_hostname_raw() Text { "localhost" }
 
+@ffi.export("pivot_c_sig_trampoline")
+@lean_model("proofs/lean4/PivotLibTestWave3Soundness.lean#signalNumValid_exact")
+pub fn pivot_c_sig_trampoline(sig CInt) {
+    let s = sig.as(Int)
+    if s >= 1 && s < 63 {
+        let ctrl = rt_ctrl()
+        let off = PivotCtrlBlock.type.offset_of(pending_sig_mask)
+        let cur = atomic_load64(ctrl, off)
+        atomic_store64(ctrl, off, cur | (1 << s))
+    }
+}
+
 @target(unix)
-fn posix_sig_syscall(is_ignore_sigpipe Bool, pid Int, sig Int) Int {
+fn posix_sig_syscall(mode Int, pid_or_sig Int, sig Int) Int {
     unsafe {
-        if is_ignore_sigpipe {
+        if mode == 1 {
             discard signal(13i32, SigHandlerPtr.sig_ign())
             0
+        } else if mode == 2 {
+            discard signal(pid_or_sig.wrapping_as(CInt), SigHandlerPtr.sig_dfl())
+            0
+        } else if mode == 3 {
+            discard signal(pid_or_sig.wrapping_as(CInt), SigHandlerPtr.sig_ign())
+            0
+        } else if mode == 4 {
+            let cs = pid_or_sig.wrapping_as(CInt)
+            discard signal(cs, SigHandlerPtr.from(c_fn_ptr(pivot_c_sig_trampoline).as(Ptr[CVoid])))
+            siginterrupt(cs, 1i32).as(Int)
         } else {
-            kill(pid.wrapping_as(Int32), sig.wrapping_as(Int32)).as(Int)
+            kill(pid_or_sig.wrapping_as(Int32), sig.wrapping_as(Int32)).as(Int)
         }
     }
+}
+
+@target(unix)
+pub fn os_install_signal_handler(sig Int, disp_mode Int) Int
+    ensures sig >= 1 || result <= 0
+{
+    if sig < 1 || sig >= 32 { return -1 }
+    if disp_mode == 0 { posix_sig_syscall(2, sig, 0) }
+    else if disp_mode == 1 { posix_sig_syscall(3, sig, 0) }
+    else { posix_sig_syscall(4, sig, 0) }
+}
+@target(os = "windows")
+pub fn os_install_signal_handler(sig Int, disp_mode Int) Int
+    ensures sig >= 1 || result <= 0
+{
+    discard sig; discard disp_mode
+    0
 }
 
 @target(unix)
@@ -413,7 +501,8 @@ fn os_kill(pid Int, sig Int) Result[Int, Text]
     Err(_) => true
 }
 {
-    let rc = posix_sig_syscall(false, pid, sig)
+    if py_try_deliver_self_signal(pid, sig)? == 1 { return Ok(0) }
+    let rc = posix_sig_syscall(0, pid, sig)
     if rc != 0 { return Err("ProcessLookupError: [Errno 3] No such process") }
     Ok(0)
 }
@@ -440,17 +529,21 @@ fn os_poll_fds(nfds Int, fds RawBufPtr, timeout_ms Int) Int {
 
 @target(unix)
 @lean_model("proofs/lean4/PivotMetatheory.lean#rtIoReadAvail_exact")
-pub fn os_ignore_sigpipe() { discard posix_sig_syscall(true, 0, 0) }
+pub fn os_ignore_sigpipe() { discard posix_sig_syscall(1, 0, 0) }
 @target(os = "windows")
 @lean_model("proofs/lean4/PivotMetatheory.lean#rtIoReadAvail_exact")
 pub fn os_ignore_sigpipe() {}
 
 @target(unix)
-fn posix_proc_ctl(is_exit Bool, code Int) Int {
+fn posix_proc_ctl(mode Int, a Int, b Int) Int {
     unsafe {
-        if is_exit {
-            _exit(code.wrapping_as(CInt))
+        if mode == 1 {
+            _exit(a.wrapping_as(CInt))
             0
+        } else if mode == 2 {
+            dup(a.wrapping_as(Int32)).as(Int)
+        } else if mode == 3 {
+            dup2(a.wrapping_as(Int32), b.wrapping_as(Int32)).as(Int)
         } else {
             fork().as(Int)
         }
@@ -465,7 +558,7 @@ fn os_fork_raw() Result[Int, Text]
 }
 {
     let parent_ctrl = rt_ctrl()
-    let pid = posix_proc_ctl(false, 0)
+    let pid = posix_proc_ctl(0, 0, 0)
     if pid < 0 { return Err("OSError: fork() failed") }
     if pid == 0 { rt_rebind_ctrl_after_fork(parent_ctrl) }
     Ok(pid)
@@ -480,7 +573,7 @@ fn os_fork_raw() Result[Int, Text]
 
 @target(unix)
 @lean_model("proofs/lean4/PivotMetatheory.lean#rtIoReadAvail_exact")
-fn os_raw_exit(code Int) { discard posix_proc_ctl(true, code) }
+fn os_raw_exit(code Int) { discard posix_proc_ctl(1, code, 0) }
 @target(os = "windows")
 @lean_model("proofs/lean4/PivotMetatheory.lean#rtIoReadAvail_exact")
 fn os_raw_exit(_code Int) {}
@@ -586,13 +679,25 @@ fn py_val_to_path_text(v Int) Text
     if !val_is_ptr(v) { return py_val_to_str(v) }
     let p = val_as_ptr(v)
     let k = obj_kind(p)
-    if k == KIND_STR { return py_str_to_text(v) }
+    if k == KIND_STR || py_is_str_or_sub(v) { return py_str_to_text(v) }
     if k == KIND_PATH { return py_str_to_text(read_i64(p, PyPathLayout.type.offset_of(path_str))) }
     if k == KIND_BYTES || k == KIND_BYTEARRAY {
         let sv = py_str_from_bytes_raw(read_i64(p, BYTES_OFF_DATA).as(Ptr[UInt8]), read_len(p, OFF_OB_SIZE))
         let t = py_str_to_text(sv)
         py_decref(sv)
         return t
+    }
+    if py_is_bytes_or_sub(v) {
+        match py_dict_get_str(read_i64(p, INST_OFF_DICT), "__bytes_val__") {
+            Some(bv) => {
+                let bp = val_as_ptr(bv)
+                let sv = py_str_from_bytes_raw(read_i64(bp, BYTES_OFF_DATA).as(Ptr[UInt8]), read_len(bp, OFF_OB_SIZE))
+                let t = py_str_to_text(sv)
+                py_decref(sv); py_decref(bv)
+                return t
+            }
+            None => {}
+        }
     }
     if k == KIND_INSTANCE {
         match py_getattr_opt(v, "__fspath__") {

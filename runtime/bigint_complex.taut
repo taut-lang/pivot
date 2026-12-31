@@ -329,16 +329,71 @@ pub fn py_bigint_to_i64_clamp(v Int) Int
 @lean_model("proofs/lean4/PivotMetatheory.lean#tag_canon_qnan_is_float")
 pub fn py_bigint_to_float(v Int) Float64 {
     let (s, limbs) = bi_to_parts(v)
-    var acc = 0.0
-    var i = limbs.len() - 1
-    let bf = BI_BASE.as(Float64)
-    while i >= 0
-        invariant -1 <= i && i < limbs.len()
-    {
-        acc = acc * bf + (limbs[i].as(Float64))
-        i -= 1
+    let bl = bi_bit_length_mag(limbs)
+    if bl == 0 { return 0.0 }
+    if bl > 1024 { return if s != 0 { -1.0 / 0.0 } else { 1.0 / 0.0 } }
+    if bl <= 53 {
+        var acc UInt64 = 0u64
+        var i = limbs.len() - 1
+        while i >= 0
+            invariant -1 <= i && i < limbs.len()
+        {
+            acc = (acc << 30u64) | ((limbs[i] & BI_MASK).wrapping_as(UInt64))
+            i -= 1
+        }
+        let fv = acc.as(Float64)
+        return if s != 0 { -fv } else { fv }
     }
-    if s != 0 { -acc } else { acc }
+    // Exact IEEE-754 round-to-nearest-even from top 53 bits + round bit + sticky bit (zero double-rounding!)
+    var mant UInt64 = 0u64
+    var k = 0
+    while k < 53
+        invariant 0 <= k && k <= 53
+    {
+        let bit_idx = bl - 1 - k
+        let wi = bit_idx / BI_BASE_BITS
+        let bi = bit_idx % BI_BASE_BITS
+        var bit UInt64 = 0u64
+        if wi >= 0 && wi < limbs.len() && bi >= 0 && bi < 30 {
+            bit = ((limbs[wi] >> bi) & 1).wrapping_as(UInt64)
+        }
+        mant = (mant << 1u64) | bit
+        k += 1
+    }
+    let r_idx = bl - 54
+    let r_wi = r_idx / BI_BASE_BITS
+    let r_bi = r_idx % BI_BASE_BITS
+    var round_bit = 0
+    if r_wi >= 0 && r_wi < limbs.len() && r_bi >= 0 && r_bi < 30 {
+        round_bit = (limbs[r_wi] >> r_bi) & 1
+    }
+    var sticky = false
+    if r_wi >= 0 && r_wi < limbs.len() && r_bi > 0 && r_bi < 30 {
+        if (limbs[r_wi] & ((1 << r_bi) - 1)) != 0 { sticky = true }
+    }
+    var sw = 0
+    while sw < r_wi && sw < limbs.len()
+        invariant 0 <= sw
+    {
+        if limbs[sw] != 0 {
+            sticky = true
+            break
+        }
+        sw += 1
+    }
+    var exp = bl - 1
+    if round_bit == 1 && (sticky || (mant & 1u64) != 0u64) {
+        mant = wrapping { mant + 1u64 }
+        if mant >= (1u64 << 53u64) {
+            mant = mant >> 1u64
+            exp += 1
+        }
+    }
+    if exp > 1023 { return if s != 0 { -1.0 / 0.0 } else { 1.0 / 0.0 } }
+    let sbit UInt64 = if s != 0 { 1u64 << 63u64 } else { 0u64 }
+    let ebits UInt64 = ((exp + 1023).wrapping_as(UInt64)) << 52u64
+    let fbits UInt64 = mant & 0xFFFFFFFFFFFFFu64
+    Float.from_bits((sbit | ebits | fbits).wrapping_as(Int))
 }
 
 pub fn py_bigint_truthy(v Int) Bool
@@ -421,6 +476,13 @@ fn bi_sub_mag(a List[Int], b List[Int]) List[Int]
 }
 
 fn bi_mul_mag(a List[Int], b List[Int]) List[Int]
+    ensures result.len() >= 0
+{
+    if a.len() >= 48 && b.len() >= 48 { return bi_mul_karatsuba(a, b, 0) }
+    bi_mul_schoolbook(a, b)
+}
+
+fn bi_mul_schoolbook(a List[Int], b List[Int]) List[Int]
     ensures result.len() >= 0
 {
     let na = clamp_nonneg_len(a.len())
@@ -655,26 +717,7 @@ fn bi_divmod_mag(a List[Int], b List[Int]) (List[Int], List[Int])
         if r != 0 { rl.push(r) }
         return (q, rl)
     }
-    let nbits = bi_bit_length_mag(a)
-    var q List[Int] = []
-    var rem List[Int] = []
-    var bit = nbits - 1
-    while bit >= 0
-        invariant -1 <= bit && bit < nbits
-    {
-        rem = bi_shl_mag(rem, 1)
-        if bi_get_bit(a, bit) != 0 {
-            rem = bi_add_small(rem, 1)
-        }
-        if bi_cmp_mag(rem, b) >= 0 {
-            rem = bi_sub_mag(rem, b)
-            discard bi_set_bit(q, bit)
-        }
-        bit -= 1
-    }
-    discard bi_trim(q)
-    discard bi_trim(rem)
-    (q, rem)
+    bi_divmod_knuth(a, b)
 }
 
 pub fn py_bigint_cmp(a Int, b Int) Int
@@ -900,6 +943,18 @@ pub fn py_bigint_lshift(a Int, b Int) Result[Int, Text]
 }
 {
     if a == 0 || b == 0 { return Err("TypeError: non-integer shift operand") }
+    let b_is_mp = py_is_bigint_mp(b)
+    let b_neg = if b_is_mp {
+        read_i64(val_as_ptr(b), PyIntMpLayout.type.offset_of(sign)) != 0
+    } else {
+        py_as_int(b) < 0
+    }
+    let a_is_zero = !py_is_bigint_mp(a) && py_as_int(a) == 0
+    if abi.abi_int_lshift_zero_ok(if a_is_zero { 1 } else { 0 }, if b_neg { 1 } else { 0 }) == 1 {
+        return Ok(py_int_val(0))
+    }
+    if b_neg { return Err("ValueError: negative shift count") }
+    if b_is_mp { return Err("OverflowError: shift count too large") }
     let sh = py_as_int(b)
     let st = bigint_shift_status(sh, 1048576)
     if st == -1 { return Err("ValueError: negative shift count") }
@@ -1156,6 +1211,10 @@ pub fn py_bigint_to_dec(v Int) Text
 {
     let (s, limbs_in) = bi_to_parts(v)
     if limbs_in.len() == 0 { return "0" }
+    if limbs_in.len() > 128 {
+        let d = bi_to_dec_dc(limbs_in, 0, 0)
+        return if s != 0 { f"-{d}" } else { d }
+    }
     var cur = limbs_in
     var chunks List[Int] = []
     while cur.len() > 0
